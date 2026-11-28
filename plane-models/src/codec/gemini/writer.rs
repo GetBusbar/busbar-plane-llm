@@ -515,7 +515,7 @@ impl ProtocolWriter for GeminiWriter {
 
         // The dialect trait still hands the exchange a tree (#13 F4 flips it to these bytes).
         legacy::parse::<serde_json::Value>(&bytes).map_err(|_| crate::codec::protocol::IrError {
-            class: busbar_contract::upstream::StatusClass::ClientError,
+            class: busbar_plugin_sdk::upstream::StatusClass::ClientError,
             provider_signal: Some("request encoding failed".into()),
             retry_after: None,
         })

@@ -93,7 +93,7 @@ fn truncated_recovery_refuses_a_stringified_count_and_recovers_the_readable_ones
 
 // The normalized input is total minus cache. An unreadable cache operand makes that
 // derived class unknown; it must never turn the full prompt into uncached billing.
-fn assert_refused_cache_preserves_output(usage: &busbar_contract::billing::TokenUsage) {
+fn assert_refused_cache_preserves_output(usage: &busbar_plugin_sdk::billing::TokenUsage) {
     assert_eq!(
         usage.exact_counts,
         Some(

@@ -6,7 +6,7 @@
 //! Everything here loses what the facade keeps (serde_json's scanner rewrites `1e2` as `1e+2` and `-0` as `0`);
 //! the integration step deletes this module. New code never calls it.
 
-use busbar_contract::spans::MAX_JSON_DEPTH;
+use busbar_plugin_sdk::spans::MAX_JSON_DEPTH;
 use serde_json::Value;
 
 /// The document forms used by the JSON seam: an exact value or validation without a DOM.

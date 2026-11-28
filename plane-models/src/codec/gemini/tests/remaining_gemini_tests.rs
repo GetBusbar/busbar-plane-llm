@@ -862,7 +862,7 @@ fn reflected_bad_key_phrases_remain_lane_healthy_client_errors() {
         assert_ne!(signal.class, StatusClass::Auth, "{raw:?}");
         assert_ne!(
             signal.class.disposition(),
-            busbar_contract::upstream::Disposition::HardDown
+            busbar_plugin_sdk::upstream::Disposition::HardDown
         );
     }
 }

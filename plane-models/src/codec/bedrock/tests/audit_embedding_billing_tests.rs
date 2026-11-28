@@ -13,6 +13,6 @@ fn refused_embedding_retains_provider_billing() {
     assert_eq!(usage.input, 5);
     assert_eq!(
         EMB.recover_response_billing(crate::codec::test_host::HOST, body),
-        Some(busbar_contract::billing::Billing::Tokens(usage))
+        Some(busbar_plugin_sdk::billing::Billing::Tokens(usage))
     );
 }

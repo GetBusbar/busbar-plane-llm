@@ -7,7 +7,7 @@
 
 use super::canon::{each_sorted, Scratch};
 use crate::codec::json;
-use busbar_contract::spans::{scan, value_end};
+use busbar_plugin_sdk::spans::{scan, value_end};
 use std::borrow::Cow;
 
 /// Why a body was refused before anything read it.

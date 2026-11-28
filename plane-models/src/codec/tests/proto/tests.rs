@@ -1,6 +1,6 @@
 use super::*;
 use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
-use busbar_contract::http::StatusCode;
+use http::StatusCode;
 
 /// The cached streaming-CT set aggregated from the writer vtable must be exactly the SSE +
 /// AWS-event-stream pair the per-request sweep produced — the `OnceLock` only memoizes it.
@@ -815,7 +815,7 @@ fn test_irerror_bridge() {
 
     assert_eq!(
         ir_error.class.disposition(),
-        busbar_contract::upstream::Disposition::HardDown
+        busbar_plugin_sdk::upstream::Disposition::HardDown
     );
 }
 
@@ -2530,7 +2530,7 @@ mod ir_property_tests {
     fn test_openai_write_response_event_error() {
         let writer = OpenAiWriter;
         let err = crate::codec::protocol::IrError {
-            class: busbar_contract::upstream::StatusClass::ClientError,
+            class: busbar_plugin_sdk::upstream::StatusClass::ClientError,
             provider_signal: Some("boom".to_string()),
             retry_after: None,
         };

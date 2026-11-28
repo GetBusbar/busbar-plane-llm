@@ -10,8 +10,8 @@
 //! The tables are plain data so a test reads them without a host; [`describe`] writes them through the
 //! SDK's `Describe`, the one writer.
 
-use busbar_contract::plane::metric_labels;
 use busbar_plugin_sdk::plane::{self, tag, RouteCallerRec, RouteRec};
+use busbar_plugin_sdk::plane_words::metric_labels;
 use busbar_plugin_sdk::plugin::Describe;
 use busbar_plugin_sdk::records::{tag as rec, FormatsRec, Pod, Writer, FMT_NARRATES};
 
@@ -351,7 +351,7 @@ pub(crate) fn provider_schema() -> String {
 }
 
 /// The slot of the noun core says for one member set (`D_METRIC_LABEL`, GENERIC-MEMBERS 3.1), as
-/// `busbar_contract::plane::metric_labels` names it.
+/// `busbar_plugin_sdk::plane_words::metric_labels` names it.
 pub(crate) const NOUN_MEMBER_SET: &str = metric_labels::NOUN_MEMBER_SET;
 /// The slot of the noun core says for several member sets.
 pub(crate) const NOUN_MEMBER_SETS: &str = metric_labels::NOUN_MEMBER_SETS;
@@ -368,7 +368,7 @@ pub(crate) const NOUN_SLOTS: [&str; 4] =
 /// THE METRIC WORDS THIS PLANE OWNS ON CORE'S SERIES (D287, one `D_METRIC_LABEL` item each): the label
 /// key core publishes a member set under (`pool`) and one member under (`model`), the name of this plane's
 /// producer drive in core's timing series, and the help text of every family whose help spells those
-/// words. Each `(slot, word)` is a slot `busbar_contract::plane::metric_labels` names and the word the
+/// words. Each `(slot, word)` is a slot `busbar_plugin_sdk::plane_words::metric_labels` names and the word the
 /// 1.5.5 exposition carries there, byte for byte (core's catalogue spelled them until this plane did).
 pub(crate) const METRIC_LABELS: &[(&str, &str)] = &[
     (metric_labels::MEMBER_SET_LABEL, "pool"),

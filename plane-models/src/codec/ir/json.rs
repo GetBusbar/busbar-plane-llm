@@ -12,10 +12,10 @@
 //! Code not yet converted still reads and writes through [`legacy`] (serde_json, as before the flip); the
 //! lanes of #13 move it here and the integration step deletes [`legacy`].
 
-use busbar_contract::spans::exceeds_max_depth;
-pub use busbar_contract::spans::MAX_JSON_DEPTH;
 #[cfg(test)]
 use busbar_plugin_sdk::json::{JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+use busbar_plugin_sdk::spans::exceeds_max_depth;
+pub use busbar_plugin_sdk::spans::MAX_JSON_DEPTH;
 
 /// A refusal from the facade; its text never carries the input.
 pub use busbar_plugin_sdk::json::Error;

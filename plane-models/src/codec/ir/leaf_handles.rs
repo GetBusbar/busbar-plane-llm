@@ -12,8 +12,8 @@ use crate::codec::ir::rerank::{RerankReq, RerankResp};
 use crate::sdk::ir::facts::IrFacts;
 use crate::sdk::ir::handle::sealed::Sealed;
 use crate::sdk::ir::handle::IrHandle;
-use busbar_contract::billing::Billing;
-use busbar_contract::SlabBytes;
+use busbar_plugin_sdk::billing::Billing;
+use busbar_plugin_sdk::bounded::SlabBytes;
 
 /// A leaf dialect writer's request body as the contract's byte slab the handle hands the engine.
 fn slab(body: &[u8]) -> SlabBytes {

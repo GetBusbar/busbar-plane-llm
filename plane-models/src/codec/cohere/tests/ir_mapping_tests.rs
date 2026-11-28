@@ -837,7 +837,7 @@ fn coh04_request_user_document_part_is_carried() {
         parts[1]["inlineData"],
         json!({
             "mimeType": "text/plain",
-            "data": busbar_contract::media::base64_encode(b"doc text")
+            "data": busbar_plugin_sdk::media::base64_encode(b"doc text")
         }),
         "COH-04: {out}"
     );
@@ -929,7 +929,7 @@ fn coh17_citations_without_a_text_part_still_reach_the_client() {
 /// top-level `documents`; a PDF still has no Cohere form and is dropped.
 #[test]
 fn coh18_text_document_lifts_into_cohere_documents() {
-    let data = busbar_contract::media::base64_encode(b"the doc");
+    let data = busbar_plugin_sdk::media::base64_encode(b"the doc");
     let body = json!({
         "model": "gpt",
         "messages": [{"role": "user", "content": [

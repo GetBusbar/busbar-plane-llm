@@ -35,7 +35,7 @@ use crate::codec::protocol::{
 };
 use crate::codec::test_host::HOST;
 use crate::common::tree::{self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
-use busbar_contract::http::StatusCode;
+use http::StatusCode;
 
 const CELLS: &str = include_str!("../../tests/fixtures/wire-cells/cells.json");
 

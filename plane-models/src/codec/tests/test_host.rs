@@ -8,7 +8,7 @@
 use crate::codec::cells::CodecHost;
 use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
 use crate::sdk::upstream::{CanonicalSignal, RawUpstreamError};
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::upstream::StatusClass;
 
 /// THE TEST HOST'S [`CodecHost`]: the OS CSPRNG and the system clock in whole seconds — the services
 /// the kernel hands a codec, read the way the kernel reads them.

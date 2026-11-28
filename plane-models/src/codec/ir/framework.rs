@@ -8,7 +8,7 @@
 use crate::codec::cells::{Cell, OperationHandler};
 use crate::codec::protocol::HeadFields;
 use crate::sdk::operation::OpVerb;
-use busbar_contract::SlabBytes;
+use busbar_plugin_sdk::bounded::SlabBytes;
 #[cfg(test)]
 use busbar_plugin_sdk::count::Count;
 

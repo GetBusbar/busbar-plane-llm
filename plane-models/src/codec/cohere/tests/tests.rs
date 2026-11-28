@@ -1057,7 +1057,7 @@ fn test_stream_error_emits_native_message_end_not_error_event() {
     let writer = CohereWriter;
 
     let infra = IrStreamEvent::Error(crate::codec::protocol::IrError {
-        class: busbar_contract::upstream::StatusClass::ServerError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
         provider_signal: Some("internal_server_error".to_string()),
         retry_after: None,
     });
@@ -1128,7 +1128,7 @@ fn test_stream_error_emits_native_message_end_not_error_event() {
     );
 
     let toxic = IrStreamEvent::Error(crate::codec::protocol::IrError {
-        class: busbar_contract::upstream::StatusClass::ClientError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ClientError,
         provider_signal: Some("content_filter_safety".to_string()),
         retry_after: None,
     });
@@ -1149,7 +1149,7 @@ fn test_stream_error_emits_native_message_end_not_error_event() {
     );
 
     let bare = IrStreamEvent::Error(crate::codec::protocol::IrError {
-        class: busbar_contract::upstream::StatusClass::ServerError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
         provider_signal: None,
         retry_after: None,
     });
@@ -2119,7 +2119,7 @@ fn test_extract_error_synthesizes_context_length_in_production() {
         let signal = crate::codec::test_host::classified(&raw);
         assert_eq!(
             signal.class,
-            busbar_contract::upstream::StatusClass::ContextLength,
+            busbar_plugin_sdk::upstream::StatusClass::ContextLength,
             "breaker must map the synthesized code to ContextLength for body {}",
             String::from_utf8_lossy(body)
         );
@@ -2142,7 +2142,7 @@ fn test_extract_error_non_context_length_message_preserved() {
     let signal = crate::codec::test_host::classified(&raw);
     assert_ne!(
         signal.class,
-        busbar_contract::upstream::StatusClass::ContextLength,
+        busbar_plugin_sdk::upstream::StatusClass::ContextLength,
         "a non-context-length error must not be classified as ContextLength"
     );
 }
@@ -2169,7 +2169,7 @@ fn test_too_long_only_classifies_context_length_when_qualified() {
         let signal = crate::codec::test_host::classified(&raw);
         assert_ne!(
             signal.class,
-            busbar_contract::upstream::StatusClass::ContextLength,
+            busbar_plugin_sdk::upstream::StatusClass::ContextLength,
             "a generic 'too long' message must not classify as ContextLength: {}",
             String::from_utf8_lossy(body)
         );
@@ -2191,7 +2191,7 @@ fn test_too_long_only_classifies_context_length_when_qualified() {
         let signal = crate::codec::test_host::classified(&raw);
         assert_eq!(
             signal.class,
-            busbar_contract::upstream::StatusClass::ContextLength,
+            busbar_plugin_sdk::upstream::StatusClass::ContextLength,
             "a qualified 'too long' (context) message must classify as ContextLength: {}",
             String::from_utf8_lossy(body)
         );

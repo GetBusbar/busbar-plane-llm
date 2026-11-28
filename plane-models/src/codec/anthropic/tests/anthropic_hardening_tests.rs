@@ -656,7 +656,7 @@ fn stream_error_overloaded_is_transient_not_client_fault() {
     };
     assert_eq!(
         sig.class.disposition(),
-        busbar_contract::upstream::Disposition::TransientUpstream,
+        busbar_plugin_sdk::upstream::Disposition::TransientUpstream,
         "a mid-stream overloaded_error is a transient upstream fault, not a client fault"
     );
 }
@@ -674,7 +674,7 @@ fn stream_error_rate_limit_is_rate_limit_class() {
     };
     assert_eq!(
         sig.class.disposition(),
-        busbar_contract::upstream::Disposition::TransientUpstream
+        busbar_plugin_sdk::upstream::Disposition::TransientUpstream
     );
 }
 
@@ -691,7 +691,7 @@ fn stream_error_api_error_is_server_error_class() {
     };
     assert_eq!(
         sig.class.disposition(),
-        busbar_contract::upstream::Disposition::TransientUpstream
+        busbar_plugin_sdk::upstream::Disposition::TransientUpstream
     );
 }
 
@@ -716,7 +716,7 @@ fn stream_error_authentication_is_auth_hard_down() {
     };
     assert_eq!(
         sig.class.disposition(),
-        busbar_contract::upstream::Disposition::HardDown,
+        busbar_plugin_sdk::upstream::Disposition::HardDown,
         "a mid-stream authentication_error must hard-down the lane, not record nothing"
     );
 }
@@ -742,7 +742,7 @@ fn stream_error_billing_is_billing_hard_down() {
     };
     assert_eq!(
         sig.class.disposition(),
-        busbar_contract::upstream::Disposition::HardDown
+        busbar_plugin_sdk::upstream::Disposition::HardDown
     );
 }
 
@@ -759,7 +759,7 @@ fn stream_error_invalid_request_stays_client_error() {
     };
     assert_eq!(
         sig.class.disposition(),
-        busbar_contract::upstream::Disposition::ClientFault,
+        busbar_plugin_sdk::upstream::Disposition::ClientFault,
         "a genuine client-fault error type must still classify as ClientFault"
     );
 }

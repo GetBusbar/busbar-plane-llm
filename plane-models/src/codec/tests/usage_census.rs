@@ -4,7 +4,7 @@
 //! THE USAGE CENSUS HARNESS (MONEY-AUDIT A-F1): what every dialect's census test reads its wire
 //! lock and its ledgered units through, so each census measures the same projections the same way.
 
-use busbar_contract::billing::TokenUsage;
+use busbar_plugin_sdk::billing::TokenUsage;
 
 use crate::codec::ir::open_class::{OPEN_CLASSES, OPEN_CLASS_COUNT};
 
@@ -146,13 +146,13 @@ pub(crate) fn moved(after: Ledgered, before: Ledgered) -> Ledgered {
     std::array::from_fn(|i| after[i] - before[i])
 }
 
-/// Project the IR's normalized usage into the neutral name-keyed [`busbar_contract::billing::Usage`]
+/// Project the IR's normalized usage into the neutral name-keyed [`busbar_plugin_sdk::billing::Usage`]
 /// carrier: the four reserved units (`input`/`output`/`cache_read`/`cache_write`) as canonical map
 /// keys, and every open class the reader counted beside them (`TokenUsage::open_units`, a turn's
 /// billed searches) under its declared class.
 pub(crate) fn tier_usage(
-    u: &busbar_contract::billing::TokenUsage,
-) -> busbar_contract::billing::Usage {
+    u: &busbar_plugin_sdk::billing::TokenUsage,
+) -> busbar_plugin_sdk::billing::Usage {
     let mut usage_units: std::collections::BTreeMap<String, u64> = (u.open_units.iter())
         .filter(|(_, n)| **n != 0)
         .map(|(class, n)| (class.clone(), *n))
@@ -173,5 +173,5 @@ pub(crate) fn tier_usage(
             usage_units.insert(k.to_string(), v);
         }
     }
-    busbar_contract::billing::Usage { usage_units }
+    busbar_plugin_sdk::billing::Usage { usage_units }
 }

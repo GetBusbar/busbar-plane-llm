@@ -6,7 +6,7 @@
 use crate::codec::cells::CodecHost;
 use crate::sdk::operation::OpVerb;
 pub use crate::sdk::protocol::{IrError, EGRESS_UA_DEFAULT, KIND_NOT_FOUND, TEXT_EVENT_STREAM};
-pub use busbar_contract::protocol::{
+pub use busbar_plugin_sdk::protocol::{
     find_frame_terminator, sse_line_spans, HeadFields, SseFrames, APPLICATION_JSON,
     DISPOSITION_CONTEXT_LENGTH, ERR_TYPE_API_ERROR, ERR_TYPE_AUTHENTICATION,
     ERR_TYPE_INSUFFICIENT_QUOTA, ERR_TYPE_INVALID_REQUEST, ERR_TYPE_NOT_FOUND, ERR_TYPE_PERMISSION,
@@ -56,7 +56,10 @@ pub trait DialectCodec: Send + Sync {
         messages: &[serde_json::Value],
         tools: &[serde_json::Value],
     ) -> bool;
-    fn recover_truncated_usage(&self, tail: &[u8]) -> Option<busbar_contract::billing::TokenUsage>;
+    fn recover_truncated_usage(
+        &self,
+        tail: &[u8],
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage>;
     fn ingress_response_request_id(
         &self,
         host: &dyn CodecHost,

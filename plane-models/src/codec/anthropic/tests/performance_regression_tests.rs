@@ -61,7 +61,7 @@ fn document(data: String) -> IrBlock {
 #[test]
 fn audit_anthropic_nested_document_prepared_once_and_invalid_utf8_dropped() {
     let text = "a".repeat(1024 * 1024);
-    let data = busbar_contract::media::base64_encode(text.as_bytes());
+    let data = busbar_plugin_sdk::media::base64_encode(text.as_bytes());
     let block = IrBlock::ToolResult {
         tool_use_id: "tool".into(),
         content: vec![document(data), document("/w==".into())],

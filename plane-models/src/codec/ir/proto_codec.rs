@@ -6,7 +6,7 @@
 //! neutral-seam forwarder `DialectRef`, and the cross-protocol tool-id remap.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use busbar_contract::http::StatusCode;
+use http::StatusCode;
 
 /// A lane's request-shape capabilities, handed to [`ProtocolWriter::write_request_for_lane`].
 use crate::codec::egress_prep::LaneCaps;
@@ -19,7 +19,7 @@ pub use crate::codec::registry::{
 
 pub(crate) fn entropy_error() -> IrError {
     IrError {
-        class: busbar_contract::upstream::StatusClass::ServerError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
         provider_signal: Some("identifier entropy unavailable".into()),
         retry_after: None,
     }
@@ -212,8 +212,8 @@ pub(crate) mod answer_tree_count {
 /// normalizers that feed the breaker's Stage 2 classifier.
 pub trait ProtocolReader: Send + Sync {
     /// Decode the failure carried in a binary frame header.
-    fn framed_error_class(&self, _code: &str) -> busbar_contract::upstream::StatusClass {
-        busbar_contract::upstream::StatusClass::ServerError
+    fn framed_error_class(&self, _code: &str) -> busbar_plugin_sdk::upstream::StatusClass {
+        busbar_plugin_sdk::upstream::StatusClass::ServerError
     }
     /// Extract raw error info from HTTP response without classifying.
     fn extract_error(
@@ -261,7 +261,7 @@ pub trait ProtocolReader: Send + Sync {
     fn recover_truncated_usage(
         &self,
         _tail: &[u8],
-    ) -> Option<busbar_contract::billing::TokenUsage> {
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
         None
     }
 
@@ -282,7 +282,7 @@ pub trait ProtocolReader: Send + Sync {
     fn recover_response_usage(
         &self,
         _body: &serde_json::Value,
-    ) -> Option<busbar_contract::billing::TokenUsage> {
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
         None
     }
 
@@ -697,7 +697,7 @@ pub trait ProtocolWriter: Send + Sync {
     fn attach_error_response_headers(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        _headers: &mut busbar_contract::http::HeaderMap,
+        _headers: &mut http::HeaderMap,
         _kind: &str,
         _envelope: &serde_json::Value,
     ) {
@@ -1129,7 +1129,10 @@ impl DialectCodec for DialectRef {
         })
         .unwrap_or(false)
     }
-    fn recover_truncated_usage(&self, tail: &[u8]) -> Option<busbar_contract::billing::TokenUsage> {
+    fn recover_truncated_usage(
+        &self,
+        tail: &[u8],
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
         with_reader(self.0, |r| r.recover_truncated_usage(tail)).flatten()
     }
     fn ingress_response_request_id(
@@ -1177,7 +1180,7 @@ impl DialectCodec for DialectRef {
         kind: &str,
         envelope: &serde_json::Value,
     ) -> Vec<(String, Vec<u8>)> {
-        let mut headers = busbar_contract::http::HeaderMap::new();
+        let mut headers = http::HeaderMap::new();
         with_writer(self.0, |w| {
             w.attach_error_response_headers(host, &mut headers, kind, envelope)
         });

@@ -683,7 +683,7 @@ pub fn splice_path_facts(
     stream: bool,
     shim_key: Option<&str>,
 ) -> Option<Vec<u8>> {
-    use busbar_contract::spans::{self, Edit};
+    use busbar_plugin_sdk::spans::{self, Edit};
     use std::borrow::Cow;
     let obj = spans::members(body, 0)?;
     let model = serde_json::to_vec(model).ok()?;

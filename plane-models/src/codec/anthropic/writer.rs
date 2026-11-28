@@ -82,12 +82,12 @@ impl ProtocolWriter for AnthropicWriter {
     fn attach_error_response_headers(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        headers: &mut busbar_contract::http::HeaderMap,
+        headers: &mut http::HeaderMap,
         _kind: &str,
         envelope: &serde_json::Value,
     ) {
         if let Some(rid) = envelope.get(super::REQUEST_ID).and_then(|v| v.as_str()) {
-            if let Ok(hv) = busbar_contract::http::HeaderValue::from_str(rid) {
+            if let Ok(hv) = http::HeaderValue::from_str(rid) {
                 headers.insert(HDR_REQUEST_ID, hv);
             }
         }
@@ -1069,8 +1069,8 @@ fn is_error_type_token(s: &str) -> bool {
 }
 
 /// The Anthropic `error.type` for an error class, when the provider named no type of its own.
-fn class_error_type(class: busbar_contract::upstream::StatusClass) -> &'static str {
-    use busbar_contract::upstream::StatusClass as C;
+fn class_error_type(class: busbar_plugin_sdk::upstream::StatusClass) -> &'static str {
+    use busbar_plugin_sdk::upstream::StatusClass as C;
     match class {
         C::RateLimit => ERR_TYPE_RATE_LIMIT,
         C::Overloaded => ERR_TYPE_OVERLOADED,

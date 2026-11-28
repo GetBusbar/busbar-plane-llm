@@ -25,7 +25,7 @@ fn exact(want: &[(&str, u64)]) -> BTreeMap<String, Count> {
 }
 
 /// The LEDGER rows the plane states for a ledgered usage, as `(class, total_micros)`.
-fn stated(t: &busbar_contract::billing::TokenUsage) -> Vec<(&'static str, u64)> {
+fn stated(t: &busbar_plugin_sdk::billing::TokenUsage) -> Vec<(&'static str, u64)> {
     let units = crate::exchange::reply::Units::of(Some(t), BTreeMap::new());
     crate::plane::usage_rows(&units)
         .iter()

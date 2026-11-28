@@ -29,7 +29,10 @@ static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
 };
 
 impl ProtocolReader for AnthropicReader {
-    fn recover_truncated_usage(&self, tail: &[u8]) -> Option<busbar_contract::billing::TokenUsage> {
+    fn recover_truncated_usage(
+        &self,
+        tail: &[u8],
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
         let v = legacy::to_contract(&super::super::usage_tail::isolate_tail_usage_object(
             tail,
             b"\"usage\"",
@@ -318,7 +321,7 @@ impl ProtocolReader for AnthropicReader {
     fn recover_response_usage(
         &self,
         body: &serde_json::Value,
-    ) -> Option<busbar_contract::billing::TokenUsage> {
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
         let body = legacy::to_contract(body)?;
         let usage = body.get(keys::USAGE)?;
         Some(read_anthropic_usage(Some(usage)).ok()?.to_token_usage())

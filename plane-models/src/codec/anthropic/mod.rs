@@ -40,8 +40,8 @@ use crate::codec::ir::{IrBlockMeta, IrDelta, IrStreamEvent};
 use crate::codec::protocol::*;
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_contract::http::StatusCode;
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::upstream::StatusClass;
+use http::StatusCode;
 
 use super::proto_codec::*;
 use crate::codec::egress_prep::LaneCaps;
@@ -139,7 +139,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     frame_after_message_start: Some(ANTHROPIC_PING_SSE_FRAME),
     max_cache_control_breakpoints: Some(4),
     #[cfg(test)]
-    quota_exceeded_status: busbar_contract::http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
+    quota_exceeded_status: http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
     ingress_is_eventstream: false,
     emits_sse_done_terminator: false,
     max_citations_per_delta: Some(1),
@@ -147,7 +147,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     egress_user_agent: "Anthropic/Python 0.39.0",
     has_model_in_url: false,
     auth_failure_status_and_kind: (
-        busbar_contract::http::StatusCode::UNAUTHORIZED.as_u16(),
+        http::StatusCode::UNAUTHORIZED.as_u16(),
         crate::codec::protocol::ERR_TYPE_AUTHENTICATION,
     ),
     ingress_relayed_response_header_names: &[HDR_REQUEST_ID],
@@ -462,7 +462,7 @@ fn inline_document_source<'a>(media_type: &str, data: &'a str) -> Option<InlineD
         .next()
         .is_some_and(|top| top.eq_ignore_ascii_case(keys::TEXT));
     if is_text {
-        let bytes = busbar_contract::media::base64_decode(data)?;
+        let bytes = busbar_plugin_sdk::media::base64_decode(data)?;
         let text = std::str::from_utf8(&bytes).ok()?;
         return Some(InlineDocument::Text(text.to_owned()));
     }

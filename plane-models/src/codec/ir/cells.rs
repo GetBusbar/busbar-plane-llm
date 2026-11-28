@@ -20,11 +20,11 @@
     )
 )]
 
+pub use crate::sdk::codec::{CodecError, TRANSLATE_BODY_MAX_BYTES_DEFAULT};
 pub use crate::sdk::codec::{CodecHost, EgressWire, TranslatedResponse, UsageTapFault, WireBody};
 use crate::sdk::ir::handle::IrHandle;
 use crate::sdk::operation::OpVerb;
-use busbar_contract::billing::{Billing, TokenUsage};
-pub use busbar_contract::codec::{CodecError, TRANSLATE_BODY_MAX_BYTES_DEFAULT};
+use busbar_plugin_sdk::billing::{Billing, TokenUsage};
 use serde_json::Value;
 
 /// What routing hands a request handler so it can render the upstream URL path. RESOLVED PRIMITIVES

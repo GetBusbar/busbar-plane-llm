@@ -14,7 +14,7 @@ use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Fault, Reply, ReplyCtx, Units, Verdict};
 use crate::exchange::shaping::Lane;
 use crate::sdk::operation::OpVerb;
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::upstream::StatusClass;
 
 struct Host;
 impl CodecHost for Host {

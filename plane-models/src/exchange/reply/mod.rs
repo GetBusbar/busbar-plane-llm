@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use crate::codec::cells::UsageTapFault;
 use crate::codec::protocol::HeadFields;
-use busbar_contract::billing::TokenUsage;
-use busbar_contract::upstream::{Disposition, StatusClass};
+use busbar_plugin_sdk::billing::TokenUsage;
+use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
 
 use super::arrive::Arrived;
 use super::attempt::StreamIntent;

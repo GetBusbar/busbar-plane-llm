@@ -28,8 +28,8 @@ use crate::codec::cells::{EgressCtx, WireBody};
 use crate::codec::framework::{MediaBlob, MediaPayload, PcmParams};
 use crate::codec::wire::{self, Raw, Str};
 use crate::sdk::operation::OpVerb;
-use busbar_contract::media::base64_encode;
-use busbar_contract::SlabBytes;
+use busbar_plugin_sdk::bounded::SlabBytes;
+use busbar_plugin_sdk::media::base64_encode;
 use bytes::Bytes;
 use serde_json::{json, Value};
 
@@ -170,12 +170,12 @@ leaf_op! {
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
-    ) -> Option<busbar_contract::billing::Billing> {
+    ) -> Option<busbar_plugin_sdk::billing::Billing> {
         let value: Value = crate::codec::json::legacy::parse(body).ok()?;
         transcription_usage(&value)
             .ok()
             .flatten()
-            .map(|u| busbar_contract::billing::Billing::Tokens(u.to_token_usage()))
+            .map(|u| busbar_plugin_sdk::billing::Billing::Tokens(u.to_token_usage()))
     }
 }
 
@@ -236,7 +236,7 @@ pub fn write_transcription_response(r: &crate::codec::ir::audio::TranscriptionRe
         }],
     });
 
-    if let Some(busbar_contract::billing::Billing::Tokens(t)) = &r.usage {
+    if let Some(busbar_plugin_sdk::billing::Billing::Tokens(t)) = &r.usage {
         // Google's `promptTokenCount` includes the cached slice, so the uncached input and the
         // cache classes are summed back into it; `candidatesTokenCount` carries `output`, which
         // includes thinking, as the chat echo does. The tool-use prompt tokens are their own class,
@@ -360,7 +360,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         _ingress: &str,
         _body: &[u8],
-    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
         Ok(None)
     }
     // Nothing on an Imagen answer bills when its predictions do not read: `usageMetadata` is not
@@ -370,7 +370,7 @@ leaf_op! {
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         _body: &[u8],
-    ) -> Option<busbar_contract::billing::Billing> {
+    ) -> Option<busbar_plugin_sdk::billing::Billing> {
         None
     }
 
@@ -501,7 +501,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         _ingress: &str,
         body: &[u8],
-    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
         let value: Value = crate::codec::json::legacy::parse(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
         Ok(read_embeddings_usage(&value))
@@ -510,9 +510,9 @@ leaf_op! {
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
-    ) -> Option<busbar_contract::billing::Billing> {
+    ) -> Option<busbar_plugin_sdk::billing::Billing> {
         let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        read_embeddings_usage(&value).map(busbar_contract::billing::Billing::Tokens)
+        read_embeddings_usage(&value).map(busbar_plugin_sdk::billing::Billing::Tokens)
     }
 }
 
@@ -637,7 +637,7 @@ pub fn read_transcription_request(
                 .and_then(Raw::str)
                 .map(Str::decode)
                 .unwrap_or_default();
-            if busbar_contract::media::base64_decode(&data).is_none() {
+            if busbar_plugin_sdk::media::base64_decode(&data).is_none() {
                 return Err(IngressReject::BadRequest(
                     "inline_data.data is not valid base64".into(),
                 ));
@@ -740,7 +740,7 @@ pub fn read_transcription_response(
         stated_token_total: usage
             .as_ref()
             .map_or(Default::default(), |u| u.detail.stated_token_total),
-        usage: usage.map(|u| busbar_contract::billing::Billing::Tokens(u.to_token_usage())),
+        usage: usage.map(|u| busbar_plugin_sdk::billing::Billing::Tokens(u.to_token_usage())),
         ..Default::default()
     })
 }
@@ -892,7 +892,7 @@ pub fn read_speech_response(
         CodecError::Malformed("gemini speech response carries no visible inline audio".into())
     })?;
     let read_audio = |data: &str| {
-        busbar_contract::media::base64_decode(data)
+        busbar_plugin_sdk::media::base64_decode(data)
             .filter(|bytes| !bytes.is_empty())
             .ok_or_else(|| {
                 CodecError::Malformed("gemini speech part has no valid audio bytes".into())
@@ -930,7 +930,7 @@ pub fn read_speech_response(
             pcm,
         }),
 
-        usage: Some(busbar_contract::billing::Billing::Flat),
+        usage: Some(busbar_plugin_sdk::billing::Billing::Flat),
         ..Default::default()
     })
 }
@@ -1145,7 +1145,7 @@ pub fn read_embeddings_response(
 }
 
 /// Count usage independently of vector decoding so a refused vector still reports provider work.
-fn read_embeddings_usage(v: &Value) -> Option<busbar_contract::billing::TokenUsage> {
+fn read_embeddings_usage(v: &Value) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     crate::codec::usage_count::token_usage(
         COUNT_LABEL,
         v.get(FIELD_USAGE_METADATA),

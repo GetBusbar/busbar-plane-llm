@@ -464,7 +464,7 @@ pub(super) fn read_block_with_origin(
                         .and_then(|v| v.as_str())
                         .unwrap_or(DOCUMENT_MIME_TEXT_PLAIN)
                         .to_string(),
-                    data: busbar_contract::media::base64_encode(
+                    data: busbar_plugin_sdk::media::base64_encode(
                         source
                             .get(keys::DATA)
                             .and_then(|v| v.as_str())

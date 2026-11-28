@@ -24,7 +24,7 @@ use crate::codec::protocol::HeadFields;
 use serde::Serialize;
 
 use crate::codec::ir::eventstream::{drain_frames_signaled, DrainStatus};
-use busbar_contract::spans::{self, Edit};
+use busbar_plugin_sdk::spans::{self, Edit};
 
 /// The protocol a model names to be served over the envelope.
 pub const PROTOCOL: &str = "bedrock-invoke";
@@ -447,13 +447,13 @@ fn raw_str(raw: &serde_json::value::RawValue) -> Option<Cow<'_, str>> {
 
 /// One `chunk` frame's event: its `bytes` member, base64-decoded. An event that spans lines is
 /// written on one, since a server-sent event's data is one line here.
-fn chunk_event(payload: &[u8]) -> Option<busbar_contract::bounded::SlabBytes> {
+fn chunk_event(payload: &[u8]) -> Option<busbar_plugin_sdk::bounded::SlabBytes> {
     let encoded = last_str(payload, "bytes")?;
-    let event = busbar_contract::media::base64_decode(&encoded)?;
+    let event = busbar_plugin_sdk::media::base64_decode(&encoded)?;
     let bytes = event.as_slice();
     busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(bytes).ok()?;
     if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
-        return Some(busbar_contract::bounded::SlabBytes::from(compact(bytes)));
+        return Some(busbar_plugin_sdk::bounded::SlabBytes::from(compact(bytes)));
     }
     Some(event)
 }
@@ -540,7 +540,7 @@ mod depth_golden_tests {
         let chunk = |event: &str| {
             format!(
                 r#"{{"bytes":"{}"}}"#,
-                busbar_contract::media::base64_encode(event.as_bytes())
+                busbar_plugin_sdk::media::base64_encode(event.as_bytes())
             )
         };
         for depth in [127, 128] {

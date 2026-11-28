@@ -19,7 +19,7 @@ use crate::codec::leaf_codec::LeafCodec;
 use crate::codec::cells::OperationHandler;
 use crate::codec::cells::{EgressCtx, WireBody};
 use crate::sdk::operation::OpVerb;
-use busbar_contract::SlabBytes;
+use busbar_plugin_sdk::bounded::SlabBytes;
 use bytes::Bytes;
 use serde::Serialize;
 #[cfg(test)]
@@ -109,8 +109,8 @@ impl RequestHandler for OpenAiRequestHandler {
 use crate::codec::framework::MediaBlob;
 use crate::codec::framework::MediaPayload;
 use crate::codec::ir::audio::{SpeechReq, SpeechResp, TranscriptionReq, TranscriptionResp};
-use busbar_contract::billing::Billing;
-use busbar_contract::media::base64_decode;
+use busbar_plugin_sdk::billing::Billing;
+use busbar_plugin_sdk::media::base64_decode;
 
 /// An owned capture of a visited field for the multipart parser's regression assertions.
 #[cfg(test)]
@@ -647,7 +647,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         _ingress: &str,
         body: &[u8],
-    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
         let value: Value = crate::codec::json::legacy::parse(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
         Ok(read_embeddings_usage(value.get(keys::USAGE)).map(|usage| usage.to_token_usage()))
@@ -656,7 +656,7 @@ leaf_op! {
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
-    ) -> Option<busbar_contract::billing::Billing> {
+    ) -> Option<busbar_plugin_sdk::billing::Billing> {
         let value: Value = crate::codec::json::legacy::parse(body).ok()?;
         read_embeddings_usage(value.get(keys::USAGE)).map(|usage| Billing::Tokens(usage.to_token_usage()))
     }
@@ -1426,7 +1426,7 @@ pub fn read_embeddings_response(
 /// A complete root usage member can survive a cut before the containing embedding answer ends.
 pub(crate) fn truncated_embeddings_usage(
     prefix: &[u8],
-) -> Option<busbar_contract::billing::TokenUsage> {
+) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     let usage = crate::codec::usage_tail::isolate_tail_usage_object(prefix, b"\"usage\"")?;
     read_embeddings_usage(Some(&usage)).map(|u| u.to_token_usage())
 }
@@ -1533,12 +1533,12 @@ pub fn read_image_request(
 /// refused, never read as 0. `null` or absent is no usage; a non-object `usage` is refused, naming
 /// `usage`; an object with no input/output count and no refusal (`{}`, a lone `total_tokens`) is no
 /// usage, so the answer bills its image count instead (never a silent zero).
-fn read_image_usage(v: &Value) -> Option<busbar_contract::billing::TokenUsage> {
+fn read_image_usage(v: &Value) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     let usage = v.get(keys::USAGE).filter(|u| !u.is_null())?;
     if !usage.is_object() {
         let refusal = crate::codec::usage_count::unreadable(keys::USAGE, usage);
         crate::codec::usage_count::refused_count(super::VENDOR_NAME, &refusal);
-        return Some(busbar_contract::billing::TokenUsage {
+        return Some(busbar_plugin_sdk::billing::TokenUsage {
             exact_counts: Some(BTreeMap::new()),
             refused_counts: vec![refusal.to_string()],
             ..Default::default()

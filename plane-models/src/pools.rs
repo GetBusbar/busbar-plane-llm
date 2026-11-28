@@ -27,9 +27,9 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::member_set::MEMBER_NAME_KEY;
 use busbar_plugin_sdk::fail::{refused, Fail};
 use busbar_plugin_sdk::plane::{tag, MemberSetAns, MemberSetRec};
+use busbar_plugin_sdk::plane_words::MEMBER_NAME_KEY;
 use busbar_plugin_sdk::records::{Full, Records, Writer};
 use serde::Deserialize;
 use serde_json::{Map, Value};

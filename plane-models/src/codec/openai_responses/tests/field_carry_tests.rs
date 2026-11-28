@@ -1294,7 +1294,7 @@ fn responses_stream_failed_event_emitted() {
     let names = event_names(
         &w,
         crate::codec::ir::IrStreamEvent::Error(crate::codec::protocol::IrError {
-            class: busbar_contract::upstream::StatusClass::ServerError,
+            class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
             provider_signal: Some("boom".to_string()),
             retry_after: None,
         }),

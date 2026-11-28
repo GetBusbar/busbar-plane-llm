@@ -266,7 +266,7 @@ fn drop_index_full_request_instruction_probe() {
         _ => panic!("probe mode must be keys or blocks"),
     };
     let encoded = tree::bytes(&body);
-    assert!(encoded.len() < busbar_contract::transport::DEFAULT_REQUEST_BODY_MAX_BYTES);
+    assert!(encoded.len() < (32 * 1024 * 1024));
     let handler = crate::codec::decl_of("openai")
         .unwrap()
         .handler

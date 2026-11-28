@@ -1566,39 +1566,39 @@ fn image_url_round_trips_through_writer() {
 fn stream_error_uses_enumerated_openai_type() {
     let cases = [
         (
-            busbar_contract::upstream::StatusClass::RateLimit,
+            busbar_plugin_sdk::upstream::StatusClass::RateLimit,
             ERR_TYPE_RATE_LIMIT,
         ),
         (
-            busbar_contract::upstream::StatusClass::Auth,
+            busbar_plugin_sdk::upstream::StatusClass::Auth,
             ERR_TYPE_AUTHENTICATION,
         ),
         (
-            busbar_contract::upstream::StatusClass::Billing,
+            busbar_plugin_sdk::upstream::StatusClass::Billing,
             ERR_TYPE_INSUFFICIENT_QUOTA,
         ),
         (
-            busbar_contract::upstream::StatusClass::ClientError,
+            busbar_plugin_sdk::upstream::StatusClass::ClientError,
             ERR_TYPE_INVALID_REQUEST,
         ),
         (
-            busbar_contract::upstream::StatusClass::ContextLength,
+            busbar_plugin_sdk::upstream::StatusClass::ContextLength,
             ERR_TYPE_INVALID_REQUEST,
         ),
         (
-            busbar_contract::upstream::StatusClass::ServerError,
+            busbar_plugin_sdk::upstream::StatusClass::ServerError,
             ERR_TYPE_SERVER_ERROR,
         ),
         (
-            busbar_contract::upstream::StatusClass::Overloaded,
+            busbar_plugin_sdk::upstream::StatusClass::Overloaded,
             ERR_TYPE_SERVER_ERROR,
         ),
         (
-            busbar_contract::upstream::StatusClass::Timeout,
+            busbar_plugin_sdk::upstream::StatusClass::Timeout,
             ERR_TYPE_SERVER_ERROR,
         ),
         (
-            busbar_contract::upstream::StatusClass::Network,
+            busbar_plugin_sdk::upstream::StatusClass::Network,
             ERR_TYPE_SERVER_ERROR,
         ),
     ];
@@ -2154,7 +2154,7 @@ fn stream_usage_on_finish_chunk_still_captured() {
 #[test]
 fn stream_error_envelope_includes_null_code_and_param() {
     let ev = IrStreamEvent::Error(crate::sdk::upstream::CanonicalSignal {
-        class: busbar_contract::upstream::StatusClass::RateLimit,
+        class: busbar_plugin_sdk::upstream::StatusClass::RateLimit,
         provider_signal: Some("slow down".to_string()),
         retry_after: None,
     });
@@ -2178,7 +2178,7 @@ fn stream_error_envelope_includes_null_code_and_param() {
 #[test]
 fn stream_error_shape_matches_write_error_shape() {
     let ev = IrStreamEvent::Error(crate::sdk::upstream::CanonicalSignal {
-        class: busbar_contract::upstream::StatusClass::Auth,
+        class: busbar_plugin_sdk::upstream::StatusClass::Auth,
         provider_signal: Some("nope".to_string()),
         retry_after: None,
     });
@@ -2846,7 +2846,7 @@ fn write_error_keeps_null_code_for_non_auth_errors() {
 fn stream_error_auth_event_carries_invalid_api_key_code() {
     let w = OpenAiWriter;
     let ev = IrStreamEvent::Error(IrError {
-        class: busbar_contract::upstream::StatusClass::Auth,
+        class: busbar_plugin_sdk::upstream::StatusClass::Auth,
         provider_signal: Some("bad key".to_string()),
         retry_after: None,
     });
@@ -2864,7 +2864,7 @@ fn stream_error_auth_event_carries_invalid_api_key_code() {
 fn stream_error_billing_event_maps_to_insufficient_quota() {
     let w = OpenAiWriter;
     let ev = IrStreamEvent::Error(IrError {
-        class: busbar_contract::upstream::StatusClass::Billing,
+        class: busbar_plugin_sdk::upstream::StatusClass::Billing,
         provider_signal: Some("over quota".to_string()),
         retry_after: None,
     });

@@ -10,8 +10,8 @@ use crate::codec::protocol::{
     KIND_OVERLOADED, KIND_PERMISSION, KIND_RATE_LIMIT,
 };
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_contract::billing::{Billing, TokenUsage};
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::billing::{Billing, TokenUsage};
+use busbar_plugin_sdk::upstream::StatusClass;
 
 use crate::codec::DECLS;
 use crate::exchange::decl;

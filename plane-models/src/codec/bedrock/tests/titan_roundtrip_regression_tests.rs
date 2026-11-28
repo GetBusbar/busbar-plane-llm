@@ -283,11 +283,11 @@ fn invoke_writers_write_the_tree_bytes() {
         .insert(EncFmt::Float, VectorData::Float(floats.clone()));
     let usages = [
         None,
-        Some(busbar_contract::billing::TokenUsage {
+        Some(busbar_plugin_sdk::billing::TokenUsage {
             input: 7,
             ..Default::default()
         }),
-        Some(busbar_contract::billing::TokenUsage {
+        Some(busbar_plugin_sdk::billing::TokenUsage {
             exact_counts: Some(Default::default()),
             refused_counts: vec!["input".into()],
             ..Default::default()

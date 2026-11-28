@@ -6,7 +6,7 @@
 use super::*;
 use crate::codec::proto_codec::protocol_for;
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::upstream::StatusClass;
 
 fn a_mid_stream_error() -> CanonicalSignal {
     CanonicalSignal {

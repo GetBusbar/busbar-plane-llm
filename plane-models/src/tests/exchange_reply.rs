@@ -13,7 +13,7 @@ use crate::exchange::reply::failure::{auth_failure, judge, normalize, relay_verb
 use crate::exchange::reply::wire::head_field;
 use crate::sdk::operation::OpVerb;
 use crate::sdk::upstream::RawUpstreamError;
-use busbar_contract::upstream::{Disposition, StatusClass};
+use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
 
 /// The codec host these tests hand the plane: a FIXED entropy source and the system clock in whole
 /// seconds.
@@ -5902,7 +5902,10 @@ fn empty_speech_output_is_a_failed_delivery_with_original_flat_billing() {
     let failed = whole::translate(HOST, &context, 200, b"");
     assert_eq!(failed.end, WholeEnd::NotTranslatable);
     assert_eq!(failed.answer.status, 500);
-    assert_eq!(failed.usage, Some(busbar_contract::billing::Billing::Flat));
+    assert_eq!(
+        failed.usage,
+        Some(busbar_plugin_sdk::billing::Billing::Flat)
+    );
     let success = whole::translate(HOST, &context, 200, b"RIFF-not-empty");
     assert_eq!(success.end, WholeEnd::Delivered);
     assert_eq!(success.usage, failed.usage);
@@ -5912,7 +5915,7 @@ fn empty_speech_output_is_a_failed_delivery_with_original_flat_billing() {
 #[test]
 fn malformed_rerank_retains_full_billing_variants_and_units() {
     use crate::exchange::reply::{wire, Units};
-    use busbar_contract::billing::Billing;
+    use busbar_plugin_sdk::billing::Billing;
     // Count uses six decimal places in a signed 64-bit ledger column. The largest whole
     // count is 9_223_372_036_854; out-of-range numbers and strings carry explicit refusals.
     for (value, counted, refused) in [
@@ -5940,7 +5943,7 @@ fn malformed_rerank_retains_full_billing_variants_and_units() {
         assert_eq!(failed.answer.status, 500);
         assert!(failed.refused.is_some());
         let expected = if refused {
-            Billing::Tokens(busbar_contract::billing::TokenUsage {
+            Billing::Tokens(busbar_plugin_sdk::billing::TokenUsage {
                 exact_counts: Some(Default::default()),
                 refused_counts: vec![format!(
                     "usage field `search_units` is present but is not a count: {}",

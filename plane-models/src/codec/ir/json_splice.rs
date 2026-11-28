@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The two member peeks the dialects' same-protocol relays read over `busbar_contract::spans`
+//! The two member peeks the dialects' same-protocol relays read over `busbar_plugin_sdk::spans`
 
-use busbar_contract::spans::{scan, RawMember};
+use busbar_plugin_sdk::spans::{scan, RawMember};
 
 /// Whether the object `b` opens on has a member for which `hit(member, value bytes)` holds,
 /// allocating nothing; `true` when `b` cannot be read as an object, so a caller that skips work on

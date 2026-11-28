@@ -83,7 +83,7 @@ pub fn read_search_units<'a, J: Json<'a>>(value: J, protocol: &'static str) -> O
 pub fn extract_usage(
     body: &[u8],
     protocol: &'static str,
-) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
+) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
     let value: Value = crate::codec::json::legacy::parse(body)
         .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
     Ok(read_usage(&value, protocol))
@@ -93,7 +93,7 @@ pub fn extract_usage(
 pub fn read_usage<'a, J: Json<'a>>(
     value: J,
     protocol: &'static str,
-) -> Option<busbar_contract::billing::TokenUsage> {
+) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     crate::codec::usage_count::token_usage(
         protocol,
         value
@@ -110,7 +110,7 @@ pub fn read_usage<'a, J: Json<'a>>(
 pub fn exact_usage<'a, J: Json<'a>>(
     value: J,
     protocol: &'static str,
-) -> Option<busbar_contract::billing::TokenUsage> {
+) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     read_usage(value, protocol).filter(|u| {
         !u.refused_counts.is_empty()
             || u.exact_counts

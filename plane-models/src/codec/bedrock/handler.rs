@@ -12,7 +12,7 @@ use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
 use crate::codec::wire::{Json, Kind, Raw};
 use crate::sdk::operation::OpVerb;
-use busbar_contract::SlabBytes;
+use busbar_plugin_sdk::bounded::SlabBytes;
 use bytes::Bytes;
 use serde_json::Value;
 
@@ -352,7 +352,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         _ingress: &str,
         body: &[u8],
-    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
         let value = billing_document(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
         Ok(read_embeddings_usage(value))
@@ -361,9 +361,9 @@ leaf_op! {
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
-    ) -> Option<busbar_contract::billing::Billing> {
+    ) -> Option<busbar_plugin_sdk::billing::Billing> {
         let value = billing_document(body).ok()?;
-        read_embeddings_usage(value).map(busbar_contract::billing::Billing::Tokens)
+        read_embeddings_usage(value).map(busbar_plugin_sdk::billing::Billing::Tokens)
     }
 
 }
@@ -430,7 +430,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         _ingress: &str,
         body: &[u8],
-    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
         let value = billing_document(body).map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
         Ok(crate::codec::rerank_wire::read_usage(value, super::VENDOR_NAME))
@@ -439,18 +439,18 @@ leaf_op! {
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
-    ) -> Option<busbar_contract::billing::Billing> {
+    ) -> Option<busbar_plugin_sdk::billing::Billing> {
         let value = billing_document(body).ok()?;
         let search_units = crate::codec::rerank_wire::read_search_units(value, super::VENDOR_NAME);
         if let Some(usage) = crate::codec::rerank_wire::exact_usage(value, super::VENDOR_NAME) {
-            return Some(busbar_contract::billing::Billing::Tokens(usage));
+            return Some(busbar_plugin_sdk::billing::Billing::Tokens(usage));
         }
         Some(match search_units {
-            Some(count) => busbar_contract::billing::Billing::Counted {
+            Some(count) => busbar_plugin_sdk::billing::Billing::Counted {
                 class: crate::codec::ir::rerank::SEARCH_UNITS_CLASS.to_owned(),
                 count,
             },
-            None => busbar_contract::billing::Billing::Flat,
+            None => busbar_plugin_sdk::billing::Billing::Flat,
         })
     }
 
@@ -646,7 +646,7 @@ pub fn read_embeddings_response(
     })
 }
 
-fn read_embeddings_usage(v: Raw<'_>) -> Option<busbar_contract::billing::TokenUsage> {
+fn read_embeddings_usage(v: Raw<'_>) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     crate::codec::usage_count::token_usage(
         super::VENDOR_NAME,
         Some(v),

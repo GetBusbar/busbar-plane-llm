@@ -10,8 +10,8 @@ use crate::codec::dialect::ir_parse_error;
 use crate::codec::ir::IrStreamEvent;
 use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
-use busbar_contract::http::StatusCode;
 use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+use http::StatusCode;
 
 use crate::codec::dialect::{bearer_error_code, CODE_INVALID_API_KEY};
 use crate::codec::framework::ERR_TYPE_OVERLOADED;
@@ -23,7 +23,7 @@ use crate::codec::protocol::{
 };
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::upstream::StatusClass;
 
 use super::proto_codec::*;
 use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
@@ -67,7 +67,7 @@ pub(crate) fn stream_event_name<'a>(
 fn unique_stream_member<'a>(bytes: &'a [u8], key: &str) -> Option<crate::codec::wire::Raw<'a>> {
     let mut field = None;
     let mut duplicate = false;
-    busbar_contract::spans::scan(bytes, 0, |member| {
+    busbar_plugin_sdk::spans::scan(bytes, 0, |member| {
         if member.is(key) {
             duplicate |= field
                 .replace(&bytes[member.value_start..member.value_end])
@@ -149,7 +149,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     frame_after_message_start: None,
     max_cache_control_breakpoints: None,
     #[cfg(test)]
-    quota_exceeded_status: busbar_contract::http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
+    quota_exceeded_status: http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
     ingress_is_eventstream: false,
     emits_sse_done_terminator: false,
     max_citations_per_delta: None,
@@ -157,7 +157,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     egress_user_agent: "OpenAI/Python 1.54.0",
     has_model_in_url: false,
     auth_failure_status_and_kind: (
-        busbar_contract::http::StatusCode::UNAUTHORIZED.as_u16(),
+        http::StatusCode::UNAUTHORIZED.as_u16(),
         crate::codec::protocol::ERR_TYPE_AUTHENTICATION,
     ),
     ingress_relayed_response_header_names: &[],

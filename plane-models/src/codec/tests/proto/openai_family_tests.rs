@@ -4,8 +4,8 @@
 //! Tests for `crates/busbar-core/src/proto/openai_family.rs`.
 
 use crate::common::tree::{self, json};
-use busbar_contract::http::StatusCode;
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::upstream::StatusClass;
+use http::StatusCode;
 
 #[test]
 fn test_openai_classify() {

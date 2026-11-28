@@ -9,10 +9,10 @@ use crate::codec::keys;
 use crate::codec::protocol::*;
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_contract::http::StatusCode;
-#[cfg(test)]
-use busbar_contract::upstream::StatusClass;
 use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+#[cfg(test)]
+use busbar_plugin_sdk::upstream::StatusClass;
+use http::StatusCode;
 
 use super::proto_codec::*;
 
@@ -84,7 +84,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     frame_after_message_start: None,
     max_cache_control_breakpoints: None,
     #[cfg(test)]
-    quota_exceeded_status: busbar_contract::http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
+    quota_exceeded_status: http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
     ingress_is_eventstream: false,
     emits_sse_done_terminator: false,
 
@@ -93,7 +93,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     egress_user_agent: "cohere-python/5.11.0",
     has_model_in_url: false,
     auth_failure_status_and_kind: (
-        busbar_contract::http::StatusCode::UNAUTHORIZED.as_u16(),
+        http::StatusCode::UNAUTHORIZED.as_u16(),
         crate::codec::protocol::ERR_TYPE_AUTHENTICATION,
     ),
     ingress_relayed_response_header_names: &[],
@@ -689,7 +689,7 @@ fn citation_representable(citation: &crate::codec::ir::IrCitation) -> bool {
 
 fn response_projection_error() -> IrError {
     IrError {
-        class: busbar_contract::upstream::StatusClass::ServerError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
         provider_signal: Some("Cohere response loses tool or citation meaning".into()),
         retry_after: None,
     }
@@ -1011,7 +1011,7 @@ fn read_cohere_document(doc: &Value) -> crate::codec::ir::IrBlock {
         kind: crate::codec::ir::IrMediaKind::Document,
         source: crate::codec::ir::IrImageSource::Base64 {
             media_type: keys::TEXT_PLAIN.to_string(),
-            data: busbar_contract::media::base64_encode(text.as_bytes()),
+            data: busbar_plugin_sdk::media::base64_encode(text.as_bytes()),
         },
         name: name.filter(|s| !s.is_empty()).map(String::from),
         cache_control: None,
@@ -1117,7 +1117,7 @@ fn write_cohere_document(
                 .get(..5)
                 .is_some_and(|p| p.eq_ignore_ascii_case("text/")) =>
         {
-            let bytes = busbar_contract::media::base64_decode(data)?;
+            let bytes = busbar_plugin_sdk::media::base64_decode(data)?;
             let text = std::str::from_utf8(&bytes).ok()?;
             let mut d = Map::new();
             d.insert(keys::TEXT, json!(text));

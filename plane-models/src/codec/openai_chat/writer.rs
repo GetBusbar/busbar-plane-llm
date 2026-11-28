@@ -587,7 +587,7 @@ impl ProtocolWriter for OpenAiWriter {
 
         // The dialect trait still hands the exchange a tree (#13 F4 flips it to these bytes).
         crate::codec::json::legacy::parse::<serde_json::Value>(&bytes).map_err(|_| IrError {
-            class: busbar_contract::upstream::StatusClass::ClientError,
+            class: busbar_plugin_sdk::upstream::StatusClass::ClientError,
             provider_signal: Some("request encoding failed".into()),
             retry_after: None,
         })
@@ -810,18 +810,20 @@ impl ProtocolWriter for OpenAiWriter {
                 let message = err.provider_signal.as_deref().unwrap_or(keys::ERROR_WORD);
 
                 let error_type = match err.class {
-                    busbar_contract::upstream::StatusClass::RateLimit => ERR_TYPE_RATE_LIMIT,
-                    busbar_contract::upstream::StatusClass::Auth => ERR_TYPE_AUTHENTICATION,
+                    busbar_plugin_sdk::upstream::StatusClass::RateLimit => ERR_TYPE_RATE_LIMIT,
+                    busbar_plugin_sdk::upstream::StatusClass::Auth => ERR_TYPE_AUTHENTICATION,
 
-                    busbar_contract::upstream::StatusClass::Billing => ERR_TYPE_INSUFFICIENT_QUOTA,
-                    busbar_contract::upstream::StatusClass::ContextLength
-                    | busbar_contract::upstream::StatusClass::ClientError => {
+                    busbar_plugin_sdk::upstream::StatusClass::Billing => {
+                        ERR_TYPE_INSUFFICIENT_QUOTA
+                    }
+                    busbar_plugin_sdk::upstream::StatusClass::ContextLength
+                    | busbar_plugin_sdk::upstream::StatusClass::ClientError => {
                         ERR_TYPE_INVALID_REQUEST
                     }
-                    busbar_contract::upstream::StatusClass::Overloaded
-                    | busbar_contract::upstream::StatusClass::ServerError
-                    | busbar_contract::upstream::StatusClass::Timeout
-                    | busbar_contract::upstream::StatusClass::Network => ERR_TYPE_SERVER_ERROR,
+                    busbar_plugin_sdk::upstream::StatusClass::Overloaded
+                    | busbar_plugin_sdk::upstream::StatusClass::ServerError
+                    | busbar_plugin_sdk::upstream::StatusClass::Timeout
+                    | busbar_plugin_sdk::upstream::StatusClass::Network => ERR_TYPE_SERVER_ERROR,
                 };
 
                 let error_obj = serde_json::json!({

@@ -52,7 +52,7 @@ const COUNT_EXCEPTIONS: &[(&str, &str, &str)] = &[
 ];
 
 /// The whole-number class map a ledgered usage states (every count here is a whole number).
-fn counted(t: &busbar_contract::billing::TokenUsage) -> BTreeMap<String, u64> {
+fn counted(t: &busbar_plugin_sdk::billing::TokenUsage) -> BTreeMap<String, u64> {
     assert!(t.refused_counts.is_empty(), "{t:?}");
     t.exact_counts
         .as_ref()

@@ -4,12 +4,23 @@
 //! Shared wire bodies, neutral IR outcomes, usage faults and explicit host services.
 //!
 //! Moved from `busbar_contract::codec` (busbar 6a5b41305b^): the engine names none of these, so
-//! they live with the one plane that does. `CodecError` and `TRANSLATE_BODY_MAX_BYTES_DEFAULT`
-//! stay in the contract.
+//! they live with the one plane that does. `CodecError` and `TRANSLATE_BODY_MAX_BYTES_DEFAULT` came here
+//! when the contract crate left the plugin SDK (no engine user).
 
-use busbar_contract::bounded::SlabBytes;
-use busbar_contract::http;
+use busbar_plugin_sdk::bounded::SlabBytes;
 use busbar_plugin_sdk::json::Value;
+
+/// An upstream response body a producer could not decode into its operation's IR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodecError {
+    /// The payload violates the selected codec's grammar or required shape.
+    Malformed(String),
+}
+
+/// The translation cap a plane bounds a response's translation at when its settings name none: 32 MiB, the
+/// host's own default for an unconfigured `limits.request_body_max_bytes`. The cap a plane enforces is the one the
+/// host hands it in the settings it is opened and refreshed with, held in the plane's own state.
+pub const TRANSLATE_BODY_MAX_BYTES_DEFAULT: usize = 32 * 1024 * 1024;
 
 /// A serialized wire body plus the content type its producer chose for it. The engine relays both without
 #[derive(Debug)]
@@ -26,7 +37,7 @@ impl WireBody {
         Self {
             bytes,
             content_type: http::HeaderValue::from_static(
-                busbar_contract::protocol::APPLICATION_JSON,
+                busbar_plugin_sdk::protocol::APPLICATION_JSON,
             ),
         }
     }

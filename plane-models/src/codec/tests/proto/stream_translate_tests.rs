@@ -3,7 +3,7 @@ use crate::codec::ir::{IrBlockMeta, IrStreamEvent};
 use crate::common::tree::{
     self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value,
 };
-use busbar_contract::http::StatusCode;
+use http::StatusCode;
 
 /// The canonical IR text stream: start → open text block → `text` delta → close → terminal delta
 /// (EndTurn, 7 in / 3 out) → stop.
@@ -3368,7 +3368,7 @@ fn responses_ingress_terminal_error_continues_the_live_stream_identity() {
         .to_string();
 
     let err = IrError {
-        class: busbar_contract::upstream::StatusClass::ServerError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
         provider_signal: Some("The response stream was interrupted.".to_string()),
         retry_after: None,
     };

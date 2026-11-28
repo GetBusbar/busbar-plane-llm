@@ -652,7 +652,7 @@ fn deep_answer(answer: &[u8], n: usize) -> Vec<u8> {
 /// and the parser's words for a body the parser refused.
 fn whole_read(
     read: Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused>,
-) -> Result<(busbar_contract::billing::TokenUsage, Option<Vec<u8>>), String> {
+) -> Result<(busbar_plugin_sdk::billing::TokenUsage, Option<Vec<u8>>), String> {
     use crate::codec::proto_codec::BodyRefused;
     match read {
         Ok(ir) => Ok((

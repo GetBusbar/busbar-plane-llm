@@ -188,7 +188,7 @@ fn the_body_edit_keeps_every_other_byte() {
 /// One Anthropic stream event as Bedrock frames it: a `chunk` whose `bytes` are the event, base64.
 fn chunk(event: &Value) -> Vec<u8> {
     let raw = tree::bytes(event);
-    let payload = json!({ "bytes": busbar_contract::media::base64_encode(&raw) });
+    let payload = json!({ "bytes": busbar_plugin_sdk::media::base64_encode(&raw) });
     encode_frame("chunk", &tree::bytes(&payload))
 }
 

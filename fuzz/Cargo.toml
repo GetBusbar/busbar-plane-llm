@@ -62,8 +62,3 @@ bench = false
 # Make this its own workspace so the root workspace does not try to build the fuzz crate (and its
 # sanitizer flags) during ordinary builds.
 [workspace]
-
-# The one crypto backend: core's busbar-crypto names it by its github rev; the pinned core's own crates/busbar-crypto-backend
-# replaces it, as the root workspace's patch does (a patch is effective only at the consuming workspace root, and this is its own).
-[patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "be8e601f1615478d244b77fd443116aee9ba904d", version = "=1.6.0" }

@@ -189,7 +189,7 @@ fn the_one_pass_reader_matches_the_contract_reader() {
         let theirs = if exceeds_max_depth(doc, MAX_JSON_DEPTH) {
             Err(())
         } else {
-            busbar_contract::spans::parse_value(doc).map_err(|_| ())
+            busbar_plugin_sdk::spans::parse_value(doc).map_err(|_| ())
         };
         match (&ours, &theirs) {
             (Ok(a), Ok(b)) => {

@@ -1352,7 +1352,7 @@ fn test_extract_error_bad_api_key_classifies_as_auth_harddown() {
     assert!(
         matches!(
             sig.class.disposition(),
-            busbar_contract::upstream::Disposition::HardDown
+            busbar_plugin_sdk::upstream::Disposition::HardDown
         ),
         "a dead credential must HardDown the lane so it parks and fails over"
     );
@@ -1398,7 +1398,7 @@ fn test_extract_error_echoed_api_key_invalid_token_does_not_park_the_lane() {
     assert!(
         !matches!(
             sig.class.disposition(),
-            busbar_contract::upstream::Disposition::HardDown
+            busbar_plugin_sdk::upstream::Disposition::HardDown
         ),
         "no caller-supplied string may park a destination for every tenant sharing it"
     );
@@ -1431,7 +1431,7 @@ fn test_extract_error_generic_invalid_argument_stays_client_fault() {
     assert!(
         matches!(
             sig.class.disposition(),
-            busbar_contract::upstream::Disposition::ClientFault
+            busbar_plugin_sdk::upstream::Disposition::ClientFault
         ),
         "a generic validation 400 must stay a no-penalty ClientFault"
     );
@@ -1838,7 +1838,7 @@ fn test_extract_error_invalid_word_near_api_key_stays_client_fault() {
     assert!(
         matches!(
             sig.class.disposition(),
-            busbar_contract::upstream::Disposition::ClientFault
+            busbar_plugin_sdk::upstream::Disposition::ClientFault
         ),
         "must stay a no-penalty ClientFault"
     );
@@ -4345,7 +4345,7 @@ fn finish_reason_malformed_function_call_stream_is_error() {
     };
     assert_eq!(
         err.class,
-        busbar_contract::upstream::StatusClass::ServerError,
+        busbar_plugin_sdk::upstream::StatusClass::ServerError,
         "a failed generation is a transient server fault"
     );
     assert_eq!(

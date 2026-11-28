@@ -1,9 +1,14 @@
 # Conformance cases for the models (llm) plane: data for busbar-plugin-conformance (format
 # busbar.conformance.cases/1), run in CI against the built dropped-in image. The plane suite, the migration
 # of the plane's own `format` marker and the describe facts that are not money are stated here; the money
-# facts (ledger things, sums) and the flows that need the host plane port stay in plane-models-plugin/tests.
+# facts (ledger things, sums) and the flows that drive core's plane port moved out with the C1 list (see the
+# conversion inventory: busbar-plane-llm-MR.md).
 format = "busbar.conformance.cases/1"
 kind = "plane"
+
+# R131: no unsafe or raw back door in any test-reachable file of this repository.
+[source]
+dir = "../.."
 
 [image]
 former_names = ["models", "llm", "busbar-plane-llm"]
@@ -46,6 +51,37 @@ body = "providers"
 [[describe.items]]
 tag = 0x01B5
 body = "llm.output+json"
+
+# D_REWRITE_KEY: exactly the top-level keys the rewrite applies (was tests/rewrite_key.rs; presence here).
+[[describe.items]]
+tag = 0x01CF
+body = "messages"
+[[describe.items]]
+tag = 0x01CF
+body = "tools"
+
+# D_HEAD_READ: the client head fields the plane reads (was tests/head_read.rs; presence here).
+[[describe.items]]
+tag = 0x01CA
+body = "content-type"
+[[describe.items]]
+tag = 0x01CA
+body = "user-agent"
+[[describe.items]]
+tag = 0x01CA
+body = "x-client-name"
+[[describe.items]]
+tag = 0x01CA
+body = "anthropic-*"
+[[describe.items]]
+tag = 0x01CA
+body = "openai-*"
+[[describe.items]]
+tag = 0x01CA
+body = "x-stainless-*"
+[[describe.items]]
+tag = 0x01CA
+body = "x-goog-*"
 
 [[open]]
 name = "a format 3 bag with a discovery profile opens as it is"

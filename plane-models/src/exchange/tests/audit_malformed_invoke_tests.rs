@@ -5,7 +5,7 @@ use super::{chunk_event, Transcoder};
 
 fn chunk(event: &[u8]) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
-        "bytes": busbar_contract::media::base64_encode(event)
+        "bytes": busbar_plugin_sdk::media::base64_encode(event)
     }))
     .unwrap()
 }

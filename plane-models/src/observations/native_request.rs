@@ -21,7 +21,7 @@ pub(crate) use crate::codec::registry::native_observations::final_text_profile;
 use crate::exchange::attempt::{self, FarRequest};
 use crate::exchange::shaping::Lane;
 use crate::options::Place;
-use busbar_contract::spans::{self, Edit};
+use busbar_plugin_sdk::spans::{self, Edit};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};

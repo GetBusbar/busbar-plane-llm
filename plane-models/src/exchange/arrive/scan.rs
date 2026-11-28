@@ -17,7 +17,7 @@
 //!
 //! The scan allocates nothing.
 
-use busbar_contract::spans::{self, MAX_JSON_DEPTH};
+use busbar_plugin_sdk::spans::{self, MAX_JSON_DEPTH};
 use serde_json::{Map, Value};
 
 /// Whether `b` is one JSON document the DOM read accepts.

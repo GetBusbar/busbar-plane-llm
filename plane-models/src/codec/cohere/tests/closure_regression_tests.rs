@@ -196,7 +196,7 @@ fn cohere_embeddings_keep_the_provider_id_without_entropy() {
 #[test]
 fn whole_delivery_failure_keeps_reported_usage_in_both_cohere_directions() {
     use crate::exchange::reply::whole::{self, WholeCtx, WholeEnd};
-    use busbar_contract::billing::Billing;
+    use busbar_plugin_sdk::billing::Billing;
     for egress in ["cohere", "openai"] {
         let source = if egress == "cohere" {
             cohere_body()

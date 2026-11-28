@@ -1226,7 +1226,7 @@ pub enum StatedTokenTotal {
 impl StatedTokenTotal {
     pub(crate) fn wire_total(
         self,
-        tokens: &busbar_contract::billing::TokenUsage,
+        tokens: &busbar_plugin_sdk::billing::TokenUsage,
     ) -> serde_json::Value {
         match self {
             Self::Known { count, .. } => serde_json::json!(count),
@@ -1394,10 +1394,10 @@ pub struct IrUsageDetail {
     /// travels beside the buckets. `billable_tokens` ignores it.
     pub usage_identity_note: Option<UsageIdentityNote>,
     /// Counts under an open class the reader names (Bedrock guardrail policy units), keyed by class
-    /// ([`crate::codec::ir::open_class`]). Billed via [`busbar_contract::billing::TokenUsage::open_units`].
+    /// ([`crate::codec::ir::open_class`]). Billed via [`busbar_plugin_sdk::billing::TokenUsage::open_units`].
     pub open_units: std::collections::BTreeMap<String, u64>,
     /// Counts no billing class records, keyed by the provider's count name. Never billed
-    /// ([`busbar_contract::billing::TokenUsage::residual_units`]). No reader uses it today.
+    /// ([`busbar_plugin_sdk::billing::TokenUsage::residual_units`]). No reader uses it today.
     pub residual_units: std::collections::BTreeMap<String, u64>,
     /// Tokens by modality (OpenAI `*_tokens_details`, Gemini `*TokensDetails[]`). Presentation only:
     /// no meter class, no ledger, no billed figure.
@@ -1552,10 +1552,10 @@ impl IrUsage {
             .saturating_add(self.output_tokens)
     }
 
-    /// Project the four normalized totals into the core [`busbar_contract::billing::TokenUsage`],
+    /// Project the four normalized totals into the core [`busbar_plugin_sdk::billing::TokenUsage`],
     /// so billing and metering need not name this IR type.
-    pub fn to_token_usage(&self) -> busbar_contract::billing::TokenUsage {
-        busbar_contract::billing::TokenUsage {
+    pub fn to_token_usage(&self) -> busbar_plugin_sdk::billing::TokenUsage {
+        busbar_plugin_sdk::billing::TokenUsage {
             exact_counts: self.detail.exact_counts.clone(),
             refused_counts: self.detail.refused_counts.clone(),
             input: self.input_tokens,
@@ -1777,7 +1777,7 @@ impl StreamDecodeState {
         let idx = self.next_ir_index.max(usize::from(self.reasoning_seen));
         if idx >= MAX_STREAM_BLOCKS {
             return Err(crate::codec::protocol::IrError {
-                class: busbar_contract::upstream::StatusClass::ServerError,
+                class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
                 retry_after: None,
                 provider_signal: Some("Stream lifetime block limit exceeded".into()),
             });

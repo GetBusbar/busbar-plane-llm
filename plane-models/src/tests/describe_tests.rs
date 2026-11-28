@@ -1079,7 +1079,7 @@ fn every_route_states_its_money_units() {
 /// noun grammar core admits them under.
 #[test]
 fn the_plane_states_the_metric_words_of_core_s_series() {
-    use busbar_contract::plane::metric_labels;
+    use busbar_plugin_sdk::plane_words::metric_labels;
     assert_eq!(
         (tag::D_METRIC_LABEL, tag::ML_SLOT, tag::ML_WORD),
         (0x01B6, 0x01B7, 0x01B8)

@@ -69,7 +69,7 @@ pub use crate::exchange::shaping::DEFAULT_MAX_TOKENS;
 
 pub use crate::codec::protocol::{ArrayStreamFramer, DialectCodec};
 pub use crate::sdk::upstream::CanonicalSignal;
-pub use busbar_contract::upstream::StatusClass;
+pub use busbar_plugin_sdk::upstream::StatusClass;
 
 #[path = "adversarial_tests.rs"]
 mod adversarial_tests;

@@ -26,7 +26,7 @@ use crate::codec::translate::{TranslateCodec as _, TranslateReqInput, TranslateR
 use crate::codec::DECLS;
 use crate::dialect::DIALECTS;
 use crate::options::{Place, Precedence, SetOption};
-use busbar_contract::spans::{self, Edit};
+use busbar_plugin_sdk::spans::{self, Edit};
 
 /// A refusal the attempt answers the caller with instead of reaching the far end.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -467,7 +467,7 @@ fn relay_gemini_batch_models(
 }
 
 /// The relay of one same-dialect body: the caller's bytes with the governed splices only, each a
-/// byte-level member edit (`busbar_contract::spans`), never a re-serialization (dialect fidelity).
+/// byte-level member edit (`busbar_plugin_sdk::spans`), never a re-serialization (dialect fidelity).
 /// A JSON body that names a member busbar decides on twice ([`DECIDED`]) is refused, whichever
 /// path it would take: its bytes say one thing to busbar and may say another to the far end.
 ///

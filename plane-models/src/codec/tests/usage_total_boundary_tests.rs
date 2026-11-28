@@ -4,7 +4,7 @@
 use crate::codec::ir::{IrStreamEvent, IrUsage, StreamDecodeState};
 use crate::codec::proto_codec::protocol_for;
 use crate::common::tree::{self, json, JsonValueTrait, Value};
-use busbar_contract::billing::TokenUsage;
+use busbar_plugin_sdk::billing::TokenUsage;
 
 fn read_paths(protocol: &str, input: u64, output: u64, total: u64) -> (Vec<IrUsage>, TokenUsage) {
     let codec = protocol_for(protocol).expect("the fixture dialect exists");

@@ -260,7 +260,7 @@ fn image_readers_refuse_missing_payload_and_bill_only_their_own_basis() {
                 .is_err());
             let recovered = handler.recover_response_billing(&common::TestHost, body.as_bytes());
             let expected = if protocol == "openai" {
-                let Some(busbar_contract::billing::Billing::Tokens(tokens)) = recovered else {
+                let Some(busbar_plugin_sdk::billing::Billing::Tokens(tokens)) = recovered else {
                     panic!("independent gpt-image-1 usage must survive malformed payload");
                 };
                 assert_eq!((tokens.input, tokens.output), (5, 2));
@@ -609,7 +609,7 @@ impl crate::codec::cells::OperationHandler for ReaderTokensOp {
         _host: &dyn crate::codec::cells::CodecHost,
         _ingress: &str,
         _body: &[u8],
-    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
         Ok(None)
     }

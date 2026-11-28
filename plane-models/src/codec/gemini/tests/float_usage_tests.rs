@@ -166,7 +166,7 @@ fn an_imagen_usage_metadata_is_ignored_and_the_answer_billed_per_image() {
         assert!(
             matches!(
                 resp.billing(),
-                Some(busbar_contract::billing::Billing::Images { count: 1, .. })
+                Some(busbar_plugin_sdk::billing::Billing::Images { count: 1, .. })
             ),
             "{:?}",
             resp.billing()
@@ -201,7 +201,7 @@ fn an_unreadable_transcription_count_refuses_itself_and_the_transcript_is_served
         .expect("an unreadable count refuses itself, never the transcript");
     assert_eq!(resp.text, "hi");
     match resp.billing() {
-        Some(busbar_contract::billing::Billing::Tokens(t)) => {
+        Some(busbar_plugin_sdk::billing::Billing::Tokens(t)) => {
             assert_eq!((t.input, t.output), (0, 5));
         }
         other => panic!("expected token billing, got {other:?}"),
@@ -219,7 +219,7 @@ fn transcription_bills_thoughts_as_output_cached_as_cache_read_and_tool_use_as_i
     let resp = crate::codec::gemini::handler::read_transcription_response(wire).expect("reads");
     assert_eq!(resp.text, "hi");
     match resp.billing() {
-        Some(busbar_contract::billing::Billing::Tokens(t)) => {
+        Some(busbar_plugin_sdk::billing::Billing::Tokens(t)) => {
             assert_eq!(
                 (t.input, t.output),
                 (12, 45),
@@ -269,7 +269,7 @@ fn an_unreadable_transcription_thoughts_count_refuses_the_output_slot_and_the_tr
         .expect("an unreadable count refuses itself, never the transcript");
     assert_eq!(resp.text, "hi");
     match resp.billing() {
-        Some(busbar_contract::billing::Billing::Tokens(t)) => {
+        Some(busbar_plugin_sdk::billing::Billing::Tokens(t)) => {
             assert_eq!(
                 (t.input, t.output),
                 (20, 0),
@@ -302,7 +302,7 @@ fn an_absent_count_still_reads_as_zero_and_no_usage_object_still_reads() {
     let resp = crate::codec::gemini::handler::read_transcription_response(wire)
         .expect("absent candidatesTokenCount reads");
     match resp.billing() {
-        Some(busbar_contract::billing::Billing::Tokens(t)) => {
+        Some(busbar_plugin_sdk::billing::Billing::Tokens(t)) => {
             assert_eq!(t.input, 27);
             assert_eq!(t.output, 0, "an absent count is zero, exactly as before");
         }

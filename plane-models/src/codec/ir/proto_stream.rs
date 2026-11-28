@@ -363,7 +363,7 @@ impl StreamTranslate {
         self.pending_stop = false;
         self.terminal_error = Some(Cow::Borrowed(detail));
         let error = IrError {
-            class: busbar_contract::upstream::StatusClass::ServerError,
+            class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
             provider_signal: Some(String::from(detail)),
             retry_after: None,
         };
@@ -390,7 +390,7 @@ impl StreamTranslate {
         self.bedrock_redacted = None;
         let detail = error.detail();
         let err = IrError {
-            class: busbar_contract::upstream::StatusClass::ServerError,
+            class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
             provider_signal: Some(detail.to_owned()),
             retry_after: None,
         };
@@ -1544,7 +1544,7 @@ impl StreamTranslate {
 
             // TODO(cold): an aborted stream closes on its abort detail.
             let err = IrError {
-                class: busbar_contract::upstream::StatusClass::ServerError,
+                class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
                 provider_signal: Some(ABORT_DETAIL.to_string()),
                 retry_after: None,
             };

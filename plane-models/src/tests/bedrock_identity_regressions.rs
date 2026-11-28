@@ -6,7 +6,7 @@ use crate::exchange::reply::{
 };
 use crate::sdk::codec::CodecHost;
 use crate::sdk::operation::OpVerb;
-use busbar_contract::{
+use busbar_plugin_sdk::{
     billing::Billing,
     protocol::HeadFields,
     upstream::{Disposition, StatusClass},

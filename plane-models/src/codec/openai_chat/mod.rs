@@ -12,7 +12,7 @@ use crate::codec::ir_encode::{
     ascii_lower, openai_file_data, ASCII_LOWER_MAX, AUDIO_WAV, FORMAT_MP3,
 };
 use crate::codec::keys;
-use busbar_contract::http::StatusCode;
+use http::StatusCode;
 
 use crate::codec::dialect::{bearer_error_code, context_length_prose_scan};
 
@@ -20,7 +20,7 @@ use crate::codec::framework::{ERR_TYPE_OVERLOADED, ERR_TYPE_SERVER_ERROR};
 use crate::codec::protocol::*;
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::upstream::StatusClass;
 
 use super::proto_codec::*;
 use crate::codec::egress_prep::{LaneCaps, MaxOutputKey};
@@ -127,7 +127,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     frame_after_message_start: None,
     max_cache_control_breakpoints: None,
     #[cfg(test)]
-    quota_exceeded_status: busbar_contract::http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
+    quota_exceeded_status: http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
     ingress_is_eventstream: false,
     emits_sse_done_terminator: true,
     max_citations_per_delta: None,
@@ -135,7 +135,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     egress_user_agent: "OpenAI/Python 1.54.0",
     has_model_in_url: false,
     auth_failure_status_and_kind: (
-        busbar_contract::http::StatusCode::UNAUTHORIZED.as_u16(),
+        http::StatusCode::UNAUTHORIZED.as_u16(),
         crate::codec::protocol::ERR_TYPE_AUTHENTICATION,
     ),
     ingress_relayed_response_header_names: &[],
@@ -1015,7 +1015,7 @@ impl StreamFraming for OpenAiStreamFraming {
         }
 
         let (mut usage, mut choices): (Option<&[u8]>, Option<&[u8]>) = (None, None);
-        let read = busbar_contract::spans::scan(payload, 0, |m| {
+        let read = busbar_plugin_sdk::spans::scan(payload, 0, |m| {
             let value = &payload[m.value_start..m.value_end];
             if m.is(keys::USAGE) {
                 usage = Some(value);

@@ -9,7 +9,7 @@
 //! never replaced by the raw count. Every case runs on all four read paths.
 
 use super::*;
-use busbar_contract::billing::TokenUsage;
+use busbar_plugin_sdk::billing::TokenUsage;
 use busbar_plugin_sdk::count::Count;
 use serde_json::json;
 

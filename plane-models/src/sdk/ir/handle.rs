@@ -5,11 +5,11 @@
 
 pub mod handle_impl {
     use super::sealed;
+    use crate::sdk::codec::CodecError;
     use crate::sdk::codec::{CodecHost, EgressWire, TranslatedResponse};
     use crate::sdk::ir::facts::IrFacts;
-    use busbar_contract::billing::{Billing, TokenUsage};
-    use busbar_contract::bounded::SlabBytes;
-    use busbar_contract::codec::CodecError;
+    use busbar_plugin_sdk::billing::{Billing, TokenUsage};
+    use busbar_plugin_sdk::bounded::SlabBytes;
 
     /// The type-erased request/response an `OperationHandler` yields, now that the `IrReq`/`IrResp`
     pub trait IrHandle: sealed::Sealed + Send {

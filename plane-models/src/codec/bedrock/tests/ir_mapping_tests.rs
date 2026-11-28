@@ -282,17 +282,17 @@ fn bed03_text_document_source_becomes_a_text_plain_document() {
         vec![
             crate::codec::ir::IrImageSource::Base64 {
                 media_type: "text/plain".into(),
-                data: busbar_contract::media::base64_encode(b"plain text doc"),
+                data: busbar_plugin_sdk::media::base64_encode(b"plain text doc"),
             },
             crate::codec::ir::IrImageSource::Base64 {
                 media_type: "text/markdown".into(),
-                data: busbar_contract::media::base64_encode(b"a\nb"),
+                data: busbar_plugin_sdk::media::base64_encode(b"a\nb"),
             },
         ]
     );
     let g = xreq("bedrock", "gemini", &body).to_string();
     assert!(
-        g.contains(&busbar_contract::media::base64_encode(b"plain text doc")),
+        g.contains(&busbar_plugin_sdk::media::base64_encode(b"plain text doc")),
         "{g}"
     );
 }

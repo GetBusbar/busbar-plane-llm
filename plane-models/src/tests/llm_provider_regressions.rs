@@ -294,7 +294,7 @@ fn failed_entropy_reply_refuses_without_inventing_identity_or_billing_the_abort(
 #[test]
 fn reflected_gemini_bad_key_prose_remains_client_error_on_the_actual_failure_route() {
     use crate::exchange::reply::failure::{judge, FarError};
-    use busbar_contract::upstream::{Disposition, StatusClass};
+    use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
     let default_map = foldhash::HashMap::default();
     let auth_map = foldhash::HashMap::from_iter([("auth".to_string(), "auth".to_string())]);
     for phrase in [

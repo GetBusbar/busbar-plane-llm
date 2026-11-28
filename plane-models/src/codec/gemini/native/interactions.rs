@@ -7,8 +7,8 @@
 
 use crate::codec::ir::inline::Inline;
 use crate::codec::ir::json_view::Node;
-use busbar_contract::spans;
 use busbar_plugin_sdk::count::Count;
+use busbar_plugin_sdk::spans;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};

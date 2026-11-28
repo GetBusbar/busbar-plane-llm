@@ -37,7 +37,7 @@ impl crate::codec::cells::CodecHost for SevensHost {
 /// constants keep the reply engine's own classification under test.
 pub mod breaker {
     use crate::exchange::reply::Fault;
-    use busbar_contract::upstream::{Disposition, StatusClass};
+    use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
 
     /// No fault of the far end.
     pub const FAULT_NONE: u8 = 0;

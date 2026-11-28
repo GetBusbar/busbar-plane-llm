@@ -11,7 +11,7 @@ use crate::codec::wire::{
     self, doc, document, put_bool, put_embedded, put_f64, put_i64, put_lexeme, put_null, put_num,
     put_str, put_text, put_u64, respell, Arr, Canon, Clash, Json, Kind, NumOut, Obj, Raw, Scratch,
 };
-use busbar_contract::spans::scan;
+use busbar_plugin_sdk::spans::scan;
 
 fn goldens() -> Vec<(String, Vec<u8>)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/codec/tests/proto/golden");

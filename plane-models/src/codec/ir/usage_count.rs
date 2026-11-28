@@ -44,9 +44,9 @@ pub fn token_usage<'a, J: Json<'a>>(
     protocol: &'static str,
     usage: Option<J>,
     fields: &[(&'static str, &'static str)],
-) -> Option<busbar_contract::billing::TokenUsage> {
+) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     let usage = usage?;
-    let mut out = busbar_contract::billing::TokenUsage::default();
+    let mut out = busbar_plugin_sdk::billing::TokenUsage::default();
     let mut exact = std::collections::BTreeMap::new();
     for &(field, class) in fields {
         match exact_count_opt(Some(usage), field) {
@@ -79,7 +79,7 @@ pub fn token_usage<'a, J: Json<'a>>(
 
 /// Serialize a leaf's authoritative exact class count, preserving legacy whole producers.
 pub fn wire_token_count(
-    usage: &busbar_contract::billing::TokenUsage,
+    usage: &busbar_plugin_sdk::billing::TokenUsage,
     class: &str,
     whole: u64,
 ) -> serde_json::Value {
@@ -102,7 +102,7 @@ pub fn wire_token_count(
 /// `IrUsage::wire_total`): `null` if any count was refused, the exact sum of `classes` when exact
 /// counts are carried, otherwise the legacy whole figure `whole`.
 pub fn wire_token_sum(
-    usage: &busbar_contract::billing::TokenUsage,
+    usage: &busbar_plugin_sdk::billing::TokenUsage,
     classes: &[&str],
     whole: u64,
 ) -> serde_json::Value {
@@ -114,7 +114,7 @@ pub fn wire_token_sum(
 
 /// Render an exact sum when the caller knows the requested classes were not refused.
 pub fn wire_known_token_sum(
-    usage: &busbar_contract::billing::TokenUsage,
+    usage: &busbar_plugin_sdk::billing::TokenUsage,
     classes: &[&str],
     whole: u64,
 ) -> serde_json::Value {
@@ -126,7 +126,7 @@ pub fn wire_known_token_sum(
 }
 
 /// Serialize the exact token total of a leaf response.
-pub fn wire_token_total(usage: &busbar_contract::billing::TokenUsage) -> serde_json::Value {
+pub fn wire_token_total(usage: &busbar_plugin_sdk::billing::TokenUsage) -> serde_json::Value {
     wire_token_sum(
         usage,
         &["input", "output", "cache_read", "cache_write"],

@@ -114,7 +114,7 @@ impl std::fmt::Display for SlotFilled<'_> {
 pub fn ir_parse_error() -> crate::codec::protocol::IrError {
     // TODO(cold): an unreadable body is refused with the ir_parse lane signal.
     crate::codec::protocol::IrError {
-        class: busbar_contract::upstream::StatusClass::ClientError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ClientError,
         provider_signal: Some(crate::codec::framework::SIGNAL_IR_PARSE.to_string()),
         retry_after: None,
     }
@@ -399,7 +399,7 @@ pub(crate) fn top_level_usage_cut(json: &str) -> Option<(usize, usize)> {
     let mut previous_comma = None;
     let mut usage_range = None;
     let mut duplicate = false;
-    busbar_contract::spans::scan(json.as_bytes(), 0, |member| {
+    busbar_plugin_sdk::spans::scan(json.as_bytes(), 0, |member| {
         if member.is("usage") {
             let cut = match previous_comma {
                 Some(comma) => (comma, member.value_end),

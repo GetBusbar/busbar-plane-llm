@@ -137,7 +137,7 @@ type Open = std::collections::BTreeMap<String, u64>;
 /// open classes.
 type Read = (Units, Option<(u64, u64, i64)>, Option<u64>, Open);
 
-fn units(u: &busbar_contract::billing::TokenUsage) -> Units {
+fn units(u: &busbar_plugin_sdk::billing::TokenUsage) -> Units {
     let n = |x: u64| i64::try_from(x).expect("small fixture");
     (
         n(u.input),
@@ -404,7 +404,7 @@ fn a_total_that_disagrees_is_reported_never_ledgered() {
 fn usage_on_both_paths(
     usage: &serde_json::Value,
     trace: Option<&serde_json::Value>,
-) -> [busbar_contract::billing::TokenUsage; 2] {
+) -> [busbar_plugin_sdk::billing::TokenUsage; 2] {
     read_buffered_and_streamed(usage, trace).map(|u| u.to_token_usage())
 }
 

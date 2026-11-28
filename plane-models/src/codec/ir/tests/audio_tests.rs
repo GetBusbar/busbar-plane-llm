@@ -46,7 +46,9 @@ fn transcription_billing_is_model_dependent() {
 fn speech_carries_binary_out_and_char_or_token_billing() {
     let resp = SpeechResp {
         audio: Some(MediaBlob {
-            payload: MediaPayload::Bytes(busbar_contract::SlabBytes::from(&b"\xff\xfb"[..])),
+            payload: MediaPayload::Bytes(busbar_plugin_sdk::bounded::SlabBytes::from(
+                &b"\xff\xfb"[..],
+            )),
             mime_type: "audio/mpeg".into(),
             pcm: None,
         }),

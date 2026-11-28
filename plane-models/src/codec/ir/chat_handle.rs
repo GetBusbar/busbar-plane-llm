@@ -14,8 +14,8 @@ use crate::codec::ir::{IrReasoningAsk, IrRequest, IrResponse};
 use crate::sdk::ir::facts::IrFacts;
 use crate::sdk::ir::handle::sealed::Sealed;
 use crate::sdk::ir::handle::IrHandle;
-use busbar_contract::billing::Billing;
-use busbar_contract::SlabBytes;
+use busbar_plugin_sdk::billing::Billing;
+use busbar_plugin_sdk::bounded::SlabBytes;
 use serde_json::Value;
 
 /// Gemini's server-side context-cache reference: a request member no other dialect can carry.
@@ -608,7 +608,7 @@ pub(crate) fn inspect_response_usage(
 /// fault), and the dialect's reader refused the body.
 pub(crate) type Inspection = (
     bool,
-    Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>,
+    Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault>,
     bool,
 );
 
@@ -762,7 +762,7 @@ impl OperationHandler for ChatOperation {
         host: &dyn crate::codec::cells::CodecHost,
         ingress_protocol: &str,
         body: &[u8],
-    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
         inspect_response_usage(host, ingress_protocol, body, |_| {}).1
     }

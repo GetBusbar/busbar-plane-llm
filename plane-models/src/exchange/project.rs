@@ -27,7 +27,7 @@ use super::arrive::Arrived;
 use super::attempt::stream_intent;
 use super::{decl, handler_of};
 use crate::codec::translate::TranslateCodec;
-use busbar_contract::spans;
+use busbar_plugin_sdk::spans;
 
 use crate::codec::ir::projection as raw;
 pub(crate) use raw::max_tokens_for;

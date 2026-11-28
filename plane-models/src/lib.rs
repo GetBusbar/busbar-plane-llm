@@ -73,10 +73,6 @@ mod pools_block;
 mod model_names_no_protocol;
 
 #[cfg(test)]
-#[path = "tests/alloc_gate.rs"]
-mod regression_alloc_gate;
-
-#[cfg(test)]
 #[path = "tests/anthropic_error_marker.rs"]
 mod regression_anthropic_error_marker;
 

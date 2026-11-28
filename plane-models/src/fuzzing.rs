@@ -191,7 +191,7 @@ pub struct UsageOutcome {
     pub failed: bool,
     /// The usage the tap read or recovered, or its fault (`decode`, `bad_json`,
     /// `unknown_protocol`).
-    pub usage: Result<Option<busbar_contract::billing::TokenUsage>, &'static str>,
+    pub usage: Result<Option<busbar_plugin_sdk::billing::TokenUsage>, &'static str>,
     /// The dialect's reader refused the body (any usage given was recovered, not read).
     pub refused: bool,
     /// The OUTPUT document of the answer's IR, when the reader read one.
@@ -276,7 +276,7 @@ pub fn usage_dialects() -> &'static [&'static str] {
 pub struct WholeOutcome(
     pub  Result<
         (
-            busbar_contract::billing::TokenUsage,
+            busbar_plugin_sdk::billing::TokenUsage,
             String,
             Option<Vec<u8>>,
         ),

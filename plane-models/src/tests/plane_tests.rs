@@ -8,8 +8,8 @@
 
 use super::*;
 use crate::common::tree::{self, json};
-use busbar_contract::upstream::{Disposition, StatusClass};
 use busbar_plugin_sdk::records::Reply;
+use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
 
 use crate::exchange::reply::{Fault, Units};
 

@@ -44,7 +44,7 @@ impl ProtocolReader for CohereReader {
     fn recover_response_usage(
         &self,
         body: &serde_json::Value,
-    ) -> Option<busbar_contract::billing::TokenUsage> {
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
         let body = legacy::to_contract(body)?;
         Some(
             read_cohere_usage(Some(body.get(keys::USAGE)?))
@@ -53,7 +53,10 @@ impl ProtocolReader for CohereReader {
         )
     }
 
-    fn recover_truncated_usage(&self, tail: &[u8]) -> Option<busbar_contract::billing::TokenUsage> {
+    fn recover_truncated_usage(
+        &self,
+        tail: &[u8],
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
         let v = legacy::to_contract(&super::super::usage_tail::isolate_tail_usage_object(
             tail,
             b"\"usage\"",
@@ -943,7 +946,7 @@ impl ProtocolReader for CohereReader {
 
                 if stop_reason == Some(crate::codec::ir::IrStopReason::Error) {
                     out.push(IrStreamEvent::Error(crate::codec::protocol::IrError {
-                        class: busbar_contract::upstream::StatusClass::ServerError,
+                        class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
                         provider_signal: Some(raw_finish_reason.to_string()),
                         retry_after: None,
                     }));
@@ -1477,7 +1480,7 @@ mod native_stream_origin_tests;
 
 fn cohere_frame_limit_error() -> IrStreamEvent {
     IrStreamEvent::Error(crate::codec::protocol::IrError {
-        class: busbar_contract::upstream::StatusClass::ServerError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
         provider_signal: Some("Cohere stream block limit exceeded".to_string()),
         retry_after: None,
     })

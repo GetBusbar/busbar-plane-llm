@@ -207,7 +207,7 @@ impl ProtocolWriter for BedrockWriter {
     fn attach_error_response_headers(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
-        headers: &mut busbar_contract::http::HeaderMap,
+        headers: &mut http::HeaderMap,
         kind: &str,
         _envelope: &serde_json::Value,
     ) {

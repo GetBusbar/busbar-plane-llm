@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::codec::cells::{OperationHandler, UsageTapFault};
 use crate::codec::protocol::ArrayStreamFramer;
-use busbar_contract::billing::{Billing, TokenUsage};
+use busbar_plugin_sdk::billing::{Billing, TokenUsage};
 use serde_json::Value;
 
 #[path = "gemini_array.rs"]
@@ -919,7 +919,7 @@ impl Relay {
         let mut seen = false;
         let mut ambiguous = false;
         let bytes = doc.bytes();
-        let _ = busbar_contract::spans::scan(bytes, 0, |member| {
+        let _ = busbar_plugin_sdk::spans::scan(bytes, 0, |member| {
             if member.is("usageMetadata") {
                 ambiguous |= seen
                     || crate::codec::json::validate_unique_json(

@@ -10,7 +10,7 @@ use crate::codec::cells::{
 };
 use crate::sdk::ir::handle::IrHandle;
 use crate::sdk::operation::OpVerb;
-use busbar_contract::billing::TokenUsage;
+use busbar_plugin_sdk::billing::TokenUsage;
 
 /// Endpoint paths — each appears on BOTH the egress side (`upstream_path`) and the ingress match
 /// (`resolve_operation`); single-sourced so the two sides cannot drift.

@@ -13,7 +13,8 @@ use super::{
 };
 use crate::sdk::operation::OpVerb;
 use crate::sdk::upstream::RawUpstreamError;
-use busbar_contract::{http::StatusCode, upstream::StatusClass};
+use busbar_plugin_sdk::upstream::StatusClass;
+use http::StatusCode;
 use serde_json::Value;
 
 pub(crate) struct Caller {

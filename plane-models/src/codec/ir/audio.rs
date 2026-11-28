@@ -6,7 +6,7 @@
 use crate::codec::framework::MediaBlob;
 use crate::codec::ir::StatedTokenTotal;
 use crate::sdk::ir::SourceScopedExtra;
-use busbar_contract::billing::{Billing, TokenUsage};
+use busbar_plugin_sdk::billing::{Billing, TokenUsage};
 
 /// A word with start/end offsets (seconds).
 #[derive(Debug, Clone, PartialEq, Default)]

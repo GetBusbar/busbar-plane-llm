@@ -489,7 +489,7 @@ fn mask_chunk_identity(out: &str) -> String {
 }
 
 /// Relay the grounded stream to an OpenAI chat client that opted into the usage chunk.
-fn relay_grounded_stream() -> (String, busbar_contract::billing::TokenUsage) {
+fn relay_grounded_stream() -> (String, busbar_plugin_sdk::billing::TokenUsage) {
     let mut t = crate::codec::proto_stream::StreamTranslate::new("openai", "gemini")
         .expect("openai ingress over a gemini egress");
     t.set_client_include_usage(true);
@@ -592,7 +592,7 @@ fn every_usage_count_in_the_wire_lock_is_ledgered_in_its_class() {
             "candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
             "usageMetadata": usage
         });
-        let units = |u: busbar_contract::billing::TokenUsage| {
+        let units = |u: busbar_plugin_sdk::billing::TokenUsage| {
             let n = |x: u64| i64::try_from(x).expect("small fixture");
             let tool_use = u
                 .open_units

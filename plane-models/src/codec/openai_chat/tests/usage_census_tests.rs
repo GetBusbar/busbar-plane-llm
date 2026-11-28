@@ -108,7 +108,7 @@ fn bump(usage: &mut serde_json::Value, path: &str, by: u64) {
 type Units = (i64, i64, i64, i64);
 type Note = Option<(u64, u64, i64)>;
 
-fn units(u: &busbar_contract::billing::TokenUsage) -> Units {
+fn units(u: &busbar_plugin_sdk::billing::TokenUsage) -> Units {
     let n = |x: u64| i64::try_from(x).expect("small fixture");
     (
         n(u.input),
@@ -118,7 +118,7 @@ fn units(u: &busbar_contract::billing::TokenUsage) -> Units {
     )
 }
 
-fn unitemized(u: &busbar_contract::billing::TokenUsage) -> u64 {
+fn unitemized(u: &busbar_plugin_sdk::billing::TokenUsage) -> u64 {
     let l = crate::codec::usage_census::ledgered(u);
     let k = crate::codec::usage_census::slot(crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS);
     u64::try_from(l[k]).expect("a count")

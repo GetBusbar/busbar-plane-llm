@@ -368,7 +368,7 @@ fn bedrock_exception_ends_stream_index_lifetime() {
     });
     assert_eq!(mapped_stream_index(&frames[0]), Some(0));
     let error = crate::codec::protocol::IrError {
-        class: busbar_contract::upstream::StatusClass::ServerError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
         provider_signal: Some("upstream failed".into()),
         retry_after: None,
     };
@@ -1945,7 +1945,7 @@ fn gemini_interleaved_media_keeps_dense_bedrock_and_cohere_text_indices() {
 fn malformed_leaf_recovery_keeps_full_billing_variants() {
     use crate::codec::cells::RequestHandler;
     use crate::sdk::operation::OpVerb;
-    use busbar_contract::billing::Billing;
+    use busbar_plugin_sdk::billing::Billing;
     let cohere = crate::codec::cohere::handler::CohereRequestHandler;
     let bedrock = crate::codec::bedrock::handler::BedrockRequestHandler;
     let handlers: [(&str, &dyn RequestHandler); 2] = [("cohere", &cohere), ("bedrock", &bedrock)];

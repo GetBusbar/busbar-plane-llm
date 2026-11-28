@@ -73,7 +73,7 @@ fn transcription_usage_duration_round_trips() {
 fn transcription_usage_tokens_round_trips() {
     let ir = crate::codec::ir::audio::TranscriptionResp {
         text: "hi".into(),
-        usage: Some(Billing::Tokens(busbar_contract::billing::TokenUsage {
+        usage: Some(Billing::Tokens(busbar_plugin_sdk::billing::TokenUsage {
             input: 11,
             output: 3,
             ..Default::default()
@@ -119,7 +119,7 @@ fn egress_multipart_sanitizes_mime_from_any_ingress() {
         model: "whisper-1".into(),
         audio: Some(crate::codec::framework::MediaBlob {
             payload: crate::codec::framework::MediaPayload::Bytes(
-                busbar_contract::SlabBytes::from(&b"x"[..]),
+                busbar_plugin_sdk::bounded::SlabBytes::from(&b"x"[..]),
             ),
             mime_type: "audio/mp3\r\nX-Injected: evil".into(),
             pcm: None,
@@ -230,7 +230,7 @@ fn invalid_base64_transcription_is_unrepresentable_before_dispatch() {
 fn invalid_or_missing_speech_audio_refuses_both_writes_and_keeps_exact_billing() {
     use crate::codec::cells::TranslatedResponse;
     use crate::sdk::ir::handle::IrHandle;
-    let billing = Billing::Tokens(busbar_contract::billing::TokenUsage {
+    let billing = Billing::Tokens(busbar_plugin_sdk::billing::TokenUsage {
         input: 17,
         output: 9,
         ..Default::default()
@@ -276,7 +276,7 @@ fn invalid_or_missing_speech_audio_refuses_both_writes_and_keeps_exact_billing()
 
 #[test]
 fn total_tokens_saturate_on_upstream_overflow() {
-    use busbar_contract::billing::{Billing, TokenUsage};
+    use busbar_plugin_sdk::billing::{Billing, TokenUsage};
     let huge = TokenUsage {
         input: u64::MAX,
         output: 5,
@@ -647,7 +647,7 @@ fn embeddings_stated_total_and_prompt_survive_billing_and_openai_projection() {
 #[test]
 fn embeddings_writer_accepts_legacy_whole_token_usage() {
     let response = EmbeddingsResp {
-        usage: Some(busbar_contract::billing::TokenUsage {
+        usage: Some(busbar_plugin_sdk::billing::TokenUsage {
             input: 7,
             output: 2,
             ..Default::default()
@@ -679,7 +679,7 @@ fn transcription_taps_usage_in_its_own_dialect() {
     assert!(
         matches!(
             billed,
-            Some(busbar_contract::billing::Billing::Duration { .. })
+            Some(busbar_plugin_sdk::billing::Billing::Duration { .. })
         ),
         "{billed:?}"
     );
@@ -764,7 +764,7 @@ fn image_write_request_carries_quality_style_response_format_user_and_auto_size(
 #[test]
 fn speech_write_response_decodes_b64_payload_to_raw_bytes() {
     let raw = b"\xff\xfb\x90\x00some-audio";
-    let b64 = busbar_contract::media::base64_encode(raw);
+    let b64 = busbar_plugin_sdk::media::base64_encode(raw);
     let ir = crate::codec::ir::audio::SpeechResp {
         audio: Some(MediaBlob {
             payload: MediaPayload::B64(b64),
@@ -876,7 +876,7 @@ fn image_response_usage_bills_its_stated_tokens() {
     });
     let resp = super::read_image_response(&serde_json::to_vec(&wire).unwrap()).unwrap();
     match resp.billing() {
-        Some(busbar_contract::billing::Billing::Tokens(t)) => {
+        Some(busbar_plugin_sdk::billing::Billing::Tokens(t)) => {
             assert_eq!(
                 (t.input, t.output, t.cache_read, t.cache_creation),
                 (20, 10, None, None),
@@ -978,7 +978,7 @@ fn gpt_image_answer_bills_its_stated_tokens() {
     let wire = br#"{"data":[{"b64_json":"x"}],"usage":{"input_tokens":5,"output_tokens":272}}"#;
     let resp = super::read_image_response(wire).unwrap();
     match resp.billing() {
-        Some(busbar_contract::billing::Billing::Tokens(t)) => {
+        Some(busbar_plugin_sdk::billing::Billing::Tokens(t)) => {
             assert_eq!((t.input, t.output), (5, 272), "{t:?}");
             assert!(t.residual_units.is_empty(), "{t:?}");
             assert!(t.refused_counts.is_empty(), "{t:?}");
@@ -997,7 +997,7 @@ fn dalle_answer_with_null_usage_bills_per_image() {
     assert!(
         matches!(
             resp.billing(),
-            Some(busbar_contract::billing::Billing::Images { count: 1, .. })
+            Some(busbar_plugin_sdk::billing::Billing::Images { count: 1, .. })
         ),
         "{:?}",
         resp.billing()
@@ -1012,7 +1012,7 @@ fn image_response_without_usage_bills_per_image() {
     });
     let resp = super::read_image_response(&serde_json::to_vec(&wire).unwrap()).unwrap();
     match resp.billing() {
-        Some(busbar_contract::billing::Billing::Images { count, .. }) => {
+        Some(busbar_plugin_sdk::billing::Billing::Images { count, .. }) => {
             assert_eq!(count, 2)
         }
         other => panic!("per-image response must bill Images, got {other:?}"),
@@ -1110,7 +1110,7 @@ fn transcription_temperature_round_trips_openai_multipart() {
         temperature: Some(0.5),
         audio: Some(crate::codec::framework::MediaBlob {
             payload: crate::codec::framework::MediaPayload::Bytes(
-                busbar_contract::SlabBytes::from(&b"x"[..]),
+                busbar_plugin_sdk::bounded::SlabBytes::from(&b"x"[..]),
             ),
             mime_type: "audio/mpeg".into(),
             pcm: None,
@@ -1205,7 +1205,7 @@ fn transcription_file_part_is_named_with_the_stated_types_extension() {
             model: "whisper-1".into(),
             audio: Some(crate::codec::framework::MediaBlob {
                 payload: crate::codec::framework::MediaPayload::Bytes(
-                    busbar_contract::SlabBytes::from(&b"x"[..]),
+                    busbar_plugin_sdk::bounded::SlabBytes::from(&b"x"[..]),
                 ),
                 mime_type: mime.into(),
                 pcm: None,

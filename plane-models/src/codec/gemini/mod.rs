@@ -30,8 +30,8 @@ use crate::codec::protocol::{
 };
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_contract::http::StatusCode;
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::upstream::StatusClass;
+use http::StatusCode;
 
 use super::proto_codec::*;
 
@@ -178,7 +178,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     frame_after_message_start: None,
     max_cache_control_breakpoints: None,
     #[cfg(test)]
-    quota_exceeded_status: busbar_contract::http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
+    quota_exceeded_status: http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
     ingress_is_eventstream: false,
     emits_sse_done_terminator: false,
     max_citations_per_delta: None,
@@ -186,7 +186,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     egress_user_agent: "google-genai-sdk/0.8.0 gl-python/3.11",
     has_model_in_url: true,
     auth_failure_status_and_kind: (
-        busbar_contract::http::StatusCode::BAD_REQUEST.as_u16(),
+        http::StatusCode::BAD_REQUEST.as_u16(),
         ERR_TYPE_INVALID_REQUEST,
     ),
     ingress_relayed_response_header_names: &[],

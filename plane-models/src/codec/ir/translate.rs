@@ -12,7 +12,7 @@ use crate::codec::cells::{
 };
 use crate::codec::egress_prep::EgressPrep;
 use crate::sdk::ir::facts::IrFacts;
-use busbar_contract::billing::Billing;
+use busbar_plugin_sdk::billing::Billing;
 use serde_json::Value;
 use std::collections::BTreeSet;
 

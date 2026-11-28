@@ -5,7 +5,7 @@ use crate::codec::cells::{OperationHandler, TranslatedResponse};
 use crate::codec::proto_codec::{with_reader, BodyRefused, CheckedEntropy, PROTO_GEMINI};
 use crate::codec::protocol::{APPLICATION_JSON, KIND_API_ERROR, KIND_NOT_FOUND, TEXT_EVENT_STREAM};
 use crate::sdk::operation::OpVerb;
-use busbar_contract::billing::Billing;
+use busbar_plugin_sdk::billing::Billing;
 use serde_json::Value;
 
 use super::super::attempt::DETAIL_ENDPOINT_UNSUPPORTED_OPERATION;

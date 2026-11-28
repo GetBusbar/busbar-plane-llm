@@ -24,7 +24,6 @@ pub mod native;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use busbar_contract::upstream::{Disposition, StatusClass};
 use busbar_plugin_sdk::fail::{fact, refused, Fail};
 use busbar_plugin_sdk::host::{Host, HostExt};
 use busbar_plugin_sdk::need::ChainBytes;
@@ -34,6 +33,7 @@ use busbar_plugin_sdk::plane::{
 use busbar_plugin_sdk::plugin::{BootLines, Describe, Endpoints, Lanes, Open};
 use busbar_plugin_sdk::records::{settled, tag as rtag, Full, Out, Records, U32Rec, Writer};
 use busbar_plugin_sdk::types::Bytes;
+use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
 use busbar_plugin_sdk::Plane;
 
 use crate::describe::{self, id, FEE_CLASS, TOKEN_CLASSES};

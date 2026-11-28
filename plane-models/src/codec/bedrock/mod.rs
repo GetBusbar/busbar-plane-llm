@@ -31,9 +31,9 @@ use crate::codec::protocol::{
 use crate::codec::wire;
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_contract::http::{HeaderName, HeaderValue, StatusCode};
-use busbar_contract::upstream::StatusClass;
 use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+use busbar_plugin_sdk::upstream::StatusClass;
+use http::{HeaderName, HeaderValue, StatusCode};
 
 use super::proto_codec::*;
 use crate::codec::egress_prep::LaneCaps;
@@ -242,17 +242,14 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     max_cache_control_breakpoints: None,
 
     #[cfg(test)]
-    quota_exceeded_status: busbar_contract::http::StatusCode::BAD_REQUEST.as_u16(),
+    quota_exceeded_status: http::StatusCode::BAD_REQUEST.as_u16(),
     ingress_is_eventstream: true,
     emits_sse_done_terminator: false,
     max_citations_per_delta: Some(1),
 
     egress_user_agent: "Boto3/1.35.0 md/Botocore#1.35.0",
     has_model_in_url: true,
-    auth_failure_status_and_kind: (
-        busbar_contract::http::StatusCode::FORBIDDEN.as_u16(),
-        keys::AUTH_WORD,
-    ),
+    auth_failure_status_and_kind: (http::StatusCode::FORBIDDEN.as_u16(), keys::AUTH_WORD),
     ingress_relayed_response_header_names: &[HDR_AMZN_REQUEST_ID, HDR_AMZN_ERROR_TYPE],
     auth_failure_message: "",
     has_native_path_not_found: false,
@@ -407,7 +404,7 @@ fn write_amzn_request_id<'o>(
 /// carries.
 fn attach_bedrock_error_headers(
     host: &dyn crate::codec::cells::CodecHost,
-    headers: &mut busbar_contract::http::HeaderMap,
+    headers: &mut http::HeaderMap,
     kind: &str,
 ) {
     let mut id = [0u8; AMZN_REQUEST_ID_LEN];
@@ -835,7 +832,7 @@ fn bedrock_media_block<'a, J: wire::Json<'a>>(
         None => match bedrock_document_text(source) {
             Some(text) => crate::codec::ir::IrImageSource::Base64 {
                 media_type: String::from(bedrock_text_media_type(&format)),
-                data: busbar_contract::media::base64_encode(text.as_bytes()),
+                data: busbar_plugin_sdk::media::base64_encode(text.as_bytes()),
             },
 
             None => crate::codec::ir::IrImageSource::Vendor {
@@ -1636,15 +1633,15 @@ const GUARDRAIL_INVOCATION_METRICS: &str = "invocationMetrics";
 /// Read every guardrail policy-unit count a turn reports, by the open class each is ledgered under.
 fn guardrail_units(
     holder: &serde_json::Value,
-) -> Result<busbar_contract::billing::TokenUsage, IrError> {
+) -> Result<busbar_plugin_sdk::billing::TokenUsage, IrError> {
     guardrail_trace_units(holder.get(TRACE))
 }
 
 /// [`guardrail_units`] of a turn's `trace` member (`None`: the turn has none).
 fn guardrail_trace_units(
     trace: Option<&serde_json::Value>,
-) -> Result<busbar_contract::billing::TokenUsage, IrError> {
-    let mut units = busbar_contract::billing::TokenUsage {
+) -> Result<busbar_plugin_sdk::billing::TokenUsage, IrError> {
+    let mut units = busbar_plugin_sdk::billing::TokenUsage {
         exact_counts: Some(Default::default()),
         ..Default::default()
     };
@@ -1720,7 +1717,7 @@ fn guardrail_trace_units(
 
 fn apply_guardrail_usage(
     usage: &mut crate::codec::ir::IrUsage,
-    units: busbar_contract::billing::TokenUsage,
+    units: busbar_plugin_sdk::billing::TokenUsage,
 ) {
     usage.detail.open_units = units.open_units;
     usage

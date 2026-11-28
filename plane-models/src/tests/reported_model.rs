@@ -555,7 +555,7 @@ fn a_responses_writer_names_the_reported_model_on_an_early_failure() {
         .write_response_event(
             crate::codec::test_host::HOST,
             &IrStreamEvent::Error(IrError {
-                class: busbar_contract::upstream::StatusClass::ServerError,
+                class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
                 provider_signal: None,
                 retry_after: None,
             }),
