@@ -1023,7 +1023,7 @@ impl Native {
         }
         .ok_or_else(|| Fail::failed(failed::F_INTERNAL))?;
         let record = match index::read_public(id, bytes) {
-            Ok(index::Public::Run(record)) => record,
+            Ok(index::Public::Run(record)) => *record,
             Err(_) => {
                 return self.refuse(
                     host,

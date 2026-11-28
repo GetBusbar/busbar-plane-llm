@@ -257,7 +257,8 @@ fn dated_web_search_tools_translate_across_the_responses_seam() {
             serde_json::json!([{"googleSearch":{}}])
         );
         let ir = ResponsesReader.read_request(&body).expect("read");
-        let native = ResponsesWriter.write_request(crate::codec::test_host::HOST, &ir);
+        let writer = ResponsesWriter;
+        let native = writer.write_request(crate::codec::test_host::HOST, &ir);
         assert_eq!(native["tools"], serde_json::json!([{"type":native_kind}]));
     }
     for tool in [
@@ -292,7 +293,8 @@ fn responses_input_file_carriers_survive_messages_and_tool_outputs() {
     let ir = ResponsesReader
         .read_request(&body)
         .expect("read native files");
-    let out = ResponsesWriter.write_request(crate::codec::test_host::HOST, &ir);
+    let writer = ResponsesWriter;
+    let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     let expected = serde_json::json!([
         file("clip.WAV", "data:audio/wav;base64,UklGRg=="),
         explicit,
@@ -313,7 +315,8 @@ fn foreign_audio_keeps_the_responses_writer_drop_policy() {
         .reader()
         .read_request(&body)
         .expect("read Gemini audio");
-    let out = ResponsesWriter.write_request(crate::codec::test_host::HOST, &req);
+    let writer = ResponsesWriter;
+    let out = writer.write_request(crate::codec::test_host::HOST, &req);
     assert_eq!(
         out["input"][0]["content"],
         serde_json::json!([{"type":"input_text","text":"context"}])
@@ -361,7 +364,8 @@ fn assistant_history_keeps_output_and_input_parts_in_wire_order() {
             IrBlock::text("two"),
         ],
     }]);
-    let out = ResponsesWriter.write_request(crate::codec::test_host::HOST, &request);
+    let writer = ResponsesWriter;
+    let out = writer.write_request(crate::codec::test_host::HOST, &request);
     let items = out["input"].as_array().expect("history items");
     assert_eq!(items.len(), 3, "{out}");
     for index in [0, 2] {

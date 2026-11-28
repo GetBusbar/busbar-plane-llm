@@ -236,7 +236,7 @@ fn decode_wire_frames(is_eventstream: bool, bytes: &[u8]) -> Vec<(String, Value)
             if data_str.is_empty() || data_str == SSE_DONE_SENTINEL {
                 continue;
             }
-            if let Some(data) = tree::try_read((&data_str).as_bytes()) {
+            if let Some(data) = tree::try_read(data_str.as_bytes()) {
                 frames.push((event_type.to_string(), data));
             }
         }
@@ -1090,13 +1090,13 @@ fn final_sse_blank_cr_closes_only_at_clean_eof() {
         assert!(framer
             .feed(format!("data: {{\"item\":2}}{ending}").as_bytes())
             .is_empty());
-        let result: Value = tree::read(&framer.finish());
+        let result: Value = tree::read(framer.finish());
         assert_eq!(result[0]["error"]["code"], 500);
         assert_eq!(result.as_array().unwrap().len(), 1);
     }
     let mut framer = GeminiJsonArrayFramer::new();
     framer.feed(b"data: {\"item\":2}\n\r");
-    let cut: Value = tree::read(&framer.finish_with_error(500, "INTERNAL", "cut"));
+    let cut: Value = tree::read(framer.finish_with_error(500, "INTERNAL", "cut"));
     assert_eq!(cut[0]["error"]["message"], "cut");
     assert_eq!(cut.as_array().unwrap().len(), 1);
 }
@@ -1403,7 +1403,7 @@ fn stream_gemini_multi_citation_yields_separate_single_object_cohere_events() {
     let urls: Vec<String> = citation_bodies
         .iter()
         .filter_map(|b| {
-            tree::at(&b, "/delta/message/citations/sources/0/document/url")
+            tree::at(b, "/delta/message/citations/sources/0/document/url")
                 .and_then(|u| u.as_str())
                 .map(|s| s.to_string())
         })
@@ -1919,7 +1919,7 @@ fn openai_egress_multi_tool_stream_uses_0_based_tool_call_indices() {
                 .and_then(|i| i.as_i64())
                 .expect("tool_call index");
             all_indices.push(idx);
-            if let Some(name) = tree::at(&c, "/function/name").and_then(|n| n.as_str()) {
+            if let Some(name) = tree::at(c, "/function/name").and_then(|n| n.as_str()) {
                 opens.push((name.to_string(), idx));
             }
         }
@@ -2984,7 +2984,7 @@ fn test_translate_to_gemini_tool_call_single_functioncall_part() {
     let func_parts: Vec<&Value> = payloads
         .iter()
         .filter_map(|p| {
-            tree::at(&p, "/candidates/0/content/parts").and_then(|parts| parts.as_array())
+            tree::at(p, "/candidates/0/content/parts").and_then(|parts| parts.as_array())
         })
         .flatten()
         .filter_map(|part| part.get("functionCall"))
@@ -2997,12 +2997,12 @@ fn test_translate_to_gemini_tool_call_single_functioncall_part() {
         );
     let func = func_parts[0];
     assert_eq!(
-        tree::at(&func, "/name").and_then(|n| n.as_str()),
+        tree::at(func, "/name").and_then(|n| n.as_str()),
         Some("get_weather"),
         "the single functionCall part must carry the name; got:\n{out}"
     );
     assert_eq!(
-        tree::at(&func, "/args/city").and_then(|c| c.as_str()),
+        tree::at(func, "/args/city").and_then(|c| c.as_str()),
         Some("SF"),
         "the single functionCall part must carry the args; got:\n{out}"
     );
@@ -3062,7 +3062,7 @@ fn data_payloads(out: &str) -> Vec<Value> {
         .filter_map(|l| l.strip_prefix("data:"))
         .map(|s| s.trim())
         .filter(|s| *s != "[DONE]")
-        .filter_map(|s| tree::try_read(s))
+        .filter_map(tree::try_read)
         .collect()
 }
 
@@ -3097,7 +3097,7 @@ fn test_translate_anthropic_egress_to_openai_ingress() {
     assert_eq!(content, ["first", "seed", "last"]);
     assert!(
         payloads.iter().any(
-            |p| tree::at(&p, "/choices/0/finish_reason").and_then(|v| v.as_str()) == Some("stop")
+            |p| tree::at(p, "/choices/0/finish_reason").and_then(|v| v.as_str()) == Some("stop")
         ),
         "finish_reason 'stop' missing; got {out}"
     );
@@ -3209,7 +3209,7 @@ fn test_translate_anthropic_egress_to_gemini_ingress_preserves_input_tokens() {
 
     let usage = payloads
         .iter()
-        .find_map(|p| tree::at(&p, "/usageMetadata"))
+        .find_map(|p| tree::at(p, "/usageMetadata"))
         .unwrap_or_else(|| panic!("no usageMetadata in translated stream; got {out}"));
     assert_eq!(
         usage.get("promptTokenCount").and_then(|v| v.as_u64()),
@@ -3297,13 +3297,13 @@ fn test_translate_anthropic_egress_to_cohere_ingress() {
 
     assert!(
         payloads.iter().any(|p| p["type"] == "content-delta"
-            && tree::at(&p, "/delta/message/content/text").and_then(|v| v.as_str()) == Some("hi")),
+            && tree::at(p, "/delta/message/content/text").and_then(|v| v.as_str()) == Some("hi")),
         "missing cohere content-delta carrying 'hi'; got {out}"
     );
 
     assert!(
         payloads.iter().any(|p| p["type"] == "message-end"
-            && tree::at(&p, "/delta/finish_reason").and_then(|v| v.as_str()) == Some("COMPLETE")),
+            && tree::at(p, "/delta/finish_reason").and_then(|v| v.as_str()) == Some("COMPLETE")),
         "missing cohere message-end COMPLETE; got {out}"
     );
 }
@@ -3362,7 +3362,7 @@ fn responses_ingress_terminal_error_continues_the_live_stream_identity() {
     let created_id = payloads
         .iter()
         .find(|p| p.get("type").and_then(|v| v.as_str()) == Some("response.created"))
-        .and_then(|p| tree::at(&p, "/response/id"))
+        .and_then(|p| tree::at(p, "/response/id"))
         .and_then(|v| v.as_str())
         .expect("response.created carries the stream's response id")
         .to_string();
@@ -5107,7 +5107,7 @@ fn fold_path_merges_trailing_usage_detail_sub_buckets_end_to_end() {
         .find(|(ev, _)| ev == "response.completed")
         .map(|(_, json)| json)
         .expect("the responses stream ends with response.completed");
-    let usage = tree::at(&completed, "/response/usage").expect("response.completed carries usage");
+    let usage = tree::at(completed, "/response/usage").expect("response.completed carries usage");
     assert_eq!(usage["input_tokens"], 10, "{usage}");
     assert_eq!(usage["output_tokens"], 20, "{usage}");
     assert_eq!(
@@ -5252,7 +5252,7 @@ fn a_translated_stream_into_responses_carries_the_host_clock_created_at() {
     let stamps: Vec<u64> = text
         .lines()
         .filter_map(|l| l.strip_prefix("data: "))
-        .filter_map(|d| tree::try_read(d))
+        .filter_map(tree::try_read)
         .filter_map(|v| v["response"]["created_at"].as_u64())
         .collect();
     assert!(

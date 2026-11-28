@@ -136,7 +136,7 @@ fn synthesized_tool_arguments_preserve_partial_json_text() {
                 "responses" if frame["type"] == "response.function_call_arguments.delta" => {
                     frame["delta"].as_str()
                 }
-                "bedrock" => tree::at(&frame, "/delta/toolUse/input")?.as_str(),
+                "bedrock" => tree::at(frame, "/delta/toolUse/input")?.as_str(),
                 _ => None,
             })
             .collect();
@@ -426,10 +426,10 @@ fn unknown_aws_events_do_not_interrupt_a_complete_reply() {
     let decoded = frames(&piece.bytes);
     assert!(decoded
         .iter()
-        .any(|v| tree::at(&v, "/choices/0/delta/content") == Some(&json!("hello"))));
+        .any(|v| tree::at(v, "/choices/0/delta/content") == Some(&json!("hello"))));
     assert!(decoded
         .iter()
-        .any(|v| tree::at(&v, "/choices/0/finish_reason") == Some(&json!("stop"))));
+        .any(|v| tree::at(v, "/choices/0/finish_reason") == Some(&json!("stop"))));
 }
 
 #[test]

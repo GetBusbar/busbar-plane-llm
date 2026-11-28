@@ -684,8 +684,10 @@ mod carry_sink {
 
     #[test]
     fn the_write_walk_hands_each_carried_value_to_the_record_in_table_order() {
-        let mut req = IrRequest::default();
-        req.metadata = Some(vec![("a".into(), "1".into())]);
+        let mut req = IrRequest {
+            metadata: Some(vec![("a".into(), "1".into())]),
+            ..IrRequest::default()
+        };
         req.service_tier = Some(IrServiceTier::Auto);
         req.temperature = Some(1.5);
         req.seed = Some(-7);

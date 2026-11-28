@@ -58,7 +58,7 @@ fn restream(ingress: &str, egress: &str, body: &Value) -> Vec<Value> {
         .filter_map(|line| line.strip_prefix("data:"))
         .map(str::trim)
         .filter(|data| !data.is_empty() && *data != "[DONE]")
-        .map(|data| tree::read_str(data))
+        .map(tree::read_str)
         .collect();
     assert!(
         !frames.is_empty(),

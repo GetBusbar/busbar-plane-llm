@@ -242,7 +242,7 @@ fn a_work_open_states_the_run_lifetime_within_thirty_days() {
 /// never re-bound to a run it does not name.
 #[test]
 fn a_format_1_record_with_a_custody_scope_and_no_run_is_not_trusted() {
-    let mut value: Value = tree::read(&tree::bytes(&record()));
+    let mut value: Value = tree::read(tree::bytes(&record()));
     value.as_object_mut().unwrap().remove(&"work");
     value["scope"] = json!("ab".repeat(32));
     value["v"] = json!(1);
@@ -307,7 +307,6 @@ fn a_statement_that_does_not_fit_leaves_the_answer_byte_identical() {
         let mut out = Fixed::new(&mut backing);
         assert!(put_statement(&mut out, &staged).is_err(), "{room}");
         assert_eq!(out.len(), 0, "{room}: nothing left");
-        drop(out);
         assert!(backing.iter().all(|b| *b == 0), "{room}: byte-identical");
     }
     let mut whole = Reply::new();

@@ -368,9 +368,17 @@ fn default_fields(lane: &Lane, stream: bool) -> Result<Vec<(String, Vec<u8>)>, &
             ),
         ],
     );
-    fields.extend(forced);
-    // No caller credentials or hop-by-hop fields can enter the prepared request.
-    fields.retain(|(name, _)| !attempt::governed(name));
+    // No caller credentials or hop-by-hop fields can enter the prepared request. The head is filtered
+    // in place (the allocation is reused), then the forced fields join it already filtered.
+    let mut fields: Vec<_> = fields
+        .into_iter()
+        .filter(|(name, _)| !attempt::governed(name))
+        .collect();
+    fields.extend(
+        forced
+            .into_iter()
+            .filter(|(name, _)| !attempt::governed(name)),
+    );
     if fields.iter().any(|(name, value)| {
         name.is_empty()
             || !name

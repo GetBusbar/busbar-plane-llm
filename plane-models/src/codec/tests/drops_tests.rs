@@ -869,7 +869,7 @@ fn the_answer_walk_names_only_true_drops_over_the_golden_corpus() {
             continue;
         }
         let far = dialect(name.as_bytes()[7]);
-        let Some(body) = tree::try_read(&std::fs::read(dir.join(&name)).unwrap()) else {
+        let Some(body) = tree::try_read(std::fs::read(dir.join(&name)).unwrap()) else {
             continue;
         };
         let carried = crate::codec::proto_codec::with_reader(far, |r| r.grammar().response_carried)

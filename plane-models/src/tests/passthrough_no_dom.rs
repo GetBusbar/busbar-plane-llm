@@ -138,7 +138,18 @@ fn a_same_dialect_passthrough_builds_no_request_dom() {
     let anthropic = br#"{"model":"q","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
     let anthropic_sent =
         br#"{"model":"claude","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
-    let cases: [(&str, &str, &[u8], &[u8], &str, &str, &[u8], &[u8]); 3] = [
+    // name, path, body, the bytes sent, pool, member, the far end's content type, its answer.
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a [u8],
+        &'a [u8],
+        &'a str,
+        &'a str,
+        &'a [u8],
+        &'a [u8],
+    );
+    let cases: [Case<'_>; 3] = [
         (
             "openai buffered",
             "/v1/chat/completions",

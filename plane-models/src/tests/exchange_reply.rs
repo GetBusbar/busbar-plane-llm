@@ -1523,17 +1523,17 @@ fn a_translated_responses_refusal_keeps_its_text_usage_and_has_no_drop() {
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))
         .filter(|data| *data != "[DONE]")
-        .map(|data| tree::read_str(data))
+        .map(tree::read_str)
         .collect();
     let refusal: String = chunks
         .iter()
-        .filter_map(|chunk| tree::at(&chunk, "/choices/0/delta/refusal").and_then(Value::as_str))
+        .filter_map(|chunk| tree::at(chunk, "/choices/0/delta/refusal").and_then(Value::as_str))
         .collect();
     assert_eq!(refusal, "no thanks", "{text}");
     assert!(
         chunks
             .iter()
-            .all(|chunk| tree::at(&chunk, "/choices/0/delta/content")
+            .all(|chunk| tree::at(chunk, "/choices/0/delta/content")
                 .and_then(Value::as_str)
                 .is_none_or(str::is_empty)),
         "{text}"
@@ -3915,11 +3915,7 @@ mod rehomed_metering {
             operation,
             model: "p".to_string(),
             content_type: "application/json".to_string(),
-            body: request
-                .as_ref()
-                .map(|body| tree::bytes(body))
-                .unwrap_or_default()
-                .into(),
+            body: request.as_ref().map(tree::bytes).unwrap_or_default().into(),
             parsed: request.as_ref().map(tree::shared),
             dom: Default::default(),
             path: String::new(),
@@ -6373,7 +6369,7 @@ mod stream_identity {
             .lines()
             .filter_map(|line| line.strip_prefix("data: "))
             .filter(|data| *data != "[DONE]")
-            .map(|data| tree::read_str(data))
+            .map(tree::read_str)
             .collect()
     }
 

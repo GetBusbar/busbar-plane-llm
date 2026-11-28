@@ -2015,7 +2015,7 @@ fn a_huge_body_is_written_like_a_small_one() {
             let carried = tree::at(&v, "/messages/0/content")
                 .map(|content_value| match content_value {
                     _ if content_value.is_str() => content_value.as_str().map_or(0, str::len),
-                    other => tree::at(&other, "/0/text")
+                    other => tree::at(other, "/0/text")
                         .and_then(Value::as_str)
                         .map_or(0, str::len),
                 })

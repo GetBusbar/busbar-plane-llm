@@ -1381,11 +1381,10 @@ pub fn build(
     // A crossing reads the caller's tree. A same-dialect relay reads none (SR5): its body goes out as
     // byte-level splices, and the one control it validates off a tree (the prompt cache controls,
     // chat only) is handed the tree exactly when a body could carry one, as it was before.
-    let hop_v = if ingress != lane.dialect {
-        arrived.json()
-    } else if arrived.operation == OpVerb::CHAT
-        && crate::codec::registry::cache_surface(ingress).is_some()
-        && may_carry_cache_controls(&arrived.body)
+    let hop_v = if ingress != lane.dialect
+        || (arrived.operation == OpVerb::CHAT
+            && crate::codec::registry::cache_surface(ingress).is_some()
+            && may_carry_cache_controls(&arrived.body))
     {
         arrived.json()
     } else {

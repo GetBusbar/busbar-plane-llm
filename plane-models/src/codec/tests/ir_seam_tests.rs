@@ -288,7 +288,7 @@ fn streamed_writer_media_drops_reach_the_existing_audit_paths() {
                 .unwrap()
                 .lines()
                 .filter_map(|line| line.strip_prefix("data: "))
-                .map(|payload| tree::read_str(payload))
+                .map(tree::read_str)
                 .collect()
         };
         let after = frames

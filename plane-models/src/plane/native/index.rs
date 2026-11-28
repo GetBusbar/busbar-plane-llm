@@ -62,7 +62,7 @@ impl Ambiguous {
 pub(super) enum Public {
     Missing,
     Ambiguous,
-    Run(Record),
+    Run(Box<Record>),
 }
 
 pub(super) fn read_public(id: &str, input: &[u8]) -> Result<Public, Fail> {
@@ -71,7 +71,7 @@ pub(super) fn read_public(id: &str, input: &[u8]) -> Result<Public, Fail> {
     match hits[0] {
         None => Ok(Public::Missing),
         Some(bytes) if serde_json::from_slice::<Ambiguous>(bytes).is_ok() => Ok(Public::Ambiguous),
-        Some(bytes) => Ok(Public::Run(public_record(bytes, id)?)),
+        Some(bytes) => Ok(Public::Run(Box::new(public_record(bytes, id)?))),
     }
 }
 

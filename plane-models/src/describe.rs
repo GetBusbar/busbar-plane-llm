@@ -219,6 +219,7 @@ pub(crate) const LEGACY_CLASSES: &[(&str, &str)] = &[
 /// - `cohere`: v1.5.5 read no cached count (`input = tokens.input_tokens`), so cached reads were
 ///   billed inside the input; this plane counts `usage.cached_tokens` apart (codec/cohere `USAGE`):
 ///   `cache_read` -> `input`. No write count in either release.
+///
 /// Kept apart from the frozen [`LEGACY_CLASSES`] (the first rung's map).
 pub(crate) const LEGACY_PROTOCOL_CLASSES: &[(&str, &str)] = &[
     ("input_utok.anthropic", "input"),
