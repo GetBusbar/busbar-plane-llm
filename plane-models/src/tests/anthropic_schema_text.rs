@@ -294,9 +294,12 @@ fn anthropic_model_list_emits_required_nullable_unknown_metadata() {
     let required = spec["components"]["schemas"]["ModelInfo"]["required"]
         .as_array()
         .unwrap();
-    let mut written = Vec::new();
-    envelope(&["first", "last"], &mut written);
-    let wire: serde_json::Value = serde_json::from_slice(&written).unwrap();
+    let render = |names: &[&str]| {
+        let mut written = Vec::new();
+        envelope(names, &mut written);
+        tree::own(&serde_json::from_slice::<serde_json::Value>(&written).unwrap())
+    };
+    let wire = render(&["first", "last"]);
     assert_eq!(wire["has_more"], false);
     assert_eq!(wire["first_id"], "first");
     assert_eq!(wire["last_id"], "last");
@@ -325,7 +328,7 @@ fn anthropic_model_list_emits_required_nullable_unknown_metadata() {
         assert_eq!(model["created_at"], "1970-01-01T00:00:00Z");
     }
     assert_eq!(
-        tree::own(&envelope(&[])),
+        render(&[]),
         json!({"data":[],"has_more":false,"first_id":null,"last_id":null})
     );
 }

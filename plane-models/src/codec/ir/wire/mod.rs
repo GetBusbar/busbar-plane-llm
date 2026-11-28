@@ -40,7 +40,9 @@ mod write;
 
 pub use canon::{respell, Canon, Scratch};
 pub use read::{document, Json, Kind, Raw, Str};
-pub use write::{put_bool, put_null, put_num, put_str, put_str_parts, Arr, Clash, NumOut, Obj};
+pub use write::{
+    put_bool, put_null, put_num, put_str, put_str_iter, put_str_parts, Arr, Clash, NumOut, Obj,
+};
 #[cfg(test)]
 pub use write::{put_embedded, put_f64, put_i64, put_lexeme, put_text, put_u64};
 

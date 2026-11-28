@@ -657,7 +657,7 @@ fn joined_or_null<'a>(
     if parts.clone().next().is_none() {
         obj.null(key);
     } else if let Some(out) = obj.key(key) {
-        crate::codec::wire::put_str_parts(out, parts);
+        crate::codec::wire::put_str_iter(out, parts);
     }
 }
 
