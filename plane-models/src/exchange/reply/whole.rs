@@ -8,7 +8,6 @@ use crate::codec::proto_codec::{
 use crate::codec::protocol::{APPLICATION_JSON, KIND_API_ERROR, KIND_NOT_FOUND, TEXT_EVENT_STREAM};
 use crate::sdk::operation::OpVerb;
 use busbar_plugin_sdk::billing::Billing;
-use serde_json::Value;
 
 use super::super::attempt::DETAIL_ENDPOINT_UNSUPPORTED_OPERATION;
 use super::super::decl;

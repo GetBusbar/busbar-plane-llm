@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use crate::codec::cells::{OperationHandler, UsageTapFault};
 use crate::codec::protocol::ArrayStreamFramer;
 use busbar_plugin_sdk::billing::{Billing, TokenUsage};
-use serde_json::Value;
 
 #[path = "gemini_array.rs"]
 mod gemini_array;

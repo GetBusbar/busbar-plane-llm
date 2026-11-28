@@ -14,7 +14,6 @@ use crate::codec::egress_prep::EgressPrep;
 use crate::codec::proto_codec::Doc;
 use crate::sdk::ir::facts::IrFacts;
 use busbar_plugin_sdk::billing::Billing;
-use serde_json::Value;
 use std::collections::BTreeSet;
 
 /// What a request-translation hop reads from: the caller's checked document (the document readers;
