@@ -587,6 +587,53 @@ const ANSWERS: &[&[u8]] = &[
     br#"{"id":"c_t","finish_reason":"TOOL_CALL","message":{"role":"assistant","tool_plan":"p","tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{\"b\":1,\"a\":[1e2]}"}}],"citations":[{"start":0,"end":1,"text":"a","sources":[{"type":"document","id":"d"}]}]},"usage":{"billed_units":{"input_tokens":4,"output_tokens":2},"tokens":{"input_tokens":5,"output_tokens":2}}}"#,
     br#"{"finish_reason":"COMPLETE","message":{"content":[{"type":"text","text":"a"}]},"usage":{"tokens":{"input_tokens":2,"output_tokens":1}},"usage":{"billed_units":{"input_tokens":3,"output_tokens":"x"}}}"#,
 ];
+/// The lexeme fix (!304) the value comparison would not see: where the in-place read's OUTPUT
+/// document is not the tree read's byte for byte, it differs only by keeping the caller's number
+/// spelling (`1e2`), never the tree's (`1e+2`).
+fn assert_in_place_keeps_the_lexeme(
+    dialect: &str,
+    body: &[u8],
+    in_place: Option<Vec<u8>>,
+    tree: Option<Vec<u8>>,
+) {
+    let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    let (Some(in_place), Some(tree)) = (in_place, tree) else {
+        return;
+    };
+    if in_place != tree {
+        assert!(
+            has(body, b"1e2") && has(&in_place, b"1e2") && !has(&in_place, b"1e+2"),
+            "{dialect} {:?}: the in-place read must keep the caller's `1e2`, got {:?} (tree {:?})",
+            String::from_utf8_lossy(body),
+            String::from_utf8_lossy(&in_place),
+            String::from_utf8_lossy(&tree)
+        );
+    }
+}
+
+/// The END usage read's OUTPUT document as written, in place (`dom` false) or over the tree.
+fn usage_output(dom: bool, dialect: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let mut output = None;
+    let _ =
+        crate::codec::chat_handle::inspect_response_usage_with(dom, HOST, dialect, body, |ir| {
+            output = crate::exchange::reply::output::document(ir)
+        });
+    output
+}
+
+/// The whole-answer read's OUTPUT document as written, in place (`dom` false) or over the tree.
+fn whole_output(dom: bool, dialect: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let p = crate::codec::proto_codec::protocol_for(dialect).expect("a chat dialect");
+    let ir = if dom {
+        let mut tree = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+        crate::codec::registry::mask_ambiguous_usage(dialect, body, &mut tree);
+        p.reader().read_response(HOST, &tree).ok()?
+    } else {
+        p.reader().read_response_body(HOST, body).ok()?
+    };
+    crate::exchange::reply::output::document(&ir)
+}
+
 /// An OUTPUT document with every non-integer number read as its value: the in-place read keeps the
 /// caller's number spelling (`1e2`, the lexeme fix), the tree read writes the tree's (`1e+2`),
 /// and the two documents are compared as the same values.
@@ -648,6 +695,12 @@ fn mutated_answers_keep_the_in_place_usage_read_and_the_tree_read_equal() {
                 usage_read(true, dialect, body),
                 "{dialect} {:?}: the in-place and tree usage reads differ",
                 String::from_utf8_lossy(body)
+            );
+            assert_in_place_keeps_the_lexeme(
+                dialect,
+                body,
+                usage_output(false, dialect, body),
+                usage_output(true, dialect, body),
             );
         }
     }
@@ -859,6 +912,12 @@ fn mutated_answers_keep_the_whole_answer_read_and_the_tree_read_equal() {
                 whole_answer_read(true, dialect, body),
                 "{dialect} {:?}: the whole-answer read and its tree read differ",
                 String::from_utf8_lossy(body)
+            );
+            assert_in_place_keeps_the_lexeme(
+                dialect,
+                body,
+                whole_output(false, dialect, body),
+                whole_output(true, dialect, body),
             );
         }
     }
