@@ -285,7 +285,11 @@ impl ProtocolReader for BedrockReader {
         // The frame's event is its event-stream header; a frame handed over without one (a decoded
         // payload that names its own `type`, as the tree read took it) reads that member.
         let event = if frame.event().is_empty() {
-            frame.raw().member(keys::TYPE).and_then(|t| t.plain())
+            frame
+                .raw()
+                .member(keys::TYPE)
+                .and_then(|t| t.str())
+                .and_then(|t| t.plain())
         } else {
             Some(frame.event())
         };
