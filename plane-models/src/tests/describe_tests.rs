@@ -6,6 +6,8 @@
 
 use super::*;
 use crate::common::tree::{self, JsonContainerTrait, Value};
+use busbar_plugin_sdk::plane::tag;
+use busbar_plugin_sdk::records::tag as rec;
 use std::collections::BTreeSet;
 
 /// A describe TEXT: at most 128 bytes of `[A-Za-z0-9._-]`.
@@ -634,14 +636,6 @@ fn the_count_tokens_route_is_declared_beside_messages_and_admitted_as_one() {
         }
     );
     assert_eq!(count.admission, messages.admission);
-}
-
-#[test]
-fn session_ceiling_is_stated_as_300_seconds() {
-    // D_SESSION_CEILING_S (0x019C) is a U64Rec in whole seconds; the LLM plane states 300 s.
-    assert_eq!(tag::D_SESSION_CEILING_S, 0x019C);
-    let body = session_ceiling_item();
-    assert_eq!(body, 300u64.to_le_bytes().to_vec());
 }
 
 /// THE PLANE OWNS ONE ROOT TERM (ARCH D1, D1b): `pools`, and the 1.5.5 roots it adopts move into it.

@@ -10,10 +10,10 @@
 //! The tables are plain data so a test reads them without a host; [`describe`] writes them through the
 //! SDK's `Describe`, the one writer.
 
-use busbar_plugin_sdk::plane::{self, tag, DescribeExt as _, RouteCallerRec, RouteRec};
+use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::plane_words::metric_labels;
 use busbar_plugin_sdk::plugin::Describe;
-use busbar_plugin_sdk::records::{tag as rec, FormatsRec, Pod, Writer, FMT_NARRATES};
+use busbar_plugin_sdk::typed::plane::Items as _;
 
 use crate::codec::ir::open_class::OPEN_CLASSES;
 #[cfg(test)]
@@ -31,7 +31,6 @@ use crate::codec::registry::PROTOCOL_AUTH;
 pub(crate) use crate::codec::registry::ROUTES;
 use crate::dialect::DIALECTS;
 use crate::observations::profiles::CLASSES as TIER_CLASSES;
-use crate::route_record;
 
 /// The error numbers this plane's failures and log lines may carry (D_ERRORS): strictly ascending, the
 /// live rows of `docs/diagnostics.json` (a test holds the two equal). Core renders
@@ -450,95 +449,53 @@ pub(crate) const METRIC_LABELS: &[(&str, &str)] = &[
     ),
 ];
 
-/// One describe item body: the fixed record, then its tail (text or nested records).
-fn body_of<T: Pod>(rec: &T, tail: &[u8]) -> Vec<u8> {
-    let mut body = rec.as_bytes().to_vec();
-    body.extend_from_slice(tail);
-    body
-}
-
 /// The session ceiling this plane states, in whole seconds (D_SESSION_CEILING_S): the owner's decision
 /// "llm 300 s" (PLAN-MECHANICS.md; merge/ENGINE-OPEN-3-PM.md). The engine enforces exactly this value and
 /// borrows no number of its own.
 const SESSION_CEILING_S: u64 = 300;
 
-/// The body of the `D_SESSION_CEILING_S` item: a U64Rec of whole seconds.
-pub(crate) fn session_ceiling_item() -> Vec<u8> {
-    let rec = busbar_plugin_sdk::records::U64Rec {
-        value: SESSION_CEILING_S,
-    };
-    body_of(&rec, &[])
-}
-
 /// D_FORMATS: the bag format this plane writes (`settings::FORMAT`), the oldest it converts (0, the 1.5.5
 /// block), no data of its own, `FMT_CHECK_SETTLES` (MG-5: `check` emits its settlement records) and
 /// `FMT_NARRATES` (D295: it answers the `narrate` call with its boot lines). One item: core refuses a second.
-pub(crate) const FORMATS: FormatsRec = FormatsRec {
-    settings: crate::settings::FORMAT as u32,
-    settings_oldest: 0,
-    data: 0,
-    data_oldest: 0,
-    flags: busbar_plugin_sdk::records::FMT_CHECK_SETTLES | FMT_NARRATES,
-    _r: 0,
-};
+const FORMATS: [u32; 2] = [crate::settings::FORMAT as u32, 0];
 
-/// Write everything the plane declares. A row that does not fit makes the whole answer FAILED F_LIMIT
-/// (the SDK's rule), never a short one.
+/// Write everything the plane declares after its schema (the SDK writes `INSTANCE_SCHEMA` first). A row that
+/// does not fit makes the whole answer FAILED F_LIMIT (the SDK's rule), never a short one.
 pub(crate) fn describe(d: &mut Describe<'_>) {
-    d.schema(INSTANCE_SCHEMA)
-        .methods(METHODS)
-        .facts(plane::FB_PROBES)
-        .errors(ERRORS)
-        .formats(FORMATS);
-    d.item_text(tag::D_ROOT_TERM, crate::pools::ROOT_TERM);
+    d.methods(METHODS).facts(plane::FB_PROBES).errors(ERRORS);
+    d.stated_formats(FORMATS, [0, 0], true, true);
+    d.root_term(crate::pools::ROOT_TERM);
     for &(from, into) in ADOPTED_ROOTS {
         // A row that does not fit sets the Describe's own full flag; nothing to do here.
-        d.item_nested(tag::D_ADOPTS_ROOT, |w| {
-            w.put_text(tag::AR_FROM, from)?;
-            w.put_text(tag::AR_INTO, into)
-        });
+        d.adopts_root(from, into);
     }
     d.upstream_path(MEMBER_PATH);
-    d.item_text(tag::D_GROUP_PATH, GROUP_PATH);
+    d.group_path(GROUP_PATH);
     for &kind in CHECKED_KINDS {
-        d.item_text(tag::D_CHECKED_KIND, kind);
+        d.checked_kind(kind);
     }
     for &key in WANT_KEYS {
-        d.item_text(tag::D_WANT_KEY, key);
+        d.want_key(key);
     }
     for &section in REQUIRED_SECTIONS {
-        d.item_text(tag::D_REQUIRES_SECTION, section);
+        d.requires_section(section);
     }
     for &(from, class) in LEGACY_CLASSES.iter().chain(LEGACY_PROTOCOL_CLASSES) {
-        d.item_nested(tag::D_LEGACY_CLASS, |w| {
-            w.put_text(tag::LG_FROM, from)?;
-            w.put_text(tag::LG_CLASS, class)
-        });
+        d.legacy_class(from, class);
     }
-    d.item(tag::D_SESSION_CEILING_S, &session_ceiling_item());
+    d.session_ceiling_s(SESSION_CEILING_S);
     for &(slot, word) in METRIC_LABELS {
         // A row that does not fit sets the Describe's own full flag; nothing to do here.
-        d.item_nested(tag::D_METRIC_LABEL, |w| {
-            w.put_text(tag::ML_SLOT, slot)?;
-            w.put_text(tag::ML_WORD, word)
-        });
+        d.metric_label(slot, word);
     }
     for &(key, name) in LABEL_FACTS {
-        let rec = plane::KeyDeclRec {
-            key,
-            flags: plane::FK_TEXT | plane::FK_LABEL,
-        };
-        d.item(tag::D_FACT_KEY, &body_of(&rec, name.as_bytes()));
+        d.fact_key(key, plane::FK_TEXT | plane::FK_LABEL, name);
     }
     for &(key, source, name) in RECORD_FACTS {
-        let rec = plane::KeyDeclRec {
-            key,
-            flags: plane::FK_TEXT | source,
-        };
-        d.item(tag::D_FACT_KEY, &body_of(&rec, name.as_bytes()));
+        d.fact_key(key, plane::FK_TEXT | source, name);
     }
     for key in PROJECT_KEYS {
-        d.item_text(tag::D_PROJECT_KEY, key);
+        d.project_key(key);
     }
     for name in HEAD_READ {
         plane::head_read(d, name);
@@ -547,92 +504,55 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         plane::rewrite_key(d, key);
     }
     for route in ROUTES {
-        let rec = RouteRec {
-            route: route.id,
-            methods: route.methods,
-            flags: route.flags,
-            // No mask: the route's callers are its D_ROUTE_CALLER class alone.
-            auth: 0,
-        };
-        d.item(tag::D_ROUTE, &body_of(&rec, route.path.as_bytes()));
-        let caller = RouteCallerRec {
-            route: route.id,
-            class: route.caller,
-        };
-        d.item(tag::D_ROUTE_CALLER, &body_of(&caller, &[]));
-        // The route's record: every route states it, so none can be mounted unadmitted.
-        d.item(
-            route_record::D_ROUTE_ADMISSION,
-            &route.admission.item(route.id),
+        // No mask: the route's callers are its D_ROUTE_CALLER class alone.
+        d.route(
+            route.id,
+            route.methods,
+            route.flags,
+            route.path,
+            route.caller,
         );
+        // The route's record: every route states it, so none can be mounted unadmitted.
+        let (scope, money, callers, kind) = route.admission.words();
+        d.route_admission(route.id, scope, money, callers, kind);
         if let Some(span) = route.span {
-            let rec = plane::RouteHeaderRec {
-                route: route.id,
-                _r: 0,
-            };
-            d.item(tag::D_ROUTE_SPAN, &body_of(&rec, span.as_bytes()));
+            d.route_span(route.id, span);
         }
         // The money units the route may charge, where it states them (a counted unit states none).
         // A body that cannot be written states no item: the route then charges every class.
-        if let Some(body) = route
-            .charges
-            .and_then(|names| busbar_plugin_sdk::vocab::route1::charges_body(route.id, names))
-        {
-            d.item(tag::D_ROUTE_CHARGES, &body);
+        if let Some(names) = route.charges {
+            d.route_charges(route.id, names);
         }
         if route.refusal_envelope {
-            let rec = plane::RouteHeaderRec {
-                route: route.id,
-                _r: 0,
-            };
-            d.item(tag::D_REFUSAL_ENVELOPE, &body_of(&rec, &[]));
+            d.refusal_envelope(route.id);
         }
     }
     for &(field, prefix, span, own) in HEAD_SPANS {
-        d.item_nested(tag::D_HEAD_SPAN, |w| {
-            w.put_text(tag::HS_FIELD, field)?;
-            if let Some(prefix) = prefix {
-                w.put_text(tag::HS_PREFIX, prefix)?;
-            }
-            if let Some(span) = span {
-                w.put_text(tag::HS_SPAN, span)?;
-            }
-            for route in ROUTES.iter().filter(|r| read_by_ladder(r.id)) {
-                let at = plane::HeadRouteRec {
-                    route: route.id,
-                    own: u32::from(own.contains(&route.id)),
-                };
-                w.put_pod(tag::HS_ROUTE, &at)?;
-            }
-            Ok(())
-        });
+        let mut routes = ROUTES
+            .iter()
+            .filter(|r| read_by_ladder(r.id))
+            .map(|r| (r.id, u32::from(own.contains(&r.id))));
+        d.head_span(field, prefix, span, &mut routes);
     }
     for dialect in dialect_words() {
-        d.item_text(tag::D_PROVIDER_PROTOCOL, dialect);
+        d.provider_protocol(dialect);
     }
     // No expectation is stated: the operator's `expected_units` is core's.
     for thing in ledger_things() {
         d.ledger(thing);
     }
     d.ledger_sum(TOKENS_SUM, &TOKEN_CLASSES);
-    d.item_text(tag::D_PROVIDER_SCHEMA, &provider_schema());
-    d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);
+    d.provider_schema(&provider_schema());
+    d.admin_openapi(ADMIN_OPENAPI);
     // OUTPUT-GATE: the plane states what a unit answered (assistant text, refusal text, tool calls) from its
     // IR as OUTPUT under RQ_OUTPUT, so an output gate may screen the scopes it serves.
-    d.item_text(
-        tag::D_OUTPUT_CONTENT_TYPE,
-        crate::exchange::reply::output::CONTENT_TYPE,
-    );
+    d.output_content_type(crate::exchange::reply::output::CONTENT_TYPE);
     // The default outbound binding of a keyed provider entry per protocol word (D_PROTOCOL_AUTH): the
     // auth-kind style word and its settings, which core binds opaquely when an entry states a key and no
     // `auth:`; the plane never sees the key. A row that does not fit sets the Describe's own full flag.
     for &(word, presentation) in PROTOCOL_AUTH {
         let (style, settings) = presentation.binding(word);
-        d.item_nested(tag::D_PROTOCOL_AUTH, |w| {
-            w.put_text(rec::TEXT, word)?;
-            w.put_text(rec::TEXT, style)?;
-            w.put_text(rec::TEXT, &settings)
-        });
+        d.protocol_auth(word, style, &settings);
     }
     // INTERFACE-MOVE row 15: per protocol word, the carriers a passthrough caller presents its own upstream key
     // on (D_PROTOCOL_CALLER_CARRIER, [`CALLER_CARRIERS`]), beside the word's default outbound binding above.

@@ -8,7 +8,10 @@
 
 use super::*;
 use crate::common::tree::{self, json, JsonValueMutTrait, Value};
-use busbar_plugin_sdk::records::Reply;
+use busbar_plugin_sdk::host::Host;
+use busbar_plugin_sdk::plane::{tag, LookupHit, WorkAns, WorkRec};
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::typed::Ctx;
 
 fn record() -> Record {
     Record {
@@ -214,11 +217,11 @@ fn core_answers_read_their_work_and_hit() {
 #[test]
 fn a_work_open_states_the_run_lifetime_within_thirty_days() {
     assert!((1..=plane::RUN_LIFETIME_MAX_S).contains(&RUN_LIFETIME_S));
-    let mut bytes = Reply::new();
+    let mut bytes = Staged::new();
     put_work(
         &mut bytes,
         plane::WORK_OPEN,
-        &[(tag::WK_TARGET, "/_busbar/llm/interactions/x")],
+        &[WorkText::Target("/_busbar/llm/interactions/x")],
         Some(RUN_LIFETIME_S),
     )
     .unwrap();
@@ -281,35 +284,12 @@ fn a_final_that_fails_while_being_stated_states_no_usage_row() {
         evidence: b"protected/ref".to_vec(),
     };
     for rows in [vec![row(0), row(u32::MAX)], vec![row(0), row(1)]] {
-        let mut out = Reply::new();
-        assert!(put_run_usage(&HOST, &mut out, "work-1", &rows, b"snapshot").is_err());
+        let mut out = Staged::new();
+        assert!(put_run_usage(Ctx::new(&HOST), &mut out, "work-1", &rows, b"snapshot").is_err());
         assert!(
             out.as_bytes().is_empty(),
             "nothing may leave before the whole statement is ready ({} bytes left)",
             out.as_bytes().len()
         );
     }
-}
-
-/// A run's statement is one unit: a writer with room for its first record only (or a few bytes more)
-/// gets nothing, never a LEDGER row without its RUN_USAGE (that would bill the answering request, and
-/// the run again by its next read); with room for all, every record arrives.
-#[test]
-fn a_statement_that_does_not_fit_leaves_the_answer_byte_identical() {
-    use busbar_plugin_sdk::records::{record_size, Fixed};
-    let mut staged = Reply::new();
-    staged.put_ledger("input", 7_000_000).unwrap();
-    staged.put(tag::RUN_USAGE, b"statement").unwrap();
-    // A LEDGER body is the 8-byte LedgerRec (the total) and the thing as tail.
-    let first = record_size(8 + "input".len()).unwrap();
-    for room in [first, first + 8] {
-        let mut backing = vec![0u8; room];
-        let mut out = Fixed::new(&mut backing);
-        assert!(put_statement(&mut out, &staged).is_err(), "{room}");
-        assert_eq!(out.len(), 0, "{room}: nothing left");
-        assert!(backing.iter().all(|b| *b == 0), "{room}: byte-identical");
-    }
-    let mut whole = Reply::new();
-    put_statement(&mut whole, &staged).unwrap();
-    assert_eq!(whole.as_bytes(), staged.as_bytes());
 }

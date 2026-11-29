@@ -2,8 +2,7 @@
 //! LOOKUP can report a read failure as a miss. Every read, including a miss, is
 //! therefore rechecked by the host in the same COMMIT as the writes.
 use super::*;
-use busbar_plugin_sdk::plane::{CommitRec, CommittedRec};
-use busbar_plugin_sdk::records::{commit, RecPredRec, RecPutRec};
+use busbar_plugin_sdk::typed::plane::{APPLIED, CONFLICT, PRED_ABSENT, PRED_EQUALS, REC_CALLER};
 
 const CHECK_INDEX: u32 = 3;
 const MAX_ATTEMPTS: u8 = 4;
@@ -121,7 +120,7 @@ fn public_record(bytes: &[u8], id: &str) -> Result<Record, Fail> {
 pub(super) struct Publication {
     change: Change,
     record: Record,
-    pub(super) held: Reply,
+    pub(super) held: Staged,
     pub(super) head_sent: bool,
     awaiting_commit: bool,
     attempts: u8,
@@ -131,11 +130,8 @@ fn invalid() -> Fail {
     Fail::failed(failed::F_INTERNAL)
 }
 
-pub(super) fn send(held: &Reply, out: &mut Out<'_>) -> Result<(), Fail> {
-    for record in Records::new(held.as_bytes()) {
-        let record = record?;
-        out.put(record.tag, record.body)?;
-    }
+pub(super) fn send(held: &Staged, out: &mut Out<'_, '_>) -> Result<(), Fail> {
+    out.staged(held)?;
     Ok(())
 }
 
@@ -145,7 +141,7 @@ impl Publication {
         self.change
     }
 
-    pub(super) fn new(change: Change, record: Record, held: Reply, head_sent: bool) -> Self {
+    pub(super) fn new(change: Change, record: Record, held: Staged, head_sent: bool) -> Self {
         Self {
             change,
             record,
@@ -164,7 +160,7 @@ impl Publication {
         keys
     }
 
-    pub(super) fn lookup(&self, out: &mut Out<'_>) -> Result<(), Fail> {
+    pub(super) fn lookup(&self, out: &mut Out<'_, '_>) -> Result<(), Fail> {
         for key in self.keys() {
             put_lookup(out, &key)?;
         }
@@ -176,7 +172,7 @@ impl Publication {
         from: u32,
         flags: u32,
         bytes: &[u8],
-        out: &mut Out<'_>,
+        out: &mut Out<'_, '_>,
     ) -> Result<bool, Fail> {
         if from != plane::FROM_CORE {
             return Err(invalid());
@@ -190,47 +186,23 @@ impl Publication {
                 hits[0],
                 hits.get(1).copied().flatten(),
             )?;
-            let mut ops = Reply::new();
+            let mut ops = Staged::new();
             for (key, hit) in keys.iter().zip(&hits) {
-                let mut tail = key.clone();
-                tail.extend_from_slice(hit.unwrap_or_default());
-                ops.put_pod_tail(
-                    rtag::REC_PRED,
-                    &RecPredRec {
-                        flags: commit::REC_CALLER
-                            | if hit.is_some() {
-                                commit::PRED_EQUALS
-                            } else {
-                                commit::PRED_ABSENT
-                            },
-                        key_len: u32::try_from(key.len()).map_err(|_| invalid())?,
-                    },
-                    &tail,
-                )?;
+                u32::try_from(key.len()).map_err(|_| invalid())?;
+                let pred = if hit.is_some() {
+                    PRED_EQUALS
+                } else {
+                    PRED_ABSENT
+                };
+                ops.rec_pred(REC_CALLER | pred, key, hit.unwrap_or_default())?;
             }
             for (key, write) in keys.iter().zip(writes) {
                 if let Some((value, ttl_s)) = write {
-                    let mut tail = key.clone();
-                    tail.extend_from_slice(&value);
-                    ops.put_pod_tail(
-                        rtag::REC_PUT,
-                        &RecPutRec {
-                            flags: commit::REC_CALLER,
-                            key_len: u32::try_from(key.len()).map_err(|_| invalid())?,
-                            ttl_s,
-                        },
-                        &tail,
-                    )?;
+                    u32::try_from(key.len()).map_err(|_| invalid())?;
+                    ops.rec_put(REC_CALLER, ttl_s, key, &value)?;
                 }
             }
-            out.put_pod_tail(
-                tag::COMMIT,
-                &CommitRec {
-                    check: CHECK_INDEX,
-                    _r: 0,
-                },
-                ops.as_bytes(),
-            )?;
+            out.commit(CHECK_INDEX, &ops)?;
             self.attempts += 1;
             self.awaiting_commit = true;
             return Ok(false);
@@ -238,20 +210,22 @@ impl Publication {
         if !self.awaiting_commit || flags & plane::P_COMMITTED == 0 {
             return Err(invalid());
         }
-        let mut replies = Records::new(bytes);
-        let rec = replies.next().ok_or_else(invalid)??;
-        if rec.tag != tag::COMMITTED || replies.next().is_some() {
+        let mut replies = Answers::new(bytes);
+        let Answer::Committed {
+            check,
+            outcome,
+            status,
+            ..
+        } = replies.next().ok_or_else(invalid)??
+        else {
+            return Err(invalid());
+        };
+        if replies.next().is_some() || check != CHECK_INDEX || status != 0 {
             return Err(invalid());
         }
-        let answer = rec.pod::<CommittedRec>()?;
-        if answer.check != CHECK_INDEX || answer.status != 0 {
-            return Err(invalid());
-        }
-        match answer.outcome {
-            commit::APPLIED => Ok(true),
-            commit::CONFLICT
-                if self.change != Change::ArmDelete && self.attempts < MAX_ATTEMPTS =>
-            {
+        match outcome {
+            APPLIED => Ok(true),
+            CONFLICT if self.change != Change::ArmDelete && self.attempts < MAX_ATTEMPTS => {
                 self.awaiting_commit = false;
                 self.lookup(out)?;
                 Ok(false)
@@ -263,18 +237,21 @@ impl Publication {
 
 fn snapshots<'a>(keys: &[Vec<u8>], bytes: &'a [u8]) -> Result<Vec<Option<&'a [u8]>>, Fail> {
     let mut values = vec![None; keys.len()];
-    for rec in Records::new(bytes) {
-        let rec = rec?;
-        if rec.tag != tag::LOOKUP_HIT {
+    for answer in Answers::new(bytes) {
+        let Answer::LookupHit {
+            lookup,
+            key: hit_key,
+            value,
+        } = answer?
+        else {
             return Err(invalid());
-        }
-        let (hit, tail) = rec.pod_tail::<LookupHit>()?;
-        let n = hit.lookup as usize;
+        };
+        let n = lookup as usize;
         let key = keys.get(n).ok_or_else(invalid)?;
-        if hit.key_len as usize != key.len() || !tail.starts_with(key) || values[n].is_some() {
+        if hit_key != key.as_slice() || values[n].is_some() {
             return Err(invalid());
         }
-        values[n] = Some(&tail[key.len()..]);
+        values[n] = Some(value);
     }
     Ok(values)
 }
