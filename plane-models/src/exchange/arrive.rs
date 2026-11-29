@@ -14,7 +14,7 @@ pub use crate::codec::ir::arrival::{percent_decode, PathModel};
 use crate::codec::ir::arrival::{ModelSource, PathError};
 use crate::codec::DECLS;
 
-pub mod scan;
+pub use crate::codec::wire::scan;
 
 /// Why an arrival was refused. The values are stable and never zero; none is renumbered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -575,38 +575,9 @@ fn body_arrival(
     })
 }
 
-/// Test-only: how many request-body JSON trees (DOMs) this thread's arrivals have built, so a test
-/// proves which paths build none (SR5: a same-dialect passthrough builds none).
+pub(crate) use crate::codec::proto_codec::counted_dom;
 #[cfg(test)]
-pub(crate) mod dom_count {
-    use std::cell::Cell;
-
-    thread_local! {
-        static BUILDS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    /// One request-body DOM was built.
-    pub(crate) fn bump() {
-        BUILDS.with(|b| b.set(b.get() + 1));
-    }
-
-    /// The count since the last [`reset`].
-    pub(crate) fn builds() -> usize {
-        BUILDS.with(Cell::get)
-    }
-
-    /// Start counting from zero.
-    pub(crate) fn reset() {
-        BUILDS.with(|b| b.set(0));
-    }
-}
-
-/// Count one request-body DOM build (test builds only).
-#[inline]
-pub(crate) fn counted_dom() {
-    #[cfg(test)]
-    dom_count::bump();
-}
+pub(crate) use crate::codec::proto_codec::dom_count;
 
 /// Test-only (SR5c): how many times this thread's arrivals copied the caller's body at the door, so a
 /// test proves a body core lent past the call is kept, not copied.

@@ -326,7 +326,7 @@ impl ProtocolReader for BedrockReader {
         body: &[u8],
     ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
         use crate::codec::proto_codec::{read_response_tree, BodyRefused};
-        if crate::exchange::arrive::scan::valid(body) {
+        if crate::codec::wire::scan::valid(body) {
             if let Ok(doc) = crate::codec::wire::document(body) {
                 return self.answer_from(doc).map_err(BodyRefused::Ir);
             }

@@ -220,7 +220,7 @@ pub const SERDE_DEFAULT_DEPTH: usize = 127;
 #[must_use]
 pub fn request_trees(body: &[u8]) -> Option<(crate::codec::json::Value, serde_json::Value)> {
     if busbar_plugin_sdk::json::exceeds_max_depth(body, SERDE_DEFAULT_DEPTH)
-        || !crate::exchange::arrive::scan::valid(body)
+        || !crate::codec::wire::scan::valid(body)
     {
         return None;
     }
@@ -323,7 +323,7 @@ fn tree_view_frame(data: &serde_json::Value) -> (String, TreeCell) {
 /// reads as its tree read reads it.
 #[must_use]
 pub fn answer_document(body: &[u8]) -> Option<crate::codec::wire::Raw<'_>> {
-    if !crate::exchange::arrive::scan::valid(body) {
+    if !crate::codec::wire::scan::valid(body) {
         return None;
     }
     crate::codec::wire::document(body).ok()
@@ -407,7 +407,7 @@ pub type TreeCell = std::sync::OnceLock<serde_json::Value>;
 /// (`legacy::parse::<Value>`) accepts them: `scan::valid` refuses exactly what that parser refuses
 /// and allocates nothing.
 fn checked_value(bytes: &[u8]) -> Option<crate::codec::wire::Raw<'_>> {
-    if !crate::exchange::arrive::scan::valid(bytes) {
+    if !crate::codec::wire::scan::valid(bytes) {
         return None;
     }
     let ws = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
@@ -649,7 +649,7 @@ impl<'a> Doc<'a> {
         let raw = self.raw;
         self.tree
             .get_or_init(|| {
-                crate::exchange::arrive::counted_dom();
+                counted_dom();
                 crate::codec::json::legacy::parse(raw.bytes()).ok()
             })
             .as_ref()
@@ -707,7 +707,7 @@ impl DocBuf {
 #[must_use]
 pub fn serde_document(bytes: &[u8]) -> Option<crate::codec::wire::Raw<'_>> {
     if busbar_plugin_sdk::json::exceeds_max_depth(bytes, SERDE_DEFAULT_DEPTH)
-        || !crate::exchange::arrive::scan::valid(bytes)
+        || !crate::codec::wire::scan::valid(bytes)
     {
         return None;
     }
@@ -939,6 +939,38 @@ pub fn inject_latency_metrics(value: &mut serde_json::Value, elapsed_ms: Option<
     }
 }
 
+/// Test-only: how many request-body JSON trees (DOMs) this thread's arrivals have built, so a test
+/// proves which paths build none (SR5: a same-dialect passthrough builds none).
+#[cfg(test)]
+pub(crate) mod dom_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One request-body DOM was built.
+    pub(crate) fn bump() {
+        BUILDS.with(|b| b.set(b.get() + 1));
+    }
+
+    /// The count since the last [`reset`].
+    pub(crate) fn builds() -> usize {
+        BUILDS.with(Cell::get)
+    }
+
+    /// Start counting from zero.
+    pub(crate) fn reset() {
+        BUILDS.with(|b| b.set(0));
+    }
+}
+
+/// Count one request-body DOM build (test builds only).
+#[inline]
+pub(crate) fn counted_dom() {
+    #[cfg(test)]
+    dom_count::bump();
+}
 /// Each frame of `frames` read back as a tree (the tree views of the byte stream write; a frame
 /// that does not read back is `null`).
 #[cfg(test)]

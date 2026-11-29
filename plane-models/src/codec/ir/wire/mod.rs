@@ -36,6 +36,7 @@
 // [`read::Num`], [`read::Unescaped`], [`read::Refused`]) are named by their path, not re-exported.
 pub(crate) mod canon;
 pub(crate) mod read;
+pub mod scan;
 mod write;
 
 pub use canon::{respell, Canon, Scratch};

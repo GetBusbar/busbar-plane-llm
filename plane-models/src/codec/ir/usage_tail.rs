@@ -125,7 +125,7 @@ pub fn isolate_tail_usage_object<'t>(
             found = tail
                 .get(at..end)
                 .filter(|member| member.first() == Some(&b'{'))
-                .filter(|member| crate::exchange::arrive::scan::valid(member))
+                .filter(|member| crate::codec::wire::scan::valid(member))
                 .map(crate::codec::wire::Raw::new);
         }
         at = whitespace(tail, end);

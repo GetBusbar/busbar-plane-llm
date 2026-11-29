@@ -717,7 +717,7 @@ pub(crate) fn inspect_response_usage_with(
             // both one document), and each in-place reader reads an accepted body as its tree read
             // does (a body it does not read so goes to the tree read), so each outcome below is the
             // tree read's.
-            if !crate::exchange::arrive::scan::valid(body) {
+            if !crate::codec::wire::scan::valid(body) {
                 crate::codec::diagnostics::diag_debug!(crate::codec::diagnostics::USAGE_TAP_BAD_JSON,
                     protocol = ingress_protocol,
                     error = %crate::codec::json::parse_err_log(body.len()),
