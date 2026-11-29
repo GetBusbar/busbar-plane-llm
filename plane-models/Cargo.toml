@@ -16,6 +16,8 @@ links = "busbar-door-cells-busbar-plane-models"
 # Enabled only by `fuzz/`: exposes the one `fuzzing::read_arrival` door (hidden from docs), nothing else.
 [features]
 fuzzing = []
+# Test-only: the wire golden recorder (the plugin crate's tests/golden) drives this image over the SDK host side.
+golden = ["busbar-plugin-sdk/host"]
 
 [lints]
 workspace = true
