@@ -176,6 +176,8 @@ fn relays_json(ingress: &str, content_type: &str) -> bool {
 /// The members a far end at a `path_base` needs reshaped, read off its own writer: each member the
 /// reshape removes and each it sets (Claude-on-Vertex: no `model`, an `anthropic_version`).
 fn path_base_members(far: &ProtocolDecl) -> Vec<(String, Option<Vec<u8>>)> {
+    #[cfg(test)]
+    super::work::bump(&super::work::RESHAPE_BUILDS);
     let mut probe = serde_json::json!({ "model": "" });
     let reshaped = far
         .dialect()
@@ -443,6 +445,8 @@ fn relay_gemini_batch_models(
     if cuts.is_empty() {
         return Ok(());
     }
+    #[cfg(test)]
+    super::work::bump(&super::work::MODEL_ENCODES);
     let replacement =
         serde_json::to_vec(&format!("models/{wire_model}")).map_err(|_| internal(PROTO_GEMINI))?;
     // All bytes outside the cuts, including the trailing bytes, stay on the wire.
@@ -519,6 +523,8 @@ pub fn relay_request<'a>(
     if !far.has_model_in_url && lane.path_base.is_none() && scan.needs_no_splice() {
         return Ok(unchanged);
     }
+    #[cfg(test)]
+    super::work::bump(&super::work::MODEL_ENCODES);
     let model = serde_json::to_vec(lane.wire_model).unwrap_or_default();
     if !far.has_model_in_url && lane.path_base.is_none() {
         if let Some(spliced) = splice_model_only(hop_bytes, &model) {

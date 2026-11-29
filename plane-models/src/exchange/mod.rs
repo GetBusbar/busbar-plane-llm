@@ -14,6 +14,8 @@ pub mod reply;
 #[cfg(test)]
 pub mod settings;
 pub mod shaping;
+#[cfg(test)]
+pub mod work;
 pub(crate) use crate::codec::registry::webhook;
 
 use crate::codec::cells::OperationHandler;

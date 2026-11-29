@@ -406,6 +406,8 @@ impl Relay {
                     return (Fed::Nothing, false);
                 }
                 self.defer_nonstream = false;
+                #[cfg(test)]
+                crate::exchange::work::bump(&crate::exchange::work::RELEASE_COPIES);
                 let mut released = self.nonstream_buf.clone();
                 released.extend_from_slice(&chunk[available..]);
                 return (Fed::Bytes(Cow::Owned(released)), truncated_now);
@@ -1195,3 +1197,7 @@ mod cut_short_depth_golden_tests {
         assert!(!cut_short("[".repeat(129).as_bytes()));
     }
 }
+
+#[cfg(test)]
+#[path = "relay_hotpath_tests.rs"]
+mod hotpath_tests;
