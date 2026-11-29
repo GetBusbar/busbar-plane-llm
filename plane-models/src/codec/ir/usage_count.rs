@@ -253,7 +253,7 @@ fn spell<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>) {
         Kind::Object => {
             out.push(b'{');
             let mut first = true;
-            value.members(|name, member| {
+            value.tree_members(|name, member| {
                 if out.len() > SPELLING_BUDGET {
                     return;
                 }

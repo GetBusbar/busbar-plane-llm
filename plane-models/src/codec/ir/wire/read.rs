@@ -406,6 +406,12 @@ pub trait Json<'a>: Copy {
     /// Each member as the representation holds it, in its order (a span meets a repeated name each
     /// time it is written, a tree once): `each` meets the name and the value. False unless an object.
     fn members(self, each: impl FnMut(Cow<'a, str>, Self)) -> bool;
+    /// Each member a tree holds (the last of a repeated name), in name order: the tree read's view
+    /// of an object, whichever reading the value is. The default is [`Self::members`] (a tree
+    /// already holds one value per name, in name order).
+    fn tree_members(self, each: impl FnMut(Cow<'a, str>, Self)) -> bool {
+        self.members(each)
+    }
 }
 
 /// The text of `text`, borrowed unless it spells an escape.
@@ -461,6 +467,16 @@ impl<'a> Json<'a> for Raw<'a> {
 
     fn string(self) -> Option<String> {
         self.str().map(Str::decode)
+    }
+
+    fn tree_members(self, mut each: impl FnMut(Cow<'a, str>, Self)) -> bool {
+        self.each_member(
+            &mut crate::codec::wire::Scratch::default(),
+            |key, value, _| {
+                each(text_of(key), value);
+                true
+            },
+        )
     }
 
     fn members(self, mut each: impl FnMut(Cow<'a, str>, Self)) -> bool {

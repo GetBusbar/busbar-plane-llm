@@ -1716,13 +1716,13 @@ fn each_assessment<'a, J: wire::Json<'a>>(guardrail: J, mut each: impl FnMut(J))
         .member(GUARDRAIL_INPUT_ASSESSMENT)
         .filter(|m| m.kind() == crate::codec::wire::Kind::Object)
     {
-        input.members(|_, assessment| each(assessment));
+        input.tree_members(|_, assessment| each(assessment));
     }
     if let Some(output) = guardrail
         .member(GUARDRAIL_OUTPUT_ASSESSMENTS)
         .filter(|m| m.kind() == crate::codec::wire::Kind::Object)
     {
-        output.members(|_, assessments| {
+        output.tree_members(|_, assessments| {
             for assessment in assessments.elems() {
                 each(assessment);
             }
