@@ -282,7 +282,14 @@ impl ProtocolReader for BedrockReader {
         state: &mut crate::codec::ir::StreamDecodeState,
     ) -> Vec<IrStreamEvent> {
         let mut events = Vec::new();
-        self.events_at(Some(frame.event()), frame.raw(), state, &mut events);
+        // The frame's event is its event-stream header; a frame handed over without one (a decoded
+        // payload that names its own `type`, as the tree read took it) reads that member.
+        let event = if frame.event().is_empty() {
+            frame.raw().member(keys::TYPE).and_then(|t| t.plain())
+        } else {
+            Some(frame.event())
+        };
+        self.events_at(event, frame.raw(), state, &mut events);
         events
     }
 

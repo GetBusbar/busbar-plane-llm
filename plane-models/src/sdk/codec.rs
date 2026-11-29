@@ -69,6 +69,19 @@ pub enum EgressWire {
     },
 }
 
+#[cfg(test)]
+impl EgressWire {
+    /// Test view: the JSON body the wire carries, as the contract's tree, whether the router still
+    /// shapes it ([`Self::Json`]) or the writer wrote it final ([`Self::Body`]); `None` otherwise.
+    pub fn json_tree(self) -> Option<Value> {
+        match self {
+            Self::Json(value) => Some(value),
+            Self::Body(bytes) => busbar_plugin_sdk::json::parse_value(&bytes).ok(),
+            Self::Bytes(_) | Self::Unrepresentable { .. } => None,
+        }
+    }
+}
+
 /// The neutral outcome of a non-stream cross-protocol response translation. Mirrors every exit of the
 #[derive(Debug)]
 pub enum TranslatedResponse {

@@ -587,6 +587,27 @@ const ANSWERS: &[&[u8]] = &[
     br#"{"id":"c_t","finish_reason":"TOOL_CALL","message":{"role":"assistant","tool_plan":"p","tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{\"b\":1,\"a\":[1e2]}"}}],"citations":[{"start":0,"end":1,"text":"a","sources":[{"type":"document","id":"d"}]}]},"usage":{"billed_units":{"input_tokens":4,"output_tokens":2},"tokens":{"input_tokens":5,"output_tokens":2}}}"#,
     br#"{"finish_reason":"COMPLETE","message":{"content":[{"type":"text","text":"a"}]},"usage":{"tokens":{"input_tokens":2,"output_tokens":1}},"usage":{"billed_units":{"input_tokens":3,"output_tokens":"x"}}}"#,
 ];
+/// An OUTPUT document with every non-integer number read as its value: the in-place read keeps the
+/// caller's number spelling (`1e2`, the lexeme fix), the tree read writes the tree's (`1e+2`),
+/// and the two documents are compared as the same values.
+fn same_values(document: Option<Vec<u8>>) -> Option<serde_json::Value> {
+    fn canon(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Number(n) if n.as_u64().is_none() && n.as_i64().is_none() => n
+                .as_f64()
+                .and_then(serde_json::Number::from_f64)
+                .map_or(serde_json::Value::Number(n), serde_json::Value::Number),
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.into_iter().map(canon).collect())
+            }
+            serde_json::Value::Object(members) => {
+                serde_json::Value::Object(members.into_iter().map(|(k, v)| (k, canon(v))).collect())
+            }
+            other => other,
+        }
+    }
+    document.map(|bytes| canon(serde_json::from_slice(&bytes).unwrap_or_default()))
+}
 
 /// The END usage read's outcome, on the in-place read (`dom` false) or the tree read: the failure
 /// signal, the usage or fault, the refused flag and the OUTPUT document of the IR it read.
@@ -594,7 +615,7 @@ fn usage_read(dom: bool, dialect: &str, body: &[u8]) -> impl PartialEq + std::fm
     let mut output = None;
     let (failed, tapped, refused) =
         crate::codec::chat_handle::inspect_response_usage_with(dom, HOST, dialect, body, |ir| {
-            output = crate::exchange::reply::output::document(ir)
+            output = same_values(crate::exchange::reply::output::document(ir))
         });
     (failed, tapped, refused, output)
 }
@@ -663,12 +684,18 @@ fn deep_answer(answer: &[u8], n: usize) -> Vec<u8> {
 /// and the parser's words for a body the parser refused.
 fn whole_read(
     read: Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused>,
-) -> Result<(busbar_plugin_sdk::billing::TokenUsage, Option<Vec<u8>>), String> {
+) -> Result<
+    (
+        busbar_plugin_sdk::billing::TokenUsage,
+        Option<serde_json::Value>,
+    ),
+    String,
+> {
     use crate::codec::proto_codec::BodyRefused;
     match read {
         Ok(ir) => Ok((
             ir.usage.to_token_usage(),
-            crate::exchange::reply::output::document(&ir),
+            same_values(crate::exchange::reply::output::document(&ir)),
         )),
         Err(BodyRefused::Tree(e)) => Err(format!("tree: {e}")),
         Err(BodyRefused::Document(e)) => Err(format!("document: {e:?}")),
@@ -797,7 +824,7 @@ fn whole_answer_read(dom: bool, dialect: &str, body: &[u8]) -> impl PartialEq + 
         Ok(ir) => Ok((
             ir.usage.to_token_usage(),
             format!("{:?}", ir.stop_reason),
-            crate::exchange::reply::output::document(&ir),
+            same_values(crate::exchange::reply::output::document(&ir)),
         )),
         Err(refused) => Err(crate::codec::chat_handle::refused_text(body, &refused)),
     }

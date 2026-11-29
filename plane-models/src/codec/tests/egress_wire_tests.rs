@@ -177,8 +177,8 @@ fn prepared_chat_wire(
             "m",
         )
         .unwrap_or_else(|_| panic!("registered chat dialects must translate"));
-    match translated.wire {
-        EgressWire::Json(value) => {
+    match translated.wire.json_tree() {
+        Some(value) => {
             crate::codec::json::legacy::from_contract(&value).expect("the written request reads")
         }
         _ => panic!("the real chat writer must produce JSON"),
@@ -300,7 +300,7 @@ fn gemini_validated_crosses_as_an_optional_tool_subset_and_audits_the_decoding_l
             .dropped_controls
             .iter()
             .any(|path| path == "toolConfig.functionCallingConfig.mode"));
-        let EgressWire::Json(wire) = translated.wire else {
+        let Some(wire) = translated.wire.json_tree() else {
             panic!("{dialect}: expected JSON");
         };
         let wire = crate::codec::json::legacy::from_contract(&wire).expect("JSON");

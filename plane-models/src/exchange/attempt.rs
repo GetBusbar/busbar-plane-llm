@@ -92,6 +92,7 @@ pub fn stream_intent(handler: &dyn OperationHandler, body: Option<Raw<'_>>) -> S
 /// The stream intent of one arrival, read by its operation's handler (none: no stream). Builds no
 /// tree of a scanned body ([`Arrived::intent_view`]).
 #[must_use]
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn intent_of(arrived: &Arrived) -> StreamIntent {
     super::handler_of(arrived)
         .map(|h| stream_intent(h, arrived.intent_view()))

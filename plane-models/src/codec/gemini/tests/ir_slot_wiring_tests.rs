@@ -379,7 +379,6 @@ fn ir09_thinking_budget_zero_carries_off() {
 /// An explicit Gemini disable reaches capable foreign writers, while an absent ask remains absent.
 #[test]
 fn ir09_gemini_zero_budget_disables_reasoning_across_dialects() {
-    use crate::codec::cells::EgressWire;
     use crate::codec::egress_prep::{EgressPrep, LaneCaps};
     use crate::codec::translate::{TranslateCodec as _, TranslateReqInput};
 
@@ -424,7 +423,7 @@ fn ir09_gemini_zero_budget_disables_reasoning_across_dialects() {
             ) else {
                 panic!("Gemini request must translate to {dialect}");
             };
-            let EgressWire::Json(wire) = translated.wire else {
+            let Some(wire) = translated.wire.json_tree() else {
                 panic!("{dialect} request must be JSON");
             };
             let wire = crate::codec::json::legacy::from_contract(&wire)

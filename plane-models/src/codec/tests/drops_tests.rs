@@ -6,7 +6,6 @@
 //! the seam's audit; nothing is put in a dropped block's place.
 
 use super::*;
-use crate::codec::cells::EgressWire;
 use crate::codec::egress_prep::EgressPrep;
 use crate::codec::proto_codec::protocol_for;
 use crate::codec::translate::{TranslateCodec as _, TranslateReqInput};
@@ -319,7 +318,7 @@ pub(super) fn translate(
     let Ok(out) = out else {
         panic!("{ingress} -> {egress}: the request must translate");
     };
-    let EgressWire::Json(wire) = out.wire else {
+    let Some(wire) = out.wire.json_tree() else {
         panic!("{ingress} -> {egress}: a chat request writes JSON");
     };
     let wire = crate::codec::json::legacy::from_contract(&wire).expect("the written request reads");

@@ -356,6 +356,8 @@ fn web_search_options(search: &IrWebSearch, out: &mut Vec<u8>) {
                 }
                 approximate.close();
             }
+            // Members in key order: `approximate`, then `type`.
+            location.str(keys::TYPE, IrUserLocation::TYPE_APPROXIMATE);
             location.close();
         }
     }
