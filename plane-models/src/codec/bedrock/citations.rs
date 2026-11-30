@@ -196,13 +196,19 @@ impl<'a> Citation<'a> {
     }
 }
 
-/// The tree API still used by the request writer and its callers. The final tree is read from
-/// the same borrowed projection the buffered response writes directly into its output.
-pub(super) fn write_bedrock_citation(c: &crate::codec::ir::IrCitation) -> Option<Value> {
+/// The tree API still used by the request writer. The final tree is read from the same borrowed
+/// projection the buffered response writes directly into its output, written onto the end of the
+/// caller's `scratch` and read back from there; `scratch` is left as it was given.
+pub(super) fn write_bedrock_citation(
+    c: &crate::codec::ir::IrCitation,
+    scratch: &mut Vec<u8>,
+) -> Option<Value> {
     let citation = Citation::project(c)?;
-    let mut out = Vec::new();
-    citation.write(&mut out);
-    crate::codec::json::parse(&out).ok()
+    let mark = scratch.len();
+    citation.write(scratch);
+    let tree = crate::codec::json::parse(&scratch[mark..]).ok();
+    scratch.truncate(mark);
+    tree
 }
 
 /// Read one Converse `Citation` (buffered `citationsContent.citations[]` entry, or streamed

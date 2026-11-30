@@ -522,7 +522,7 @@ fn bed14_web_citation_url_rides_the_web_location() {
         raw: None,
         ..Default::default()
     };
-    let c = write_bedrock_citation(&cit).expect("citation");
+    let c = write_bedrock_citation(&cit, &mut Vec::new()).expect("citation");
     assert_eq!(c["title"], "Why the sky is blue", "{c}");
     assert_eq!(
         c["location"]["web"]["url"], "https://example.com/sky",

@@ -2100,10 +2100,10 @@ pub fn bedrock_response_to_eventstream(
                 write_stream_delta(index, &mut out, |delta| delta.str(keys::TEXT, text));
                 for citation in citations {
                     // Shared projection retains citation validation and drop diagnostics.
-                    if let Some(citation) = write_bedrock_citation(citation) {
+                    if let Some(citation) = self::citations::Citation::project(citation) {
                         write_stream_delta(index, &mut out, |delta| {
                             if let Some(out) = delta.key(keys::CITATION) {
-                                let _ = busbar_plugin_sdk::json::to_writer(out, &citation);
+                                citation.write(out);
                             }
                         });
                     } else {
