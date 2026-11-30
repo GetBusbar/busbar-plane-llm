@@ -39,7 +39,8 @@ impl ProtocolWriter for BedrockWriter {
     }
 
     /// Converse frames a turn as `{role, content: [{text}]}`.
-    // Stage B: native (the body's shared tree, through `proto_codec::rewrite_by_tree`).
+    // Stage B: native (the reply's turns written straight into the caller's buffer, every other
+    // byte of the body as it lies).
     fn rewrite_ingress_body_into(
         &self,
         body: crate::codec::proto_codec::Doc<'_>,
@@ -47,36 +48,50 @@ impl ProtocolWriter for BedrockWriter {
         tools: Option<crate::codec::wire::Raw<'_>>,
         out: &mut Vec<u8>,
     ) -> crate::codec::proto_codec::RewriteOutcome {
-        crate::codec::proto_codec::rewrite_by_tree(
-            body,
-            messages,
-            tools,
-            out,
-            |obj, messages, tools| {
-                // Hook tool records need conversion into Converse's toolConfig.tools union.
-                if !tools.is_empty()
-                    || !obj
-                        .get(keys::MESSAGES)
-                        .is_some_and(|messages| messages.is_array())
-                {
-                    return false;
+        use crate::codec::proto_codec::RewriteOutcome;
+        use crate::codec::wire::Json as _;
+        // Hook tool records need conversion into Converse's toolConfig.tools union.
+        if tools.is_some_and(|t| t.is_array() && t.elems().next().is_some())
+            || !body
+                .raw()
+                .member(keys::MESSAGES)
+                .is_some_and(|messages| messages.is_array())
+        {
+            return RewriteOutcome::Refused;
+        }
+        let messages = messages.filter(|m| m.is_array());
+        // Every turn names its role and its text, or the reply is not one Converse can carry.
+        let readable = messages.into_iter().flat_map(|m| m.elems()).all(|m| {
+            m.member(keys::ROLE).is_some_and(|r| r.is_string())
+                && m.member(keys::CONTENT).is_some_and(|c| c.is_string())
+        });
+        if !readable {
+            return RewriteOutcome::Refused;
+        }
+        crate::codec::proto_codec::rewrite_member_into(body, keys::MESSAGES, out, |turns| {
+            let mut turns = crate::codec::wire::Arr::open(turns);
+            for m in messages.into_iter().flat_map(|m| m.elems()) {
+                let role = m
+                    .member(keys::ROLE)
+                    .and_then(|r| r.text())
+                    .unwrap_or_default();
+                let text = m
+                    .member(keys::CONTENT)
+                    .and_then(|c| c.text())
+                    .unwrap_or_default();
+                // Members in key order: `content`, then `role`.
+                let mut turn = turns.obj();
+                if let Some(mut content) = turn.arr(keys::CONTENT) {
+                    let mut part = content.obj();
+                    part.str(keys::TEXT, &text);
+                    part.close();
+                    content.close();
                 }
-                let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {
-                    return false;
-                };
-                let mut framed: Vec<Value> = Vec::new();
-                framed.extend(pairs.into_iter().map(
-            |(role, text)| json!({ (keys::ROLE): role, (keys::CONTENT): [{ (keys::TEXT): text }] }),
-        ));
-                match legacy::from_contract(&Value::from(framed)) {
-                    Some(framed) => {
-                        obj.insert(String::from(keys::MESSAGES), framed);
-                        true
-                    }
-                    None => false,
-                }
-            },
-        )
+                turn.str(keys::ROLE, &role);
+                turn.close();
+            }
+            turns.close();
+        })
     }
 
     fn dropped_egress_controls_for_lane(
@@ -113,7 +128,7 @@ impl ProtocolWriter for BedrockWriter {
         _model: &str,
         caps: &LaneCaps,
     ) -> serde_json::Value {
-        let (body, _) = self.write_request_with(req, caps);
+        let (body, _) = self.write_request_with(req, caps, &mut Vec::new());
         legacy::from_contract(&body).unwrap_or_default()
     }
 
@@ -128,7 +143,7 @@ impl ProtocolWriter for BedrockWriter {
         lane: &crate::codec::proto_codec::EgressLane<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), crate::codec::proto_codec::WriteRefusal> {
-        let (body, lost_all_message_content) = self.write_request_with(req, lane.caps);
+        let (body, lost_all_message_content) = self.write_request_with(req, lane.caps, out);
         if lost_all_message_content {
             return Err(crate::codec::proto_codec::WriteRefusal::Ir(IrError {
                 class: StatusClass::ClientError,
@@ -159,8 +174,25 @@ impl ProtocolWriter for BedrockWriter {
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
     ) -> Option<(String, serde_json::Value)> {
-        self.event_tree(host, ev)
-            .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default()))
+        // A citation delta reads as its first citation's frame, as the one-event view always has.
+        let first;
+        let ev = match ev {
+            IrStreamEvent::BlockDelta {
+                index,
+                delta: IrDelta::CitationsDelta(cits),
+            } => {
+                first = IrStreamEvent::BlockDelta {
+                    index: *index,
+                    delta: IrDelta::CitationsDelta(cits.iter().take(1).cloned().collect()),
+                };
+                &first
+            }
+            ev => ev,
+        };
+        let mut frames = crate::codec::proto_codec::Frames::default();
+        self.write_response_frames(host, ev, &mut frames).ok()?;
+        let (event, data) = frames.iter().next()?;
+        Some((event.to_owned(), legacy::parse(data).unwrap_or_default()))
     }
 
     /// A `citation` delta carries one citation, so a multi-citation delta frames as several events at
@@ -171,9 +203,19 @@ impl ProtocolWriter for BedrockWriter {
         ev: &IrStreamEvent,
         out: &mut crate::codec::proto_codec::Frames,
     ) -> Result<(), IrError> {
-        // Stage B: native (each frame's tree written as the plane writes it, key order).
-        for (event, tree) in self.events_tree(host, ev) {
-            out.push(&event, |buf| crate::codec::json::write_into(buf, &tree));
+        if let IrStreamEvent::BlockDelta {
+            index,
+            delta: IrDelta::CitationsDelta(cits),
+        } = ev
+        {
+            for citation in cits {
+                self.write_citation_frame(*index, citation, out);
+            }
+            return Ok(());
+        }
+        // Stage B: native (the frame's tree written as the plane writes it, key order).
+        if let Some((event, tree)) = self.event_tree(host, ev) {
+            out.push(event, |buf| crate::codec::json::write_into(buf, &tree));
         }
         Ok(())
     }
@@ -189,8 +231,11 @@ impl ProtocolWriter for BedrockWriter {
     ) -> Option<(String, String)> {
         self.finish_stream();
         let (exception_name, message) = bedrock_stream_exception_for(err);
-        // TODO(cold): the exception frame owns its member name.
-        Some((String::from(exception_name), String::from(message)))
+        // The exception frame owns its member name and message, built on the cold path.
+        Some((
+            crate::codec::cold::refusal(exception_name),
+            crate::codec::cold::refusal(message),
+        ))
     }
 
     #[cfg(test)]
@@ -199,7 +244,9 @@ impl ProtocolWriter for BedrockWriter {
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
     ) -> serde_json::Value {
-        legacy::parse(&self.response_bytes(host, resp)).unwrap_or_default()
+        let mut bytes = Vec::new();
+        self.response_bytes(host, resp, &mut bytes);
+        legacy::parse(&bytes).unwrap_or_default()
     }
 
     /// The whole answer as bytes (Stage B: native): `response_bytes` read as the contract's tree,
@@ -211,15 +258,17 @@ impl ProtocolWriter for BedrockWriter {
         metrics: Option<crate::sdk::codec::ResponseMetrics>,
         out: &mut Vec<u8>,
     ) -> Result<(), crate::codec::proto_codec::WriteRefusal> {
-        let bytes = self.response_bytes(host, resp);
-        if crate::codec::wire::document(&bytes).is_err() {
+        // The answer is written straight onto `out`; a refused answer leaves `out` as it was.
+        let start = out.len();
+        self.response_bytes(host, resp, out);
+        if crate::codec::wire::document(&out[start..]).is_err() {
+            out.truncate(start);
             return Err(crate::codec::proto_codec::WriteRefusal::Unencodable);
         }
         // The caller's metrics (the attempt's latency) are written in place, kept when the far
         // end stated its own, as the stream's metadata frame carries them.
-        let written = metrics.is_some_and(|m| super::write_latency_over(&bytes, m.elapsed_ms, out));
-        if !written {
-            out.extend_from_slice(&bytes);
+        if let Some(m) = metrics {
+            super::write_latency_in_place(out, start, m.elapsed_ms);
         }
         Ok(())
     }
@@ -300,14 +349,11 @@ impl BedrockWriter {
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
-    ) -> Option<(String, Value)> {
+    ) -> Option<(&'static str, Value)> {
         match ev {
             IrStreamEvent::MessageStart { .. } => {
                 self.begin_stream();
-                Some((
-                    String::from(ET_MESSAGE_START),
-                    json!({ (keys::ROLE): keys::ASSISTANT }),
-                ))
+                Some((ET_MESSAGE_START, json!({ (keys::ROLE): keys::ASSISTANT })))
             }
 
             IrStreamEvent::BlockStart {
@@ -318,7 +364,7 @@ impl BedrockWriter {
                 crate::codec::ir::IrBlockMeta::ToolUse { id, name } => {
                     let index = self.mark_block_open(*index);
                     Some((
-                        String::from(ET_CONTENT_BLOCK_START),
+                        ET_CONTENT_BLOCK_START,
                         json!({
                             (super::CONTENT_BLOCK_INDEX): index,
                             (keys::START): { (super::TOOL_USE_CAMEL): { (super::TOOL_USE_ID): id, (keys::NAME): name } }
@@ -364,23 +410,9 @@ impl BedrockWriter {
                     IrDelta::RedactedReasoningDelta(redacted) => {
                         json!({ (super::REASONING_CONTENT): { (super::REDACTED_CONTENT): redacted } })
                     }
-                    IrDelta::CitationsDelta(cits) => {
-                        let c = cits.first()?;
-                        match super::write_bedrock_citation(c) {
-                            Some(citation) => json!({ (keys::CITATION): citation }),
-                            None => {
-                                crate::codec::drops::writer_drop!(
-                                    crate::codec::drops::TEXT,
-                                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                    [],
-                                    "dropping a streamed citation on a bedrock egress: it carried no \
-                                 title, url, quoted text or resolvable character location, so there \
-                                 is no populated member for the Converse `citation` delta union"
-                                );
-                                return None;
-                            }
-                        }
-                    }
+                    // Each citation is its own frame, written straight from its projection
+                    // (`write_citation_frame`), never as a tree.
+                    IrDelta::CitationsDelta(_) => return None,
 
                     IrDelta::LogprobsDelta(_) => return None,
                 };
@@ -390,7 +422,7 @@ impl BedrockWriter {
                     self.implicit_block_index(*index)
                 };
                 Some((
-                    String::from(ET_CONTENT_BLOCK_DELTA),
+                    ET_CONTENT_BLOCK_DELTA,
                     json!({
                         (super::CONTENT_BLOCK_INDEX): index,
                         (keys::DELTA): payload
@@ -401,7 +433,7 @@ impl BedrockWriter {
             IrStreamEvent::BlockStop { index } => {
                 if self.take_block_open(*index) {
                     Some((
-                        String::from(ET_CONTENT_BLOCK_STOP),
+                        ET_CONTENT_BLOCK_STOP,
                         json!({ (super::CONTENT_BLOCK_INDEX): self.wire_index(*index) }),
                     ))
                 } else {
@@ -416,7 +448,7 @@ impl BedrockWriter {
                 stop_detail,
             } => match stop_reason {
                 Some(reason) => Some((
-                    String::from(ET_MESSAGE_STOP),
+                    ET_MESSAGE_STOP,
                     json!({
                         (super::STOP_REASON): stop_reason_reverse_detailed(*reason, stop_detail.as_ref())
                     }),
@@ -447,7 +479,7 @@ impl BedrockWriter {
                     {
                         obj.insert(super::SERVICE_TIER_CAMEL, tier);
                     }
-                    Some((String::from(ET_METADATA), metadata))
+                    Some((ET_METADATA, metadata))
                 }
             },
 
@@ -459,54 +491,56 @@ impl BedrockWriter {
             IrStreamEvent::Error(err) => {
                 self.finish_stream();
                 let (exception_name, message) = bedrock_stream_exception_for(err);
-                // TODO(cold): the exception event owns its member name.
-                Some((
-                    String::from(exception_name),
-                    json!({ (keys::MESSAGE): message }),
-                ))
+                Some((exception_name, json!({ (keys::MESSAGE): message })))
             }
         }
     }
 
-    /// One stream event to its frames, as the plane's trees.
-    pub(super) fn events_tree(
+    /// One citation of a `citation` delta as its own frame at the block's `contentBlockIndex`,
+    /// written straight from the borrowed projection (the tree writer's key order); a citation with
+    /// no populated member is dropped with the seam's warn.
+    fn write_citation_frame(
         &self,
-        host: &dyn crate::codec::cells::CodecHost,
-        ev: &IrStreamEvent,
-    ) -> Vec<(String, Value)> {
-        if let IrStreamEvent::BlockDelta {
-            index,
-            delta: IrDelta::CitationsDelta(cits),
-        } = ev
-        {
-            if cits.len() > 1 {
-                let mut events = Vec::new();
-                for c in cits.iter() {
-                    events.extend(self.event_tree(
-                        host,
-                        &IrStreamEvent::BlockDelta {
-                            index: *index,
-                            delta: IrDelta::CitationsDelta(vec![c.clone()]),
-                        },
-                    ));
+        index: usize,
+        citation: &crate::codec::ir::IrCitation,
+        out: &mut crate::codec::proto_codec::Frames,
+    ) {
+        let Some(citation) = super::citations::Citation::project(citation) else {
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::TEXT,
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [],
+                "dropping a streamed citation on a bedrock egress: it carried no \
+                 title, url, quoted text or resolvable character location, so there \
+                 is no populated member for the Converse `citation` delta union"
+            );
+            return;
+        };
+        let index = self.implicit_block_index(index);
+        out.push(ET_CONTENT_BLOCK_DELTA, |buf| {
+            let mut frame = Obj::open(buf);
+            frame.u64(super::CONTENT_BLOCK_INDEX, index as u64);
+            if let Some(mut delta) = frame.obj(keys::DELTA) {
+                if let Some(slot) = delta.key(keys::CITATION) {
+                    citation.write(slot);
                 }
-                return events;
+                delta.close();
             }
-        }
-        self.event_tree(host, ev)
-            .map_or_else(Vec::new, |event| vec![event])
+            frame.close();
+        });
     }
 
-    /// Write the buffered answer from borrowed IR into its one output buffer. The trait's two
-    /// tree adapters parse only their required final tree, with the normal nesting refusal.
+    /// Write the buffered answer from borrowed IR onto the end of the caller's output buffer. The
+    /// trait's two tree adapters parse only their required final tree, with the normal nesting
+    /// refusal.
     fn response_bytes(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
-    ) -> Vec<u8> {
-        let mut out = Vec::new();
+        out: &mut Vec<u8>,
+    ) {
         let mut scratch = Scratch::default();
-        let mut answer = Obj::open(&mut out);
+        let mut answer = Obj::open(out);
         if let Some(mut output) = answer.obj(keys::OUTPUT) {
             if let Some(mut message) = output.obj(keys::MESSAGE) {
                 if let Some(mut content) = message.arr(keys::CONTENT) {
@@ -654,18 +688,19 @@ impl BedrockWriter {
             write_usage(out, &resp.usage);
         }
         answer.close();
-        out
     }
 }
 
 impl BedrockWriter {
     /// The request write for a lane with the declared [`LaneCaps`] (the model gate has already
     /// run — see `write_request_for_lane`). Also reports whether all original message content was
-    /// lost during projection.
+    /// lost during projection. `scratch` (the op's output buffer) stages the text a member is read
+    /// back from, and is left as it was given; every array is built straight into the tree.
     fn write_request_with(
         &self,
         req: &crate::codec::ir::IrRequest,
         caps: &LaneCaps,
+        scratch: &mut Vec<u8>,
     ) -> (Value, bool) {
         crate::codec::logprob_wire::drop_unrepresentable_ask(req, "bedrock", false);
         let mut out = Map::new();
@@ -711,7 +746,7 @@ impl BedrockWriter {
         let emit_inline_system_cache = system_cache_points.is_none();
         if !req.system.is_empty() || system_cache_points.is_some() || system_guard_content.is_some()
         {
-            let mut text_arr: Vec<Value> = Vec::new();
+            let mut text_arr = busbar_plugin_sdk::json::Array::new();
 
             let guard_modelled = stashed_ir_indices([system_guard_content], None);
             for (sys_idx, block) in req.system.iter().enumerate() {
@@ -735,8 +770,13 @@ impl BedrockWriter {
                 }
             }
 
-            let merged = merge_marker_entries(system_cache_points, system_guard_content);
-            splice_cache_points(&mut text_arr, &merged);
+            splice_cache_points(
+                &mut text_arr,
+                system_cache_points
+                    .into_iter()
+                    .flatten()
+                    .chain(system_guard_content.into_iter().flatten()),
+            );
 
             if !text_arr.is_empty() {
                 out.insert(keys::SYSTEM, Value::from(text_arr));
@@ -776,7 +816,7 @@ impl BedrockWriter {
                     .push(entry.clone());
             }
         }
-        let mut msgs_arr: Vec<Value> = Vec::new();
+        let mut msgs_arr = busbar_plugin_sdk::json::Array::new();
         let mut dropped_nonempty_turn = false;
         let mut wrote_nonempty_turn = false;
         for (msg_idx, msg) in req.messages.iter().enumerate() {
@@ -796,7 +836,7 @@ impl BedrockWriter {
                 crate::codec::ir::IrRole::System => continue,
             };
 
-            let mut content_arr: Vec<Value> = Vec::new();
+            let mut content_arr = busbar_plugin_sdk::json::Array::new();
 
             let stashed_here = modelled_by_message.get(&(msg_idx as u64));
             for (block_idx, block) in msg.content.iter().enumerate() {
@@ -836,8 +876,14 @@ impl BedrockWriter {
                                  rejected (COH-17)"
                             );
                         } else {
-                            let mut cits: Vec<Value> = Vec::new();
-                            cits.extend(citations.iter().filter_map(super::write_bedrock_citation));
+                            let mut cits = busbar_plugin_sdk::json::Array::new();
+                            for citation in citations {
+                                if let Some(citation) =
+                                    super::write_bedrock_citation(citation, scratch)
+                                {
+                                    cits.push(citation);
+                                }
+                            }
                             if cits.is_empty() {
                                 content_arr.push(json!({ (keys::TEXT): text }));
                             } else {
@@ -861,7 +907,7 @@ impl BedrockWriter {
                         is_error,
                         ..
                     } => {
-                        let mut inner_content: Vec<Value> = Vec::new();
+                        let mut inner_content = busbar_plugin_sdk::json::Array::new();
                         for (block_index, inner_block) in content.iter().enumerate() {
                             let _block_origin = crate::codec::drops::child_scope(block_index);
 
@@ -1097,7 +1143,7 @@ impl BedrockWriter {
             match super::bedrock_text_format_representable(rf) {
                 _ if output_config.get(&super::TEXT_FORMAT).is_some() => {}
                 true if caps.native_structured_output => {
-                    if let Some(tf) = super::write_bedrock_text_format(rf) {
+                    if let Some(tf) = super::write_bedrock_text_format(rf, scratch) {
                         output_config.entry(&super::TEXT_FORMAT).or_insert(tf);
                     }
                 }
@@ -1141,7 +1187,7 @@ impl BedrockWriter {
         };
         let mut sent_tools = req.tools.iter().filter(is_sent).peekable();
         if sent_tools.peek().is_some() {
-            let mut tools_arr: Vec<Value> = Vec::new();
+            let mut tools_arr = busbar_plugin_sdk::json::Array::new();
             for tool in sent_tools {
                 let mut tool_spec = Map::new();
                 tool_spec.insert(keys::NAME, json!(tool.name));

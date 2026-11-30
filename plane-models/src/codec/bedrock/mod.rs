@@ -1968,21 +1968,39 @@ enum BedrockStreamFraming {
 /// written) when the far end stated an integer one or `data` is not an object, so the caller sends
 /// `data` as it is. Every other member is kept where it lies; `metrics` is written in key order.
 pub(crate) fn write_latency_over(data: &[u8], elapsed_ms: Option<u64>, out: &mut Vec<u8>) -> bool {
-    let Ok(frame) = wire::document(data) else {
+    let Some(kept) = latency_kept(data) else {
         return false;
     };
+    write_latency(&kept, elapsed_ms, out);
+    true
+}
+
+/// As [`write_latency_over`], over the object already written at `out[start..]`: rewritten there,
+/// in place, when it gains the latency, else left as it lies.
+fn write_latency_in_place(out: &mut Vec<u8>, start: usize, elapsed_ms: Option<u64>) {
+    if let Some(kept) = latency_kept(&out[start..]) {
+        out.truncate(start);
+        write_latency(&kept, elapsed_ms, out);
+    }
+}
+
+/// `data` kept for a latency write: `None` when the far end stated an integer `metrics.latencyMs`
+/// or `data` is not an object.
+fn latency_kept(data: &[u8]) -> Option<crate::codec::json::RawJson> {
+    let frame = wire::document(data).ok()?;
     if !frame.is_object()
         || frame
             .member(FIELD_METRICS)
             .and_then(|m| m.member(FIELD_LATENCY_MS))
             .is_some_and(|ms| ms.as_u64().is_some() || ms.as_i64().is_some())
     {
-        return false;
+        return None;
     }
-    let Some(kept) = crate::codec::json::RawJson::capture(frame, &mut wire::Scratch::default())
-    else {
-        return false;
-    };
+    crate::codec::json::RawJson::capture(frame, &mut wire::Scratch::default())
+}
+
+/// `kept` with its `metrics.latencyMs` stated, written onto `out`.
+fn write_latency(kept: &crate::codec::json::RawJson, elapsed_ms: Option<u64>, out: &mut Vec<u8>) {
     let mut object =
         wire::Obj::open_over(out, kept.canon(), &[FIELD_METRICS], wire::Clash::FixedWins);
     if let Some(mut metrics) = object.obj(FIELD_METRICS) {
@@ -1990,7 +2008,6 @@ pub(crate) fn write_latency_over(data: &[u8], elapsed_ms: Option<u64>, out: &mut
         metrics.close();
     }
     object.close();
-    true
 }
 
 impl super::proto_codec::StreamFraming for BedrockStreamFraming {
