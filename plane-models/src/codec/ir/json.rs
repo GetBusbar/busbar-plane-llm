@@ -137,15 +137,16 @@ fn within_bound(value: &Value) -> bool {
 /// Pass-through JSON as the IR owns it: canonical text (members in name order, the last of a
 /// repeated name, strings re-escaped, every number's lexeme verbatim), built once when it is read.
 /// A writer copies it; a writer that merges it with its own members reads them in order for free.
+/// The constants (`null`, `{}`) are static text, never an allocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RawJson(Box<[u8]>);
+pub struct RawJson(std::borrow::Cow<'static, [u8]>);
 
 impl RawJson {
     /// `value` respelled into the allocation the IR keeps; `None` when it could not be read.
     #[must_use]
     pub fn capture(value: Raw<'_>, scratch: &mut Scratch) -> Option<RawJson> {
         let mut out = Vec::with_capacity(value.bytes().len());
-        wire::respell(value, &mut out, scratch).then(|| Self(out.into_boxed_slice()))
+        wire::respell(value, &mut out, scratch).then(|| Self(std::borrow::Cow::Owned(out)))
     }
 
     /// JSON carried inside a JSON string (OpenAI `arguments`): the string is decoded into
@@ -167,7 +168,7 @@ impl RawJson {
     pub fn written(write: impl FnOnce(&mut Vec<u8>)) -> RawJson {
         let mut out = Vec::new();
         write(&mut out);
-        Self(out.into_boxed_slice())
+        Self(std::borrow::Cow::Owned(out))
     }
 
     /// JSON text a reader already holds decoded (a tree's string member): checked by
@@ -176,7 +177,7 @@ impl RawJson {
     pub fn capture_text(text: &[u8], scratch: &mut Scratch) -> Option<RawJson> {
         wire::document(text).ok().and_then(|document| {
             let mut out = Vec::with_capacity(text.len());
-            wire::respell(document, &mut out, scratch).then(|| Self(out.into_boxed_slice()))
+            wire::respell(document, &mut out, scratch).then(|| Self(std::borrow::Cow::Owned(out)))
         })
     }
 
@@ -185,7 +186,7 @@ impl RawJson {
     pub fn string(text: &str) -> RawJson {
         let mut out = Vec::with_capacity(text.len() + 2);
         wire::put_str(&mut out, text);
-        Self(out.into_boxed_slice())
+        Self(std::borrow::Cow::Owned(out))
     }
 
     /// The text, as a value a writer copies.
@@ -194,16 +195,16 @@ impl RawJson {
         Canon::from_canonical(&self.0)
     }
 
-    /// The text `null`.
+    /// The text `null` (a static constant: no allocation).
     #[must_use]
     pub fn null() -> RawJson {
-        Self(Box::from(b"null".as_slice()))
+        Self(std::borrow::Cow::Borrowed(b"null".as_slice()))
     }
 
-    /// The text `{}`.
+    /// The text `{}` (a static constant: no allocation).
     #[must_use]
     pub fn empty_object() -> RawJson {
-        Self(Box::from(b"{}".as_slice()))
+        Self(std::borrow::Cow::Borrowed(b"{}".as_slice()))
     }
 
     /// For unmarked dialects that still hold a tree: `value` in the plane's spelling.
