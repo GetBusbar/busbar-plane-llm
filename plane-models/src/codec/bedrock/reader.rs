@@ -1,5 +1,5 @@
 use super::*;
-use crate::codec::dialect::ir_parse_error;
+use crate::codec::cold::ir_parse_error;
 use crate::codec::keys;
 use crate::codec::wire::{Json, Raw, Str};
 
@@ -238,14 +238,15 @@ impl ProtocolReader for BedrockReader {
             .or_else(|| body_identity(code))
             .or_else(|| body_identity(dunder_type));
 
-        // TODO(cold): a 400 body is classified on its lowercased text, as before.
+        // A 400 body is classified on its text, case-insensitively, as before; the refusal's
+        // provider code is owned on the cold path.
         let provider_code = if status == StatusCode::BAD_REQUEST {
             let has = |needle: &str| contains_ascii_ci(body, needle);
             if has("input is longer than the maximum number of tokens")
                 || (has(keys::MAXIMUM_TOKENS) && has(keys::REQUESTED))
                 || (has("exceeds the maximum") && (has(keys::TOKEN) || has(keys::CONTEXT)))
             {
-                Some(String::from(
+                Some(crate::codec::cold::refusal(
                     crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH,
                 ))
             } else {
@@ -778,8 +779,10 @@ impl BedrockReader {
             .unwrap_or(false);
         ir.response_format = read_bedrock_response_format(obj);
         read_bedrock_request_metadata(obj, &mut ir.metadata);
-        // What this dialect does not model stays as it was written, with the parked records beside it.
-        let mut text = Vec::new();
+        // What this dialect does not model stays as it was written, with the parked records beside it,
+        // staged in the read's reused scratch text (cleared first, handed back after the capture).
+        let mut text = std::mem::take(&mut scratch.text);
+        text.clear();
         text.push(b'{');
         let mut first = true;
         body.members(|key, value| {
@@ -827,6 +830,7 @@ impl BedrockReader {
         {
             ir.extra = crate::codec::ir::IrMembers::from_raw(kept);
         }
+        scratch.text = text;
         let extra = std::mem::take(&mut ir.extra);
         crate::codec::carry::read_fields(super::map::REQUEST, extra.tree(), &mut ir);
         ir.extra = extra;
@@ -1144,10 +1148,12 @@ impl BedrockReader {
                 let message = data.member(keys::MESSAGE).and_then(Json::string);
 
                 let class = super::stream_error_class(exc);
-                // TODO(cold): a stream exception owns its signal.
+                // A stream exception owns its signal, built on the cold path.
                 out.push(IrStreamEvent::Error(crate::codec::protocol::IrError {
                     class,
-                    provider_signal: Some(message.unwrap_or_else(|| String::from(exc))),
+                    provider_signal: Some(
+                        message.unwrap_or_else(|| crate::codec::cold::refusal(exc)),
+                    ),
                     retry_after: None,
                 }));
             }
