@@ -182,6 +182,49 @@ fn invoke_drop(name: &'static str) {
     );
 }
 
+/// The most the InvokeModel body stage keeps between bodies.
+const BODY_STAGE_KEEP: usize = 1 << 20;
+
+thread_local! {
+    /// This thread's InvokeModel body stage: every leaf body is serialized here, reused across
+    /// bodies and cleared per use, then copied once into the exactly-sized handle the leaf seam
+    /// owns. Taken out for the write, so a nested write finds an empty stage, never a lent one.
+    static BODY_STAGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// This thread's body stage, cleared.
+fn take_stage() -> Vec<u8> {
+    let mut stage = BODY_STAGE.take();
+    stage.clear();
+    stage
+}
+
+/// Give the stage back; an outsized one is let go rather than held by the thread.
+fn keep_stage(stage: Vec<u8>) {
+    if stage.capacity() <= BODY_STAGE_KEEP {
+        BODY_STAGE.set(stage);
+    }
+}
+
+/// `body` serialized (members in key order; a body that does not serialize is empty) through the
+/// thread's stage, as the request bytes the leaf seam owns.
+fn body_bytes<T: serde::Serialize>(body: &T) -> Bytes {
+    let mut stage = take_stage();
+    crate::codec::json::legacy::write_into(&mut stage, body);
+    let bytes = Bytes::copy_from_slice(&stage);
+    keep_stage(stage);
+    bytes
+}
+
+/// `body` serialized as [`body_bytes`] does, as the answer slab the leaf seam owns.
+fn body_slab<T: serde::Serialize>(body: &T) -> SlabBytes {
+    let mut stage = take_stage();
+    crate::codec::json::legacy::write_into(&mut stage, body);
+    let slab = SlabBytes::from(stage.as_slice());
+    keep_stage(stage);
+    slab
+}
+
 /// IR to Titan image request wire ([`BedrockImage::write_request`]): `taskType`, prompt `text` and
 /// `numberOfImages` only.
 pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
@@ -205,7 +248,7 @@ pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
             invoke_drop(name);
         }
     }
-    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
+    body_bytes(&body)
 }
 
 /// IR to Titan image response wire ([`BedrockImage::write_response`]).
@@ -224,9 +267,7 @@ pub fn write_image_response(r: &crate::codec::ir::image::ImageResp) -> WireBody 
     let body = TitanImageResponse {
         images: Base64Images(&r.images),
     };
-    WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
-    ))
+    WireBody::json(body_slab(&body))
 }
 
 // The InvokeModel wire bodies, serialized straight from borrowed IR (no JSON tree, no copies).
@@ -387,7 +428,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     if r.normalize.is_some() {
         invoke_drop(super::NORMALIZE);
     }
-    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
+    body_bytes(&body)
 }
 
 /// IR to Titan embeddings response wire ([`BedrockEmbeddings::write_response`]).
@@ -407,9 +448,7 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
             .as_ref()
             .map(|u| crate::codec::usage_count::wire_token_count(u, "input", u.input)),
     };
-    WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
-    ))
+    WireBody::json(body_slab(&body))
 }
 /// Bedrock rerank models (`cohere.rerank-*`, `amazon.rerank-*`) via `/model/{id}/invoke`:
 struct BedrockRerank;
@@ -466,7 +505,7 @@ pub fn write_rerank_request(r: &crate::codec::ir::rerank::RerankReq) -> Bytes {
     if r.return_documents.is_some() {
         invoke_drop(keys::RETURN_DOCUMENTS);
     }
-    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
+    body_bytes(&body)
 }
 
 /// IR to rerank response wire ([`BedrockRerank::write_response`]).
@@ -478,9 +517,7 @@ pub fn write_rerank_response(r: &crate::codec::ir::rerank::RerankResp) -> WireBo
         id: r.id.as_deref(),
         results: RerankResults(&r.results),
     };
-    WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
-    ))
+    WireBody::json(body_slab(&body))
 }
 
 #[cfg(test)]
