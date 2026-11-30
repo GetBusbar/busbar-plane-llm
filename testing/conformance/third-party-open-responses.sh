@@ -5,7 +5,7 @@
 #
 # Judge: github.com/openresponses/openresponses (Apache-2.0) at commit dce9ddb91921427c2ba06901c7dfaf0cc7056799 (the
 # repository has no release tag; commit and archive digest are pinned in judges.json), its own
-#   bun run test:compliance --base-url <address>/v1 --api-key <key> --filter <ids>
+#   OPENRESPONSES_API_KEY=<key> bun run test:compliance --base-url <address>/v1 --filter <ids>
 # on bun 1.4.2 (the repository's .tool-versions; the release zip for `uname -m`, x64 or aarch64, is verified against its
 # published sha256, pinned in judges.json). Its dependencies install from its own bun.lock (`bun install --frozen-lockfile
 # --ignore-scripts`: the lifecycle scripts are husky and site tooling, not the runner). Both bun steps run in the pinned ubuntu image on the
@@ -65,7 +65,8 @@ if [ ! -x "$O/bun/$BUN_DIR/bun" ]; then
 fi
 mkdir -p "$O/home"
 bun() { # bun <args>: the staged bun in the pinned ubuntu image, in the runner's checkout, on the host network
-  docker run --rm --network host -u "$(id -u):$(id -g)" -v "$O:/or" -w /or/src -e HOME=/or/home -e BUN_INSTALL_CACHE_DIR=/or/cache \
+  # OPENRESPONSES_API_KEY goes in by name only (its value never on a command line): the runner reads its key from it
+  docker run --rm --network host -u "$(id -u):$(id -g)" -v "$O:/or" -w /or/src -e HOME=/or/home -e BUN_INSTALL_CACHE_DIR=/or/cache -e OPENRESPONSES_API_KEY \
     "$TP_ENGINE_IMAGE" "/or/bun/$BUN_DIR/bun" "$@"
 }
 bun install --frozen-lockfile --ignore-scripts > "$CONFORMANCE_OUT/bun-install.log" 2>&1 || tp_die "the runner's dependencies did not install (log $CONFORMANCE_OUT/bun-install.log)"
@@ -84,7 +85,9 @@ DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); UP=$((TP_PORT_BASE + 2)); PEER=
 DATA2=$((TP_PORT_BASE + 4)); ADMIN2=$((TP_PORT_BASE + 5))
 
 leg() { # leg <name> <base url> <key>: the runner's own command, one run
-  bun run test:compliance --base-url "$2" --api-key "$3" --filter "$FILTER" > "$CONFORMANCE_OUT/$1.raw" 2>&1 || true
+  # the key through the runner's own OPENRESPONSES_API_KEY, never as a command-line flag: `bun run` echoes the script line and its
+  # arguments into the log, which put the caller key into same.log (record f6ba87c7: "the caller key appears in a log")
+  OPENRESPONSES_API_KEY="$3" bun run test:compliance --base-url "$2" --filter "$FILTER" > "$CONFORMANCE_OUT/$1.raw" 2>&1 || true
   sed 's/\x1b\[[0-9;]*m//g' "$CONFORMANCE_OUT/$1.raw" > "$CONFORMANCE_OUT/$1.log"; rm -f "$CONFORMANCE_OUT/$1.raw"
   local line P F S T
   line=$(grep -E '^Results: ' "$CONFORMANCE_OUT/$1.log" | tail -1 || true)

@@ -180,19 +180,12 @@ RESPONSES_MODELS=$(cd "$SDK" && grep -ohE 'model="[^"]+"|"model": "[^"]+"' "$R/t
   | sed -E 's/^model="([^"]+)"$/\1/; s/^"model": "([^"]+)"$/\1/' | grep -vxE 'model|x' | sort -u)
 [ -n "$RESPONSES_MODELS" ] || tp_die "the selected Responses tests' models were not read"
 mapfile -t responses_ms <<< "$RESPONSES_MODELS"
-responses_lanes=""; responses_pools=""; responses_grant=""
-for m in "${responses_ms[@]}"; do
-  responses_lanes="$responses_lanes
-  $m-lane:
-    provider: responses
-    upstream_model: \"$m\""
-  responses_pools="$responses_pools
-  \"$m\":
-    members: [{ model: $m-lane }]"
-  responses_grant="$responses_grant${responses_grant:+,}\"$m\""
-done
+# The same 1.6 shape as the first engine (tp_pools): lanes under `pools.models`, one pool per model the Responses tests
+# send, the plaintext loopback upstream accepted under `pools`. 1.6 has no root `models:` or `llm:` (BUSBAR-9007).
+tp_pools responses "${responses_ms[@]}"
+responses_grant=$TP_GRANT
 if [ "${TP_DEFAULT_MODELS:-1}" = 1 ]; then
-  responses_pools="$responses_pools
+  TP_POOLS="$TP_POOLS
   default_models:
     responses: \"gpt-6-astra\""
 fi
@@ -204,10 +197,7 @@ tp_engine responses "$RESPONSES_DATA" "$RESPONSES_ADMIN" \
   "providers:
   responses:
     api_key: none
-models:$responses_lanes
-pools:$responses_pools
-llm:
-  insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }"
+$TP_POOLS"
 RESPONSES_KEY=$(tp_mint "$RESPONSES_ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$responses_grant]}")
 [ -n "$RESPONSES_KEY" ] || tp_die "the Responses admin API minted no caller key"
 nconf="$TP_W/nginx-subject.conf"
