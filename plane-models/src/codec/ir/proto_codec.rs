@@ -268,6 +268,9 @@ pub fn bridge_doc_bytes(doc: Doc<'_>) -> Option<Vec<u8>> {
     doc.tree().and_then(|tree| serde_json::to_vec(tree).ok())
 }
 
+/// The most the answer bridge's buffer keeps between answers.
+const BRIDGE_KEEP: usize = 1 << 20;
+
 /// The operation bridge (`OperationHandler::read_response_doc`'s default; Stage B: native): `read`
 /// is handed the answer's bridge tree written as `serde_json` writes it, the bytes the operation's
 /// reader was handed before. The bytes are written into this thread's bridge buffer, reused across
@@ -290,7 +293,10 @@ pub fn read_bridge_answer<R>(
     let answered = serde_json::to_writer(&mut bytes, answer.tree())
         .map(|()| read(&bytes))
         .map_err(|e| e.to_string());
-    BRIDGE.set(bytes);
+    // An outsized answer's buffer is let go rather than held by the thread.
+    if bytes.capacity() <= BRIDGE_KEEP {
+        BRIDGE.set(bytes);
+    }
     answered
 }
 
