@@ -40,3 +40,38 @@ pub(crate) fn ir_parse_error() -> crate::codec::protocol::IrError {
         retry_after: None,
     }
 }
+
+/// The refusal of a model path that names no `model:action` resource (`resource`, as the path
+/// spells it, percent-decoded into the sentence).
+#[cold]
+#[inline(never)]
+pub(crate) fn missing_resource(
+    resource: &str,
+    version: &'static str,
+) -> crate::codec::ir::arrival::PathError {
+    crate::codec::ir::arrival::PathError::NotFound(crate::codec::ir::arrival::MissingAction {
+        resource: crate::codec::ir::arrival::percent_decode(resource),
+        version,
+        split: None,
+    })
+}
+
+/// The refusal of a model path whose action the dialect does not serve: `model:action`, each
+/// percent-decoded, split at the colon.
+#[cold]
+#[inline(never)]
+pub(crate) fn missing_action(
+    model: &str,
+    action: &str,
+    version: &'static str,
+) -> crate::codec::ir::arrival::PathError {
+    let mut resource = crate::codec::ir::arrival::percent_decode(model);
+    let split = resource.len();
+    resource.push(':');
+    resource.push_str(&crate::codec::ir::arrival::percent_decode(action));
+    crate::codec::ir::arrival::PathError::NotFound(crate::codec::ir::arrival::MissingAction {
+        resource,
+        version,
+        split: Some(split),
+    })
+}
