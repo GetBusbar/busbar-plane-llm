@@ -8,11 +8,6 @@
 //!
 //! The wire layout is shared by every plane; this plane states only the forms its routes use.
 
-/// `D_ROUTE_ADMISSION`: four little-endian words (route, scope, money, callers), then the walk
-/// kind as text (empty when the scope has no walk).
-#[cfg(test)]
-pub(crate) const D_ROUTE_ADMISSION: u16 = 0x019A;
-
 const SCOPE_NONE: u32 = 1;
 const SCOPE_WALK: u32 = 2;
 const MONEY_NONE: u32 = 1;
