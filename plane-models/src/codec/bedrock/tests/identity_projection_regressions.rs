@@ -36,7 +36,10 @@ fn web_and_document_location_controls_preserve_existing_semantics() {
     ] {
         let ir =
             read_bedrock_citation(&crate::codec::json::legacy::to_contract(&citation).unwrap());
-        assert_eq!(write_bedrock_citation(&ir, &mut Vec::new()).map(|w| ser(&w)), Some(citation));
+        assert_eq!(
+            write_bedrock_citation(&ir, &mut Vec::new()).map(|w| ser(&w)),
+            Some(citation)
+        );
     }
 }
 #[test]

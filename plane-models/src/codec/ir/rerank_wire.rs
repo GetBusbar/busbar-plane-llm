@@ -16,49 +16,54 @@ fn text_of<'a, J: Json<'a>>(v: J) -> Option<String> {
         .map(std::borrow::Cow::into_owned)
 }
 
-/// `documents[]` -> texts in the original order. A malformed entry refuses the request:
-pub fn read_documents<'a, J: Json<'a>>(v: Option<J>) -> Result<Vec<String>, &'static str> {
+/// `documents[]` -> texts in the original order, appended to `out` (the IR's own list). A malformed
+/// entry refuses the request:
+pub fn read_documents<'a, J: Json<'a>>(
+    v: Option<J>,
+    out: &mut Vec<String>,
+) -> Result<(), &'static str> {
     let entries = v
         .filter(|v| v.kind() == Kind::Array)
         .ok_or("rerank documents must be an array")?;
-    entries
-        .elems()
-        .map(|entry| text_of(entry).ok_or("rerank document must be text or a text object"))
-        .collect()
+    for entry in entries.elems() {
+        out.push(text_of(entry).ok_or("rerank document must be text or a text object")?);
+    }
+    Ok(())
 }
 
-/// Read every ranked result, refusing malformed entries instead of silently shortening the ranking.
-pub fn read_results<'a, J: Json<'a>>(v: Option<J>) -> Result<Vec<RerankResult>, &'static str> {
+/// Read every ranked result into `out` (the IR's own list), refusing malformed entries instead of
+/// silently shortening the ranking.
+pub fn read_results<'a, J: Json<'a>>(
+    v: Option<J>,
+    out: &mut Vec<RerankResult>,
+) -> Result<(), &'static str> {
     let entries = v
         .filter(|v| v.kind() == Kind::Array)
         .ok_or("rerank results must be an array")?;
-    entries
-        .elems()
-        .map(|entry| {
-            let index = entry
-                .member(keys::INDEX)
-                .and_then(Json::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or("rerank result requires an integer index")?;
-            let relevance_score = entry
-                .member(keys::RELEVANCE_SCORE)
-                .and_then(Json::as_f64)
-                .ok_or("rerank result requires a numeric relevance_score")?;
-            let document = match entry.member(keys::DOCUMENT) {
-                None => None,
-                Some(document) if document.kind() == Kind::Null => None,
-                Some(document) => Some(
-                    text_of(document)
-                        .ok_or("rerank result document must be text or a text object")?,
-                ),
-            };
-            Ok(RerankResult {
-                index,
-                relevance_score,
-                document,
-            })
-        })
-        .collect()
+    for entry in entries.elems() {
+        let index = entry
+            .member(keys::INDEX)
+            .and_then(Json::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("rerank result requires an integer index")?;
+        let relevance_score = entry
+            .member(keys::RELEVANCE_SCORE)
+            .and_then(Json::as_f64)
+            .ok_or("rerank result requires a numeric relevance_score")?;
+        let document = match entry.member(keys::DOCUMENT) {
+            None => None,
+            Some(document) if document.kind() == Kind::Null => None,
+            Some(document) => Some(
+                text_of(document).ok_or("rerank result document must be text or a text object")?,
+            ),
+        };
+        out.push(RerankResult {
+            index,
+            relevance_score,
+            document,
+        });
+    }
+    Ok(())
 }
 
 /// Search units are independent of the ranked payload. Keep them readable even when a malformed
