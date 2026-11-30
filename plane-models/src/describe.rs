@@ -92,7 +92,7 @@ pub(crate) const REWRITE_KEYS: &[&str] = &[REWRITE_MESSAGES, REWRITE_TOOLS];
 /// to upstreams): the vendor SDK families (`anthropic-version`, `anthropic-beta`, `openai-beta`,
 /// `x-stainless-*`, `x-goog-api-client`, Cohere's `x-client-name`) and the caller's `user-agent`. A carrier
 /// inside a prefix (`x-goog-api-key`) is withheld by core whatever is stated here.
-pub const HEAD_READ: &[&str] = &[
+const HEAD_READ: &[&str] = &[
     "content-type",
     "user-agent",
     "x-client-name",

@@ -87,7 +87,7 @@ pub fn wire_token_count(
 }
 
 /// [`wire_token_count`] as the number a writer writes (no tree).
-pub fn wire_token_count_out(
+fn wire_token_count_out(
     usage: &busbar_plugin_sdk::billing::TokenUsage,
     class: &str,
     whole: u64,
@@ -111,7 +111,7 @@ pub fn wire_token_count_out(
 /// The sum of a leaf response's named classes (the `TokenUsage` twin of `IrUsage::wire_total`), as
 /// the number a writer writes: `null` if any count was refused, the exact sum of `classes` when
 /// exact counts are carried, otherwise the legacy whole figure `whole`.
-pub fn wire_token_sum_out(
+fn wire_token_sum_out(
     usage: &busbar_plugin_sdk::billing::TokenUsage,
     classes: &[&str],
     whole: u64,
@@ -132,7 +132,7 @@ pub fn wire_known_token_sum(
 }
 
 /// [`wire_known_token_sum`] as the number a writer writes (no tree).
-pub fn wire_known_token_sum_out(
+fn wire_known_token_sum_out(
     usage: &busbar_plugin_sdk::billing::TokenUsage,
     classes: &[&str],
     whole: u64,

@@ -256,7 +256,7 @@ impl IrMembers {
 
     /// Bridge for an unmigrated editor: the members as a tree map it may change (captured text
     /// becomes a tree first).
-    pub fn tree_mut(&mut self) -> &mut Map<String, Value> {
+    fn tree_mut(&mut self) -> &mut Map<String, Value> {
         if let Self::Raw(captured) = self {
             let members = captured
                 .tree
