@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Shared steps of the third-party judge launchers (third-party-anthropic.sh, third-party-cohere.sh, third-party-openai-sdk.sh,
-# third-party-open-responses.sh, third-party-realtime.sh, third-party-llm-comply.sh): they run on the conformance build machine (the conformance-product job),
+# Shared steps of the third-party judge launchers (third-party-anthropic.sh, third-party-cohere.sh,
+# third-party-open-responses.sh, third-party-realtime.sh, third-party-llm-comply.sh) and of the integration suites
+# (testing/integration/openai-sdk.sh, which ends on tp_exit_by_verdict): they run on the conformance build machine (the conformance-product job),
 # where a third party's suite runs AS ITS AUTHORS PROVIDE IT. Nothing here edits a judge: a launcher
 # stages the pinned source, boots the binary under test, and gives the judge an address and a key.
 #
@@ -188,6 +189,13 @@ tp_nginx_404() { # tp_nginx_404 <port>: the negative-control peer, which answers
 
 tp_verdict() { # tp_verdict <pass|fail|not-run> <armed true|false> <reason, no quotes>
   printf '{"suite":"%s","status":"%s","armed":%s,"reason":"%s"}\n' "$TP_SUITE" "$1" "$2" "$3" > "$CONFORMANCE_OUT/verdict.json"
+}
+
+tp_exit_by_verdict() { # an integration suite's last step: exit 0 only when its verdict.json status is pass (the unjudged
+  # run, busbar-conformance gate --unjudged, reads no verdict, only the exit status)
+  local s
+  s=$(sed -n 's/^{"suite":"[^"]*","status":"\([^"]*\)".*/\1/p' "$CONFORMANCE_OUT/verdict.json" 2> /dev/null || true)
+  [ "$s" = pass ] || { echo "third-party: ${TP_SUITE:-the suite}: verdict ${s:-missing}" >&2; exit 1; }
 }
 
 tp_result() { # tp_result <leg> <passed> <failed> <total> <log>: one line per leg, to stdout and result.tsv

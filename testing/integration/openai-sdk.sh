@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Suite llm-openai-sdk: the official OpenAI SDK's own test suite as a third-party judge, run AS ITS AUTHORS PROVIDE IT
-# on the conformance build machine (the conformance-product job). Third-party suites are exempt from the
-# no-Python rule only there; this launcher is never run on a developer's Mac.
+# Integration suite llm-openai-sdk (testing/integration/suites.tsv; owner Q2: not conformance, not on the site): the
+# official OpenAI SDK's own test suite, run AS ITS AUTHORS PROVIDE IT against the plane this pipeline built, by the
+# busbar-ci `integration` job (`busbar-conformance gate --unjudged`: the gate's host setup, no verdict is read, the job
+# is red on a non-zero exit, so the script ends on tp_exit_by_verdict). Third-party suites are exempt from the
+# no-Python rule only on that machine; this script is never run on a developer's Mac.
 #
 # Judge: openai/openai-python v3.56.0 (de5720ee96e6b8da24a4b6116e92bb24adda70fd, Apache-2.0; Stainless), its own
 #   ./scripts/test <the selected node ids> -rA
@@ -27,7 +29,7 @@
 # operation path, preserving the request URI and body; the two dialects can use the same model name independently.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-. "$here/third-party-lib.sh"
+. "$here/../conformance/third-party-lib.sh"
 tp_setup "${CONFORMANCE_SUITE:-llm-openai-sdk}"
 
 SDK="$TP_HOME/src/openai-python"
@@ -254,3 +256,4 @@ else
   tp_verdict pass true "subject $subject_P of $subject_T passed"
 fi
 echo "JUDGE-DONE $TP_SUITE subject=$subject_P/$subject_T control=$control_P/$control_T log=$CONFORMANCE_OUT/subject.log"
+tp_exit_by_verdict

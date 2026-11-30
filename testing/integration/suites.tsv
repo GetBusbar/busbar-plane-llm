@@ -1,0 +1,4 @@
+# A plane's integration suites (owner Q2): run by busbar-ci `integration` (`busbar-conformance gate --unjudged`) through the
+# gate's host setup against the plane this pipeline built; unjudged, so not conformance and not on the site. A row fails
+# only on its exit status. <id><TAB><command>; the id is the busbar-release instruments.tsv row the gate stages.
+llm-openai-sdk	bash testing/integration/openai-sdk.sh
