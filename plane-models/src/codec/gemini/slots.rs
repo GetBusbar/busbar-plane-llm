@@ -271,10 +271,25 @@ pub(super) fn write_gemini_labels(
     obj.close();
 }
 
-/// `toolConfig.functionCallingConfig.allowedFunctionNames` to the IR tool subset (IR-10). Read when it
-/// is a real restriction single-tool `tool_choice` cannot say: mode `ANY` with more than one name
-/// (`tool_choice` Required), or mode `AUTO` with any names (Auto).
-pub(super) fn read_gemini_allowed_tools(tool_config: Option<Raw<'_>>) -> Option<Vec<String>> {
+/// `toolConfig.functionCallingConfig.allowedFunctionNames` to the IR tool subset (IR-10), written
+/// into `out` (the IR's slot). Read when it is a real restriction single-tool `tool_choice` cannot
+/// say: mode `ANY` with more than one name (`tool_choice` Required), or mode `AUTO` with any names
+/// (Auto).
+pub(super) fn read_gemini_allowed_tools(
+    tool_config: Option<Raw<'_>>,
+    out: &mut Option<Vec<String>>,
+) {
+    if let Some((listed, named)) = restricting_names(tool_config) {
+        let names = out.insert(Vec::with_capacity(named));
+        for name in listed.elems().filter_map(Raw::str) {
+            names.push(name.decode());
+        }
+    }
+}
+
+/// The `allowedFunctionNames` list when it is a real restriction ([`read_gemini_allowed_tools`]),
+/// with how many names it holds.
+fn restricting_names(tool_config: Option<Raw<'_>>) -> Option<(Raw<'_>, usize)> {
     let fcc = tool_config?.member(FIELD_FUNCTION_CALLING_CONFIG)?;
     let mode = fcc.member(keys::MODE).and_then(Raw::str)?;
     let listed = fcc
@@ -288,14 +303,7 @@ pub(super) fn read_gemini_allowed_tools(tool_config: Option<Raw<'_>>) -> Option<
     } else {
         false
     };
-    if !restricts {
-        return None;
-    }
-    let mut names = Vec::with_capacity(named);
-    for name in listed.elems().filter_map(Raw::str) {
-        names.push(name.decode());
-    }
-    Some(names)
+    restricts.then_some((listed, named))
 }
 
 /// Project Gemini's native selector only on the cross-protocol path, while its raw config is
@@ -319,30 +327,18 @@ pub(crate) fn prepare_validated_tool_choice(
     else {
         return Ok(());
     };
-    let mut subset = Vec::new();
-    if let Some(names) = config.get(FIELD_ALLOWED_FUNCTION_NAMES) {
-        let invalid_subset = || {
-            crate::codec::cells::CodecError::Malformed(
-                "toolConfig.functionCallingConfig.allowedFunctionNames must be an array of declared function names".into(),
-            )
-        };
-        for name in names.as_array().ok_or_else(invalid_subset)? {
-            let name = name
-                .as_str()
-                .filter(|name| {
-                    !name.is_empty()
-                        && req
-                            .tools
-                            .iter()
-                            .any(|tool| tool.hosted.is_none() && tool.name == *name)
-                })
-                .ok_or_else(invalid_subset)?;
-            subset.push(String::from(name));
-        }
+    // The subset is read straight into the IR's slot; a refused or empty list leaves it unset.
+    let filled = validated_subset(
+        config.get(FIELD_ALLOWED_FUNCTION_NAMES),
+        &req.tools,
+        req.allowed_tools.insert(Vec::new()),
+    );
+    if filled.is_err() || req.allowed_tools.as_ref().is_some_and(Vec::is_empty) {
+        req.allowed_tools = None;
     }
+    filled?;
 
     req.tool_choice = Some(crate::codec::ir::IrToolChoice::Auto);
-    req.allowed_tools = (!subset.is_empty()).then_some(subset);
     crate::codec::drops::note(crate::codec::drops::Dropped::new(
         "toolConfig.functionCallingConfig.mode",
         &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -351,22 +347,61 @@ pub(crate) fn prepare_validated_tool_choice(
     Ok(())
 }
 
+/// A VALIDATED selector's `allowedFunctionNames`, pushed onto `subset` (the IR's slot): each entry
+/// must name a declared function, else the list is refused.
+fn validated_subset(
+    names: Option<&serde_json::Value>,
+    tools: &[IrTool],
+    subset: &mut Vec<String>,
+) -> Result<(), crate::codec::cells::CodecError> {
+    let Some(names) = names else {
+        return Ok(());
+    };
+    let invalid_subset = || {
+        crate::codec::cells::CodecError::Malformed(
+            "toolConfig.functionCallingConfig.allowedFunctionNames must be an array of declared function names".into(),
+        )
+    };
+    for name in names.as_array().ok_or_else(invalid_subset)? {
+        let name = name
+            .as_str()
+            .filter(|name| {
+                !name.is_empty()
+                    && tools
+                        .iter()
+                        .any(|tool| tool.hosted.is_none() && tool.name == *name)
+            })
+            .ok_or_else(invalid_subset)?;
+        // The name is written into the slot's own new entry.
+        subset.push(String::with_capacity(name.len()));
+        if let Some(entry) = subset.last_mut() {
+            entry.push_str(name);
+        }
+    }
+    Ok(())
+}
+
 /// `generationConfig.responseModalities` → the IR output modalities (IR-19). An unknown word is
-/// dropped with a warn; `None` when the field is absent or nothing in it is known.
+/// dropped with a warn. Written into `out` (the IR's slot), left `None` when the field is absent or
+/// nothing in it is known.
 pub(super) fn read_gemini_response_modalities(
     gen_config: Option<Raw<'_>>,
-) -> Option<Vec<IrModality>> {
-    let arr = gen_config?
-        .member(FIELD_RESPONSE_MODALITIES)
-        .filter(|arr| arr.is_array())?;
-    let mut out = Vec::new();
+    out: &mut Option<Vec<IrModality>>,
+) {
+    let Some(arr) = gen_config
+        .and_then(|gc| gc.member(FIELD_RESPONSE_MODALITIES))
+        .filter(|arr| arr.is_array())
+    else {
+        return;
+    };
+    let words = out.insert(Vec::new());
     for word in arr.elems() {
         match word
             .str()
             .and_then(|word| super::short_text(word, IrModality::parse))
             .flatten()
         {
-            Some(m) => out.push(m),
+            Some(m) => words.push(m),
             None => crate::codec::drops::writer_drop!(
                 crate::codec::drops::wire("generationConfig.responseModalities[]"),
                 &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -375,7 +410,9 @@ pub(super) fn read_gemini_response_modalities(
             ),
         }
     }
-    (!out.is_empty()).then_some(out)
+    if words.is_empty() {
+        *out = None;
+    }
 }
 
 /// The IR output modalities in Gemini's upper-case spelling (IR-19).

@@ -498,10 +498,12 @@ fn write_response_parts(
 
 /// One IR content block as its Gemini request part(s), written into `parts` by the W0 writer,
 /// members in key order. A block Gemini cannot carry writes nothing (dropped with a warn).
+/// `scratch`: the request's, its text buffer staging a multi-block tool result's joined text.
 fn write_content_part(
     parts: &mut crate::codec::wire::Arr<'_>,
     block: &crate::codec::ir::IrBlock,
     tool_name_by_id: &foldhash::HashMap<&str, &str>,
+    scratch: &mut crate::codec::wire::Scratch,
 ) {
     match block {
         b @ crate::codec::ir::IrBlock::Text { .. } if b.is_citation_carrier() => {}
@@ -540,22 +542,25 @@ fn write_content_part(
             let known_call = tool_name_by_id.get(tool_use_id.as_str()).copied();
             let name: &str = known_call.unwrap_or(tool_use_id.as_str());
             // The text blocks, joined by a space: one block (the usual result) is
-            // borrowed as is, and only a multi-block result is copied, once.
+            // borrowed as is, and only a multi-block result is joined, in the request's scratch
+            // text buffer.
             let mut texts = content.iter().filter_map(|b| match b {
                 crate::codec::ir::IrBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             });
-            let response_text: std::borrow::Cow<'_, str> = match (texts.next(), texts.next()) {
-                (None, _) => std::borrow::Cow::Borrowed(""),
-                (Some(only), None) => std::borrow::Cow::Borrowed(only),
+            let response_text: &str = match (texts.next(), texts.next()) {
+                (None, _) => "",
+                (Some(only), None) => only,
                 (Some(first), Some(second)) => {
-                    let mut joined = String::with_capacity(first.len() + 1 + second.len());
-                    joined.push_str(first);
+                    let joined = &mut scratch.text;
+                    joined.clear();
+                    joined.extend_from_slice(first.as_bytes());
                     for text in std::iter::once(second).chain(texts) {
-                        joined.push(' ');
-                        joined.push_str(text);
+                        joined.push(b' ');
+                        joined.extend_from_slice(text.as_bytes());
                     }
-                    std::borrow::Cow::Owned(joined)
+                    // Whole UTF-8 texts joined by a space are UTF-8.
+                    core::str::from_utf8(joined).unwrap_or_default()
                 }
             };
 
@@ -592,7 +597,7 @@ fn write_content_part(
                     write_function_response(
                         out,
                         *is_error,
-                        &response_text,
+                        response_text,
                         parsed_text,
                         json_count,
                         content,
@@ -1005,6 +1010,10 @@ fn write_gemini_request(
         }
     }
 
+    // One scratch for the request's staged text and member walks (a multi-block tool result's
+    // joined text first).
+    let mut scratch = crate::codec::wire::Scratch::default();
+
     // contents: one `{parts, role}` per non-system message, nothing when there is none.
     let mut any_content = false;
     let contents = RawJson::written(|out| {
@@ -1030,7 +1039,7 @@ fn write_gemini_request(
                 for (block_index, block) in msg.content.iter().enumerate() {
                     let _block_origin =
                         crate::codec::drops::block_scope(_message_origins.get(block_index));
-                    write_content_part(&mut parts, block, &tool_name_by_id);
+                    write_content_part(&mut parts, block, &tool_name_by_id, &mut scratch);
                 }
                 if parts.is_empty() {
                     let mut part = parts.obj();
@@ -1131,7 +1140,6 @@ fn write_gemini_request(
         );
     }
 
-    let mut scratch = crate::codec::wire::Scratch::default();
     // The caller's own `generationConfig` / `toolConfig` as canonical text: an object, or nothing.
     let caller_gen_config = caller_member(&req.extra, FIELD_GENERATION_CONFIG, &mut scratch);
     let caller_tool_config = caller_member(&req.extra, keys::TOOL_CONFIG, &mut scratch);
