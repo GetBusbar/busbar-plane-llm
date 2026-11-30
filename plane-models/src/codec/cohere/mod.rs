@@ -146,7 +146,7 @@ fn read_cohere_citation(entry: &Value) -> Option<crate::codec::ir::IrCitation> {
     }
 
     let mut citation = crate::codec::ir::IrCitation {
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some(std::borrow::Cow::Borrowed("web_search_result_location")),
         cited_text,
         start_index,
         end_index,
@@ -410,8 +410,10 @@ fn cohere_citation_cost(citation: &crate::codec::ir::IrCitation) -> Result<usize
     }
     let mut budget = CohereCitationBudget::default();
     budget.charge(std::mem::size_of::<crate::codec::ir::IrCitation>(), 0)?;
+    if let Some(kind) = citation.kind.as_deref() {
+        budget.charge(kind.len(), 0)?;
+    }
     for text in [
-        &citation.kind,
         &citation.cited_text,
         &citation.title,
         &citation.url,
@@ -444,7 +446,7 @@ fn charge_cohere_citation(
     let mut items = 1usize;
     if citation.url.is_some() || citation.title.is_some() {
         let overhead = std::mem::size_of::<crate::codec::ir::IrCitation>()
-            .saturating_add(citation.kind.as_ref().map_or(0, String::len))
+            .saturating_add(citation.kind.as_deref().map_or(0, str::len))
             .saturating_add(citation.cited_text.as_ref().map_or(0, String::len));
         for (url, title) in cohere_document_sources(citation).skip(1) {
             bytes = bytes

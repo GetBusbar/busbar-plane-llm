@@ -96,8 +96,10 @@ impl GeminiStream {
                             citation.raw = None;
                             citation.encrypted_index = None;
                             citation.file = None;
+                            // The tag weighs its text: an owned one was allocated exactly so.
+                            bytes =
+                                bytes.saturating_add(citation.kind.as_deref().map_or(0, str::len));
                             for text in [
-                                &citation.kind,
                                 &citation.cited_text,
                                 &citation.title,
                                 &citation.url,

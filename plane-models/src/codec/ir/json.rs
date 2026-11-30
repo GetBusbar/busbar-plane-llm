@@ -138,7 +138,7 @@ fn within_bound(value: &Value) -> bool {
 /// repeated name, strings re-escaped, every number's lexeme verbatim), built once when it is read.
 /// A writer copies it; a writer that merges it with its own members reads them in order for free.
 /// The constants (`null`, `{}`) are static text, never an allocation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RawJson(std::borrow::Cow<'static, [u8]>);
 
 impl RawJson {
@@ -247,6 +247,14 @@ impl RawJson {
     #[must_use]
     pub fn to_serde(&self) -> serde_json::Value {
         legacy::parse::<serde_json::Value>(&self.0).unwrap_or_default()
+    }
+}
+
+/// A kept value is known by its canonical text: a registry keyed by the value looks it up by the
+/// bytes (the order and equality are the bytes', as derived).
+impl std::borrow::Borrow<[u8]> for RawJson {
+    fn borrow(&self) -> &[u8] {
+        &self.0
     }
 }
 

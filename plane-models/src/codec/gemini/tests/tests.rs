@@ -5610,7 +5610,7 @@ fn stream_anthropic_citation_projects_to_gemini_citation_metadata() {
     );
     let cit = crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some("web_search_result_location".to_string().into()),
         cited_text: None,
         title: Some("Doc Title".to_string()),
         url: Some("https://anthropic.example/doc".to_string()),

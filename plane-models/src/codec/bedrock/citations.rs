@@ -267,7 +267,7 @@ pub(super) fn read_bedrock_citation<'a, J: Json<'a>>(c: J) -> crate::codec::ir::
         .and_then(Json::string);
     let mut citation = crate::codec::ir::IrCitation {
         domain,
-        kind: kind.map(String::from),
+        kind: kind.map(std::borrow::Cow::Borrowed),
         title: c.member(keys::TITLE).and_then(Json::string),
         url,
         document_index,

@@ -53,14 +53,17 @@ pub(super) fn extend_char_marks(
 
 impl<'a> GeminiCharIndex<'a> {
     /// The single ordered pass; `char_indices()` ascends, so the marks are sorted by construction.
+    /// The marks are written straight into the index's own storage.
     pub(super) fn build(text: &'a str) -> Self {
-        let mut marks = Vec::new();
-        let mut chars = 0;
-        extend_char_marks(&mut marks, &mut chars, 0, text);
-        Self {
+        let mut index = Self {
             text,
-            marks: std::borrow::Cow::Owned(marks),
+            marks: std::borrow::Cow::Owned(Vec::new()),
+        };
+        if let std::borrow::Cow::Owned(marks) = &mut index.marks {
+            let mut chars = 0;
+            extend_char_marks(marks, &mut chars, 0, text);
         }
+        index
     }
 
     /// The index over a stream's anchor text whose marks were kept as it grew
@@ -118,8 +121,9 @@ impl<'a> GeminiCharIndex<'a> {
     }
 }
 
-/// The stream's read: `text` is the answer streamed so far and `marks` the index kept as it grew
-/// ([`extend_char_marks`]), so a citation chunk converts without walking the answer.
+/// [`read_gemini_streamed_citations_into`] as a list of its own: `Err` holds the citations of a
+/// read that first lost retention.
+#[cfg(test)]
 pub(super) fn read_gemini_streamed_citations(
     candidate: Raw<'_>,
     text: &str,
@@ -128,6 +132,35 @@ pub(super) fn read_gemini_streamed_citations(
     cloned_bytes: &mut usize,
     scratch: &mut Scratch,
 ) -> Result<Vec<crate::codec::ir::IrCitation>, Vec<crate::codec::ir::IrCitation>> {
+    let mut out = Vec::new();
+    if read_gemini_streamed_citations_into(
+        candidate,
+        text,
+        marks,
+        state,
+        cloned_bytes,
+        scratch,
+        &mut out,
+    ) {
+        Err(out)
+    } else {
+        Ok(out)
+    }
+}
+
+/// The stream's read: `text` is the answer streamed so far and `marks` the index kept as it grew
+/// ([`extend_char_marks`]), so a citation chunk converts without walking the answer. The citations
+/// are appended to `out` (the stream's reused per-frame list); `true` when this read is the first to
+/// lose retention, a loss the caller reports.
+pub(super) fn read_gemini_streamed_citations_into(
+    candidate: Raw<'_>,
+    text: &str,
+    marks: &[usize],
+    state: &mut CitationState,
+    cloned_bytes: &mut usize,
+    scratch: &mut Scratch,
+    out: &mut Vec<crate::codec::ir::IrCitation>,
+) -> bool {
     let anchor = Anchor {
         text: Some(text),
         index: std::cell::OnceCell::from(GeminiCharIndex::from_marks(text, marks)),
@@ -138,12 +171,11 @@ pub(super) fn read_gemini_streamed_citations(
             .member(FIELD_CITATION_METADATA)
             .and_then(|metadata| metadata.member(FIELD_CITATION_SOURCES)),
     );
-    let mut out = Vec::new();
     if let Some(sources) = sources {
-        state.read_sources(sources, &anchor, &mut out, scratch);
+        state.read_sources(sources, &anchor, out, scratch);
     }
     if state.overflowed {
-        return state.retention_loss(out);
+        return state.retention_loss();
     }
     let gm = candidate.member(FIELD_GROUNDING_METADATA);
     let new_chunks = array(gm.and_then(|g| g.member(FIELD_GROUNDING_CHUNKS)));
@@ -182,7 +214,7 @@ pub(super) fn read_gemini_streamed_citations(
                     .range((i, 0)..=(i, usize::MAX))
                     .next()
                     .is_none()
-                    && !push_grounding_source(chunk, cloned_bytes, &mut out)
+                    && !push_grounding_source(chunk, cloned_bytes, out)
                 {
                     break;
                 }
@@ -196,7 +228,7 @@ pub(super) fn read_gemini_streamed_citations(
                 chunk,
                 segment,
                 anchor.index().expect("stream answer"),
-                &mut out,
+                out,
                 cloned_bytes,
             );
         }
@@ -208,9 +240,9 @@ pub(super) fn read_gemini_streamed_citations(
         // A later support can exhaust retention after earlier ones appended citations. Keep
         // legacy sources, but never expose partial grounding from a lossy call.
         out.truncate(source_count);
-        return state.retention_loss(out);
+        return state.retention_loss();
     }
-    Ok(out)
+    false
 }
 
 /// `value` when it is an array.
@@ -237,17 +269,17 @@ fn identity(value: &RawJson) -> &str {
 /// What one retained segment weighs beside its text (the tree node it once was).
 const SEGMENT_NODE_BYTES: usize = 4 * std::mem::size_of::<usize>();
 
+/// The hash a retained segment is indexed by: one fixed-seed hash of its identity, for this
+/// stream's index only (never on the wire).
+fn segment_hash(identity: &str) -> u64 {
+    use std::hash::BuildHasher as _;
+    foldhash::fast::FixedState::default().hash_one(identity)
+}
+
 impl CitationState {
-    fn retention_loss(
-        &mut self,
-        citations: Vec<crate::codec::ir::IrCitation>,
-    ) -> Result<Vec<crate::codec::ir::IrCitation>, Vec<crate::codec::ir::IrCitation>> {
-        if self.loss_reported {
-            Ok(citations)
-        } else {
-            self.loss_reported = true;
-            Err(citations)
-        }
+    /// Whether this retention loss is the stream's first, the one its caller reports.
+    fn retention_loss(&mut self) -> bool {
+        !std::mem::replace(&mut self.loss_reported, true)
     }
 
     fn retain(&mut self, bytes: usize) -> bool {
@@ -302,15 +334,18 @@ impl CitationState {
             let text = captured(source, scratch);
             let size = chunk_size(&text);
             if size <= MAX_GROUNDING_CLONE_BYTES {
-                let key = identity(&text);
-                let entry = if self.sources.contains_key(key) {
-                    self.sources.get_mut(key)
+                // The registry owns a new source's captured text (its identity); the citation
+                // emitted for it holds the IR's own copy. A repeat's capture moves into its
+                // citation.
+                let (entry, text) = if self.sources.contains_key(identity(&text).as_bytes()) {
+                    (self.sources.get_mut(identity(&text).as_bytes()), text)
                 } else {
                     let bytes = size + std::mem::size_of::<(String, SourceOccurrences)>();
                     if reserve_bytes(&mut self.retained_bytes, bytes) {
-                        Some(self.sources.entry(String::from(key)).or_default())
+                        let cited = text.clone();
+                        (Some(self.sources.entry(text).or_default()), cited)
                     } else {
-                        None
+                        (None, text)
                     }
                 };
                 if let Some(entry) = entry {
@@ -346,15 +381,26 @@ impl CitationState {
             self.overflowed = true;
             return;
         }
-        let segment_id = if let Some(&id) = self.segment_ids.get(identity(&segment)) {
+        // A segment is known by its identity's hash, confirmed against the kept segment itself: the
+        // identity is held once, in `segments`. (Its retention charge is the bound it always was.)
+        let hash = segment_hash(identity(&segment));
+        let known = self
+            .segment_ids
+            .range((hash, 0)..=(hash, usize::MAX))
+            .map(|&(_, id)| id)
+            .find(|&id| {
+                self.segments
+                    .get(id)
+                    .is_some_and(|kept| identity(kept) == identity(&segment))
+            });
+        let segment_id = if let Some(id) = known {
             id
         } else {
             if !self.retain(size * 2 + SEGMENT_NODE_BYTES) {
                 return;
             }
             let id = self.segments.len();
-            self.segment_ids
-                .insert(String::from(identity(&segment)), id);
+            self.segment_ids.insert((hash, id));
             self.segments.push(segment);
             id
         };
@@ -610,13 +656,100 @@ impl<'a> Anchor<'a> {
     }
 }
 
-fn read_citations_at(
+/// The most a reused citation buffer keeps between answers, in bytes: one an outsized answer grew
+/// past it is let go rather than held by the thread.
+const WORK_KEEP_BYTES: usize = 1 << 20;
+
+/// Let `buf` go when it grew past [`WORK_KEEP_BYTES`]; otherwise keep its room, emptied.
+fn kept_room<T>(buf: &mut Vec<T>) {
+    if buf.capacity().saturating_mul(std::mem::size_of::<T>()) > WORK_KEEP_BYTES {
+        *buf = Vec::new();
+    } else {
+        buf.clear();
+    }
+}
+
+/// A buffered answer's citation work: its visible text joined (the offsets' anchor) and its
+/// citations before they are projected onto the text blocks. Reused by every answer this thread
+/// reads and cleared per use; taken out for one answer and put back after it.
+#[derive(Default)]
+struct AnswerWork {
+    text: String,
+    citations: Vec<IrCitation>,
+}
+
+/// A candidate's grounding work: the chunks a support cites by index (each captured once), each
+/// Part's visible-text (character prefix, length), and the support that last cited each chunk.
+/// Reused and cleared as [`AnswerWork`] is.
+#[derive(Default)]
+struct GroundingWork {
+    kept: Vec<RawJson>,
+    starts: Vec<Option<(usize, usize)>>,
+    cited_by: Vec<usize>,
+}
+
+thread_local! {
+    static ANSWER_WORK: std::cell::Cell<AnswerWork> = const {
+        std::cell::Cell::new(AnswerWork {
+            text: String::new(),
+            citations: Vec::new(),
+        })
+    };
+    static GROUNDING_WORK: std::cell::Cell<GroundingWork> = const {
+        std::cell::Cell::new(GroundingWork {
+            kept: Vec::new(),
+            starts: Vec::new(),
+            cited_by: Vec::new(),
+        })
+    };
+}
+
+impl AnswerWork {
+    /// This thread's answer work, emptied.
+    fn take() -> Self {
+        let mut work = ANSWER_WORK.take();
+        work.text.clear();
+        work.citations.clear();
+        work
+    }
+
+    /// Give the work back, its outsized buffers let go.
+    fn keep(mut self) {
+        if self.text.capacity() > WORK_KEEP_BYTES {
+            self.text = String::new();
+        }
+        kept_room(&mut self.citations);
+        ANSWER_WORK.set(self);
+    }
+}
+
+impl GroundingWork {
+    /// This thread's grounding work, emptied.
+    fn take() -> Self {
+        let mut work = GROUNDING_WORK.take();
+        work.kept.clear();
+        work.starts.clear();
+        work.cited_by.clear();
+        work
+    }
+
+    /// Give the work back, its outsized buffers let go.
+    fn keep(mut self) {
+        kept_room(&mut self.kept);
+        kept_room(&mut self.starts);
+        kept_room(&mut self.cited_by);
+        GROUNDING_WORK.set(self);
+    }
+}
+
+/// A candidate's citations appended to `out`: its `citationSources[]`, then its grounding.
+fn read_citations_into(
     candidate: Raw<'_>,
     anchor: &Anchor<'_>,
     cloned_bytes: &mut usize,
     scratch: &mut Scratch,
-) -> Vec<IrCitation> {
-    let mut out = Vec::new();
+    out: &mut Vec<IrCitation>,
+) {
     for src in array(
         candidate
             .member(FIELD_CITATION_METADATA)
@@ -628,8 +761,7 @@ fn read_citations_at(
         let raw = captured(src, scratch);
         out.push(read_citation_source(src, raw, anchor));
     }
-    extend_grounding_citations_at(candidate, anchor, &mut out, cloned_bytes, scratch);
-    out
+    extend_grounding_citations_at(candidate, anchor, out, cloned_bytes, scratch);
 }
 
 /// Keep the complete native source identity (`raw`, its canonical text) along with its neutral
@@ -650,7 +782,7 @@ fn read_citation_source(src: Raw<'_>, raw: RawJson, anchor: &Anchor<'_>) -> IrCi
     };
     crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some(String::from(keys::WEB_SEARCH_RESULT_LOCATION)),
+        kind: Some(std::borrow::Cow::Borrowed(keys::WEB_SEARCH_RESULT_LOCATION)),
         cited_text: None,
         title: title.and_then(Raw::str).map(Str::decode),
         url: url.and_then(Raw::str).map(Str::decode),
@@ -701,10 +833,10 @@ fn extend_grounding_citations_at(
         }
         return;
     }
-    // The chunks a support cites by index, each captured once.
-    let mut kept = Vec::new();
+    // The chunks a support cites by index, each captured once, into the thread's reused work.
+    let mut work = GroundingWork::take();
     for chunk in chunks.elems() {
-        kept.push(captured(chunk, scratch));
+        work.kept.push(captured(chunk, scratch));
     }
     let parts = array(candidate.at(&[keys::CONTENT, FIELD_PARTS]));
     extend_grounding_supports_at(
@@ -712,12 +844,13 @@ fn extend_grounding_citations_at(
             .into_iter()
             .flat_map(Raw::elems)
             .map(GroundingSupport::borrow),
-        &kept,
+        &mut work,
         anchor,
         parts,
         out,
         cloned_bytes,
     );
+    work.keep();
     if *cloned_bytes > MAX_GROUNDING_CLONE_BYTES {
         report_grounding_clone_loss();
     }
@@ -747,7 +880,7 @@ fn push_grounding_source(
     }
     out.push(crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some(String::from(keys::WEB_SEARCH_RESULT_LOCATION)),
+        kind: Some(std::borrow::Cow::Borrowed(keys::WEB_SEARCH_RESULT_LOCATION)),
         cited_text: None,
         title,
         url,
@@ -780,38 +913,42 @@ fn grounding_chunk_source(chunk: Raw<'_>) -> (Option<String>, Option<String>) {
 /// Convert the available segment/chunk links into citations under the shared clone budget.
 fn extend_grounding_supports_at<'a>(
     supports: impl Iterator<Item = GroundingSupport<'a>>,
-    chunks: &[RawJson],
+    work: &mut GroundingWork,
     anchor: &Anchor<'_>,
     parts: Option<Raw<'_>>,
     out: &mut Vec<crate::codec::ir::IrCitation>,
     cloned_bytes: &mut usize,
 ) {
+    let GroundingWork {
+        kept: chunks,
+        starts,
+        cited_by,
+    } = work;
+    let chunks: &[RawJson] = chunks;
     let mut supports = supports.peekable();
     if supports.peek().is_none() {
         return;
     }
     let mut prefix = 0usize;
-    let part_starts: Option<Vec<Option<(usize, usize)>>> = parts.map(|parts| {
-        let mut starts = Vec::new();
-        for part in parts.elems() {
-            let text = part
-                .member(keys::TEXT)
-                .and_then(Raw::str)
-                .filter(|_| part.member(FIELD_THOUGHT).and_then(Raw::as_bool) != Some(true));
-            starts.push(text.map(|text| {
-                let len = text.decoded().count();
-                let start = prefix;
-                prefix += len;
-                (start, len)
-            }));
-        }
-        starts
-    });
+    for part in parts.into_iter().flat_map(Raw::elems) {
+        let text = part
+            .member(keys::TEXT)
+            .and_then(Raw::str)
+            .filter(|_| part.member(FIELD_THOUGHT).and_then(Raw::as_bool) != Some(true));
+        starts.push(text.map(|text| {
+            let len = text.decoded().count();
+            let start = prefix;
+            prefix += len;
+            (start, len)
+        }));
+    }
+    let part_starts: Option<&[Option<(usize, usize)>]> =
+        parts.is_some().then_some(starts.as_slice());
     let char_index = anchor.index();
 
     // The support (numbered from 1) that last cited each chunk: a chunk index repeated inside one
     // support is read once, with no per-support set.
-    let mut cited_by = vec![0; chunks.len()];
+    cited_by.resize(chunks.len(), 0);
     for (support_no, support) in (1usize..).zip(supports) {
         if chunks.is_empty() || *cloned_bytes > MAX_GROUNDING_CLONE_BYTES {
             break;
@@ -893,7 +1030,7 @@ fn push_grounding_span(
     }
     out.push(crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some(String::from(keys::WEB_SEARCH_RESULT_LOCATION)),
+        kind: Some(std::borrow::Cow::Borrowed(keys::WEB_SEARCH_RESULT_LOCATION)),
         cited_text: cited_text.map(String::from),
         title,
         url,
@@ -914,7 +1051,7 @@ pub(super) type TextBlockRanges = BTreeMap<usize, (usize, usize)>;
 /// Project a candidate-wide citation into the half-open intersection with each visible text
 /// block. Every original source keeps its wire object on the first fragment for Gemini replay.
 pub(super) fn project_citations(
-    citations: Vec<IrCitation>,
+    citations: impl IntoIterator<Item = IrCitation>,
     blocks: &TextBlockRanges,
     fallback: impl Fn(Option<i64>) -> (usize, usize),
     index: &GeminiCharIndex<'_>,
@@ -950,7 +1087,7 @@ pub(super) fn project_citations(
                 let copy_size = std::mem::size_of::<IrCitation>()
                     + c.url.as_ref().map_or(0, String::len)
                     + c.title.as_ref().map_or(0, String::len)
-                    + c.kind.as_ref().map_or(0, String::len);
+                    + c.kind.as_deref().map_or(0, str::len);
                 for (&next, &(next_end, next_block)) in blocks.range(first_end..end) {
                     let clipped_end = next_end.min(end);
                     let quote = if quote_matches {
@@ -1023,7 +1160,8 @@ pub(super) fn attach_gemini_citations_to_text_blocks(
     {
         return;
     }
-    let mut text = String::new();
+    // The answer's text and its citations are staged in the thread's reused work.
+    let mut work = AnswerWork::take();
     let mut blocks = TextBlockRanges::new();
     let mut chars = 0;
     let mut first = None;
@@ -1034,39 +1172,42 @@ pub(super) fn attach_gemini_citations_to_text_blocks(
                 let end = chars + part.chars().count();
                 blocks.insert(chars, (end, index));
                 chars = end;
-                text.push_str(part);
+                work.text.push_str(part);
             }
         }
     }
-    let Some(first) = first else { return };
-    let anchor = Anchor::text(Some(&text));
-    let mut cloned_bytes = 0;
-    let citations = read_citations_at(candidate, &anchor, &mut cloned_bytes, scratch);
-    if citations.is_empty() {
-        return;
-    }
-    // An empty span at EOF belongs on the final block. Unanchored sources use the first block.
-    let fallback = |start: Option<i64>| {
-        if start.is_some() {
-            blocks
-                .last_key_value()
-                .map_or((first, 0), |(&base, &(_, i))| (i, base))
-        } else {
-            (first, 0)
+    if let Some(first) = first {
+        let AnswerWork { text, citations } = &mut work;
+        let anchor = Anchor::text(Some(text.as_str()));
+        let mut cloned_bytes = 0;
+        read_citations_into(candidate, &anchor, &mut cloned_bytes, scratch, citations);
+        if !citations.is_empty() {
+            // An empty span at EOF belongs on the final block. Unanchored sources use the first
+            // block.
+            let fallback = |start: Option<i64>| {
+                if start.is_some() {
+                    blocks
+                        .last_key_value()
+                        .map_or((first, 0), |(&base, &(_, i))| (i, base))
+                } else {
+                    (first, 0)
+                }
+            };
+            project_citations(
+                citations.drain(..),
+                &blocks,
+                fallback,
+                anchor.index().expect("buffered answer"),
+                &mut cloned_bytes,
+                |i, c| {
+                    if let crate::codec::ir::IrBlock::Text { citations, .. } = &mut content[i] {
+                        citations.push(c);
+                    }
+                },
+            );
         }
-    };
-    project_citations(
-        citations,
-        &blocks,
-        fallback,
-        anchor.index().expect("buffered answer"),
-        &mut cloned_bytes,
-        |i, c| {
-            if let crate::codec::ir::IrBlock::Text { citations, .. } = &mut content[i] {
-                citations.push(c);
-            }
-        },
-    );
+    }
+    work.keep();
 }
 
 /// Whether the citation's kept source object holds `key` (whichever arm holds it).
@@ -1171,7 +1312,16 @@ pub(super) fn read_grounding_record(candidate: Raw<'_>) -> Option<crate::codec::
             .member(FIELD_GROUNDING_METADATA)?
             .member(FIELD_GROUNDING_CHUNKS),
     )?;
-    let mut results = Vec::new();
+    // Read straight into the record the IR keeps.
+    let mut record = crate::codec::ir::IrBlock::HostedToolRecord {
+        kind: crate::codec::ir::IrHostedToolKind::WebSearch,
+        call_id: None,
+        status: None,
+        results: Vec::new(),
+    };
+    let crate::codec::ir::IrBlock::HostedToolRecord { results, .. } = &mut record else {
+        return None;
+    };
     for chunk in chunks.elems() {
         let Some(web) = chunk.member(keys::WEB) else {
             continue;
@@ -1185,12 +1335,7 @@ pub(super) fn read_grounding_record(candidate: Raw<'_>) -> Option<crate::codec::
             snippet: None,
         });
     }
-    (!results.is_empty()).then_some(crate::codec::ir::IrBlock::HostedToolRecord {
-        kind: crate::codec::ir::IrHostedToolKind::WebSearch,
-        call_id: None,
-        status: None,
-        results,
-    })
+    (!results.is_empty()).then_some(record)
 }
 
 /// Write hosted results directly into the candidate's final buffer, borrowing their text.

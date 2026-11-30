@@ -478,7 +478,7 @@ fn shr01_responses_citation_keeps_its_span_for_a_chat_client() {
 #[test]
 fn shr01_document_offsets_are_never_written_as_an_answer_span() {
     let c = crate::codec::ir::IrCitation {
-        kind: Some("char_location".to_string()),
+        kind: Some("char_location".to_string().into()),
         url: Some("https://doc.example".to_string()),
         start_index: Some(0),
         end_index: Some(5),
@@ -496,7 +496,7 @@ fn shr01_document_offsets_are_never_written_as_an_answer_span() {
     );
 
     let web = crate::codec::ir::IrCitation {
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some("web_search_result_location".to_string().into()),
         ..c
     };
     let chat = crate::codec::url_citation_wire::chat_url_annotations("hello world", 0, &[web]);
@@ -663,7 +663,7 @@ fn overlapping_quotes_do_not_fabricate_an_annotation_span() {
     use crate::codec::ir::IrCitation;
     use crate::codec::url_citation_wire::{chat_url_annotations, url_annotations};
     let citation = |quote: &str| IrCitation {
-        kind: Some("web_search_result_location".to_owned()),
+        kind: Some("web_search_result_location".to_owned().into()),
         cited_text: Some(quote.to_owned()),
         url: Some("https://source.example".to_owned()),
         ..Default::default()

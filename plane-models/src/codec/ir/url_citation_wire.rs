@@ -205,7 +205,7 @@ pub fn read_url_annotations<'a, J: Json<'a>>(annotations: J) -> Vec<crate::codec
         };
         out.push(crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("web_search_result_location".to_string()),
+            kind: Some(std::borrow::Cow::Borrowed("web_search_result_location")),
             cited_text: None,
             title,
             url: Some(url.into_owned()),

@@ -261,7 +261,7 @@ fn citation_bytes(c: &crate::codec::ir::IrCitation) -> usize {
         let _ = serde_json::to_writer(&mut raw, payload.tree());
     }
     std::mem::size_of::<crate::codec::ir::IrCitation>()
-        .saturating_add(len(&c.kind))
+        .saturating_add(c.kind.as_deref().map_or(0, str::len))
         .saturating_add(len(&c.cited_text))
         .saturating_add(len(&c.title))
         .saturating_add(len(&c.url))
@@ -2328,12 +2328,13 @@ fn read_file_annotations(annotations: Option<&Value>) -> Vec<crate::codec::ir::I
         .iter()
         .filter_map(|a| {
             let kind = a.get(keys::TYPE)?.as_str()?;
-            if ![FILE_CITATION, CONTAINER_FILE_CITATION, FILE_PATH].contains(&kind) {
-                return None;
-            }
+            // The tag is the matching constant, borrowed.
+            let kind = [FILE_CITATION, CONTAINER_FILE_CITATION, FILE_PATH]
+                .into_iter()
+                .find(|known| *known == kind)?;
             let text = |k: &str| a.get(k).and_then(|v| v.as_str()).map(String::from);
             Some(crate::codec::ir::IrCitation {
-                kind: Some(kind.to_string()),
+                kind: Some(std::borrow::Cow::Borrowed(kind)),
                 file: Some(crate::codec::ir::IrFileLocation {
                     file_id: text(keys::FILE_ID),
                     filename: text(keys::FILENAME),

@@ -1430,7 +1430,7 @@ fn stream_anthropic_single_citations_project_to_valid_gemini_citation_metadata()
         index: 0,
         delta: crate::codec::ir::IrDelta::CitationsDelta(vec![crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("web_search_result_location".to_string()),
+            kind: Some("web_search_result_location".to_string().into()),
             cited_text: None,
             title: Some("T".to_string()),
             url: Some(url.to_string()),

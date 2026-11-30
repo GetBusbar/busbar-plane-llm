@@ -13,7 +13,7 @@ pub(super) fn read_citation(val: &Value) -> crate::codec::ir::IrCitation {
     let kind = val
         .get(keys::TYPE)
         .and_then(|v| v.as_str())
-        .map(str::to_string);
+        .map(|kind| std::borrow::Cow::Owned(kind.to_string()));
     let cited_text = val
         .get(super::CITED_TEXT)
         .and_then(|v| v.as_str())

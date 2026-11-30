@@ -1049,26 +1049,26 @@ fn read_frame_events(
 
     let mut scratch = crate::codec::wire::Scratch::default();
     let mut cloned_bytes = 0;
-    let all_citations = match read_gemini_streamed_citations(
+    // The frame's citations are read into the stream's reused list, then projected out of it.
+    let mut all_citations = std::mem::take(&mut state.gemini_citations.frame_citations);
+    all_citations.clear();
+    if read_gemini_streamed_citations_into(
         candidate,
         &state.streamed_text,
         &state.streamed_char_marks,
         &mut state.gemini_citations,
         &mut cloned_bytes,
         &mut scratch,
+        &mut all_citations,
     ) {
-        Ok(citations) => citations,
-        Err(citations) => {
-            crate::codec::drops::writer_drop!(
-                crate::codec::drops::wire("candidates[].groundingMetadata"),
-                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                [],
-                "grounding metadata exceeded the existing citation retention bound; \
-                 unretainable citations are omitted without changing text or usage"
-            );
-            citations
-        }
-    };
+        crate::codec::drops::writer_drop!(
+            crate::codec::drops::wire("candidates[].groundingMetadata"),
+            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+            [],
+            "grounding metadata exceeded the existing citation retention bound; \
+             unretainable citations are omitted without changing text or usage"
+        );
+    }
     let mut by_block: std::collections::BTreeMap<usize, Vec<crate::codec::ir::IrCitation>> =
         std::collections::BTreeMap::new();
     let fallback = state
@@ -1077,13 +1077,14 @@ fn read_frame_events(
         .or(state.gemini_citations.last_closed_text)
         .unwrap_or((usize::MAX, state.text_block_start));
     project_citations(
-        all_citations,
+        all_citations.drain(..),
         &state.gemini_citations.blocks,
         |_| fallback,
         &GeminiCharIndex::from_marks(&state.streamed_text, &state.streamed_char_marks),
         &mut cloned_bytes,
         |target, c| by_block.entry(target).or_default().push(c),
     );
+    state.gemini_citations.frame_citations = all_citations;
     for (target, citations) in by_block {
         if target != usize::MAX && state.text_index != Some(target) {
             out.push(IrStreamEvent::BlockDelta {

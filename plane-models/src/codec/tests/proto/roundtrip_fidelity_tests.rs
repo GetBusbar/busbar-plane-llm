@@ -727,7 +727,7 @@ fn gemini_thoughts_token_count_is_the_reasoning_sub_bucket() {
 fn streamed_citations_reach_openai_and_cohere_clients() {
     let citation = crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some("web_search_result_location".to_string().into()),
         cited_text: Some("quoted".to_string()),
         title: Some("T".to_string()),
         url: Some("https://x".to_string()),
@@ -927,7 +927,7 @@ fn streamed_citations_reach_a_bedrock_client() {
         index: 3,
         delta: crate::codec::ir::IrDelta::CitationsDelta(vec![crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("char_location".to_string()),
+            kind: Some("char_location".to_string().into()),
             cited_text: Some("Paris".to_string()),
             title: Some("Atlas".to_string()),
             url: None,
@@ -961,7 +961,7 @@ fn bedrock_citation_preserves_page_location_without_character_offsets() {
         index: 0,
         delta: crate::codec::ir::IrDelta::CitationsDelta(vec![crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("page_location".to_string()),
+            kind: Some("page_location".to_string().into()),
             cited_text: Some("clause 4".to_string()),
             title: Some("Contract".to_string()),
             url: None,

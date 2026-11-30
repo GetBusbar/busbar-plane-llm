@@ -3264,7 +3264,7 @@ fn anthropic_writes_web_search_citation_from_neutral_fields() {
         cache_control: None,
         citations: vec![crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("web_search_result_location".to_string()),
+            kind: Some("web_search_result_location".to_string().into()),
             cited_text: Some("quoted passage".to_string()),
             title: Some("Source Title".to_string()),
             url: Some("https://grounding.example/doc".to_string()),

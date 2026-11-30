@@ -714,7 +714,9 @@ impl IrBlock {
         }
 
         let citations = vec![IrCitation {
-            kind: Some(crate::codec::keys::SEARCH_RESULT_LOCATION.to_string()),
+            kind: Some(std::borrow::Cow::Borrowed(
+                crate::codec::keys::SEARCH_RESULT_LOCATION,
+            )),
             title: (!title.is_empty()).then(|| title.to_string()),
             url: (!source.is_empty()).then(|| source.to_string()),
             raw: citations_config,
@@ -1053,8 +1055,8 @@ impl CacheTtl {
 pub struct IrCitation {
     /// Citation type tag. For Anthropic the `type` verbatim (`char_location`, `page_location`,
     /// `content_block_location`, `web_search_result_location`); for a Gemini `citationSources[]`
-    /// entry `web_search_result_location`.
-    pub kind: Option<String>,
+    /// entry `web_search_result_location`. A reader that names a constant tag borrows it.
+    pub kind: Option<std::borrow::Cow<'static, str>>,
     /// Quoted source span (Anthropic `cited_text`). `None` for Gemini.
     pub cited_text: Option<String>,
     /// Title of the cited document or web result (Anthropic `document_title` / `title`).

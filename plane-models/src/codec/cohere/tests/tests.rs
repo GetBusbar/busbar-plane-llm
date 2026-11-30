@@ -2034,7 +2034,7 @@ fn test_write_response_event_citation_start_is_single_object() {
         index: 0,
         delta: crate::codec::ir::IrDelta::CitationsDelta(vec![crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("web_search_result_location".to_string()),
+            kind: Some("web_search_result_location".to_string().into()),
             cited_text: Some("quoted".to_string()),
             title: Some("T".to_string()),
             url: Some("https://x".to_string()),
@@ -4825,7 +4825,7 @@ fn test_stream_generic_error_finish_pushes_ir_error_event() {
 fn cohere_writer_emits_every_citation_in_a_multi_citation_delta() {
     let cit = |url: &str| crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some("web_search_result_location".to_string().into()),
         cited_text: Some("quoted".to_string()),
         title: Some("t".to_string()),
         url: Some(url.to_string()),

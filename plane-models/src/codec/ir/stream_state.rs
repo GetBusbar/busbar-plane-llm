@@ -22,14 +22,16 @@ pub(crate) struct CitationState {
     pub(crate) chunks: Vec<crate::codec::json::RawJson>,
     // Count occurrences within each list: a replay must preserve its original multiplicity.
     pub(crate) source_lists: usize,
-    pub(crate) sources: BTreeMap<String, SourceOccurrences>,
+    // Keyed by the source's captured text, which the registry owns (its identity).
+    pub(crate) sources: BTreeMap<crate::codec::json::RawJson, SourceOccurrences>,
     pub(crate) source_loss_reported: bool,
     // Source offsets are valid only inside the contiguous text with recorded block ownership.
     pub(crate) indexed_bytes: usize,
     pub(crate) text_truncated: bool,
     // A support is a segment/chunk association. The same index may support several segments,
     // and a later registry entry resolves each waiting association exactly once.
-    pub(crate) segment_ids: BTreeMap<String, usize>,
+    // Each kept segment by its identity's hash and its index in `segments` (the one copy).
+    pub(crate) segment_ids: BTreeSet<(u64, usize)>,
     pub(crate) segments: Vec<crate::codec::json::RawJson>,
     pub(crate) linked: BTreeSet<(usize, usize)>,
     pub(crate) pending: BTreeMap<usize, Vec<usize>>,
@@ -41,6 +43,9 @@ pub(crate) struct CitationState {
     pub(crate) retained_bytes: usize,
     pub(crate) overflowed: bool,
     pub(crate) loss_reported: bool,
+    /// One frame's citations before they are projected onto its blocks: reused by every frame,
+    /// emptied as they are projected.
+    pub(crate) frame_citations: Vec<crate::codec::ir::IrCitation>,
 }
 
 #[derive(Clone, Debug, Default)]
