@@ -203,7 +203,7 @@ fn the_wire_is_the_recorded_golden() {
     let mut log = golden::plane(plugin, b"", &scenarios);
     log += &golden::plane(plugin, b"{}", &[]);
     assert!(
-        log == include_str!("wire_golden.txt"),
+        log == std::hint::black_box(include_str!("wire_golden.txt")),
         "the wire moved; this image answers:\n<<<GOLDEN\n{log}GOLDEN>>>"
     );
 }
