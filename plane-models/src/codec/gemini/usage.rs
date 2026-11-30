@@ -71,12 +71,30 @@ pub(super) fn read_gemini_usage<'a, J: Json<'a>>(data: J) -> Result<IrUsage, IrE
     read_gemini_usage_metadata(
         data.member(FIELD_USAGE_METADATA),
         read_gemini_create_time(data),
+        DetailText::default(),
     )
+}
+
+/// The usage detail's text a stream's previous report owned, its allocations reused for the next
+/// report's words (none for a whole answer's one read).
+#[derive(Default)]
+struct DetailText {
+    traffic_type: Option<String>,
+    service_tier: Option<String>,
+}
+
+/// `text` written into `slot`'s own allocation when a previous report left one.
+fn rewritten(slot: Option<String>, text: &str) -> String {
+    let mut kept = slot.unwrap_or_default();
+    kept.clear();
+    kept.push_str(text);
+    kept
 }
 
 fn read_gemini_usage_metadata<'a, J: Json<'a>>(
     u: Option<J>,
     create_time: Option<String>,
+    mut reuse: DetailText,
 ) -> Result<IrUsage, IrError> {
     let mut usage = read_usage(COUNT_LABEL, u, USAGE)?;
     usage.detail.usage_identity_note = crate::codec::usage_count::stated_total_note(
@@ -88,7 +106,7 @@ fn read_gemini_usage_metadata<'a, J: Json<'a>>(
     usage.detail.traffic_type = u
         .and_then(|u| u.member(FIELD_TRAFFIC_TYPE))
         .and_then(J::text)
-        .map(|text| String::from(&*text));
+        .map(|text| rewritten(reuse.traffic_type.take(), &text));
     usage.detail.create_time = create_time;
     usage.detail.by_modality = u.and_then(|metadata| {
         read_by_modality(
@@ -98,10 +116,12 @@ fn read_gemini_usage_metadata<'a, J: Json<'a>>(
         )
     });
 
-    usage.detail.service_tier = crate::codec::carry::read_word(
-        WORDS_SERVED_TIER,
-        u.and_then(|u| u.member(FIELD_SERVICE_TIER)),
-    );
+    // The neutral word for the tier that served the turn (absent, or not a string: `None`).
+    usage.detail.service_tier = u
+        .and_then(|u| u.member(FIELD_SERVICE_TIER))
+        .and_then(J::text)
+        .and_then(|text| crate::codec::carry::word_in(WORDS_SERVED_TIER, &text))
+        .map(|word| rewritten(reuse.service_tier.take(), word));
     Ok(usage)
 }
 
@@ -212,18 +232,18 @@ impl StreamUsage {
             if let Some(text) = snapshot_slot(field).and_then(|slot| self.fields.get_mut(slot)) {
                 text.clear();
             }
-            let timestamp = self
-                .latest
-                .as_ref()
-                .and_then(|u| u.detail.create_time.clone());
-            self.reread(timestamp);
+            self.reread(None);
         }
     }
 
     pub(super) fn terminal_usage(&self) -> IrUsage {
         self.latest.clone().unwrap_or_else(|| {
-            read_gemini_usage_metadata(None::<crate::codec::wire::Raw<'_>>, None)
-                .expect("an absent usage report is readable")
+            read_gemini_usage_metadata(
+                None::<crate::codec::wire::Raw<'_>>,
+                None,
+                DetailText::default(),
+            )
+            .expect("an absent usage report is readable")
         })
     }
 
@@ -247,8 +267,24 @@ impl StreamUsage {
         }
     }
 
-    /// Assemble the snapshot document and read the latest usage from it.
-    fn reread(&mut self, create_time: Option<String>) {
+    /// Assemble the snapshot document and read the latest usage from it, stamped `timestamp` when
+    /// the frame named one, else the previous report's. The previous report is replaced either way,
+    /// so its text (the stamp and the informational words) is moved into the new one's slots.
+    fn reread(&mut self, timestamp: Option<&str>) {
+        let (create_time, reuse) = match self.latest.take() {
+            Some(previous) => (
+                previous.detail.create_time,
+                DetailText {
+                    traffic_type: previous.detail.traffic_type,
+                    service_tier: previous.detail.service_tier,
+                },
+            ),
+            None => (None, DetailText::default()),
+        };
+        let create_time = match timestamp {
+            Some(time) => Some(rewritten(create_time, time)),
+            None => create_time,
+        };
         self.document.clear();
         let mut metadata = crate::codec::wire::Obj::open(&mut self.document);
         for (field, text) in SNAPSHOT_FIELDS.iter().zip(&self.fields) {
@@ -262,6 +298,7 @@ impl StreamUsage {
         self.latest = read_gemini_usage_metadata(
             Some(crate::codec::wire::Raw::new(&self.document)),
             create_time,
+            reuse,
         )
         .ok();
     }
@@ -306,14 +343,7 @@ impl StreamUsage {
         }
         let timestamp = frame.member(FIELD_CREATE_TIME).and_then(metadata_string);
         if changed || timestamp.is_some() {
-            let create_time = match timestamp {
-                Some(time) => Some(String::from(&*time)),
-                None => self
-                    .latest
-                    .as_ref()
-                    .and_then(|u| u.detail.create_time.clone()),
-            };
-            self.reread(create_time);
+            self.reread(timestamp.as_deref());
         }
     }
 }
