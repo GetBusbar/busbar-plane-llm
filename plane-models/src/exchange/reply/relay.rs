@@ -380,7 +380,8 @@ impl Relay {
         if let Some(t) = self.translate.as_mut() {
             let out = t.feed_borrowed(host, chunk);
             if let Some(framer) = self.json_array.as_mut() {
-                let framed = framer.feed(&out);
+                let mut framed = Vec::new();
+                framer.feed(&out, &mut framed);
                 return (bytes_or_nothing(framed), false);
             }
             return (cow_or_nothing(out), false);
@@ -412,7 +413,8 @@ impl Relay {
             }
         }
         if let Some(framer) = self.json_array.as_mut() {
-            let framed = framer.feed(chunk);
+            let mut framed = Vec::new();
+            framer.feed(chunk, &mut framed);
             return (bytes_or_nothing(framed), truncated_now);
         }
         (Fed::Bytes(Cow::Borrowed(chunk)), truncated_now)
@@ -478,12 +480,11 @@ impl Relay {
                     None
                 });
         let bytes = if let Some(framer) = self.json_array.as_mut() {
-            let mut wrapped = if translate_aborted {
-                Vec::new()
-            } else {
-                framer.feed(&tail)
-            };
-            wrapped.extend_from_slice(&framer.finish_for_translate(translate_aborted));
+            let mut wrapped = Vec::new();
+            if !translate_aborted {
+                framer.feed(&tail, &mut wrapped);
+            }
+            framer.finish_for_translate(translate_aborted, &mut wrapped);
             wrapped
         } else {
             tail
@@ -734,10 +735,11 @@ impl Relay {
                 .and_then(StreamTranslate::terminal_fault_for_cut)
             {
                 return Cut {
-                    bytes: self
-                        .json_array
-                        .as_mut()
-                        .map(|framer| framer.finish_for_translate(false)),
+                    bytes: self.json_array.as_mut().map(|framer| {
+                        let mut closing = Vec::new();
+                        framer.finish_for_translate(false, &mut closing);
+                        closing
+                    }),
                     reason,
                     unread: if keep_usage { self.cut_unread() } else { None },
                     usage: if keep_usage { usage } else { None },
@@ -746,7 +748,11 @@ impl Relay {
                 };
             }
             let bytes = match self.json_array.as_mut() {
-                Some(framer) => framer.finish_with_server_error(wire::MID_STREAM_GENERIC_DETAIL),
+                Some(framer) => {
+                    let mut closing = Vec::new();
+                    framer.finish_with_server_error(wire::MID_STREAM_GENERIC_DETAIL, &mut closing);
+                    closing
+                }
                 None => wire::mid_stream_error_bytes(
                     host,
                     self.ingress,

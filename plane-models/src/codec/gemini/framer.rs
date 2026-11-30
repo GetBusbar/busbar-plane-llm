@@ -35,16 +35,15 @@ impl GeminiJsonArrayFramer {
         }
     }
 
-    /// Feed a chunk of Gemini SSE bytes; return JSON-array bytes for the complete frames now available
-    /// (empty for a partial frame, or frames with no data payload yet).
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+    /// Feed a chunk of Gemini SSE bytes; append to `out` the JSON-array bytes for the complete frames
+    /// now available (nothing for a partial frame, or frames with no data payload yet).
+    fn feed_into(&mut self, chunk: &[u8], out: &mut Vec<u8>) {
         if self.aborted || self.finished {
-            return Vec::new();
+            return;
         }
         self.frames.push(chunk);
-        let mut out: Vec<u8> = Vec::new();
         while let Some(frame) = self.frames.next_frame() {
-            if write_array_frame(frame, &mut self.started, &mut out, &mut self.scratch).is_err() {
+            if write_array_frame(frame, &mut self.started, out, &mut self.scratch).is_err() {
                 self.aborted = true;
                 break;
             }
@@ -54,26 +53,24 @@ impl GeminiJsonArrayFramer {
             self.aborted = true;
             self.frames = SseFrames::new();
         }
-        out
     }
 
-    /// Call once at end-of-stream. Emits the closing `]` (and the opening `[` too, as `[]`, if no
+    /// Call once at end-of-stream. Appends the closing `]` (and the opening `[` too, as `[]`, if no
     /// chunk was seen) so the body is always a parseable array.
-    pub fn finish(&mut self) -> Vec<u8> {
+    fn finish_into(&mut self, out: &mut Vec<u8>) {
         if self.finished {
-            return Vec::new();
+            return;
         }
         let buffer = self.frames.buffer();
         let pending = &buffer[buffer.len() - self.frames.pending()..];
-        let mut out = Vec::new();
         if !self.aborted && crate::codec::dialect::sse_ends_in_final_blank_cr(pending) {
             self.aborted =
-                write_array_frame(pending, &mut self.started, &mut out, &mut self.scratch).is_err();
+                write_array_frame(pending, &mut self.started, out, &mut self.scratch).is_err();
         } else if pending.iter().any(|byte| !byte.is_ascii_whitespace()) {
             self.aborted = true;
         }
         if self.aborted {
-            out.extend(self.finish_with_error(500, GRPC_INTERNAL, "Internal error encountered."));
+            self.finish_with_error_into(500, GRPC_INTERNAL, "Internal error encountered.", out);
         } else {
             self.finished = true;
             if !self.started {
@@ -81,19 +78,19 @@ impl GeminiJsonArrayFramer {
             }
             out.push(b']');
         }
-        out
     }
 
     /// Close the array when this framer sits downstream of a cross-protocol [`StreamTranslate`]
     /// (gemini ingress, non-gemini egress).
-    pub fn finish_for_translate(&mut self, translate_aborted: bool) -> Vec<u8> {
+    fn finish_for_translate_into(&mut self, translate_aborted: bool, out: &mut Vec<u8>) {
         if self.finished {
-            return Vec::new();
+            return;
         }
         if translate_aborted || self.aborted {
-            return self.finish_with_error(500, GRPC_INTERNAL, "Internal error encountered.");
+            self.finish_with_error_into(500, GRPC_INTERNAL, "Internal error encountered.", out);
+            return;
         }
-        self.finish()
+        self.finish_into(out);
     }
 
     /// Terminate the array with a trailing Gemini-shaped error element, then `]`. Used on a mid-stream
@@ -101,12 +98,17 @@ impl GeminiJsonArrayFramer {
     /// a `{"error":{"code","message","status"}}` object matching `google.rpc.Status` (as
     /// `GeminiWriter::write_error` emits). Raw SSE `event:`/`data:` text here once spliced non-JSON
     /// into the array (an unparseable body and a protocol tell). Idempotent.
-    pub fn finish_with_error(&mut self, code: u16, status: &str, message: &str) -> Vec<u8> {
+    fn finish_with_error_into(
+        &mut self,
+        code: u16,
+        status: &str,
+        message: &str,
+        out: &mut Vec<u8>,
+    ) {
         if self.finished {
-            return Vec::new();
+            return;
         }
         self.finished = true;
-        let mut out: Vec<u8> = Vec::new();
         if self.started {
             out.push(b',');
         } else {
@@ -121,8 +123,35 @@ impl GeminiJsonArrayFramer {
             },
         };
         // Serializing two borrowed structs of a u16 and two strs into a Vec cannot fail.
-        let _ = serde_json::to_writer(&mut out, &err);
+        let _ = serde_json::to_writer(&mut *out, &err);
         out.push(b']');
+    }
+}
+
+/// The framer's answers as owned bytes, for the tests that read one call's output at a time.
+#[cfg(test)]
+impl GeminiJsonArrayFramer {
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.feed_into(chunk, &mut out);
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.finish_into(&mut out);
+        out
+    }
+
+    pub fn finish_for_translate(&mut self, translate_aborted: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.finish_for_translate_into(translate_aborted, &mut out);
+        out
+    }
+
+    pub fn finish_with_error(&mut self, code: u16, status: &str, message: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.finish_with_error_into(code, status, message, &mut out);
         out
     }
 }
@@ -168,15 +197,15 @@ struct ErrorStatus<'a> {
 }
 
 impl crate::codec::protocol::ArrayStreamFramer for GeminiJsonArrayFramer {
-    fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
-        GeminiJsonArrayFramer::feed(self, chunk)
+    fn feed(&mut self, chunk: &[u8], out: &mut Vec<u8>) {
+        self.feed_into(chunk, out);
     }
 
-    fn finish_for_translate(&mut self, translate_aborted: bool) -> Vec<u8> {
-        GeminiJsonArrayFramer::finish_for_translate(self, translate_aborted)
+    fn finish_for_translate(&mut self, translate_aborted: bool, out: &mut Vec<u8>) {
+        self.finish_for_translate_into(translate_aborted, out);
     }
 
-    fn finish_with_server_error(&mut self, message: &str) -> Vec<u8> {
-        GeminiJsonArrayFramer::finish_with_error(self, 500, GRPC_INTERNAL, message)
+    fn finish_with_server_error(&mut self, message: &str, out: &mut Vec<u8>) {
+        self.finish_with_error_into(500, GRPC_INTERNAL, message, out);
     }
 }

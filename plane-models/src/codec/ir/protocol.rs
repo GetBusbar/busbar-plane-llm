@@ -41,14 +41,16 @@ pub type ModelsListEnvelopeFn = fn(&[&str], &mut Vec<u8>);
 
 /// A streaming JSON-array reframer: consumes a protocol's event-stream response bytes and re-emits
 pub trait ArrayStreamFramer: Send {
-    /// Feed a chunk of event-stream bytes; return JSON-array bytes for whatever complete frames are
-    fn feed(&mut self, chunk: &[u8]) -> Vec<u8>;
+    /// Feed a chunk of event-stream bytes; append to `out` the JSON-array bytes for whatever complete frames are
+    fn feed(&mut self, chunk: &[u8], out: &mut Vec<u8>);
 
     /// Close the array at end-of-stream when this framer sits DOWNSTREAM of a cross-protocol
-    fn finish_for_translate(&mut self, translate_aborted: bool) -> Vec<u8>;
+    /// (the closing bytes are appended to `out`).
+    fn finish_for_translate(&mut self, translate_aborted: bool, out: &mut Vec<u8>);
 
-    /// Terminate the array with a trailing protocol-shaped SERVER-ERROR element, then the closing `]`.
-    fn finish_with_server_error(&mut self, message: &str) -> Vec<u8>;
+    /// Terminate the array with a trailing protocol-shaped SERVER-ERROR element, then the closing `]`,
+    /// appended to `out`.
+    fn finish_with_server_error(&mut self, message: &str, out: &mut Vec<u8>);
 }
 
 /// **THE 4TH NEUTRAL SEAM.** The per-PROTOCOL computed-codec facade
