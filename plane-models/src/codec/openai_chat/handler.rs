@@ -1112,19 +1112,26 @@ pub fn read_transcription_request(
     let complete = crate::codec::multipart::visit_transcription_fields(
         content_type,
         body,
-        |name, content_type, value| match name {
-            keys::MODEL => req.model = String::from_utf8_lossy(value).trim().to_string(),
-            super::LANGUAGE => {
+        |name, content_type, value| match name.known(&[
+            keys::MODEL,
+            super::LANGUAGE,
+            keys::PROMPT,
+            keys::RESPONSE_FORMAT,
+            keys::TEMPERATURE,
+            super::FILE,
+        ]) {
+            Some(keys::MODEL) => req.model = String::from_utf8_lossy(value).trim().to_string(),
+            Some(super::LANGUAGE) => {
                 req.source_language = Some(String::from_utf8_lossy(value).trim().to_string())
             }
-            keys::PROMPT => req.prompt = Some(String::from_utf8_lossy(value).into_owned()),
-            keys::RESPONSE_FORMAT => {
+            Some(keys::PROMPT) => req.prompt = Some(String::from_utf8_lossy(value).into_owned()),
+            Some(keys::RESPONSE_FORMAT) => {
                 req.response_format = Some(String::from_utf8_lossy(value).trim().to_string())
             }
-            keys::TEMPERATURE => {
+            Some(keys::TEMPERATURE) => {
                 req.temperature = String::from_utf8_lossy(value).trim().parse().ok()
             }
-            super::FILE => {
+            Some(super::FILE) => {
                 req.audio = Some(MediaBlob {
                     payload: MediaPayload::Bytes(SlabBytes::from(value)),
                     mime_type: content_type

@@ -494,10 +494,17 @@ pub fn relay_request<'a>(
                 .next()
                 .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/form-data"))
         {
+            // The rewritten body is the hop's own: written once, straight into the bytes it sends.
+            let mut bytes = Vec::new();
             return Ok(
-                match super::multipart::rewrite_model(content_type, hop_bytes, lane.wire_model) {
-                    Some(bytes) if bytes == hop_bytes => unchanged,
-                    Some(bytes) => Translated {
+                match super::multipart::rewrite_model(
+                    content_type,
+                    hop_bytes,
+                    lane.wire_model,
+                    &mut bytes,
+                ) {
+                    Some(()) if bytes == hop_bytes => unchanged,
+                    Some(()) => Translated {
                         bytes: Cow::Owned(bytes),
                         pristine: false,
                     },
