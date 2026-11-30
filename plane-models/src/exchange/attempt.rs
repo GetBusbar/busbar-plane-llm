@@ -892,7 +892,11 @@ fn upstream_path_for(lane: &Lane, operation: OpVerb, stream: bool, model: &str) 
     let rh = decl(lane.dialect).and_then(|d| d.handler)?;
     Some(match &lane.path {
         Some(p) => p.clone(),
-        None if lane.invoke => super::invoke::path(model, stream),
+        None if lane.invoke => {
+            let mut path = String::new();
+            super::invoke::write_path(model, stream, &mut path);
+            path
+        }
         None => {
             let mut path = String::new();
             rh.write_upstream_path(

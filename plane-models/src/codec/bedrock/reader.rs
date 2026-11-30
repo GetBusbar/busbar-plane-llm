@@ -1,5 +1,5 @@
 use super::*;
-use crate::codec::dialect::ir_parse_error;
+use crate::codec::cold::ir_parse_error;
 use crate::codec::keys;
 use crate::codec::wire::{Json, Raw, Str};
 
@@ -238,14 +238,15 @@ impl ProtocolReader for BedrockReader {
             .or_else(|| body_identity(code))
             .or_else(|| body_identity(dunder_type));
 
-        // TODO(cold): a 400 body is classified on its lowercased text, as before.
+        // A 400 body is classified on its text, case-insensitively, as before; the refusal's
+        // provider code is owned on the cold path.
         let provider_code = if status == StatusCode::BAD_REQUEST {
             let has = |needle: &str| contains_ascii_ci(body, needle);
             if has("input is longer than the maximum number of tokens")
                 || (has(keys::MAXIMUM_TOKENS) && has(keys::REQUESTED))
                 || (has("exceeds the maximum") && (has(keys::TOKEN) || has(keys::CONTEXT)))
             {
-                Some(String::from(
+                Some(crate::codec::cold::refusal(
                     crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH,
                 ))
             } else {
@@ -425,7 +426,7 @@ impl BedrockReader {
                         read_bedrock_cache_point(cache_point),
                     );
                 } else if let Some(guard_content) = sys_val.member(super::GUARD_CONTENT) {
-                    let modelled = guard_content_block(guard_content);
+                    let modelled = guard_content_block(guard_content, &mut scratch);
                     guard_records.put(
                         keys::SYSTEM,
                         None,
@@ -552,7 +553,9 @@ impl BedrockReader {
                                         ));
                                         inner_origins.push(BlockOrigin::at(&RESULT_JSON));
                                     } else if let Some(image) = inner_val.member(keys::IMAGE) {
-                                        if let Some(block) = read_bedrock_image_block(image) {
+                                        if let Some(block) =
+                                            read_bedrock_image_block(image, &mut scratch)
+                                        {
                                             inner_content.push(block);
                                             inner_origins.push(BlockOrigin::at(&RESULT_IMAGE));
                                         }
@@ -561,12 +564,14 @@ impl BedrockReader {
                                         inner_content.push(bedrock_media_block(
                                             crate::codec::ir::IrMediaKind::Document,
                                             document,
+                                            &mut scratch,
                                         ));
                                         inner_origins.push(BlockOrigin::at(&RESULT_DOCUMENT));
                                     } else if let Some(video) = inner_val.member(super::VIDEO) {
                                         inner_content.push(bedrock_media_block(
                                             crate::codec::ir::IrMediaKind::Video,
                                             video,
+                                            &mut scratch,
                                         ));
                                         inner_origins.push(BlockOrigin::at(&RESULT_VIDEO));
                                     } else if let Some(sr) =
@@ -581,7 +586,7 @@ impl BedrockReader {
                             msg_content.push(result);
                             msg_origins.push(origin);
                         } else if let Some(image) = content_val.member(keys::IMAGE) {
-                            if let Some(block) = read_bedrock_image_block(image) {
+                            if let Some(block) = read_bedrock_image_block(image, &mut scratch) {
                                 msg_content.push(block);
                                 msg_origins.push(BlockOrigin::at(&MESSAGE_IMAGE));
                             }
@@ -620,7 +625,7 @@ impl BedrockReader {
                             );
                         } else if let Some(guard_content) = content_val.member(super::GUARD_CONTENT)
                         {
-                            let modelled = guard_content_block(guard_content);
+                            let modelled = guard_content_block(guard_content, &mut scratch);
                             guard_records.put(
                                 keys::MESSAGES,
                                 Some(msg_idx),
@@ -647,6 +652,7 @@ impl BedrockReader {
                             msg_content.push(bedrock_media_block(
                                 crate::codec::ir::IrMediaKind::Document,
                                 document,
+                                &mut scratch,
                             ));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_DOCUMENT));
                         } else if let Some(video) = content_val.member(super::VIDEO) {
@@ -662,6 +668,7 @@ impl BedrockReader {
                             msg_content.push(bedrock_media_block(
                                 crate::codec::ir::IrMediaKind::Video,
                                 video,
+                                &mut scratch,
                             ));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_VIDEO));
                         } else if let Some(sr) = content_val.member(super::SEARCH_RESULT_CAMEL) {
@@ -778,8 +785,10 @@ impl BedrockReader {
             .unwrap_or(false);
         ir.response_format = read_bedrock_response_format(obj);
         read_bedrock_request_metadata(obj, &mut ir.metadata);
-        // What this dialect does not model stays as it was written, with the parked records beside it.
-        let mut text = Vec::new();
+        // What this dialect does not model stays as it was written, with the parked records beside it,
+        // staged in the read's reused scratch text (cleared first, handed back after the capture).
+        let mut text = std::mem::take(&mut scratch.text);
+        text.clear();
         text.push(b'{');
         let mut first = true;
         body.members(|key, value| {
@@ -827,6 +836,7 @@ impl BedrockReader {
         {
             ir.extra = crate::codec::ir::IrMembers::from_raw(kept);
         }
+        scratch.text = text;
         let extra = std::mem::take(&mut ir.extra);
         crate::codec::carry::read_fields(super::map::REQUEST, extra.tree(), &mut ir);
         ir.extra = extra;
@@ -1122,9 +1132,7 @@ impl BedrockReader {
                     }
                 };
 
-                if let Some(tier) = read_served_tier(data) {
-                    usage.detail.service_tier = Some(tier);
-                }
+                read_served_tier(data, &mut usage.detail.service_tier);
                 out.push(IrStreamEvent::MessageDelta {
                     stop_reason: state.pending_stop_reason.take(),
                     stop_sequence: state.pending_stop_sequence.take(),
@@ -1144,10 +1152,12 @@ impl BedrockReader {
                 let message = data.member(keys::MESSAGE).and_then(Json::string);
 
                 let class = super::stream_error_class(exc);
-                // TODO(cold): a stream exception owns its signal.
+                // A stream exception owns its signal, built on the cold path.
                 out.push(IrStreamEvent::Error(crate::codec::protocol::IrError {
                     class,
-                    provider_signal: Some(message.unwrap_or_else(|| String::from(exc))),
+                    provider_signal: Some(
+                        message.unwrap_or_else(|| crate::codec::cold::refusal(exc)),
+                    ),
                     retry_after: None,
                 }));
             }
@@ -1169,6 +1179,8 @@ impl BedrockReader {
             return Err(ir_parse_error());
         }
         let obj = body;
+        // One scratch for the whole answer: its captures reuse the same buffers.
+        let mut scratch = crate::codec::wire::Scratch::default();
 
         for dropped in [
             super::TRACE,
@@ -1223,7 +1235,7 @@ impl BedrockReader {
                     let input = tool_use
                         .member(keys::INPUT)
                         .map_or_else(crate::codec::json::RawJson::null, |value| {
-                            value.capture_input(&mut crate::codec::wire::Scratch::default())
+                            value.capture_input(&mut scratch)
                         });
 
                     content.push(crate::codec::ir::IrBlock::ToolUse {
@@ -1260,7 +1272,7 @@ impl BedrockReader {
                         );
                     }
                 } else if let Some(image) = block_val.member(keys::IMAGE) {
-                    if let Some(block) = read_bedrock_image_block(image) {
+                    if let Some(block) = read_bedrock_image_block(image, &mut scratch) {
                         content.push(block);
                         block_origins
                             .response
@@ -1290,9 +1302,7 @@ impl BedrockReader {
         let trace = obj.member(TRACE);
 
         let mut usage = read_bedrock_usage(usage_obj)?;
-        if let Some(tier) = read_served_tier(body) {
-            usage.detail.service_tier = Some(tier);
-        }
+        read_served_tier(body, &mut usage.detail.service_tier);
 
         apply_guardrail_usage(&mut usage, guardrail_trace_units(trace)?);
 

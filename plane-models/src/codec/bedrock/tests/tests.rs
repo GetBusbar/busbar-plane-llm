@@ -3151,7 +3151,10 @@ fn test_no_cache_point_no_sentinel() {
 /// past it.
 #[test]
 fn test_splice_cache_points_out_of_range_does_not_panic() {
-    let mut arr = vec![busbar_plugin_sdk::json::json!({"text": "only block"})];
+    let mut arr: busbar_plugin_sdk::json::Array =
+        [busbar_plugin_sdk::json::json!({"text": "only block"})]
+            .into_iter()
+            .collect();
     let entries = vec![
         busbar_plugin_sdk::json::json!({"i": 999, "block": {"cachePoint": {"type": "default"}}}),
         // Missing fields are skipped, not panicked on.

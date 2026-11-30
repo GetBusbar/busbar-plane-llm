@@ -9,7 +9,7 @@ fn document_page_and_chunk_citations_roundtrip() {
             &crate::codec::json::legacy::to_contract(&wire).unwrap(),
         );
         assert_eq!(
-            citations::write_bedrock_citation(&citation).map(|w| ser(&w)),
+            citations::write_bedrock_citation(&citation, &mut Vec::new()).map(|w| ser(&w)),
             Some(wire)
         );
     }

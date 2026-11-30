@@ -304,9 +304,8 @@ impl StreamTranslate {
             |state| {
                 if let Some(staging) = staging {
                     // The Bedrock redacted-block staging reads the frame's bridge tree.
-                    if let Some(events) =
-                        staging.read(frame.event(), frame.tree(), state, open_blocks)?
-                    {
+                    let mut events = Vec::new();
+                    if staging.read(frame.event(), frame.tree(), state, open_blocks, &mut events)? {
                         return Ok(events);
                     }
                 }

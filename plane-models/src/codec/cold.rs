@@ -28,3 +28,15 @@ pub(crate) fn parser_refusal(body: &[u8], fallback: &'static str) -> String {
         None => String::from(fallback),
     }
 }
+
+/// The refusal of a body the IR reader cannot read: a client error carrying the `ir_parse` lane
+/// signal.
+#[cold]
+#[inline(never)]
+pub(crate) fn ir_parse_error() -> crate::codec::protocol::IrError {
+    crate::codec::protocol::IrError {
+        class: busbar_plugin_sdk::upstream::StatusClass::ClientError,
+        provider_signal: Some(refusal(crate::codec::framework::SIGNAL_IR_PARSE)),
+        retry_after: None,
+    }
+}
