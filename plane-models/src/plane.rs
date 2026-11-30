@@ -25,6 +25,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use busbar_plugin_sdk::fail::{fact, refused, Fail};
+use busbar_plugin_sdk::host::HostExt as _;
 use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::plugin::{BootLines, Describe, Endpoints, Lanes};
 use busbar_plugin_sdk::typed::plane::{Answer, Answers, Body, Out, Plane, Req, Sink, Target};

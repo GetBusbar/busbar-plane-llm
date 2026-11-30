@@ -8,7 +8,7 @@
 
 use std::fmt::{self, Write as _};
 
-use busbar_plugin_sdk::host::level;
+use busbar_plugin_sdk::host::{level, HostExt as _};
 use busbar_plugin_sdk::typed::Ctx;
 
 /// The most bytes one `random_into` call fills (IF §5.1).

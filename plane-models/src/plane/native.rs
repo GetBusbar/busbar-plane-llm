@@ -52,7 +52,7 @@
 //! public index counts unresolved public claims.
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
-use busbar_plugin_sdk::host::{Digest, Hash};
+use busbar_plugin_sdk::host::{Digest, Hash, HostExt as _};
 use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::typed::plane::{Answer, Answers, Body, Out, Req, Sink, Staged, Target};
 use busbar_plugin_sdk::typed::{Ctx, Full};
