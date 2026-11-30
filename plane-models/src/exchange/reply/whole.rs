@@ -493,7 +493,13 @@ fn json_inner(
         )
         .map_err(|error| error_text(&error))?
     };
-    crate::codec::chat_handle::drop_untranslatable_response(ctx.egress, rv);
+    // The answer walk judges the far end's body by its dialect's CHAT answer grammar: only a chat
+    // answer is read against it. Another operation's answer (an image, an embedding, a
+    // transcription) is read into its own IR, whose writer states each member it cannot carry; the
+    // chat grammar would name its carried members dropped (`data from openai` on an image).
+    if ctx.operation == OpVerb::CHAT {
+        crate::codec::chat_handle::drop_untranslatable_response(ctx.egress, rv);
+    }
 
     if checked.failed() {
         return Ok(Some(whole(
