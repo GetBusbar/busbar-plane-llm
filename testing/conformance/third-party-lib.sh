@@ -9,6 +9,8 @@
 #                      BUSBAR_BIN       the engine release binary under test (an absolute path)
 #                      TP_HOME          staged judges (the harness sets it: the staged tools directory)
 #                      TP_PORT_BASE     first of the loopback ports one launcher uses (default 18480)
+#                      CONFORMANCE_SELECTION  the row's selection cell (`select=a,b,...`; empty or `-`: none), set by
+#                                       the product driver; a launcher that reads it (tp_selection) runs exactly those ids
 # The binary needs a newer libc than the machine's: it runs in the ubuntu image, on the host network.
 # Secrets (admin token, signing key, caller key) are made here, kept in mode-600 files, never printed.
 set -euo pipefail
@@ -21,6 +23,19 @@ TP_ENGINE_IMAGE="${TP_ENGINE_IMAGE:-ubuntu:24.04}"
 TP_NGINX_IMAGE="${TP_NGINX_IMAGE:-nginx:stable}"
 
 tp_die() { echo "third-party: $*" >&2; exit 1; }
+
+tp_selection() { # the row's selection (CONFORMANCE_SELECTION) in TP_SELECTED, one id per element; empty when the row
+  # selects nothing (unset, empty or `-`), and then the launcher's own selection applies. Any other form is refused.
+  local cell="${CONFORMANCE_SELECTION:-}" ids
+  TP_SELECTED=()
+  case "$cell" in
+    "" | -) return 0 ;;
+    select=?*) ids=${cell#select=} ;;
+    *) tp_die "the row's selection '$cell' is not select=<id>,<id>,..." ;;
+  esac
+  case ",$ids," in *,,*) tp_die "the row's selection '$cell' names an empty id" ;; esac
+  IFS=, read -r -a TP_SELECTED <<< "$ids"
+}
 
 tp_setup() { # tp_setup <suite id>
   TP_SUITE=$1

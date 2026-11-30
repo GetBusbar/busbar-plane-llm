@@ -12,7 +12,8 @@
 # host network. The runner holds POST /v1/responses (plain and streamed) and POST /v1/responses/compact to the Open
 # Responses schema. It is the open specification derived from the Responses API, not OpenAI's own document: a pass is
 # published as `Open Responses compliance`.
-# SELECTION (an argument, never an edit): the runner's ten HTTP ids (basic-response, assistant-phase,
+# SELECTION (an argument, never an edit): the row's select= ids when the product driver passes one
+# (CONFORMANCE_SELECTION, OWNER RULING D1), each of which the runner must name; otherwise the runner's ten HTTP ids (basic-response, assistant-phase,
 # response-output-phase-schema, streaming-response, system-prompt, tool-calling, image-input, multi-turn,
 # compact-response, compact-missing-model). Not selected, NAMED `not served`: its seven WebSocket ids
 # (websocket-response, websocket-sequential-responses, websocket-continuation,
@@ -79,7 +80,16 @@ WANT=$(printf '%s\n' "${HTTP_IDS[@]}" "${WS_IDS[@]}" | sort)
 awk '/^    id: "/ { gsub(/.*id: "|",?$/, ""); id = $0 } /^    name: "/ { n = $0; gsub(/.*name: "|",?$/, "", n); print id "\t" n }' \
   "$SRC/src/lib/compliance-tests.ts" > "$CONFORMANCE_OUT/ids.tsv"
 for w in "${WS_IDS[@]}"; do printf '%s\tnot served (plane-models declares Responses over HTTP only: describe.rs)\n' "$w"; done > "$CONFORMANCE_OUT/not-served.tsv"
-FILTER=$(IFS=,; echo "${HTTP_IDS[*]}")
+# the row's selection when it has one (OWNER RULING D1: the claimed ids), each one the runner names; else the HTTP ids
+tp_selection
+if [ "${#TP_SELECTED[@]}" -gt 0 ]; then
+  for id in "${TP_SELECTED[@]}"; do
+    printf '%s\n' "$ALL" | grep -qxF -- "$id" || tp_die "the row selects $id, which the runner does not name"
+  done
+  FILTER=$(IFS=,; echo "${TP_SELECTED[*]}")
+else
+  FILTER=$(IFS=,; echo "${HTTP_IDS[*]}")
+fi
 
 DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); UP=$((TP_PORT_BASE + 2)); PEER=$((TP_PORT_BASE + 3))
 DATA2=$((TP_PORT_BASE + 4)); ADMIN2=$((TP_PORT_BASE + 5))

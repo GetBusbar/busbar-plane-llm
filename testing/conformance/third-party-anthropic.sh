@@ -56,14 +56,22 @@ tp_wait_http "http://127.0.0.1:$MOCK/_x-steady/health" 60 || tp_die "the SDK's m
 
 
 # The 5 parametrizations of test_path_params_retrieve (sync loose/strict, async loose/strict/aiohttp) raise in the
-# client before any request (an empty model_id), so they pass against the 404 peer and judge no server: they are
-# deselected by node id on all three legs (a selection argument, not an edit of the judge; card CF-ANTH-RERUN).
+# client before any request (an empty model_id), so they pass against the 404 peer and judge no server: without a
+# row selection they are deselected by node id on all three legs (a selection argument, not an edit of the judge; card
+# CF-ANTH-RERUN). When the row selects (CONFORMANCE_SELECTION, OWNER RULING D1: the claimed node ids), the judge runs
+# exactly those and nothing is deselected here.
 # `-rA` only asks pytest to name every case in its summary (busbar-conformance reads the legs case by case).
-DESELECT=(--deselect tests/api_resources/test_models.py::TestModels::test_path_params_retrieve
-  --deselect tests/api_resources/test_models.py::TestAsyncModels::test_path_params_retrieve)
+tp_selection
+if [ "${#TP_SELECTED[@]}" -gt 0 ]; then
+  SELECT=("${TP_SELECTED[@]}")
+else
+  SELECT=(tests/api_resources/test_messages.py tests/api_resources/test_models.py
+    --deselect tests/api_resources/test_models.py::TestModels::test_path_params_retrieve
+    --deselect tests/api_resources/test_models.py::TestAsyncModels::test_path_params_retrieve)
+fi
 
 leg() { # leg <name> <base url>: the judge's own command, one run
-  ( cd "$SDK" && TEST_API_BASE_URL="$2" UV_PYTHON='>=3.14.0' ./scripts/test tests/api_resources/test_messages.py tests/api_resources/test_models.py -rA "${DESELECT[@]}" ) \
+  ( cd "$SDK" && TEST_API_BASE_URL="$2" UV_PYTHON='>=3.14.0' ./scripts/test "${SELECT[@]}" -rA ) \
     > "$CONFORMANCE_OUT/$1.log" 2>&1 || true
   read -r P F S T <<< "$(tp_pytest_count "$CONFORMANCE_OUT/$1.log")"
   tp_result "$1" "$P" "$F" "$T" "$CONFORMANCE_OUT/$1.log"
