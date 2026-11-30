@@ -71,6 +71,8 @@ pub struct StreamTranslate {
     /// A frame the framing rewrote as bytes, and its trailing frame (reused across frames).
     frame_edit: Vec<u8>,
     frame_trailing: Vec<u8>,
+    /// One far-end frame's IR events, read into this list (reused across frames, emptied per read).
+    frame_events: Vec<IrStreamEvent>,
     bedrock_gemini: Option<BedrockGeminiStream>,
     bedrock_redacted: Option<RedactedStream>,
     /// A terminal frame was emitted by the Bedrock-to-Anthropic redacted block translator.
@@ -184,6 +186,7 @@ impl StreamTranslate {
             frames: crate::codec::proto_codec::Frames::default(),
             frame_edit: Vec::new(),
             frame_trailing: Vec::new(),
+            frame_events: Vec::new(),
             bedrock_gemini,
             bedrock_redacted,
             bedrock_redacted_terminal: None,
@@ -296,7 +299,10 @@ impl StreamTranslate {
         let reader = self.egress.reader();
         let staging = self.bedrock_redacted.as_mut();
         let open_blocks = &self.open_blocks;
-        let events = crate::codec::ir::drops::read_stream_frame(
+        // The frame's events are read into the stream's reused list, then drained out of it.
+        let mut events = std::mem::take(&mut self.frame_events);
+        events.clear();
+        let read = crate::codec::ir::drops::read_stream_frame(
             seam,
             reader,
             frame,
@@ -304,30 +310,31 @@ impl StreamTranslate {
             |state| {
                 if let Some(staging) = staging {
                     // The Bedrock redacted-block staging reads the frame's bridge tree.
-                    let mut events = Vec::new();
                     if staging.read(frame.event(), frame.tree(), state, open_blocks, &mut events)? {
-                        return Ok(events);
+                        return Ok(());
                     }
+                    // Not staged: the reader reads the frame afresh.
+                    events.clear();
                 }
-                Ok(reader.read_response_frame_events(host, frame, state))
+                reader.read_response_frame_events(host, frame, state, &mut events);
+                Ok(())
             },
         );
-        let events = match events {
-            Ok(events) => events,
-            Err(error) => {
-                self.recover_unread_stream_usage(frame, &[]);
-                self.fail_bedrock_redacted(host, error, out);
-                return;
-            }
-        };
+        if let Err(error) = read {
+            self.frame_events = events;
+            self.recover_unread_stream_usage(frame, &[]);
+            self.fail_bedrock_redacted(host, error, out);
+            return;
+        }
         self.recover_unread_stream_usage(frame, &events);
         if let Some(detail) = self.decode.chat_stream_tools.failure {
+            self.frame_events = events;
             self.fail_chat_stream(host, detail, out);
             return;
         }
         let failed_before_frame = self.upstream_error;
         let mut saw_stop = false;
-        for ev in events {
+        for ev in events.drain(..) {
             let is_stop = matches!(ev, IrStreamEvent::MessageStop);
             saw_stop |= is_stop;
             if !failed_before_frame && self.upstream_error && !self.message_stopped && is_stop {
@@ -337,6 +344,7 @@ impl StreamTranslate {
                 self.translate_ir_event(host, ingress_name, ev, out);
             }
         }
+        self.frame_events = events;
         self.note_source_frame(saw_stop);
         self.capture_responses_frame(frame, saw_stop);
     }
@@ -868,13 +876,15 @@ impl StreamTranslate {
             self.note_source_frame(self.decode.gemini_usage.ended());
             return;
         }
-        let events = self
-            .egress
+        // The frame's events are read into the stream's reused list, then drained out of it.
+        let mut events = std::mem::take(&mut self.frame_events);
+        events.clear();
+        self.egress
             .reader()
-            .read_response_frame_events(host, frame, &mut self.decode);
+            .read_response_frame_events(host, frame, &mut self.decode, &mut events);
         self.recover_unread_stream_usage(frame, &events);
         let mut saw_stop = false;
-        for ev in events {
+        for ev in events.drain(..) {
             saw_stop |= matches!(ev, IrStreamEvent::MessageStop);
             if let crate::codec::ir::IrStreamEvent::MessageStart { usage: Some(u), .. } = &ev {
                 self.start_usage = Some(u.clone());
@@ -892,6 +902,7 @@ impl StreamTranslate {
                 self.fold_reported_usage(&trailing);
             }
         }
+        self.frame_events = events;
         self.note_source_frame(saw_stop);
         self.capture_responses_frame(frame, saw_stop);
     }

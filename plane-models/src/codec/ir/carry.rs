@@ -671,8 +671,8 @@ impl Member<'_> {
 /// writer opens its record over (`wire::Obj::open_over_extra`), numbers as the request holds them.
 /// A row at `[under.0, name]` goes to the nested record `under.1` as a typed member. Any other row
 /// whose path nests is gathered as a tree in `nested` and written when the walk ends.
-struct ExtraSink<'m, 'r> {
-    out: &'m mut crate::codec::json::Extra,
+struct ExtraSink<'m, 'r, 'k> {
+    out: &'m mut crate::codec::json::ExtraOf<'k>,
     under: Option<(&'static str, &'m mut Record<'r>)>,
     nested: Map<String, Value>,
     req: &'m IrRequest,
@@ -713,7 +713,7 @@ fn carried_text(
     })
 }
 
-impl CarrySink for ExtraSink<'_, '_> {
+impl CarrySink for ExtraSink<'_, '_, '_> {
     fn put(&mut self, path: &[&'static str], value: Carried<'_>) -> bool {
         use crate::codec::wire::NumOut;
         if let (Some((name, record)), [head, key]) = (&mut self.under, path) {
@@ -765,11 +765,11 @@ pub fn write_fields_extra(
 
 /// As [`write_fields_extra`], with every row at `[under.0, name]` gathered into the nested record
 /// `under.1` (the writer adds its own members to it and writes it once, over the caller's object).
-pub fn write_fields_split<'r>(
+pub fn write_fields_split<'r, 'k>(
     table: Table,
     req: &IrRequest,
     egress: Egress,
-    out: &mut crate::codec::json::Extra,
+    out: &mut crate::codec::json::ExtraOf<'k>,
     under: Option<(&'static str, &mut Record<'r>)>,
     scratch: &mut crate::codec::wire::Scratch,
 ) {

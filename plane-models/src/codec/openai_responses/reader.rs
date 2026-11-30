@@ -262,10 +262,11 @@ impl ProtocolReader for ResponsesReader {
         _host: &dyn crate::codec::cells::CodecHost,
         frame: crate::codec::proto_codec::StreamFrame<'_>,
         state: &mut crate::codec::ir::StreamDecodeState,
-    ) -> Vec<IrStreamEvent> {
-        match legacy::to_contract(frame.tree()) {
-            Some(data) => self.events_from(frame.event(), &data, state),
-            None => Vec::new(),
+        out: &mut Vec<IrStreamEvent>,
+    ) {
+        // A tree reader: its events are handed over into the caller's list.
+        if let Some(data) = legacy::to_contract(frame.tree()) {
+            out.extend(self.events_from(frame.event(), &data, state));
         }
     }
 

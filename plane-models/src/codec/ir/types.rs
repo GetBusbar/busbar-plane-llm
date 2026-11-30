@@ -1797,6 +1797,9 @@ pub struct StreamDecodeState {
     pub(crate) gemini_usage: crate::codec::registry::StreamUsage,
     /// Serving model observed before Gemini sends its first content or terminal frame.
     pub(crate) gemini_pending_model: Option<String>,
+    /// A Gemini frame's token logprobs, read here first: an empty read keeps the room for the next
+    /// frame, a non-empty one is handed to its delta as it stands. Gemini reader only.
+    pub(crate) gemini_frame_logprobs: Vec<IrTokenLogprob>,
     /// Answer text streamed so far (GEM-16). Gemini states streamed citation offsets as UTF-8 byte
     /// offsets into the whole response while [`IrCitation::start_index`] is a character offset, so
     /// converting needs this text. Gemini reader only.

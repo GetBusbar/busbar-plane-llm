@@ -55,6 +55,15 @@ fn gemini_wire_call_id(obj: crate::codec::wire::Raw<'_>) -> Option<crate::codec:
         .filter(|id| !id.is_empty())
 }
 
+/// A call's id or name as the call ledger keys it: the request's own text, borrowed unless it spells
+/// an escape (then decoded once, as [`Str::decode`] reads it).
+fn ledger_text(text: crate::codec::wire::Str<'_>) -> std::borrow::Cow<'_, str> {
+    match text.plain() {
+        Some(plain) => std::borrow::Cow::Borrowed(plain),
+        None => std::borrow::Cow::Owned(text.decode()),
+    }
+}
+
 use crate::codec::ir::{IrBlockOrigin, IrBlockSource};
 
 static SYSTEM_PART_SOURCE: IrBlockSource = IrBlockSource {
@@ -257,8 +266,9 @@ impl ProtocolReader for GeminiReader {
         _host: &dyn crate::codec::cells::CodecHost,
         frame: crate::codec::proto_codec::StreamFrame<'_>,
         state: &mut crate::codec::ir::StreamDecodeState,
-    ) -> Vec<IrStreamEvent> {
-        read_frame_events(frame.raw(), state)
+        out: &mut Vec<IrStreamEvent>,
+    ) {
+        read_frame_events(frame.raw(), state, out);
     }
 
     /// Gemini reports no stream usage beside its frames' own reads.
@@ -532,19 +542,27 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                     msg_content.push(crate::codec::ir::IrBlock::text(text_val.decode()));
                     msg_origins.push(IrBlockOrigin::at(&REQUEST_PART_SOURCE));
                 } else if let Some(func_call) = part.member(FIELD_FUNCTION_CALL) {
-                    let name = func_call
-                        .member(keys::NAME)
-                        .and_then(Raw::str)
-                        .map(Str::decode)
-                        .unwrap_or_default();
+                    let name_text = func_call.member(keys::NAME).and_then(Raw::str);
+                    let name = name_text.map(Str::decode).unwrap_or_default();
 
                     let args = tool_input_of_args(func_call.member(FIELD_ARGS), &mut scratch);
 
-                    let id = gemini_wire_call_id(func_call)
+                    let wire_id = gemini_wire_call_id(func_call);
+                    let id = wire_id
                         .map(Str::decode)
                         .unwrap_or_else(|| synth_tool_call_id(tool_call_index, &name, ""));
                     tool_call_index += 1;
-                    call_ledger.record_call(&id, &name, turn);
+                    // The ledger keys the call by the request's own text; only a synthesized id,
+                    // which the request does not hold, is the ledger's own copy.
+                    let id_key = match wire_id {
+                        Some(wire_id) => ledger_text(wire_id),
+                        None => std::borrow::Cow::Owned(id.clone()),
+                    };
+                    call_ledger.record_call(
+                        id_key,
+                        name_text.map(ledger_text).unwrap_or_default(),
+                        turn,
+                    );
 
                     let thought_signature = part
                         .member(FIELD_THOUGHT_SIGNATURE)
@@ -563,12 +581,10 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                     let name = func_resp
                         .member(keys::NAME)
                         .and_then(Raw::str)
-                        .map(Str::decode)
+                        .map(ledger_text)
                         .unwrap_or_default();
+                    let explicit_id = gemini_call_id(func_resp);
                     let response = func_resp.member(keys::RESPONSE);
-
-                    let tool_use_id =
-                        call_ledger.pair_response(gemini_call_id(func_resp).as_deref(), &name);
 
                     let is_error = response.is_some_and(|o| {
                         o.is_object()
@@ -581,7 +597,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                         IrBlockOrigin::default()
                     };
                     msg_content.push(crate::codec::ir::IrBlock::ToolResult {
-                        tool_use_id,
+                        tool_use_id: String::new(),
                         content: Vec::new(),
                         is_error,
                         cache_control: None,
@@ -590,13 +606,19 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                         source: Some(&REQUEST_PART_SOURCE),
                         children: Vec::new(),
                     });
-                    // The result's text and media go straight into the result block and its
-                    // origin: the response's text first, then each media part.
+                    // The call it answers is paired straight into the result's id slot; the
+                    // result's text and media go straight into the result block and its origin:
+                    // the response's text first, then each media part.
                     if let (
-                        Some(crate::codec::ir::IrBlock::ToolResult { content, .. }),
+                        Some(crate::codec::ir::IrBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            ..
+                        }),
                         Some(origin),
                     ) = (msg_content.last_mut(), msg_origins.last_mut())
                     {
+                        call_ledger.pair_response_into(explicit_id.as_deref(), &name, tool_use_id);
                         content.push(crate::codec::ir::IrBlock::text(String::new()));
                         if let Some(crate::codec::ir::IrBlock::Text { text, .. }) =
                             content.last_mut()
@@ -752,7 +774,7 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
     if no_candidates {
         if let Some(block_reason) = prompt_block_reason(doc) {
             let usage = read_gemini_usage(doc)?;
-            return Ok(crate::codec::ir::IrResponse {
+            let mut response = crate::codec::ir::IrResponse {
                 logprobs: Vec::new(),
                 role: crate::codec::ir::IrRole::Assistant,
                 content: Vec::new(),
@@ -763,12 +785,15 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
                 created: None,
                 system_fingerprint: None,
                 stop_sequence: None,
-                safety: super::read_safety_ratings(doc, None),
+                safety: Vec::new(),
 
                 request_echo: None,
                 stop_detail: None,
                 ..Default::default()
-            });
+            };
+            // The verdicts are read straight into the answer's list.
+            super::read_safety_ratings(doc, None, &mut response.safety);
+            return Ok(response);
         }
     }
 
@@ -907,9 +932,13 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
 
     let usage = read_gemini_usage(doc)?;
 
-    let logprobs = read_gemini_logprobs(candidate.member(FIELD_LOGPROBS_RESULT));
+    // The logprobs and verdicts are read straight into the answer's lists.
+    response.logprobs.clear();
+    read_gemini_logprobs(
+        candidate.member(FIELD_LOGPROBS_RESULT),
+        &mut response.logprobs,
+    );
 
-    response.logprobs = logprobs;
     response.role = crate::codec::ir::IrRole::Assistant;
     response.stop_reason = stop_reason;
     response.usage = usage;
@@ -920,7 +949,8 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
         .and_then(gemini_rfc3339_to_epoch);
     response.system_fingerprint = None;
     response.stop_sequence = None;
-    response.safety = super::read_safety_ratings(doc, Some(candidate));
+    response.safety.clear();
+    super::read_safety_ratings(doc, Some(candidate), &mut response.safety);
     response.request_echo = None;
     response.stop_detail = None;
     Ok(response)
@@ -937,29 +967,28 @@ fn contains_ignore_ascii_case(body: &[u8], needle: &str) -> bool {
 
 /// A frame whose read was refused: that refusal alone, in the frame's own event buffer (the events
 /// read before it are discarded).
-fn only_error(mut out: Vec<IrStreamEvent>, error: IrError) -> Vec<IrStreamEvent> {
+fn only_error(out: &mut Vec<IrStreamEvent>, error: IrError) {
     out.clear();
     out.push(IrStreamEvent::Error(error));
-    out
 }
 
 /// One far-end stream frame, read where it lies, to its IR stream events.
 fn read_frame_events(
     data: Raw<'_>,
     state: &mut crate::codec::ir::StreamDecodeState,
-) -> Vec<IrStreamEvent> {
+    out: &mut Vec<IrStreamEvent>,
+) {
     use crate::codec::wire::Json as _;
-    let mut out: Vec<IrStreamEvent> = Vec::new();
 
     if !data.is_object() {
-        return out;
+        return;
     }
 
     state.gemini_usage.observe(data);
 
     if let Some(error) = stream_error(data, &mut state.gemini_usage) {
         out.push(IrStreamEvent::Error(error));
-        return out;
+        return;
     }
 
     let candidates_absent = candidates_absent(data);
@@ -972,7 +1001,7 @@ fn read_frame_events(
                 state.gemini_pending_model = Some(model.decode());
             }
         }
-        return out;
+        return;
     }
 
     if !state.started {
@@ -996,7 +1025,7 @@ fn read_frame_events(
     }
 
     if let Some(block_reason) = block_reason {
-        close_open_blocks(state, &mut out);
+        close_open_blocks(state, out);
         out.push(IrStreamEvent::MessageDelta {
             stop_reason: Some(prompt_block_stop_reason(&block_reason)),
             stop_sequence: None,
@@ -1004,7 +1033,7 @@ fn read_frame_events(
             stop_detail: None,
         });
         out.push(IrStreamEvent::MessageStop);
-        return out;
+        return;
     }
 
     let candidates = data
@@ -1024,7 +1053,7 @@ fn read_frame_events(
     }
 
     let Some(candidate) = candidates.and_then(|cands| cands.elems().next()) else {
-        return out;
+        return;
     };
     if let Some(content) = candidate.member(keys::CONTENT) {
         let role_ok = content
@@ -1040,7 +1069,7 @@ fn read_frame_events(
                 .flat_map(Raw::elems)
                 .enumerate()
             {
-                if let Err(error) = read_frame_part(part_index, part, data, state, &mut out) {
+                if let Err(error) = read_frame_part(part_index, part, data, state, out) {
                     return only_error(out, error);
                 }
             }
@@ -1131,8 +1160,14 @@ fn read_frame_events(
         }
     }
 
-    let stream_logprobs = read_gemini_logprobs(candidate.member(FIELD_LOGPROBS_RESULT));
-    if !stream_logprobs.is_empty() {
+    // The frame's logprobs are read into the stream's reused list; a non-empty read is handed to
+    // its delta as it stands.
+    state.gemini_frame_logprobs.clear();
+    read_gemini_logprobs(
+        candidate.member(FIELD_LOGPROBS_RESULT),
+        &mut state.gemini_frame_logprobs,
+    );
+    if !state.gemini_frame_logprobs.is_empty() {
         let ti = match state.text_index {
             Some(ti) if !state.text_block_closed => ti,
             _ => match state.claim_ir_index() {
@@ -1160,7 +1195,9 @@ fn read_frame_events(
         }
         out.push(IrStreamEvent::BlockDelta {
             index: ti,
-            delta: crate::codec::ir::IrDelta::LogprobsDelta(stream_logprobs),
+            delta: crate::codec::ir::IrDelta::LogprobsDelta(std::mem::take(
+                &mut state.gemini_frame_logprobs,
+            )),
         });
     }
 
@@ -1171,7 +1208,7 @@ fn read_frame_events(
             stop_reason = crate::codec::ir::IrStopReason::ToolUse;
         }
 
-        close_open_blocks(state, &mut out);
+        close_open_blocks(state, out);
 
         let usage = state.gemini_usage.terminal_usage();
 
@@ -1191,8 +1228,6 @@ fn read_frame_events(
         });
         out.push(IrStreamEvent::MessageStop);
     }
-
-    out
 }
 
 /// One part of a frame's first candidate to its IR stream events. `Err`: the stream's block

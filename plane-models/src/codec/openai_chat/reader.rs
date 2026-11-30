@@ -209,24 +209,24 @@ impl ProtocolReader for OpenAiReader {
         _host: &dyn crate::codec::cells::CodecHost,
         frame: crate::codec::proto_codec::StreamFrame<'_>,
         state: &mut crate::codec::ir::StreamDecodeState,
-    ) -> Vec<IrStreamEvent> {
+        out: &mut Vec<IrStreamEvent>,
+    ) {
         // Stage B: native (the frame's bridge tree).
         let data = frame.tree();
-        let mut out: Vec<IrStreamEvent> = Vec::new();
 
         if let Some(error) = read_native_stream_error(data) {
             state.chat_stream_tools.discard();
             out.push(IrStreamEvent::Error(error));
-            return out;
+            return;
         }
         if !data.is_object() {
-            return refuse_tool_stream(state, "OpenAI stream frame must be an object");
+            return refuse_tool_stream(state, "OpenAI stream frame must be an object", out);
         }
         if state.chat_stream_tools.finished {
             if let Ok(Some(usage)) = read_stream_usage(data) {
                 out.push(usage_delta(None, usage));
             }
-            return out;
+            return;
         }
 
         state
@@ -287,10 +287,10 @@ impl ProtocolReader for OpenAiReader {
                     || !state.open_tools.is_empty()
                     || state.next_ir_index > 0;
                 let index = if answer_started {
-                    close_text_block(state, &mut out);
+                    close_text_block(state, out);
                     let i = match state.claim_ir_index() {
                         Ok(index) => index,
-                        Err(_) => return refuse_tool_stream(state, STREAM_BLOCK_LIMIT),
+                        Err(_) => return refuse_tool_stream(state, STREAM_BLOCK_LIMIT, out),
                     };
                     state.tool_ir_index.insert(LATE_THINKING_KEY, i);
                     i
@@ -336,10 +336,10 @@ impl ProtocolReader for OpenAiReader {
             && text_delta.is_some_and(|t| !t.is_empty())
             && is_refusal != open_text_is_refusal(state)
         {
-            close_text_block(state, &mut out);
+            close_text_block(state, out);
         }
         if let Some(content) = text_delta.filter(|c| !(state.text_block_closed && c.is_empty())) {
-            close_thinking_block(state, &mut out);
+            close_thinking_block(state, out);
 
             if state.text_block_closed {
                 state.text_block_closed = false;
@@ -350,7 +350,7 @@ impl ProtocolReader for OpenAiReader {
                 None => {
                     let i = match state.claim_ir_index() {
                         Ok(index) => index,
-                        Err(_) => return refuse_tool_stream(state, STREAM_BLOCK_LIMIT),
+                        Err(_) => return refuse_tool_stream(state, STREAM_BLOCK_LIMIT, out),
                     };
                     state.text_index = Some(i);
                     i
@@ -390,14 +390,14 @@ impl ProtocolReader for OpenAiReader {
         };
         if !lp_entries.is_empty() {
             if !state.text_block_open {
-                close_thinking_block(state, &mut out);
+                close_thinking_block(state, out);
                 state.text_block_open = true;
                 let ti = match state.text_index {
                     Some(index) => index,
                     None => {
                         let index = match state.claim_ir_index() {
                             Ok(index) => index,
-                            Err(_) => return refuse_tool_stream(state, STREAM_BLOCK_LIMIT),
+                            Err(_) => return refuse_tool_stream(state, STREAM_BLOCK_LIMIT, out),
                         };
                         state.text_index = Some(index);
                         index
@@ -435,14 +435,16 @@ impl ProtocolReader for OpenAiReader {
                 );
             } else {
                 if !state.text_block_open {
-                    close_thinking_block(state, &mut out);
+                    close_thinking_block(state, out);
                     state.text_block_open = true;
                     let ti = match state.text_index {
                         Some(index) => index,
                         None => {
                             let index = match state.claim_ir_index() {
                                 Ok(index) => index,
-                                Err(_) => return refuse_tool_stream(state, STREAM_BLOCK_LIMIT),
+                                Err(_) => {
+                                    return refuse_tool_stream(state, STREAM_BLOCK_LIMIT, out)
+                                }
                             };
                             state.text_index = Some(index);
                             index
@@ -471,23 +473,23 @@ impl ProtocolReader for OpenAiReader {
             .filter(|v| !v.is_null())
         {
             let Some(tool_calls) = tool_calls.as_array() else {
-                return refuse_tool_stream(state, "OpenAI stream tool_calls must be an array");
+                return refuse_tool_stream(state, "OpenAI stream tool_calls must be an array", out);
             };
             if !tool_calls.is_empty() {
-                close_thinking_block(state, &mut out);
-                close_text_block(state, &mut out);
-                if let Err(detail) = read_modern_tools(state, tool_calls, &mut out) {
-                    return refuse_tool_stream(state, detail);
+                close_thinking_block(state, out);
+                close_text_block(state, out);
+                if let Err(detail) = read_modern_tools(state, tool_calls, out) {
+                    return refuse_tool_stream(state, detail, out);
                 }
             }
         } else if let Some(legacy) = delta
             .and_then(|d| d.get(keys::FUNCTION_CALL))
             .filter(|function| function.is_object())
         {
-            close_thinking_block(state, &mut out);
-            close_text_block(state, &mut out);
-            if let Err(error) = read_legacy_tool(state, legacy, &mut out) {
-                return refuse_tool_stream(state, error);
+            close_thinking_block(state, out);
+            close_text_block(state, out);
+            if let Err(error) = read_legacy_tool(state, legacy, out) {
+                return refuse_tool_stream(state, error, out);
             }
         }
 
@@ -504,14 +506,12 @@ impl ProtocolReader for OpenAiReader {
                 other => other,
             };
             let usage = chunk_usage.unwrap_or_else(|| empty_stream_usage(data));
-            if let Err(detail) = finish_chat_stream(state, reason, usage, &mut out) {
-                return refuse_tool_stream(state, detail);
+            if let Err(detail) = finish_chat_stream(state, reason, usage, out) {
+                return refuse_tool_stream(state, detail, out);
             }
         } else if let Some(usage) = chunk_usage {
             out.push(usage_delta(None, usage));
         }
-
-        out
     }
 
     fn recover_frame_usage(
@@ -862,13 +862,20 @@ pub(crate) fn read_native_stream_error(data: &serde_json::Value) -> Option<IrErr
     })
 }
 
-fn refuse_tool_stream(state: &mut StreamDecodeState, detail: &'static str) -> Vec<IrStreamEvent> {
+/// Fail the tool stream: the refusal alone goes onto `out` (the frame's events read before it are
+/// discarded).
+fn refuse_tool_stream(
+    state: &mut StreamDecodeState,
+    detail: &'static str,
+    out: &mut Vec<IrStreamEvent>,
+) {
     state.chat_stream_tools.fail(detail);
-    vec![IrStreamEvent::Error(IrError {
+    out.clear();
+    out.push(IrStreamEvent::Error(IrError {
         class: StatusClass::ServerError,
         provider_signal: Some(String::from(detail)),
         retry_after: None,
-    })]
+    }));
 }
 
 fn read_modern_tools(
@@ -966,7 +973,7 @@ pub(crate) fn read_stream_done(state: &mut StreamDecodeState) -> Vec<IrStreamEve
     };
     let mut out = Vec::new();
     if let Err(detail) = finish_chat_stream(state, reason, IrUsage::default(), &mut out) {
-        return refuse_tool_stream(state, detail);
+        refuse_tool_stream(state, detail, &mut out);
     }
     out
 }

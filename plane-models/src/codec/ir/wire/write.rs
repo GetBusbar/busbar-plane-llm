@@ -9,7 +9,7 @@ use super::canon::Canon;
 #[cfg(test)]
 use super::read::Num;
 use super::read::{Str, Unescaped};
-use crate::codec::json::{self, Extra};
+use crate::codec::json;
 use std::io::Write as _;
 
 /// `content` as a JSON string, quotes included, appended to `out`: the escapes `serde_json` writes.
@@ -201,7 +201,7 @@ type RestItem<'r> = (RestKey<'r>, &'r [u8]);
 enum Rest<'r> {
     None,
     Canon(super::canon::Members<'r>),
-    Extra(std::collections::btree_map::Iter<'r, std::borrow::Cow<'static, str>, json::RawJson>),
+    Extra(std::collections::btree_map::Iter<'r, std::borrow::Cow<'r, str>, json::RawJson>),
 }
 
 impl<'r> Rest<'r> {
@@ -273,7 +273,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     /// As [`Obj::open_over`], the pass-through members read from the IR's ordered map.
     pub fn open_over_extra(
         out: &'o mut Vec<u8>,
-        extra: &'r Extra,
+        extra: &'r json::ExtraOf<'r>,
         skip: &'r [&'r str],
         clash: Clash,
     ) -> Self {

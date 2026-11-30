@@ -607,7 +607,7 @@ const RESPONSE_ID_REJECT_THRESHOLD: u8 = crate::codec::dialect::BASE62_REJECT_TH
 /// Mint a Gemini-shaped `responseId` where the backend supplied none (cross-protocol). A native id
 /// is an opaque mixed-case alphanumeric token with no hyphen, hex-only class or embedded timestamp;
 /// a `{:x}-{:x}` timestamp-and-counter form was distinguishable and leaked the host clock.
-fn synth_response_id(host: &dyn crate::codec::cells::CodecHost) -> Option<String> {
+fn synth_response_id(host: &dyn crate::codec::cells::CodecHost) -> Option<ResponseIdToken> {
     let mut token = [b'0'; RESPONSE_ID_TOKEN_LEN];
     let mut filled = 0usize;
 
@@ -636,9 +636,29 @@ fn synth_response_id(host: &dyn crate::codec::cells::CodecHost) -> Option<String
         return None;
     }
 
-    let mut id = String::with_capacity(RESPONSE_ID_TOKEN_LEN);
-    id.push_str(std::str::from_utf8(&token).ok()?);
-    Some(id)
+    std::str::from_utf8(&token)
+        .is_ok()
+        .then_some(ResponseIdToken(token))
+}
+
+/// A minted `responseId`: its base62 characters, held where it was minted (a writer writes it from
+/// here; no `String` is made for it).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ResponseIdToken([u8; RESPONSE_ID_TOKEN_LEN]);
+
+impl std::ops::Deref for ResponseIdToken {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        // Minted from the base62 alphabet and checked when minted: always UTF-8.
+        std::str::from_utf8(&self.0).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Display for ResponseIdToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
 }
 
 /// Synthesize a stable, non-empty tool-call id for a Gemini `functionCall`. The wire carries none,
@@ -672,39 +692,60 @@ fn gemini_call_id<'a, J: crate::codec::wire::Json<'a>>(
 type GeminiNamedCalls = std::collections::BTreeSet<(usize, std::cmp::Reverse<usize>)>;
 
 #[derive(Default)]
-struct GeminiCallLedger {
-    calls: Vec<(String, String, usize)>,
-    by_id: std::collections::BTreeMap<String, std::collections::BTreeSet<usize>>,
-    by_name: std::collections::BTreeMap<String, GeminiNamedCalls>,
+struct GeminiCallLedger<'a> {
+    // The ids and names are the request's own text, borrowed where the wire spells no escape; a
+    // synthesized id is the one owned key.
+    calls: Vec<(LedgerText<'a>, LedgerText<'a>, usize)>,
+    by_id: std::collections::BTreeMap<LedgerText<'a>, std::collections::BTreeSet<usize>>,
+    by_name: std::collections::BTreeMap<LedgerText<'a>, GeminiNamedCalls>,
 }
 
-impl GeminiCallLedger {
-    fn record_call(&mut self, id: &str, name: &str, turn: usize) {
+/// A call's id or name as the ledger keys it.
+type LedgerText<'a> = std::borrow::Cow<'a, str>;
+
+impl<'a> GeminiCallLedger<'a> {
+    fn record_call(
+        &mut self,
+        id: impl Into<LedgerText<'a>>,
+        name: impl Into<LedgerText<'a>>,
+        turn: usize,
+    ) {
+        let (id, name) = (id.into(), name.into());
         let index = self.calls.len();
-        self.calls
-            .push((String::from(id), String::from(name), turn));
-        self.by_id
-            .entry(String::from(id))
-            .or_default()
-            .insert(index);
+        self.by_id.entry(id.clone()).or_default().insert(index);
         self.by_name
-            .entry(String::from(name))
+            .entry(name.clone())
             .or_default()
             .insert((turn, std::cmp::Reverse(index)));
+        self.calls.push((id, name, turn));
     }
 
-    fn answer(&mut self, index: usize) -> String {
+    /// Mark call `index` answered: neither its id nor its name pairs it again.
+    fn mark_answered(&mut self, index: usize) {
         let (id, name, turn) = &self.calls[index];
-        if let Some(indices) = self.by_id.get_mut(id) {
+        if let Some(indices) = self.by_id.get_mut(id.as_ref()) {
             indices.remove(&index);
         }
-        if let Some(indices) = self.by_name.get_mut(name) {
+        if let Some(indices) = self.by_name.get_mut(name.as_ref()) {
             indices.remove(&(*turn, std::cmp::Reverse(index)));
         }
-        id.clone()
     }
 
+    /// [`Self::pair_response_into`] as a `String` of its own.
+    #[cfg(test)]
     fn pair_response(&mut self, explicit_id: Option<&str>, name: &str) -> String {
+        let mut tool_use_id = String::new();
+        self.pair_response_into(explicit_id, name, &mut tool_use_id);
+        tool_use_id
+    }
+
+    /// The id a response answers, appended to `tool_use_id` (the IR result's own slot).
+    fn pair_response_into(
+        &mut self,
+        explicit_id: Option<&str>,
+        name: &str,
+        tool_use_id: &mut String,
+    ) {
         if let Some(id) = explicit_id {
             if let Some(index) = self
                 .by_id
@@ -712,9 +753,10 @@ impl GeminiCallLedger {
                 .and_then(|indices| indices.first())
                 .copied()
             {
-                self.answer(index);
+                self.mark_answered(index);
             }
-            return String::from(id);
+            tool_use_id.push_str(id);
+            return;
         }
         if let Some((_, std::cmp::Reverse(index))) = self
             .by_name
@@ -722,7 +764,9 @@ impl GeminiCallLedger {
             .and_then(|indices| indices.last())
             .copied()
         {
-            return self.answer(index);
+            self.mark_answered(index);
+            tool_use_id.push_str(&self.calls[index].0);
+            return;
         }
         tracing::warn!(
             tool_name = %name,
@@ -730,7 +774,7 @@ impl GeminiCallLedger {
              history; it is carried with the function name as its tool_use_id and a foreign \
              backend sees an orphan tool result"
         );
-        String::from(name)
+        tool_use_id.push_str(name);
     }
 }
 
@@ -1082,16 +1126,16 @@ fn gemini_rfc3339_to_epoch(s: &str) -> Option<u64> {
 }
 
 /// Gemini's `logprobsResult` (parallel arrays `chosenCandidates[i]` and `topCandidates[i].candidates[]`)
-/// zipped into neutral IR entries.
+/// zipped into neutral IR entries, appended to `read` (the IR's own list).
 fn read_gemini_logprobs<'a, J: crate::codec::wire::Json<'a>>(
     v: Option<J>,
-) -> Vec<crate::codec::ir::IrTokenLogprob> {
-    let mut read = Vec::new();
+    read: &mut Vec<crate::codec::ir::IrTokenLogprob>,
+) {
     let Some(chosen) = v
         .and_then(|lr| lr.member(FIELD_CHOSEN_CANDIDATES))
         .filter(|c| c.kind() == crate::codec::wire::Kind::Array)
     else {
-        return read;
+        return;
     };
     let mut tops = v
         .and_then(|lr| lr.member(FIELD_TOP_CANDIDATES))
@@ -1103,7 +1147,6 @@ fn read_gemini_logprobs<'a, J: crate::codec::wire::Json<'a>>(
             read.push(entry);
         }
     }
-    read
 }
 
 /// One chosen token and the alternatives at its position, read straight into the IR entry.
@@ -1537,15 +1580,28 @@ impl Default for GeminiWriter {
 }
 
 impl GeminiWriter {
-    /// Resolve entropy outside the stream lock, then publish the first successful identity.
-    fn carried_response_id(&self, mint: impl FnOnce() -> Option<String>) -> Option<String> {
+    /// Resolve entropy outside the stream lock, then publish the first successful identity: the
+    /// stream start's own `id`, else a minted one, written straight into the stream's slot.
+    fn carried_response_id(
+        &self,
+        id: Option<&str>,
+        host: &dyn crate::codec::cells::CodecHost,
+    ) -> Option<String> {
         if let Some(id) = self.stream.lock().response_id.clone() {
             return Some(id);
         }
-        let minted = mint();
+        let minted = match id {
+            Some(_) => None,
+            None => synth_response_id(host),
+        };
         let mut stream = self.stream.lock();
         if stream.response_id.is_none() {
-            stream.response_id = minted;
+            if let Some(id) = id.or(minted.as_deref()) {
+                stream
+                    .response_id
+                    .get_or_insert_with(String::new)
+                    .push_str(id);
+            }
         }
         stream.response_id.clone()
     }
@@ -1604,15 +1660,15 @@ mod df_map_audit_tests;
 mod thoughts_split_tests;
 
 /// A candidate's and the prompt's `safetyRatings[]` to IR safety verdicts: the category, with
-/// `blocked` as both `flagged` and `blocked`.
+/// `blocked` as both `flagged` and `blocked`, appended to `verdicts` (the IR's own list).
 fn read_safety_ratings<'a, J: crate::codec::wire::Json<'a>>(
     body: J,
     candidate: Option<J>,
-) -> Vec<crate::codec::ir::IrSafetyVerdict> {
+    verdicts: &mut Vec<crate::codec::ir::IrSafetyVerdict>,
+) {
     let prompt = body
         .member(FIELD_PROMPT_FEEDBACK)
         .and_then(|p| p.member(FIELD_SAFETY_RATINGS));
-    let mut verdicts = Vec::new();
     for ratings in [
         candidate.and_then(|c| c.member(FIELD_SAFETY_RATINGS)),
         prompt,
@@ -1635,7 +1691,6 @@ fn read_safety_ratings<'a, J: crate::codec::wire::Json<'a>>(
             });
         }
     }
-    verdicts
 }
 
 /// The IR safety verdicts as a candidate's `safetyRatings[]` onto `out` (one per category, with

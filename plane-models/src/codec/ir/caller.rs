@@ -172,8 +172,8 @@ impl ProtocolReader for Reader {
         _: &dyn CodecHost,
         _: StreamFrame<'_>,
         _: &mut StreamDecodeState,
-    ) -> Vec<IrStreamEvent> {
-        Vec::new()
+        _: &mut Vec<IrStreamEvent>,
+    ) {
     }
     fn clone_box(&self) -> Box<dyn ProtocolReader> {
         Box::new(*self)

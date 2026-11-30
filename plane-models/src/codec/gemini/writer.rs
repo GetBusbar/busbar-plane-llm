@@ -1159,7 +1159,7 @@ fn write_gemini_request(
     // The carried rows: top-level ones into the pass-through members, `generationConfig.*`
     // into its record, which the writer's own members join (they win over the caller's).
     let mut gen_config = crate::codec::carry::Record::new();
-    let mut rest = crate::codec::json::Extra::new();
+    let mut rest = crate::codec::json::ExtraOf::new();
     crate::codec::carry::write_fields_split(
         super::map::REQUEST,
         req,
@@ -1478,8 +1478,7 @@ impl GeminiWriter {
         };
         match ev {
             IrStreamEvent::MessageStart { id, model, .. } => {
-                let response_id =
-                    self.carried_response_id(|| id.clone().or_else(|| synth_response_id(host)));
+                let response_id = self.carried_response_id(id.as_deref(), host);
                 frames.push("", |out| {
                     let mut frame = Obj::open(out);
                     if let Some(model) = model {
@@ -1848,10 +1847,10 @@ fn caller_member(
 
 /// The caller's unknown members over the carried ones in `rest` (a shared name keeps the caller's
 /// value, as when it was inserted last); its `generationConfig` / `toolConfig` are written under
-/// the writer's own.
-fn carry_caller_members(
-    extra: &crate::codec::ir::IrMembers,
-    rest: &mut crate::codec::json::Extra,
+/// the writer's own. A bridge member is keyed by the request's own name, borrowed.
+fn carry_caller_members<'e>(
+    extra: &'e crate::codec::ir::IrMembers,
+    rest: &mut crate::codec::json::ExtraOf<'e>,
     scratch: &mut crate::codec::wire::Scratch,
 ) {
     match extra.canon() {
@@ -1871,10 +1870,8 @@ fn carry_caller_members(
                 if key == FIELD_GENERATION_CONFIG || key == keys::TOOL_CONFIG {
                     continue;
                 }
-                let mut name = String::with_capacity(key.len());
-                name.push_str(key);
                 rest.insert(
-                    std::borrow::Cow::Owned(name),
+                    std::borrow::Cow::Borrowed(key.as_str()),
                     crate::codec::json::legacy::raw(value, scratch),
                 );
             }

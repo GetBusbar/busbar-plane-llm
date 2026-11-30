@@ -1129,10 +1129,11 @@ pub trait ProtocolReader: Send + Sync {
         state: &mut crate::codec::ir::StreamDecodeState,
     ) -> Vec<IrStreamEvent> {
         let (text, cell) = tree_view_frame(data);
-        match StreamFrame::sse("", event_type, &text, &cell) {
-            Some(frame) => self.read_response_frame_events(host, frame, state),
-            None => Vec::new(),
+        let mut events = Vec::new();
+        if let Some(frame) = StreamFrame::sse("", event_type, &text, &cell) {
+            self.read_response_frame_events(host, frame, state, &mut events);
         }
+        events
     }
 
     /// Whether an event-stream header names a modeled event whose payload must be decoded.
@@ -1207,13 +1208,14 @@ pub trait ProtocolReader: Send + Sync {
 
     /// One far-end stream frame read into 0..n IR stream events, threading per-request decode
     /// state (Anthropic is 1:1 and ignores it; OpenAI's flat stream synthesizes block boundaries
-    /// from it).
+    /// from it), appended to `out`: the caller's reused per-frame list, emptied before the read.
     fn read_response_frame_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         frame: StreamFrame<'_>,
         state: &mut crate::codec::ir::StreamDecodeState,
-    ) -> Vec<IrStreamEvent>;
+        out: &mut Vec<IrStreamEvent>,
+    );
 
     /// Independently read native reported work when a parsed stream frame produced no
     /// usage-bearing content IR. The default reads none.

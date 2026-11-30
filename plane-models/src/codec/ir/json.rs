@@ -278,7 +278,11 @@ impl From<Value> for RawJson {
 }
 
 /// The IR's unknown top-level members: an ordered map, so a writer reads them in wire order.
-pub type Extra = std::collections::BTreeMap<std::borrow::Cow<'static, str>, RawJson>;
+pub type Extra = ExtraOf<'static>;
+
+/// Unknown members keyed by names that may borrow from what the writer reads (`'k`): a writer
+/// staging a request's members keys each by the request's own text, never a copy of it.
+pub type ExtraOf<'k> = std::collections::BTreeMap<std::borrow::Cow<'k, str>, RawJson>;
 
 /// [`wire::Json`] over the plane's own tree.
 mod tree_reads {

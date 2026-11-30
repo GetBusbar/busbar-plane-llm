@@ -130,14 +130,14 @@ impl ProtocolReader for CohereReader {
         _host: &dyn crate::codec::cells::CodecHost,
         frame: crate::codec::proto_codec::StreamFrame<'_>,
         state: &mut crate::codec::ir::StreamDecodeState,
-    ) -> Vec<IrStreamEvent> {
-        let mut out: Vec<IrStreamEvent> = Vec::new();
+        out: &mut Vec<IrStreamEvent>,
+    ) {
         let Some(data) = legacy::to_contract(frame.tree()) else {
-            return out;
+            return;
         };
         let data = &data;
         if data.as_str() == Some(crate::codec::dialect::SSE_DONE_SENTINEL) || !data.is_object() {
-            return out;
+            return;
         }
 
         let event_type_val = data.get(keys::TYPE).and_then(|t| t.as_str()).unwrap_or("");
@@ -176,9 +176,9 @@ impl ProtocolReader for CohereReader {
                     == Some(keys::THINKING) =>
             {
                 if cohere_open_thinking_index(state).is_none() {
-                    cohere_close_text_slot(state, &mut out);
+                    cohere_close_text_slot(state, out);
                     if let Some(index) =
-                        cohere_open_thinking_block(state, &mut out, &SOURCE_STREAM_THINKING_START)
+                        cohere_open_thinking_block(state, out, &SOURCE_STREAM_THINKING_START)
                     {
                         if let Some(text) = data
                             .get(keys::DELTA)
@@ -208,13 +208,13 @@ impl ProtocolReader for CohereReader {
                 let index = match cohere_open_thinking_index(state) {
                     Some(index) => Some(index),
                     None => {
-                        cohere_close_text_slot(state, &mut out);
-                        cohere_open_thinking_block(state, &mut out, &SOURCE_STREAM_THINKING_DELTA)
+                        cohere_close_text_slot(state, out);
+                        cohere_open_thinking_block(state, out, &SOURCE_STREAM_THINKING_DELTA)
                     }
                 };
                 let Some(index) = index else {
                     out.push(cohere_frame_limit_error());
-                    return out;
+                    return;
                 };
                 if !text.is_empty() {
                     out.push(IrStreamEvent::BlockDelta {
@@ -232,12 +232,12 @@ impl ProtocolReader for CohereReader {
                     let Some(index) = cohere_assign_tool_ir_index(state, TEXT_FRAME_BASE + seen)
                     else {
                         out.push(cohere_frame_limit_error());
-                        return out;
+                        return;
                     };
                     state.text_index = Some(index);
                     state.text_block_closed = false;
                 }
-                cohere_close_thinking_block(state, &mut out);
+                cohere_close_thinking_block(state, out);
 
                 if !state.text_block_open {
                     state.text_block_open = true;
@@ -278,7 +278,7 @@ impl ProtocolReader for CohereReader {
                 }
             }
             ET_CONTENT_DELTA if !state.text_block_closed => {
-                cohere_close_thinking_block(state, &mut out);
+                cohere_close_thinking_block(state, out);
 
                 let text_idx = cohere_text_ir_index(state);
                 if !state.text_block_open {
@@ -362,7 +362,7 @@ impl ProtocolReader for CohereReader {
             }
 
             ET_TOOL_PLAN_DELTA if !state.text_block_closed => {
-                cohere_close_thinking_block(state, &mut out);
+                cohere_close_thinking_block(state, out);
                 let plan_idx = cohere_text_ir_index(state);
                 if !state.text_block_open {
                     state.text_block_open = true;
@@ -392,14 +392,14 @@ impl ProtocolReader for CohereReader {
             }
             ET_CONTENT_END => {
                 if cohere_open_thinking_index(state).is_some() {
-                    cohere_close_thinking_block(state, &mut out);
+                    cohere_close_thinking_block(state, out);
                 } else {
-                    cohere_close_text_slot(state, &mut out);
+                    cohere_close_text_slot(state, out);
                 }
             }
             ET_MESSAGE_END => {
-                cohere_close_thinking_block(state, &mut out);
-                cohere_close_text_slot(state, &mut out);
+                cohere_close_thinking_block(state, out);
+                cohere_close_text_slot(state, out);
                 let raw_finish_reason = data
                     .get(keys::DELTA)
                     .and_then(|d| d.get(keys::FINISH_REASON))
@@ -428,7 +428,7 @@ impl ProtocolReader for CohereReader {
                     Ok(usage) => usage.unwrap_or_default(),
                     Err(refusal) => {
                         out.push(IrStreamEvent::Error(refusal));
-                        return out;
+                        return;
                     }
                 };
 
@@ -447,8 +447,8 @@ impl ProtocolReader for CohereReader {
                     Ok(index) => index,
                     Err(error) => return vec![IrStreamEvent::Error(error)],
                 };
-                cohere_close_thinking_block(state, &mut out);
-                cohere_close_text_slot(state, &mut out);
+                cohere_close_thinking_block(state, out);
+                cohere_close_text_slot(state, out);
                 let tc = data
                     .get(keys::DELTA)
                     .and_then(|d| d.get(keys::MESSAGE))
@@ -602,7 +602,7 @@ impl ProtocolReader for CohereReader {
 
             _ => {}
         }
-        for event in &out {
+        for event in out.iter() {
             if let IrStreamEvent::BlockDelta {
                 delta: crate::codec::ir::IrDelta::TextDelta(text),
                 ..
@@ -614,7 +614,6 @@ impl ProtocolReader for CohereReader {
                     .saturating_add(text.chars().count() as i64);
             }
         }
-        out
     }
 
     /// Only `message-end` bills or fails a stream; an escaped `type` is read whole.
