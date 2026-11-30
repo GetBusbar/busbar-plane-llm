@@ -1,8 +1,9 @@
 # What this plane supports, as claimed (busbar.plane.features/1; busbar-release docs/CONFORMANCE-FEATURES.md).
 # busbar-conformance runs third-party conformance cases for exactly these features. A case judging an unclaimed
 # feature does not count and is published as unclaimed.
-# DRAFT, PENDING OWNER REVIEW: ids and claims follow the claimed-surface proposal of 30 Nov (W9X-C). Ambiguous and
-# contradicted claims are commented out below, each naming the owner decision it waits on.
+# Ids and claims follow the claimed-surface proposal of 30 Nov (W9X-C) and the owner's rulings that day. A claimed
+# feature no third-party suite exists for stays claimed: busbar-release records it as no_third_party_suite (an absent
+# row stands for it), outside conformance, and our own Rust tests cover it. Features not claimed are listed at the end.
 schema = "busbar.plane.features/1"
 plane = "llm"
 
@@ -201,7 +202,7 @@ id = "llm.ui_message_stream"
 description = "Vercel UI Message Stream v1: POST /v1/ui-message-stream/{pool}"
 claimed_in = ["docs/protocols.md:100", "docs/protocols.md:362"]
 
-# Waiting on owner decision D7 (ambiguous claims):
+# Not claimed (decision D7):
 # [[feature]] id = "llm.responses.previous_response_id"    # previous_response_id on native Responses lanes (protocols.md:644)
 # [[feature]] id = "llm.responses.prompt_cache_options"    # prompt_cache_options / prewarm (README)
 # [[feature]] id = "llm.cross_protocol.translation"        # any caller protocol to any provider protocol (protocols.md:885-894)
@@ -210,4 +211,4 @@ claimed_in = ["docs/protocols.md:100", "docs/protocols.md:362"]
 # [[feature]] id = "llm.openai.audio.transcriptions.stream" # streamed transcription (not stated)
 # [[feature]] id = "llm.openai.chat_completions.audio_output" # chat audio output (not stated)
 # [[feature]] id = "llm.responses.web_search"              # hosted web search (citations claimed only)
-# Waiting on owner decision D2: llm.openai.models.retrieve is selected by llm-openai-sdk but claimed nowhere.
+# Not claimed: llm.openai.models.retrieve (decision D2; the llm-openai-sdk conformance row is dropped, Q2).
