@@ -161,8 +161,10 @@ pub trait OperationHandler: Send + Sync {
         host: &dyn CodecHost,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<Box<dyn IrHandle>, CodecError> {
-        match crate::codec::proto_codec::bridge_answer_bytes(answer) {
-            Ok(bytes) => self.read_response(host, &bytes),
+        match crate::codec::proto_codec::read_bridge_answer(answer, |bytes| {
+            self.read_response(host, bytes)
+        }) {
+            Ok(read) => read,
             Err(refusal) => Err(CodecError::Malformed(refusal)),
         }
     }

@@ -22,7 +22,7 @@ pub const BETA_PATH: &str = "/v1beta/models";
 /// The listing route every dialect shares.
 pub const PATH: &str = "/v1/models";
 /// Single-model lookup, using only the caller-visible catalog names.
-pub const MODEL_PATH_PREFIX: &str = "/v1/models/";
+const MODEL_PATH_PREFIX: &str = "/v1/models/";
 
 /// The dialect a listing at `path` answers in, read off the request's head `fields` (lower-case
 /// names, every value in arrival order): the fingerprint headers the dialects declare, each with

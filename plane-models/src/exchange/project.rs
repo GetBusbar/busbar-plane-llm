@@ -126,10 +126,14 @@ fn append_piece(out: &mut Option<String>, piece: &str) {
     }
 }
 
-/// The prompt view of `ir`: the system slot's text, and one `(role, text)` entry per turn.
-fn prompt(ir: &dyn IrFacts, has_tools: bool) -> (Option<String>, Vec<(String, String)>, bool) {
+/// The prompt view of `ir`: the system slot's text, and one `(role, text)` entry per turn written
+/// onto `turns` (the view's own list, empty on entry).
+fn prompt(
+    ir: &dyn IrFacts,
+    has_tools: bool,
+    turns: &mut Vec<(String, String)>,
+) -> (Option<String>, bool) {
     let mut system = None;
-    let mut turns: Vec<(String, String)> = Vec::new();
     let mut complete = !has_tools;
     for item in ir.content() {
         complete &= matches!(
@@ -156,12 +160,12 @@ fn prompt(ir: &dyn IrFacts, has_tools: bool) -> (Option<String>, Vec<(String, St
             }
         }
     }
-    for (_, text) in &mut turns {
+    for (_, text) in turns.iter_mut() {
         // Only the final terminator is extra. Earlier ones separate the pieces,
         // including empty pieces and pieces that already end in a newline.
         let _ = text.pop();
     }
-    (system.filter(|s| !s.is_empty()), turns, complete)
+    (system.filter(|s| !s.is_empty()), complete)
 }
 
 fn declared_tool_count(body: Raw<'_>, dialect: &str) -> usize {
@@ -229,18 +233,18 @@ pub fn project(arrived: &Arrived) -> HookView {
 /// Project a normalized request using the same conversation and shape for every hook.
 pub(crate) fn from_ir(ir: &dyn IrFacts, normalized_complete: bool, stream: bool) -> HookView {
     let shape = ir.shape();
-    let (system, turns, complete) = prompt(ir, shape.has_tools);
-    HookView {
-        text_complete: normalized_complete && complete && turns.len() == shape.turn_count,
-        turn_count: shape.turn_count,
-        text_chars: shape.text_chars,
-        tool_count: shape.tool_count.max(usize::from(shape.has_tools)),
-        max_tokens: shape.max_tokens,
-        stream,
-        system,
-        turns,
-        end_user: ir.end_user().map(String::from),
-    }
+    // The turns are written straight into the view that carries them.
+    let mut view = HookView::default();
+    let (system, complete) = prompt(ir, shape.has_tools, &mut view.turns);
+    view.text_complete = normalized_complete && complete && view.turns.len() == shape.turn_count;
+    view.turn_count = shape.turn_count;
+    view.text_chars = shape.text_chars;
+    view.tool_count = shape.tool_count.max(usize::from(shape.has_tools));
+    view.max_tokens = shape.max_tokens;
+    view.stream = stream;
+    view.system = system;
+    view.end_user = ir.end_user().map(String::from);
+    view
 }
 
 /// Apply a request-stage hook's rewrite to `arrived` in its own dialect: the dialect frames the

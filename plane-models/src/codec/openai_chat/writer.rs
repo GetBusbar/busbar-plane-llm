@@ -36,7 +36,7 @@ fn write_function_tool(tools: &mut crate::codec::wire::Arr<'_>, tool: &crate::co
         if tool.input_schema.is_null() {
             function.canon(
                 keys::PARAMETERS,
-                crate::codec::json::RawJson::empty_object().canon(),
+                crate::codec::wire::Canon::from_canonical(&b"{}"[..]),
             );
         } else {
             function.canon(keys::PARAMETERS, tool.input_schema.canon());
@@ -322,9 +322,8 @@ impl ProtocolWriter for OpenAiWriter {
                                 choice.null(keys::FINISH_REASON);
                                 choice.u64(keys::INDEX, 0);
                                 if let Some(wire) = choice.key(keys::LOGPROBS) {
-                                    crate::codec::json::legacy::write_into(
-                                        wire,
-                                        &crate::codec::logprob_wire::write_token_logprobs(lps),
+                                    crate::codec::logprob_wire::write_token_logprobs_into(
+                                        lps, wire,
                                     );
                                 }
                                 choice.close();
@@ -662,6 +661,89 @@ fn joined_or_null<'a>(
     }
 }
 
+/// The request writer's staging buffers (the messages array, one message, its content parts, a
+/// tool result's JSON part and its text), reused by every request this thread writes and cleared
+/// per use, so a request grows no fresh buffer once they have grown. Taken out for one write and
+/// put back after it ([`RequestStage::kept`]).
+#[derive(Default)]
+struct RequestStage {
+    messages: Vec<u8>,
+    staged: Vec<u8>,
+    content: Vec<u8>,
+    json: Vec<u8>,
+    text: String,
+}
+
+/// The most a staging buffer keeps between requests: one an outsized request grew past it is let
+/// go rather than held by the thread.
+const REQUEST_STAGE_KEEP: usize = 1 << 20;
+
+thread_local! {
+    static REQUEST_STAGE: std::cell::Cell<RequestStage> = const {
+        std::cell::Cell::new(RequestStage {
+            messages: Vec::new(),
+            staged: Vec::new(),
+            content: Vec::new(),
+            json: Vec::new(),
+            text: String::new(),
+        })
+    };
+}
+
+impl RequestStage {
+    /// The buffers worth keeping for the next request.
+    fn kept(mut self) -> Self {
+        keep_stage_buffer(&mut self.messages);
+        keep_stage_buffer(&mut self.staged);
+        keep_stage_buffer(&mut self.content);
+        keep_stage_buffer(&mut self.json);
+        if self.text.capacity() > REQUEST_STAGE_KEEP {
+            self.text = String::new();
+        }
+        self
+    }
+}
+
+/// Let `buf` go when it grew past [`REQUEST_STAGE_KEEP`].
+fn keep_stage_buffer(buf: &mut Vec<u8>) {
+    if buf.capacity() > REQUEST_STAGE_KEEP {
+        *buf = Vec::new();
+    }
+}
+
+/// The answer message's `annotations` entries onto `list`: each written text block's url citations,
+/// at character offsets counted across the text blocks written before it (refused text is not
+/// written, so neither annotated nor counted).
+fn write_message_annotations(
+    list: &mut crate::codec::wire::Arr<'_>,
+    resp: &crate::codec::ir::IrResponse,
+    flagged: bool,
+    refused_stop: bool,
+) {
+    let mut base = 0usize;
+    for (block_index, block) in resp.content.iter().enumerate() {
+        let _block_origin =
+            crate::codec::drops::block_scope(resp.block_origins.response.get(block_index));
+
+        if let crate::codec::ir::IrBlock::Text {
+            text,
+            citations,
+            refusal,
+            ..
+        } = block
+        {
+            if *refusal || (!flagged && refused_stop) {
+                continue;
+            }
+            super::super::url_citation_wire::write_chat_url_annotations(
+                list, text, base, citations,
+            );
+
+            base += text.chars().count();
+        }
+    }
+}
+
 impl OpenAiWriter {
     /// The whole answer, written once in key order onto `out`. `Err`: no id could be minted.
     fn build_response(
@@ -722,30 +804,6 @@ impl OpenAiWriter {
             .any(|b| matches!(b, crate::codec::ir::IrBlock::Text { refusal: true, .. }));
         let refused_stop = resp.stop_reason == Some(crate::codec::ir::IrStopReason::Refusal);
 
-        let mut base = 0usize;
-        let mut annotations = Vec::new();
-        for (block_index, block) in resp.content.iter().enumerate() {
-            let _block_origin =
-                crate::codec::drops::block_scope(resp.block_origins.response.get(block_index));
-
-            if let crate::codec::ir::IrBlock::Text {
-                text,
-                citations,
-                refusal,
-                ..
-            } = block
-            {
-                if *refusal || (!flagged && refused_stop) {
-                    continue;
-                }
-                annotations.extend(super::super::url_citation_wire::chat_url_annotations(
-                    text, base, citations,
-                ));
-
-                base += text.chars().count();
-            }
-        }
-
         let minted;
         let id: &str = match &resp.id {
             Some(id) => id.as_str(),
@@ -803,15 +861,17 @@ impl OpenAiWriter {
             if resp.logprobs.is_empty() {
                 choice.null(keys::LOGPROBS);
             } else if let Some(wire) = choice.key(keys::LOGPROBS) {
-                crate::codec::json::legacy::write_into(
-                    wire,
-                    &crate::codec::logprob_wire::write_token_logprobs(&resp.logprobs),
-                );
+                crate::codec::logprob_wire::write_token_logprobs_into(&resp.logprobs, wire);
             }
             if let Some(mut message) = choice.obj(keys::MESSAGE) {
-                if !annotations.is_empty() {
-                    if let Some(wire) = message.key(keys::ANNOTATIONS) {
-                        crate::codec::json::legacy::write_into(wire, &annotations);
+                let mark = message.mark();
+                if let Some(wire) = message.key(keys::ANNOTATIONS) {
+                    let mut list = crate::codec::wire::Arr::open(wire);
+                    write_message_annotations(&mut list, resp, flagged, refused_stop);
+                    let empty = list.is_empty();
+                    list.close();
+                    if empty {
+                        message.undo(mark);
                     }
                 }
                 if flagged {
@@ -960,11 +1020,16 @@ impl OpenAiWriter {
         // The messages, written once in order, each drop reported where it is met. A message is
         // staged first: the tool results it carries are listed before it, and it is left out when
         // they are all it carries.
-        let mut messages: Vec<u8> = Vec::new();
-        let mut staged: Vec<u8> = Vec::new();
-        let mut content: Vec<u8> = Vec::new();
-        let mut json: Vec<u8> = Vec::new();
-        let mut list = crate::codec::wire::Arr::open(&mut messages);
+        let mut stage = REQUEST_STAGE.take();
+        let RequestStage {
+            messages,
+            staged,
+            content,
+            json,
+            text,
+        } = &mut stage;
+        messages.clear();
+        let mut list = crate::codec::wire::Arr::open(messages);
 
         let system_role = req
             .system_role
@@ -1023,7 +1088,7 @@ impl OpenAiWriter {
             let mut content_items = false;
             content.clear();
             if !content_is_text {
-                let mut parts = crate::codec::wire::Arr::open(&mut content);
+                let mut parts = crate::codec::wire::Arr::open(content);
                 for (block_index, block) in msg.content.iter().enumerate() {
                     let _block_origin =
                         crate::codec::drops::block_scope(_message_origins.get(block_index));
@@ -1118,14 +1183,14 @@ impl OpenAiWriter {
             );
             staged.clear();
             let mut message = crate::codec::wire::Obj::open_over(
-                &mut staged,
+                staged,
                 rest,
                 &[LEGACY_FUNCTION_ROLE_KEY],
                 crate::codec::wire::Clash::FixedWins,
             );
             if content_items {
                 if let Some(out) = message.key(keys::CONTENT) {
-                    out.extend_from_slice(&content);
+                    out.extend_from_slice(content);
                 }
             } else if content_null && !content_blank {
                 message.null(keys::CONTENT);
@@ -1181,7 +1246,7 @@ impl OpenAiWriter {
                         ..
                     } = block
                     {
-                        let mut text = String::new();
+                        text.clear();
                         for (index, b) in result.iter().enumerate() {
                             let _origin = crate::codec::drops::child_scope(index);
                             match b {
@@ -1190,8 +1255,8 @@ impl OpenAiWriter {
                                 }
                                 crate::codec::ir::IrBlock::Json(v) => {
                                     json.clear();
-                                    v.write_into(&mut json);
-                                    if let Ok(rendered) = std::str::from_utf8(&json) {
+                                    v.write_into(json);
+                                    if let Ok(rendered) = std::str::from_utf8(json) {
                                         text.push_str(rendered);
                                     }
                                 }
@@ -1207,7 +1272,7 @@ impl OpenAiWriter {
                         }
 
                         let mut entry = list.obj();
-                        entry.str(keys::CONTENT, &text);
+                        entry.str(keys::CONTENT, text);
                         match extras.and_then(|e| e.get(LEGACY_FUNCTION_ROLE_KEY)) {
                             Some(fname) => {
                                 crate::codec::json::legacy::put(entry.key(keys::NAME), fname);
@@ -1226,7 +1291,7 @@ impl OpenAiWriter {
 
             let has_payload = !content_null || has_tool_calls;
             if !has_tool_result || has_payload || !emitted_tool_result {
-                list.item().extend_from_slice(&staged);
+                list.item().extend_from_slice(staged);
             }
         }
         list.close();
@@ -1366,7 +1431,7 @@ impl OpenAiWriter {
             obj.u64(key, max_tokens);
         }
         if let Some(out) = obj.key(keys::MESSAGES) {
-            out.extend_from_slice(&messages);
+            out.extend_from_slice(messages);
         }
         if let Some((model, true)) = lane {
             obj.str(keys::MODEL, model);
@@ -1417,6 +1482,7 @@ impl OpenAiWriter {
             obj.str(keys::USER, user);
         }
         obj.close();
+        REQUEST_STAGE.set(stage.kept());
     }
 }
 

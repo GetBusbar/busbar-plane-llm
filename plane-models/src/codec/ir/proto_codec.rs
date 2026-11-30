@@ -188,29 +188,10 @@ pub enum BodyRefused {
     Ir(IrError),
 }
 
-impl BodyRefused {
-    /// A refused request body's 400 carries the parser's own words where the parser refuses the
-    /// body (ERROR-TEXT GOLDENS, DES-PLANE-JSON r3 §4.1: the text every request reader gives), the
-    /// reader's refusal otherwise. One place for every reader, the span readers that override
-    /// [`ProtocolReader::read_request_body`] included. Cold: only a refused body is read again,
-    /// for its text. Use the default reader's `Value` parser: `IgnoredAny` skips string bytes
-    /// without checking UTF-8 and does not enforce the same recursion limit.
-    #[cold]
-    #[inline(never)]
-    #[must_use]
-    pub fn with_parser_text(self, body: &[u8]) -> Self {
-        match self {
-            Self::Tree(_) => self,
-            refused => serde_json::from_slice::<serde_json::Value>(body)
-                .map_or_else(Self::Tree, |_| refused),
-        }
-    }
-}
-
 /// The deepest nesting serde_json's default reader reads: its recursion limit refuses the 128th
 /// nested container. [`ProtocolReader::read_response_body`] refuses deeper bodies as that reader
 /// does, though the plane's own bound (`MAX_JSON_DEPTH`) reads one more.
-pub const SERDE_DEFAULT_DEPTH: usize = 127;
+const SERDE_DEFAULT_DEPTH: usize = 127;
 
 /// A request body read with every number keeping the caller's lexeme (`1e2` stays `1e2`, `-0` stays
 /// `-0`): the plane's tree of it, and the serde tree the shared carry helpers still take (read from
@@ -287,16 +268,36 @@ pub fn bridge_doc_bytes(doc: Doc<'_>) -> Option<Vec<u8>> {
     doc.tree().and_then(|tree| serde_json::to_vec(tree).ok())
 }
 
-/// The operation bridge (`OperationHandler::read_response_doc`'s default; Stage B: native): the
-/// answer's bridge tree written as `serde_json` writes it, the bytes the operation's reader was
-/// handed before.
+/// The most the answer bridge's buffer keeps between answers.
+const BRIDGE_KEEP: usize = 1 << 20;
+
+/// The operation bridge (`OperationHandler::read_response_doc`'s default; Stage B: native): `read`
+/// is handed the answer's bridge tree written as `serde_json` writes it, the bytes the operation's
+/// reader was handed before. The bytes are written into this thread's bridge buffer, reused across
+/// answers and cleared per use, so the bridge grows no fresh buffer per answer.
 ///
 /// # Errors
 /// The serializer's refusal text.
 #[cold]
 #[inline(never)]
-pub fn bridge_answer_bytes(answer: AnswerDoc<'_>) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(answer.tree()).map_err(|e| e.to_string())
+pub fn read_bridge_answer<R>(
+    answer: AnswerDoc<'_>,
+    read: impl FnOnce(&[u8]) -> R,
+) -> Result<R, String> {
+    thread_local! {
+        static BRIDGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    // Taken out for the read: a bridge nested inside `read` finds an empty buffer, never a lent one.
+    let mut bytes = BRIDGE.take();
+    bytes.clear();
+    let answered = serde_json::to_writer(&mut bytes, answer.tree())
+        .map(|()| read(&bytes))
+        .map_err(|e| e.to_string());
+    // An outsized answer's buffer is let go rather than held by the thread.
+    if bytes.capacity() <= BRIDGE_KEEP {
+        BRIDGE.set(bytes);
+    }
+    answered
 }
 
 /// Test-only: a test's answer tree as the bytes and kept bridge tree an [`AnswerDoc`] reads.
@@ -831,7 +832,7 @@ pub fn rewrite_member_into(
 /// The default hook rewrite over a body's tree ([`ProtocolWriter::rewrite_ingress_body_into`]):
 /// a `messages` array is replaced by the reply's and its `tools` are appended (a `tools` array
 /// created when absent). `false`: the body has no `messages` array; it is left untouched.
-pub fn rewrite_messages_and_tools(
+fn rewrite_messages_and_tools(
     obj: &mut serde_json::Map<String, serde_json::Value>,
     messages: &[serde_json::Value],
     tools: &[serde_json::Value],
@@ -868,7 +869,7 @@ pub fn rewrite_messages_and_tools(
 /// The default native error envelope, `{"error":{"message":..,"type":..}}`, appended to `out`
 /// (the bytes the tree default wrote: members in key order, strings escaped as the tree writer
 /// escapes them).
-pub fn write_default_error_envelope(kind: &str, message: &str, out: &mut Vec<u8>) {
+fn write_default_error_envelope(kind: &str, message: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(b"{\"error\":{\"message\":");
     crate::codec::wire::put_str(out, message);
     out.extend_from_slice(b",\"type\":");
@@ -903,7 +904,7 @@ pub fn probe_body_of<W: ProtocolWriter + ?Sized>(
 
 /// The router's model rewrite on a tree it shapes: a top-level `"model"` string inserted or
 /// overwritten with `model`; whether the body changed.
-pub fn rewrite_model_in_tree(body: &mut serde_json::Value, model: &str) -> bool {
+fn rewrite_model_in_tree(body: &mut serde_json::Value, model: &str) -> bool {
     if let Some(obj) = body.as_object_mut() {
         if obj.get("model").and_then(|m| m.as_str()) == Some(model) {
             return false;
@@ -917,7 +918,7 @@ pub fn rewrite_model_in_tree(body: &mut serde_json::Value, model: &str) -> bool 
 /// A whole answer's `metrics.latencyMs` written into a tree the router holds (Bedrock's
 /// per-response metrics): kept when the far end stated an integer one, else the attempt's elapsed
 /// time (`0` when the host measured none).
-pub fn inject_latency_metrics(value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
+fn inject_latency_metrics(value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
     const FIELD_METRICS: &str = "metrics";
     const FIELD_LATENCY_MS: &str = "latencyMs";
     if value
@@ -974,7 +975,7 @@ pub(crate) fn counted_dom() {
 /// Each frame of `frames` read back as a tree (the tree views of the byte stream write; a frame
 /// that does not read back is `null`).
 #[cfg(test)]
-pub fn frames_as_trees(frames: &Frames) -> Vec<(String, serde_json::Value)> {
+fn frames_as_trees(frames: &Frames) -> Vec<(String, serde_json::Value)> {
     frames
         .iter()
         .map(|(event, data)| {

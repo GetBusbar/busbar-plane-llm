@@ -1572,6 +1572,6 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
     };
 
     crate::codec::carry::read_fields(super::map::REQUEST, obj, &mut ir);
-    super::slots::read_tool_choice_slots(doc.member(keys::TOOL_CHOICE), &mut ir);
+    super::slots::read_tool_choice_slots(doc.member(keys::TOOL_CHOICE), &mut ir, &mut scratch);
     Ok(ir)
 }
