@@ -1,6 +1,7 @@
 const INITIAL_THINKING_INDEX: usize = 0;
 
-/// A `functionResponse.response` as the tool result's text. `response` must be a JSON object, so a
+/// A `functionResponse.response` as the tool result's text, written into `out` (the result block's
+/// own text, empty). `response` must be a JSON object, so a
 /// plain result rides in an `{"output": <result>}` envelope (the one the Gemini writer puts a text
 /// result in); read across to another dialect that envelope is the result itself, so a lone
 /// `output` member reads as its value: a string as its text, a number, boolean or array as its
@@ -10,13 +11,21 @@ const INITIAL_THINKING_INDEX: usize = 0;
 fn function_response_text(
     response: Option<crate::codec::wire::Raw<'_>>,
     scratch: &mut crate::codec::wire::Scratch,
-) -> String {
+    out: &mut String,
+) {
     use crate::codec::json::legacy;
     use crate::codec::wire::Raw;
-    // The JSON text as the shared tree wrote it (its spelling of numbers), until F4.
-    let text = |value: Raw<'_>| legacy::to_string(&legacy::tree(value)).unwrap_or_default();
+    // The JSON text as the shared tree wrote it (its spelling of numbers), until F4: written into
+    // the scratch text buffer, then onto `out`.
+    let text = |value: Raw<'_>, scratch: &mut crate::codec::wire::Scratch, out: &mut String| {
+        let mut bytes = core::mem::take(&mut scratch.text);
+        bytes.clear();
+        legacy::write_into(&mut bytes, &legacy::tree(value));
+        out.push_str(core::str::from_utf8(&bytes).unwrap_or_default());
+        scratch.text = bytes;
+    };
     let Some(response) = response else {
-        return text(Raw::new(b"null"));
+        return text(Raw::new(b"null"), scratch, out);
     };
     let mut members = 0usize;
     let mut output = None;
@@ -28,12 +37,13 @@ fn function_response_text(
         true
     });
     match output.filter(|_| members == 1) {
-        Some(result) if result.is_string() => result
-            .str()
-            .map(crate::codec::wire::Str::decode)
-            .unwrap_or_default(),
-        Some(result) if !result.is_object() && !result.is_null() => text(result),
-        _ => text(response),
+        Some(result) if result.is_string() => {
+            if let Some(result) = result.str() {
+                *out = result.decode();
+            }
+        }
+        Some(result) if !result.is_object() && !result.is_null() => text(result, scratch, out),
+        _ => text(response, scratch, out),
     }
 }
 
@@ -45,7 +55,7 @@ fn gemini_wire_call_id(obj: crate::codec::wire::Raw<'_>) -> Option<crate::codec:
         .filter(|id| !id.is_empty())
 }
 
-use crate::codec::ir::{IrBlockOrigin, IrBlockOrigins, IrBlockSource};
+use crate::codec::ir::{IrBlockOrigin, IrBlockSource};
 
 static SYSTEM_PART_SOURCE: IrBlockSource = IrBlockSource {
     dialect: COUNT_LABEL,
@@ -439,8 +449,9 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
     // One scratch for the exchange's captures and member walks, released when the read ends.
     let mut scratch = crate::codec::wire::Scratch::default();
 
-    let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
-    let mut block_origins = IrBlockOrigins::default();
+    // The request is read straight into the IR it returns: its blocks, messages, tools and their
+    // origins are pushed where the IR keeps them.
+    let mut ir = crate::codec::ir::IrRequest::default();
 
     let mut tool_call_index: usize = 0;
 
@@ -454,14 +465,14 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
         .flat_map(Raw::elems)
     {
         if let Some(text) = part.member(keys::TEXT).and_then(Raw::str) {
-            system_blocks.push(crate::codec::ir::IrBlock::text(text.decode()));
-            block_origins
+            ir.system
+                .push(crate::codec::ir::IrBlock::text(text.decode()));
+            ir.block_origins
                 .system
                 .push(IrBlockOrigin::at(&SYSTEM_PART_SOURCE));
         }
     }
 
-    let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
     if let Some(contents_val) = doc.member(FIELD_CONTENTS) {
         if !contents_val.is_array() {
             return Err(ir_parse_error());
@@ -476,13 +487,24 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                 Some(_) => return Err(ir_parse_error()),
             };
 
-            let mut msg_content = Vec::new();
-            let mut msg_origins = Vec::new();
-
             let parts_val = content_val.member(FIELD_PARTS);
             if parts_val.is_some_and(|pv| !pv.is_array()) {
                 return Err(ir_parse_error());
             }
+
+            // The turn's blocks and their origins go straight into the turn the IR keeps.
+            ir.messages.push(crate::codec::ir::IrMessage {
+                role,
+                content: Vec::new(),
+            });
+            ir.block_origins.messages.push(Vec::new());
+            let (Some(message), Some(msg_origins)) =
+                (ir.messages.last_mut(), ir.block_origins.messages.last_mut())
+            else {
+                // Both were pushed just above.
+                continue;
+            };
+            let msg_content = &mut message.content;
             for part in parts_val.into_iter().flat_map(Raw::elems) {
                 if part.member(FIELD_THOUGHT).and_then(Raw::as_bool) == Some(true) {
                     let text = part
@@ -544,7 +566,6 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                         .map(Str::decode)
                         .unwrap_or_default();
                     let response = func_resp.member(keys::RESPONSE);
-                    let response_text = function_response_text(response, &mut scratch);
 
                     let tool_use_id =
                         call_ledger.pair_response(gemini_call_id(func_resp).as_deref(), &name);
@@ -554,50 +575,56 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                             && o.member(keys::ERROR_WORD).is_some_and(|e| !e.is_null())
                             && o.member(keys::OUTPUT).is_none()
                     });
-                    let mut content = vec![crate::codec::ir::IrBlock::text(response_text)];
                     let response_origin = if response.is_some() {
                         IrBlockOrigin::at(&FUNCTION_RESPONSE_SOURCE)
                     } else {
                         IrBlockOrigin::default()
                     };
-                    let mut child_origins = vec![response_origin];
-
-                    for part in func_resp
-                        .member(FIELD_PARTS)
-                        .into_iter()
-                        .flat_map(Raw::elems)
-                    {
-                        if let Some(block) = read_gemini_media_part(part) {
-                            content.push(block);
-                            child_origins.push(IrBlockOrigin::at(&FUNCTION_RESPONSE_PART_SOURCE));
-                        }
-                    }
                     msg_content.push(crate::codec::ir::IrBlock::ToolResult {
                         tool_use_id,
-                        content,
+                        content: Vec::new(),
                         is_error,
                         cache_control: None,
                     });
                     msg_origins.push(IrBlockOrigin {
                         source: Some(&REQUEST_PART_SOURCE),
-                        children: child_origins,
+                        children: Vec::new(),
                     });
+                    // The result's text and media go straight into the result block and its
+                    // origin: the response's text first, then each media part.
+                    if let (
+                        Some(crate::codec::ir::IrBlock::ToolResult { content, .. }),
+                        Some(origin),
+                    ) = (msg_content.last_mut(), msg_origins.last_mut())
+                    {
+                        content.push(crate::codec::ir::IrBlock::text(String::new()));
+                        if let Some(crate::codec::ir::IrBlock::Text { text, .. }) =
+                            content.last_mut()
+                        {
+                            function_response_text(response, &mut scratch, text);
+                        }
+                        origin.children.push(response_origin);
+                        for part in func_resp
+                            .member(FIELD_PARTS)
+                            .into_iter()
+                            .flat_map(Raw::elems)
+                        {
+                            if let Some(block) = read_gemini_media_part(part) {
+                                content.push(block);
+                                origin
+                                    .children
+                                    .push(IrBlockOrigin::at(&FUNCTION_RESPONSE_PART_SOURCE));
+                            }
+                        }
+                    }
                 } else if let Some(block) = read_gemini_media_part(part) {
                     msg_content.push(block);
                     msg_origins.push(IrBlockOrigin::at(&REQUEST_PART_SOURCE));
                 }
             }
-
-            messages.push(crate::codec::ir::IrMessage {
-                role,
-                content: msg_content,
-            });
-            block_origins.messages.push(msg_origins);
         }
     }
 
-    let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
-    let mut hosted_tools: Vec<crate::codec::ir::IrHostedTool> = Vec::new();
     for tool_val in doc
         .member(keys::TOOLS)
         .filter(|tools| tools.is_array())
@@ -624,7 +651,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                 (None, None) => None,
             }
             .unwrap_or_else(RawJson::null);
-            tools.push(crate::codec::ir::IrTool {
+            ir.tools.push(crate::codec::ir::IrTool {
                 name: name.and_then(Raw::str).map(Str::decode).unwrap_or_default(),
                 description: description.and_then(Raw::str).map(Str::decode),
                 input_schema,
@@ -633,28 +660,28 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                 strict: None,
             });
         }
-        read_gemini_hosted_tools(tool_val, &mut scratch, &mut hosted_tools, &mut tools);
+        read_gemini_hosted_tools(tool_val, &mut scratch, &mut ir.hosted_tools, &mut ir.tools);
     }
 
     let gen_config = doc.member(FIELD_GENERATION_CONFIG);
-    let max_tokens = gen_config
+    ir.max_tokens = gen_config
         .and_then(|gc| gc.member(FIELD_MAX_OUTPUT_TOKENS))
         .and_then(Raw::as_i64)
         .filter(|&v| v > 0)
         .and_then(|v| u32::try_from(v).ok());
 
-    let response_format = read_gemini_response_format(gen_config, &mut scratch);
+    ir.response_format = read_gemini_response_format(gen_config, &mut scratch);
 
-    let logprobs = gen_config
+    ir.logprobs = gen_config
         .and_then(|gc| gc.member(FIELD_RESPONSE_LOGPROBS))
         .and_then(Raw::as_bool);
-    let top_logprobs = gen_config
+    ir.top_logprobs = gen_config
         .and_then(|gc| gc.member(keys::LOGPROBS))
         .and_then(Raw::as_u64)
         .and_then(|v| u32::try_from(v).ok());
 
     let thinking_config = gen_config.and_then(|gc| gc.member(FIELD_THINKING_CONFIG));
-    let reasoning = match thinking_config
+    ir.reasoning = match thinking_config
         .and_then(|tc| tc.member(FIELD_THINKING_BUDGET))
         .filter(|b| !b.is_null())
     {
@@ -671,37 +698,18 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
             .and_then(|level| short_text(level, read_gemini_thinking_level))
             .flatten(),
     };
-    let stream = doc.member("stream").and_then(Raw::as_bool).unwrap_or(false);
+    ir.stream = doc.member("stream").and_then(Raw::as_bool).unwrap_or(false);
 
     let tool_config = doc.member(keys::TOOL_CONFIG);
-    let tool_choice = read_gemini_tool_choice(tool_config);
+    ir.tool_choice = read_gemini_tool_choice(tool_config);
 
-    let allowed_tools = read_gemini_allowed_tools(tool_config);
+    read_gemini_allowed_tools(tool_config, &mut ir.allowed_tools);
 
-    let extra = read_gemini_unmodelled(doc, &mut scratch);
+    ir.extra = read_gemini_unmodelled(doc, &mut scratch);
 
-    let metadata = read_gemini_labels(doc.member(FIELD_LABELS), &mut scratch);
-    let mut ir = crate::codec::ir::IrRequest {
-        block_origins,
-        reasoning,
-        logprobs,
-        top_logprobs,
-        system: system_blocks,
-        messages,
-        tools,
-        max_tokens,
-        tool_choice,
-        stream,
-        response_format,
-        extra,
+    ir.metadata = read_gemini_labels(doc.member(FIELD_LABELS), &mut scratch);
 
-        metadata,
-        allowed_tools,
-        hosted_tools,
-
-        output_modalities: read_gemini_response_modalities(gen_config),
-        ..Default::default()
-    };
+    read_gemini_response_modalities(gen_config, &mut ir.output_modalities);
     crate::codec::carry::read_fields_doc(super::map::REQUEST, doc, &mut ir);
     Ok(ir)
 }
@@ -781,12 +789,14 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
         );
     }
 
-    let mut content: Vec<crate::codec::ir::IrBlock> = Vec::new();
-    let mut block_origins = IrBlockOrigins::default();
+    // The answer is read straight into the IR it returns: its blocks and their origins are pushed
+    // where the IR keeps them.
+    let mut response = crate::codec::ir::IrResponse::default();
 
     if let Some(block) = super::citations::read_grounding_record(candidate) {
-        content.push(block);
-        block_origins
+        response.content.push(block);
+        response
+            .block_origins
             .response
             .push(IrBlockOrigin::at(&GROUNDING_SOURCE));
     }
@@ -813,7 +823,7 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
                         text_of(thought_signature),
                         Some(crate::codec::ir::IrSignatureOrigin::Gemini),
                     );
-                content.push(crate::codec::ir::IrBlock::Thinking {
+                response.content.push(crate::codec::ir::IrBlock::Thinking {
                     text,
                     signature,
                     redacted: false,
@@ -821,13 +831,15 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
                     kind: Some(crate::codec::ir::IrThinkingKind::Summary),
                     signature_origin,
                 });
-                block_origins
+                response
+                    .block_origins
                     .response
                     .push(IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
             } else if let Some(text) = text_of(text) {
                 if !text.is_empty() {
-                    content.push(crate::codec::ir::IrBlock::text(text));
-                    block_origins
+                    response.content.push(crate::codec::ir::IrBlock::text(text));
+                    response
+                        .block_origins
                         .response
                         .push(IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
                 }
@@ -851,28 +863,30 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
                     });
                 tool_call_index += 1;
 
-                content.push(crate::codec::ir::IrBlock::ToolUse {
+                response.content.push(crate::codec::ir::IrBlock::ToolUse {
                     id,
                     name: name_val,
                     input: args,
                     cache_control: None,
                     thought_signature: text_of(thought_signature).filter(|s| !s.is_empty()),
                 });
-                block_origins
+                response
+                    .block_origins
                     .response
                     .push(IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
             }
 
             if let Some(block) = read_gemini_media_part(part) {
-                content.push(block);
-                block_origins
+                response.content.push(block);
+                response
+                    .block_origins
                     .response
                     .push(IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
             }
         }
     }
 
-    attach_gemini_citations_to_text_blocks(candidate, &mut content, &mut scratch);
+    attach_gemini_citations_to_text_blocks(candidate, &mut response.content, &mut scratch);
 
     let stop_reason = candidate
         .member(FIELD_FINISH_REASON)
@@ -881,7 +895,8 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
 
     let stop_reason = match stop_reason {
         Some(crate::codec::ir::IrStopReason::EndTurn)
-            if content
+            if response
+                .content
                 .iter()
                 .any(|b| matches!(b, crate::codec::ir::IrBlock::ToolUse { .. })) =>
         {
@@ -894,27 +909,21 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
 
     let logprobs = read_gemini_logprobs(candidate.member(FIELD_LOGPROBS_RESULT));
 
-    Ok(crate::codec::ir::IrResponse {
-        block_origins,
-        logprobs,
-        role: crate::codec::ir::IrRole::Assistant,
-        content,
-        stop_reason,
-        usage,
-        model,
-        id,
-
-        created: read_gemini_create_time(doc)
-            .as_deref()
-            .and_then(gemini_rfc3339_to_epoch),
-        system_fingerprint: None,
-        stop_sequence: None,
-        safety: super::read_safety_ratings(doc, Some(candidate)),
-
-        request_echo: None,
-        stop_detail: None,
-        ..Default::default()
-    })
+    response.logprobs = logprobs;
+    response.role = crate::codec::ir::IrRole::Assistant;
+    response.stop_reason = stop_reason;
+    response.usage = usage;
+    response.model = model;
+    response.id = id;
+    response.created = read_gemini_create_time(doc)
+        .as_deref()
+        .and_then(gemini_rfc3339_to_epoch);
+    response.system_fingerprint = None;
+    response.stop_sequence = None;
+    response.safety = super::read_safety_ratings(doc, Some(candidate));
+    response.request_echo = None;
+    response.stop_detail = None;
+    Ok(response)
 }
 
 /// Whether `needle` (lower-case ASCII) occurs in `body`, ASCII letters compared without case.
@@ -924,6 +933,14 @@ fn contains_ignore_ascii_case(body: &[u8], needle: &str) -> bool {
         && body
             .windows(needle.len())
             .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// A frame whose read was refused: that refusal alone, in the frame's own event buffer (the events
+/// read before it are discarded).
+fn only_error(mut out: Vec<IrStreamEvent>, error: IrError) -> Vec<IrStreamEvent> {
+    out.clear();
+    out.push(IrStreamEvent::Error(error));
+    out
 }
 
 /// One far-end stream frame, read where it lies, to its IR stream events.
@@ -1024,7 +1041,7 @@ fn read_frame_events(
                 .enumerate()
             {
                 if let Err(error) = read_frame_part(part_index, part, data, state, &mut out) {
-                    return vec![IrStreamEvent::Error(error)];
+                    return only_error(out, error);
                 }
             }
         }
@@ -1087,7 +1104,7 @@ fn read_frame_events(
                 Some(index) => index,
                 None => match state.claim_ir_index() {
                     Ok(index) => index,
-                    Err(error) => return vec![IrStreamEvent::Error(error)],
+                    Err(error) => return only_error(out, error),
                 },
             };
             if !state.text_block_open {
@@ -1119,7 +1136,7 @@ fn read_frame_events(
             Some(ti) if !state.text_block_closed => ti,
             _ => match state.claim_ir_index() {
                 Ok(index) => index,
-                Err(error) => return vec![IrStreamEvent::Error(error)],
+                Err(error) => return only_error(out, error),
             },
         };
         if !state.text_block_open {
@@ -1356,11 +1373,10 @@ fn read_frame_part(
                     });
                 }
             }
-            let mut args_text = String::with_capacity(args.canon().bytes().len());
-            args_text.push_str(core::str::from_utf8(args.canon().bytes()).unwrap_or_default());
+            // The captured text is handed to the delta as it is (no copy).
             out.push(IrStreamEvent::BlockDelta {
                 index: ir_idx,
-                delta: crate::codec::ir::IrDelta::InputJsonDelta(args_text),
+                delta: crate::codec::ir::IrDelta::InputJsonDelta(args.into_text()),
             });
         }
     }

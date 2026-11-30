@@ -195,6 +195,18 @@ impl RawJson {
         Canon::from_canonical(&self.0)
     }
 
+    /// The text as a `String`, taking over the allocation the IR kept (a static constant is copied);
+    /// empty when it is not UTF-8, which canonical text always is.
+    #[must_use]
+    pub fn into_text(self) -> String {
+        match self.0 {
+            std::borrow::Cow::Owned(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+            std::borrow::Cow::Borrowed(text) => {
+                core::str::from_utf8(text).unwrap_or_default().to_owned()
+            }
+        }
+    }
+
     /// The text `null` (a static constant: no allocation).
     #[must_use]
     pub fn null() -> RawJson {
