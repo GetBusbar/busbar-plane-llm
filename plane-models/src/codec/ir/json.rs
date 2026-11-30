@@ -146,7 +146,7 @@ impl RawJson {
     #[must_use]
     pub fn capture(value: Raw<'_>, scratch: &mut Scratch) -> Option<RawJson> {
         let mut out = Vec::with_capacity(value.bytes().len());
-        wire::respell(value, &mut out, scratch).then(|| Self(std::borrow::Cow::Owned(out)))
+        wire::respell(value, &mut out, scratch).then_some(Self(std::borrow::Cow::Owned(out)))
     }
 
     /// JSON carried inside a JSON string (OpenAI `arguments`): the string is decoded into
@@ -177,7 +177,7 @@ impl RawJson {
     pub fn capture_text(text: &[u8], scratch: &mut Scratch) -> Option<RawJson> {
         wire::document(text).ok().and_then(|document| {
             let mut out = Vec::with_capacity(text.len());
-            wire::respell(document, &mut out, scratch).then(|| Self(std::borrow::Cow::Owned(out)))
+            wire::respell(document, &mut out, scratch).then_some(Self(std::borrow::Cow::Owned(out)))
         })
     }
 

@@ -524,7 +524,6 @@ impl<'o> Arr<'o> {
     }
 
     /// An element as an unsigned integer.
-    #[cfg(test)]
     pub fn u64(&mut self, value: u64) {
         put_u64(self.item(), value);
     }
