@@ -426,7 +426,7 @@ impl BedrockReader {
                         read_bedrock_cache_point(cache_point),
                     );
                 } else if let Some(guard_content) = sys_val.member(super::GUARD_CONTENT) {
-                    let modelled = guard_content_block(guard_content);
+                    let modelled = guard_content_block(guard_content, &mut scratch);
                     guard_records.put(
                         keys::SYSTEM,
                         None,
@@ -553,7 +553,9 @@ impl BedrockReader {
                                         ));
                                         inner_origins.push(BlockOrigin::at(&RESULT_JSON));
                                     } else if let Some(image) = inner_val.member(keys::IMAGE) {
-                                        if let Some(block) = read_bedrock_image_block(image) {
+                                        if let Some(block) =
+                                            read_bedrock_image_block(image, &mut scratch)
+                                        {
                                             inner_content.push(block);
                                             inner_origins.push(BlockOrigin::at(&RESULT_IMAGE));
                                         }
@@ -562,12 +564,14 @@ impl BedrockReader {
                                         inner_content.push(bedrock_media_block(
                                             crate::codec::ir::IrMediaKind::Document,
                                             document,
+                                            &mut scratch,
                                         ));
                                         inner_origins.push(BlockOrigin::at(&RESULT_DOCUMENT));
                                     } else if let Some(video) = inner_val.member(super::VIDEO) {
                                         inner_content.push(bedrock_media_block(
                                             crate::codec::ir::IrMediaKind::Video,
                                             video,
+                                            &mut scratch,
                                         ));
                                         inner_origins.push(BlockOrigin::at(&RESULT_VIDEO));
                                     } else if let Some(sr) =
@@ -582,7 +586,7 @@ impl BedrockReader {
                             msg_content.push(result);
                             msg_origins.push(origin);
                         } else if let Some(image) = content_val.member(keys::IMAGE) {
-                            if let Some(block) = read_bedrock_image_block(image) {
+                            if let Some(block) = read_bedrock_image_block(image, &mut scratch) {
                                 msg_content.push(block);
                                 msg_origins.push(BlockOrigin::at(&MESSAGE_IMAGE));
                             }
@@ -621,7 +625,7 @@ impl BedrockReader {
                             );
                         } else if let Some(guard_content) = content_val.member(super::GUARD_CONTENT)
                         {
-                            let modelled = guard_content_block(guard_content);
+                            let modelled = guard_content_block(guard_content, &mut scratch);
                             guard_records.put(
                                 keys::MESSAGES,
                                 Some(msg_idx),
@@ -648,6 +652,7 @@ impl BedrockReader {
                             msg_content.push(bedrock_media_block(
                                 crate::codec::ir::IrMediaKind::Document,
                                 document,
+                                &mut scratch,
                             ));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_DOCUMENT));
                         } else if let Some(video) = content_val.member(super::VIDEO) {
@@ -663,6 +668,7 @@ impl BedrockReader {
                             msg_content.push(bedrock_media_block(
                                 crate::codec::ir::IrMediaKind::Video,
                                 video,
+                                &mut scratch,
                             ));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_VIDEO));
                         } else if let Some(sr) = content_val.member(super::SEARCH_RESULT_CAMEL) {
@@ -1126,9 +1132,7 @@ impl BedrockReader {
                     }
                 };
 
-                if let Some(tier) = read_served_tier(data) {
-                    usage.detail.service_tier = Some(tier);
-                }
+                read_served_tier(data, &mut usage.detail.service_tier);
                 out.push(IrStreamEvent::MessageDelta {
                     stop_reason: state.pending_stop_reason.take(),
                     stop_sequence: state.pending_stop_sequence.take(),
@@ -1175,6 +1179,8 @@ impl BedrockReader {
             return Err(ir_parse_error());
         }
         let obj = body;
+        // One scratch for the whole answer: its captures reuse the same buffers.
+        let mut scratch = crate::codec::wire::Scratch::default();
 
         for dropped in [
             super::TRACE,
@@ -1229,7 +1235,7 @@ impl BedrockReader {
                     let input = tool_use
                         .member(keys::INPUT)
                         .map_or_else(crate::codec::json::RawJson::null, |value| {
-                            value.capture_input(&mut crate::codec::wire::Scratch::default())
+                            value.capture_input(&mut scratch)
                         });
 
                     content.push(crate::codec::ir::IrBlock::ToolUse {
@@ -1266,7 +1272,7 @@ impl BedrockReader {
                         );
                     }
                 } else if let Some(image) = block_val.member(keys::IMAGE) {
-                    if let Some(block) = read_bedrock_image_block(image) {
+                    if let Some(block) = read_bedrock_image_block(image, &mut scratch) {
                         content.push(block);
                         block_origins
                             .response
@@ -1296,9 +1302,7 @@ impl BedrockReader {
         let trace = obj.member(TRACE);
 
         let mut usage = read_bedrock_usage(usage_obj)?;
-        if let Some(tier) = read_served_tier(body) {
-            usage.detail.service_tier = Some(tier);
-        }
+        read_served_tier(body, &mut usage.detail.service_tier);
 
         apply_guardrail_usage(&mut usage, guardrail_trace_units(trace)?);
 

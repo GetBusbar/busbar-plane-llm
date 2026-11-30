@@ -32,9 +32,9 @@ fn marker_merge_matches_insert_for_duplicates_and_out_of_range_positions() {
             for (index, block) in pending {
                 expected.insert(index.min(expected.len()), block);
             }
-            let mut actual = original;
+            let mut actual: busbar_plugin_sdk::json::Array = original.into_iter().collect();
             splice_cache_points(&mut actual, &entries);
-            assert_eq!(actual, expected);
+            assert_eq!(actual.as_slice(), expected.as_slice());
         }
     }
 }
@@ -59,6 +59,7 @@ fn document_bytes_precede_text_and_content_joining_is_preserved() {
         let block = bedrock_media_block(
             IrMediaKind::Document,
             &serde_json::json!({"format":"txt", "source":source}),
+            &mut crate::codec::wire::Scratch::default(),
         );
         let IrBlock::Media {
             source: IrImageSource::Base64 { data, .. },

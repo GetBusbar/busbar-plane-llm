@@ -647,13 +647,19 @@ fn member_text<'a>(
     }
 }
 
-/// A retained schema as the text Converse carries it in `textFormat`.
-fn schema_text(schema: &crate::codec::ir::IrJson) -> String {
+/// A retained schema as the JSON string Converse carries it in `textFormat`. A bridged tree is
+/// serialized onto the end of the caller's `scratch` and read back from there (`scratch` is left
+/// as it was given).
+fn schema_text(schema: &crate::codec::ir::IrJson, scratch: &mut Vec<u8>) -> Value {
     match schema.canon() {
-        Some(canon) => std::str::from_utf8(canon.bytes())
-            .map(String::from)
-            .unwrap_or_default(),
-        None => legacy::to_string(schema.tree()).unwrap_or_default(),
+        Some(canon) => Value::from(std::str::from_utf8(canon.bytes()).unwrap_or_default()),
+        None => {
+            let mark = scratch.len();
+            legacy::write_into(scratch, schema.tree());
+            let text = Value::from(std::str::from_utf8(&scratch[mark..]).unwrap_or_default());
+            scratch.truncate(mark);
+            text
+        }
     }
 }
 
@@ -699,12 +705,10 @@ fn write_json<'a, J: wire::Json<'a>>(out: &mut Vec<u8>, value: J) {
 
 /// `text` (JSON, from [`write_json`]) as the IR keeps pass-through JSON; `null` when it is not a
 /// document.
-fn captured(text: &[u8]) -> crate::codec::ir::IrJson {
+fn captured(text: &[u8], scratch: &mut wire::Scratch) -> crate::codec::ir::IrJson {
     wire::document(text)
         .ok()
-        .and_then(|document| {
-            crate::codec::json::RawJson::capture(document, &mut wire::Scratch::default())
-        })
+        .and_then(|document| crate::codec::json::RawJson::capture(document, scratch))
         .map_or_else(
             crate::codec::ir::IrJson::default,
             crate::codec::ir::IrJson::from_raw,
@@ -721,13 +725,16 @@ fn owned_json<'a, J: crate::codec::ir::JsonBridge<'a>>(value: J) -> crate::codec
         )
 }
 
-/// `{"format": format, key: member}` (`{}` when the member is absent) for a vendor image source.
+/// `{"format": format, key: member}` (`{}` when the member is absent) for a vendor image source,
+/// staged in the read's reused `scratch` text (cleared first, handed back after the capture).
 fn vendor_json<'a, J: wire::Json<'a>>(
     format: &str,
     key: &str,
     member: Option<J>,
+    scratch: &mut wire::Scratch,
 ) -> crate::codec::ir::IrJson {
-    let mut text = Vec::new();
+    let mut text = std::mem::take(&mut scratch.text);
+    text.clear();
     let mut object = wire::Obj::open(&mut text);
     object.str(keys::FORMAT, format);
     if let Some(out) = object.key(key) {
@@ -737,7 +744,9 @@ fn vendor_json<'a, J: wire::Json<'a>>(
         }
     }
     object.close();
-    captured(&text)
+    let kept = captured(&text, scratch);
+    scratch.text = text;
+    kept
 }
 
 /// Read a Converse `reasoningContent` block into an IR `Thinking`, or `None` when it carries
@@ -884,8 +893,11 @@ fn write_bedrock_search_result(sr: &crate::codec::ir::IrSearchResultParts<'_>) -
     let mut obj = Map::new();
     obj.insert(keys::SOURCE, json!(sr.source));
     obj.insert(keys::TITLE, json!(sr.title));
-    let mut parts: Vec<Value> = Vec::new();
-    parts.extend(sr.parts.iter().map(|text| json!({ (keys::TEXT): text })));
+    // The parts are built straight into the tree's own array.
+    let mut parts = busbar_plugin_sdk::json::Array::new();
+    for text in sr.parts.iter() {
+        parts.push(json!({ (keys::TEXT): text }));
+    }
     obj.insert(keys::CONTENT, Value::from(parts));
     if let Some(cfg) = sr.citations_config {
         obj.insert(keys::CITATIONS, plane_tree(cfg));
@@ -897,6 +909,7 @@ fn write_bedrock_search_result(sr: &crate::codec::ir::IrSearchResultParts<'_>) -
 fn bedrock_media_block<'a, J: wire::Json<'a>>(
     kind: crate::codec::ir::IrMediaKind,
     value: J,
+    scratch: &mut wire::Scratch,
 ) -> crate::codec::ir::IrBlock {
     let format = value
         .member(keys::FORMAT)
@@ -907,26 +920,43 @@ fn bedrock_media_block<'a, J: wire::Json<'a>>(
         .and_then(wire::Json::string)
         .filter(|s| !s.is_empty());
     let source = value.member(keys::SOURCE);
+    // The media type and the inline text's base64 are written straight into the IR's own fields.
     let ir_source = match source
         .and_then(|s| s.member(keys::BYTES))
         .and_then(wire::Json::string)
     {
-        Some(bytes) => crate::codec::ir::IrImageSource::Base64 {
-            media_type: bedrock_media_type_for_format(kind, &format),
-            data: bytes,
-        },
+        Some(bytes) => {
+            let mut ir_source = crate::codec::ir::IrImageSource::Base64 {
+                media_type: String::new(),
+                data: bytes,
+            };
+            if let crate::codec::ir::IrImageSource::Base64 { media_type, .. } = &mut ir_source {
+                push_media_type_for_format(kind, &format, media_type);
+            }
+            ir_source
+        }
 
-        None => match bedrock_document_text(source) {
-            Some(text) => crate::codec::ir::IrImageSource::Base64 {
-                media_type: String::from(bedrock_text_media_type(&format)),
-                data: busbar_plugin_sdk::media::base64_encode(text.as_bytes()),
-            },
-
-            None => crate::codec::ir::IrImageSource::Vendor {
-                vendor: VENDOR_NAME,
-                value: vendor_json(&format, keys::SOURCE, source),
-            },
-        },
+        None => {
+            let mut text_source = crate::codec::ir::IrImageSource::Base64 {
+                media_type: String::new(),
+                data: String::new(),
+            };
+            let mut encoded = false;
+            if let crate::codec::ir::IrImageSource::Base64 { media_type, data } = &mut text_source {
+                encoded = encode_document_text(source, data);
+                if encoded {
+                    media_type.push_str(bedrock_text_media_type(&format));
+                }
+            }
+            if encoded {
+                text_source
+            } else {
+                crate::codec::ir::IrImageSource::Vendor {
+                    vendor: VENDOR_NAME,
+                    value: vendor_json(&format, keys::SOURCE, source, scratch),
+                }
+            }
+        }
     };
 
     let (citations, context) = if kind == crate::codec::ir::IrMediaKind::Document {
@@ -950,40 +980,50 @@ fn bedrock_media_block<'a, J: wire::Json<'a>>(
     }
 }
 
-/// Inline text of a `DocumentSource` that carries text, not bytes: `text`, or `content[]` `{text}`
-fn bedrock_document_text<'a, J: wire::Json<'a>>(
-    source: Option<J>,
-) -> Option<std::borrow::Cow<'a, str>> {
-    let source = source?;
+/// Inline text of a `DocumentSource` that carries text, not bytes (`text`, or `content[]` `{text}`
+/// joined by line breaks), base64-encoded straight onto `data`, the joined text never copied out.
+/// `false`, `data` untouched, when the source carries no text.
+fn encode_document_text<'a, J: wire::Json<'a>>(source: Option<J>, data: &mut String) -> bool {
+    use base64::Engine as _;
+    use std::io::Write as _;
+    let Some(source) = source else {
+        return false;
+    };
     if let Some(t) = source.member(keys::TEXT).and_then(wire::Json::text) {
-        return Some(t);
+        base64::engine::general_purpose::STANDARD.encode_string(t.as_bytes(), data);
+        return true;
     }
-    let content = source
+    let Some(content) = source
         .member(keys::CONTENT)
-        .filter(|v| v.kind() == crate::codec::wire::Kind::Array)?;
+        .filter(|v| v.kind() == crate::codec::wire::Kind::Array)
+    else {
+        return false;
+    };
     let mut parts = content
         .elems()
         .filter_map(|p| p.member(keys::TEXT).and_then(wire::Json::text));
-    let first = parts.next()?;
-    let Some(second) = parts.next() else {
-        return Some(first);
+    let Some(first) = parts.next() else {
+        return false;
     };
-    let mut joined = String::new();
-    joined.push_str(&first);
-    joined.push('\n');
-    joined.push_str(&second);
+    // One base64 stream over the parts and their separators: the same text as the joined copy.
+    let mut encoder = base64::write::EncoderStringWriter::from_consumer(
+        data,
+        &base64::engine::general_purpose::STANDARD,
+    );
+    let _ = encoder.write_all(first.as_bytes());
     for part in parts {
-        joined.push('\n');
-        joined.push_str(&part);
+        let _ = encoder.write_all(b"\n");
+        let _ = encoder.write_all(part.as_bytes());
     }
-    Some(std::borrow::Cow::Owned(joined))
+    encoder.into_inner();
+    true
 }
 
 /// Mime type of a text document source: the format's own text type (`md`, `csv`, `html`, `txt`),
 /// else `text/plain`.
 fn bedrock_text_media_type(format: &str) -> &'static str {
     // Only the document table names a `text/` type; every other arm of
-    // [`bedrock_media_type_for_format`] is non-text, so it falls back to `text/plain`.
+    // [`push_media_type_for_format`] is non-text, so it falls back to `text/plain`.
     let mut buf = [0u8; LOWER_TOKEN_MAX];
     let token = ascii_lower_in(format, &mut buf).unwrap_or("");
     crate::codec::dialect::media_type(&[crate::codec::dialect::DOCUMENT_MEDIA_TYPES], token)
@@ -1026,33 +1066,34 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 }
 
 /// Converse's bare container token (`pdf`, `csv`, `mp4`) to a mime type. Unknown tokens fall back to
-/// the kind's generic type rather than inventing `application/<token>`.
-fn bedrock_media_type_for_format(kind: crate::codec::ir::IrMediaKind, format: &str) -> String {
+/// the kind's generic type rather than inventing `application/<token>`. Written onto the end of
+/// `out` (the IR's own `media_type`).
+fn push_media_type_for_format(kind: crate::codec::ir::IrMediaKind, format: &str, out: &mut String) {
     let mut buf = [0u8; LOWER_TOKEN_MAX];
     let token = ascii_lower_in(format, &mut buf).unwrap_or("");
     if let Some(m) =
         crate::codec::dialect::media_type(&[crate::codec::dialect::DOCUMENT_MEDIA_TYPES], token)
     {
-        return String::from(m);
+        out.push_str(m);
+        return;
     }
     match token {
-        DOC => String::from(APPLICATION_MSWORD),
+        DOC => out.push_str(APPLICATION_MSWORD),
         DOCX => {
-            String::from(APPLICATION_VND_OPENXMLFORMATS_OFFICEDOCUMENT_WORDPROCESSINGML_DOCUMENT)
+            out.push_str(APPLICATION_VND_OPENXMLFORMATS_OFFICEDOCUMENT_WORDPROCESSINGML_DOCUMENT)
         }
-        XLS => String::from(APPLICATION_VND_MS_EXCEL),
-        XLSX => String::from(APPLICATION_VND_OPENXMLFORMATS_OFFICEDOCUMENT_SPREADSHEETML_SHEET),
+        XLS => out.push_str(APPLICATION_VND_MS_EXCEL),
+        XLSX => out.push_str(APPLICATION_VND_OPENXMLFORMATS_OFFICEDOCUMENT_SPREADSHEETML_SHEET),
         FORMAT_MP4 | MOV | WEBM | FLV | MPEG | MPG | WMV | MKV => {
-            let mut media_type = String::from("video/");
-            media_type.push_str(format);
-            media_type
+            out.push_str("video/");
+            out.push_str(format);
         }
-        THREE_GP => String::from("video/3gpp"),
-        _ => match kind {
-            crate::codec::ir::IrMediaKind::Document => String::from("application/octet-stream"),
-            crate::codec::ir::IrMediaKind::Audio => String::from("audio/mpeg"),
-            crate::codec::ir::IrMediaKind::Video => String::from("video/mp4"),
-        },
+        THREE_GP => out.push_str("video/3gpp"),
+        _ => out.push_str(match kind {
+            crate::codec::ir::IrMediaKind::Document => "application/octet-stream",
+            crate::codec::ir::IrMediaKind::Audio => "audio/mpeg",
+            crate::codec::ir::IrMediaKind::Video => "video/mp4",
+        }),
     }
 }
 
@@ -1280,13 +1321,16 @@ fn bedrock_text_format_representable(rf: &crate::codec::ir::IrResponseFormat) ->
     rf.json && rf.schema.is_some()
 }
 
-fn write_bedrock_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Option<Value> {
+fn write_bedrock_text_format(
+    rf: &crate::codec::ir::IrResponseFormat,
+    scratch: &mut Vec<u8>,
+) -> Option<Value> {
     if !rf.json {
         return None;
     }
     let schema = rf.schema.as_ref()?;
     let mut js = Map::new();
-    js.insert(keys::SCHEMA, json!(schema_text(schema)));
+    js.insert(keys::SCHEMA, schema_text(schema, scratch));
     if let Some(n) = rf.name.as_deref().filter(|s| !s.is_empty()) {
         js.insert(keys::NAME, json!(n));
     }
@@ -1325,7 +1369,12 @@ fn set_preceding_block_cache_control(
 
 /// Splice captured `cachePoint` blocks back into a written content array at the original absolute
 /// positions, reconstructing the native ordering on a same-protocol passthrough.
-fn splice_cache_points(arr: &mut Vec<Value>, entries: &[Value]) {
+/// `entries` (`{ "i", "block" }` records, in stash order: several stashes chain) are spliced in
+/// place, in the array itself.
+fn splice_cache_points<'v>(
+    arr: &mut busbar_plugin_sdk::json::Array,
+    entries: impl IntoIterator<Item = &'v Value>,
+) {
     // Keyed by `(index, arrival order)`: ordered by index at insertion, ties in stash order.
     let mut pending: std::collections::BTreeMap<(usize, usize), Value> =
         std::collections::BTreeMap::new();
@@ -1339,37 +1388,19 @@ fn splice_cache_points(arr: &mut Vec<Value>, entries: &[Value]) {
         let seq = pending.len();
         pending.insert((idx as usize, seq), block.clone());
     }
-    // Sorted insertions can only affect the uncommitted suffix. Keep that suffix in a
-    // deque so duplicate indices retain Vec::insert's reverse ordering without shifts.
-    let mut original = std::mem::take(arr).into_iter();
-    let mut suffix = std::collections::VecDeque::new();
+    // Each block goes where an insertion at its index (clamped to the end) puts it, in order:
+    // a later block at a duplicate index lands before the earlier one.
     for ((idx, _), block) in pending {
-        while arr.len() < idx {
-            let Some(next) = suffix.pop_front().or_else(|| original.next()) else {
-                break;
-            };
-            arr.push(next);
-        }
-        suffix.push_front(block);
+        let at = idx.min(arr.len());
+        arr.insert(at, block);
     }
-    arr.extend(suffix);
-    arr.extend(original);
-}
-
-/// Concatenate two optional `{ "i", "block" }` slices (e.g. the `cachePoint` and `guardContent`
-fn merge_marker_entries(a: Option<&[Value]>, b: Option<&[Value]>) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
-    if let Some(entries) = a {
-        out.extend_from_slice(entries);
-    }
-    if let Some(entries) = b {
-        out.extend_from_slice(entries);
-    }
-    out
 }
 
 /// Read a Converse `image` block into an `IrBlock::Image`, or `None` when it has no usable source.
-fn read_bedrock_image_block<'a, J: wire::Json<'a>>(image: J) -> Option<crate::codec::ir::IrBlock> {
+fn read_bedrock_image_block<'a, J: wire::Json<'a>>(
+    image: J,
+    scratch: &mut wire::Scratch,
+) -> Option<crate::codec::ir::IrBlock> {
     let format_str = image
         .member(keys::FORMAT)
         .and_then(wire::Json::text)
@@ -1380,18 +1411,24 @@ fn read_bedrock_image_block<'a, J: wire::Json<'a>>(image: J) -> Option<crate::co
         .and_then(|s| s.member(keys::BYTES))
         .and_then(wire::Json::string)
     {
-        return Some(crate::codec::ir::IrBlock::Image {
+        let mut block = crate::codec::ir::IrBlock::Image {
             source: crate::codec::ir::IrImageSource::Base64 {
-                media_type: {
-                    let mut media_type = String::from("image/");
-                    media_type.push_str(&format_str);
-                    media_type
-                },
+                media_type: String::new(),
                 data: bytes,
             },
             cache_control: None,
             detail: None,
-        });
+        };
+        // The media type is written straight into the IR's own field.
+        if let crate::codec::ir::IrBlock::Image {
+            source: crate::codec::ir::IrImageSource::Base64 { media_type, .. },
+            ..
+        } = &mut block
+        {
+            media_type.push_str("image/");
+            media_type.push_str(&format_str);
+        }
+        return Some(block);
     }
 
     if let Some(s3_location) = source.and_then(|s| s.member(S3_LOCATION)) {
@@ -1399,7 +1436,7 @@ fn read_bedrock_image_block<'a, J: wire::Json<'a>>(image: J) -> Option<crate::co
             return Some(crate::codec::ir::IrBlock::Image {
                 source: crate::codec::ir::IrImageSource::Vendor {
                     vendor: VENDOR_NAME,
-                    value: vendor_json(&format_str, S3_LOCATION, Some(s3_location)),
+                    value: vendor_json(&format_str, S3_LOCATION, Some(s3_location), scratch),
                 },
                 cache_control: None,
                 detail: None,
@@ -1412,7 +1449,10 @@ fn read_bedrock_image_block<'a, J: wire::Json<'a>>(image: J) -> Option<crate::co
 
 /// A `guardContent` block's content (BED-02): `{text: {text, qualifiers}}` is prompt text and
 /// `{image: {format, source}}` a prompt image.
-fn guard_content_block<'a, J: wire::Json<'a>>(guard: J) -> Option<crate::codec::ir::IrBlock> {
+fn guard_content_block<'a, J: wire::Json<'a>>(
+    guard: J,
+    scratch: &mut wire::Scratch,
+) -> Option<crate::codec::ir::IrBlock> {
     if let Some(t) = guard
         .member(keys::TEXT)
         .and_then(|t| t.member(keys::TEXT))
@@ -1420,7 +1460,9 @@ fn guard_content_block<'a, J: wire::Json<'a>>(guard: J) -> Option<crate::codec::
     {
         return Some(crate::codec::ir::IrBlock::text(t));
     }
-    guard.member(keys::IMAGE).and_then(read_bedrock_image_block)
+    guard
+        .member(keys::IMAGE)
+        .and_then(|image| read_bedrock_image_block(image, scratch))
 }
 
 /// IR indices of the blocks the reader modelled out of a stashed wire block (the `b` member of a
@@ -1545,7 +1587,11 @@ fn read_bedrock_request_metadata<'a, J: wire::Json<'a>>(
         let position = staged.binary_search_by(|(name, _)| name.as_str().cmp(key.as_ref()));
         match (position, value.string()) {
             (Ok(index), value) => staged[index].1 = value,
-            (Err(index), Some(value)) => staged.insert(index, (String::from(&*key), Some(value))),
+            (Err(index), Some(value)) => {
+                // The key is copied once, straight into its staged pair.
+                staged.insert(index, (String::new(), Some(value)));
+                staged[index].0.push_str(&key);
+            }
             (Err(_), None) => {}
         }
     });
@@ -1779,7 +1825,11 @@ fn add_guardrail_usage<'a, J: wire::Json<'a>>(
                     Ok(sum) if sum.fits_a_64_bit_column() => {
                         exact.insert(String::from(class), sum);
                     }
-                    _ => units.refused_counts.push(guardrail_range_refusal(class)),
+                    _ => units
+                        .refused_counts
+                        .push(crate::codec::cold::refusal(format_args!(
+                            "guardrail count {class} exceeds the store range"
+                        ))),
                 }
                 if let Some(whole) = usage
                     .member(count)
@@ -1805,18 +1855,6 @@ fn add_guardrail_usage<'a, J: wire::Json<'a>>(
     }
 }
 
-/// The refusal a guardrail count carries when its sum leaves the store's range.
-#[cold]
-#[inline(never)]
-fn guardrail_range_refusal(class: &str) -> String {
-    let mut reason =
-        String::with_capacity("guardrail count  exceeds the store range".len() + class.len());
-    reason.push_str("guardrail count ");
-    reason.push_str(class);
-    reason.push_str(" exceeds the store range");
-    reason
-}
-
 fn apply_guardrail_usage(
     usage: &mut crate::codec::ir::IrUsage,
     units: busbar_plugin_sdk::billing::TokenUsage,
@@ -1830,12 +1868,19 @@ fn apply_guardrail_usage(
     usage.detail.refused_counts.extend(units.refused_counts);
 }
 
-/// The tier that served a Converse answer (`serviceTier.type`), as `IrUsageDetail::service_tier`.
-fn read_served_tier<'a, J: wire::Json<'a>>(answer: J) -> Option<String> {
-    let word = answer
+/// The tier that served a Converse answer (`serviceTier.type`), written straight into
+/// `IrUsageDetail::service_tier` (`tier`); left as it was when the answer names no known tier.
+fn read_served_tier<'a, J: wire::Json<'a>>(answer: J, tier: &mut Option<String>) {
+    let Some(text) = answer
         .member(SERVICE_TIER_CAMEL)
-        .and_then(|t| t.member(keys::TYPE));
-    crate::codec::carry::read_word(map::WORDS_SERVICE_TIER, word)
+        .and_then(|t| t.member(keys::TYPE))
+        .and_then(wire::Json::text)
+    else {
+        return;
+    };
+    if let Some(word) = crate::codec::carry::word_in(map::WORDS_SERVICE_TIER, &text) {
+        tier.insert(String::new()).push_str(word);
+    }
 }
 
 /// The `serviceTier` member for `usage`'s served tier, when the dialect has a word for it.
@@ -1853,7 +1898,8 @@ const CACHE_TTL_1H: &str = "1h";
 /// `cacheDetails` rows in [`USAGE`]), 1h before 5m, only for tiers the IR carries: the spec says
 /// `cacheDetails` is empty if no cache creation occurred, so no split means no member.
 fn write_cache_details(usage_obj: &mut Map, usage: &crate::codec::ir::IrUsage) {
-    let mut details = Vec::new();
+    // The split is built straight into the tree's own array.
+    let mut details = busbar_plugin_sdk::json::Array::new();
     if let Some(v) = usage.detail.cache_creation_1h_input_tokens {
         details.push(json!({ (TTL): CACHE_TTL_1H, (INPUT_TOKENS_CAMEL): v }));
     }
