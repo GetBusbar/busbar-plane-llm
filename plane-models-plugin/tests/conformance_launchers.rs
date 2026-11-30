@@ -72,3 +72,61 @@ fn the_open_responses_caller_key_is_never_a_command_line_argument() {
         "each leg hands its key to the runner through OPENRESPONSES_API_KEY"
     );
 }
+
+/// `tp_selection` of third-party-lib.sh with CONFORMANCE_SELECTION set to `selection` (None: unset): the selected ids,
+/// one per line, or the launcher's refusal.
+fn selection(selection: Option<&str>) -> Result<Vec<String>, String> {
+    let mut cmd = std::process::Command::new("bash");
+    cmd.arg("-c")
+        .arg(r#". "$1/third-party-lib.sh" && tp_selection && for id in ${TP_SELECTED[@]+"${TP_SELECTED[@]}"}; do printf '%s\n' "$id"; done"#)
+        .arg("selection")
+        .arg(conformance())
+        .env_remove("CONFORMANCE_SELECTION");
+    if let Some(s) = selection {
+        cmd.env("CONFORMANCE_SELECTION", s);
+    }
+    let out = cmd.output().expect("bash");
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+#[test]
+fn a_launcher_runs_the_rows_selection_and_nothing_of_its_own() {
+    // OWNER RULING D1: a third-party row may select the claimed ids (`select=a,b,...`); the product driver hands the
+    // row's selection cell to the launcher verbatim as CONFORMANCE_SELECTION (`-` arrives empty), and the launcher runs
+    // exactly that. Empty or unset: the launcher's own selection (today's --filter / --deselect) still applies.
+    assert_eq!(selection(None), Ok(vec![]));
+    assert_eq!(selection(Some("")), Ok(vec![]));
+    assert_eq!(selection(Some("-")), Ok(vec![]));
+    assert_eq!(
+        selection(Some("select=basic-response,multi-turn")),
+        Ok(vec!["basic-response".to_owned(), "multi-turn".to_owned()])
+    );
+    assert_eq!(
+        selection(Some(
+            "select=tests/api_resources/test_messages.py,tests/api_resources/test_models.py::TestModels::test_method_list"
+        )),
+        Ok(vec![
+            "tests/api_resources/test_messages.py".to_owned(),
+            "tests/api_resources/test_models.py::TestModels::test_method_list".to_owned()
+        ])
+    );
+    for bad in ["deselect=a", "select=", "select=a,,b", "a,b"] {
+        assert!(
+            selection(Some(bad)).is_err(),
+            "{bad:?} is not a selection a launcher can run"
+        );
+    }
+    for name in ["third-party-open-responses.sh", "third-party-anthropic.sh"] {
+        assert!(
+            launcher(name).contains("tp_selection"),
+            "{name} runs the row's selection (tp_selection) when the row has one"
+        );
+    }
+}
