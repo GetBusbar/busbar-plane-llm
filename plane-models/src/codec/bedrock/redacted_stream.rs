@@ -56,6 +56,13 @@ impl Blob {
 pub(crate) struct RedactedStream {
     pub(crate) cap: usize,
     pending: VecDeque<(usize, Blob)>,
+    /// Each staged block's arrival number by its source index: its slot in `pending` is that
+    /// number less `finished` (an index, not a scan of the staged blocks).
+    slots: BTreeMap<usize, usize>,
+    /// Blocks staged so far.
+    staged: usize,
+    /// Blocks finished (taken off the front of `pending`) so far.
+    finished: usize,
     ended: bool,
 }
 
@@ -64,6 +71,9 @@ impl Default for RedactedStream {
         Self {
             cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
             pending: VecDeque::new(),
+            slots: BTreeMap::new(),
+            staged: 0,
+            finished: 0,
             ended: false,
         }
     }
@@ -76,28 +86,31 @@ impl RedactedStream {
 
     /// Intercept just the wire frames that belong to the redacted block. Other blocks retain
     /// the standard Bedrock reader's lifecycle, including its independent text and tool stops.
+    /// `true`: the frame is the staging's, its events (possibly none) appended to `out`; `false`:
+    /// the standard reader reads it.
     pub(crate) fn read<'a, J: crate::codec::wire::Json<'a>>(
         &mut self,
         event_type: &str,
         data: J,
         state: &mut StreamDecodeState,
         open_blocks: &BTreeMap<usize, bool>,
-    ) -> Result<Option<Vec<IrStreamEvent>>, RedactedStreamError> {
+        out: &mut Vec<IrStreamEvent>,
+    ) -> Result<bool, RedactedStreamError> {
         match event_type {
             ET_MESSAGE_STOP | ET_METADATA => {
                 self.ended = true;
                 if self.incomplete() {
                     return Err(Incomplete);
                 }
-                return Ok(None);
+                return Ok(false);
             }
             ET_CONTENT_BLOCK_START | ET_CONTENT_BLOCK_DELTA | ET_CONTENT_BLOCK_STOP => {}
-            _ => return Ok(None),
+            _ => return Ok(false),
         }
         let Some(index) = read_content_block_index(data) else {
-            return Ok(None); // The normal reader reports the invalid index.
+            return Ok(false); // The normal reader reports the invalid index.
         };
-        let pending = self.pending.iter().position(|(source, _)| *source == index);
+        let pending = self.slots.get(&index).map(|staged| staged - self.finished);
         let origin = state
             .block_origins
             .get(&index)
@@ -115,22 +128,19 @@ impl RedactedStream {
                 state
                     .block_origins
                     .insert(index, IrBlockOrigin::at(&STREAM_REDACTED_DELTA));
-                return Ok(Some(vec![
-                    IrStreamEvent::BlockStart {
-                        index,
-                        block: IrBlockMeta::RedactedThinking,
-                        refusal: false,
-                    },
-                    IrStreamEvent::BlockDelta {
-                        index,
-                        delta: IrDelta::RedactedReasoningDelta(data),
-                    },
-                    IrStreamEvent::BlockStop { index },
-                ]));
+                out.push(IrStreamEvent::BlockStart {
+                    index,
+                    block: IrBlockMeta::RedactedThinking,
+                    refusal: false,
+                });
+                out.push(IrStreamEvent::BlockDelta {
+                    index,
+                    delta: IrDelta::RedactedReasoningDelta(data),
+                });
+                out.push(IrStreamEvent::BlockStop { index });
+                return Ok(true);
             }
-            return Ok(
-                (closed || self.incomplete() && !open_blocks.contains_key(&index)).then(Vec::new),
-            );
+            return Ok(closed || self.incomplete() && !open_blocks.contains_key(&index));
         }
 
         if event_type == ET_CONTENT_BLOCK_DELTA {
@@ -155,7 +165,7 @@ impl RedactedStream {
                     let text = fragment.text().ok_or(Ambiguous)?;
                     self.push(index, pending, &text)?;
                 }
-                return Ok(Some(Vec::new()));
+                return Ok(true);
             }
         }
 
@@ -165,7 +175,7 @@ impl RedactedStream {
         if self.incomplete() && !open_blocks.contains_key(&index) {
             return Err(Interleaved);
         }
-        Ok(None)
+        Ok(false)
     }
 
     fn remaining(&self) -> usize {
@@ -189,8 +199,14 @@ impl RedactedStream {
             let free = remaining.checked_sub(fragment.len()).ok_or(Limit)?;
             let needed = self.pending.len() + 1;
             reserve(&mut self.pending, needed, free)?;
+            // The fragment is copied once, straight into its staged slot (sized exactly).
             self.pending
-                .push_back((index, Blob::Opaque(String::from(fragment))));
+                .push_back((index, Blob::Opaque(String::with_capacity(fragment.len()))));
+            if let Some((_, Blob::Opaque(text))) = self.pending.back_mut() {
+                text.push_str(fragment);
+            }
+            self.slots.insert(index, self.staged);
+            self.staged += 1;
             return Ok(());
         };
 
@@ -200,18 +216,22 @@ impl RedactedStream {
         let estimate = base64::decoded_len_estimate(fragment.len());
         match blob {
             Blob::Opaque(first) => {
-                let mut bytes = Vec::new();
                 let needed = base64::decoded_len_estimate(first.len())
                     .checked_add(estimate)
                     .ok_or(Limit)?;
-                reserve(&mut bytes, needed, remaining)?;
-                STANDARD
-                    .decode_vec(first.as_bytes(), &mut bytes)
-                    .map_err(|_| Ambiguous)?;
-                STANDARD
-                    .decode_vec(fragment, &mut bytes)
-                    .map_err(|_| Ambiguous)?;
-                *blob = Blob::Joined(bytes);
+                // The joined bytes are decoded straight into the staged slot. A refusal below
+                // ends the stream and drops the staging, so the slot's partial state is unread.
+                let first = std::mem::take(first);
+                *blob = Blob::Joined(Vec::new());
+                if let Blob::Joined(bytes) = blob {
+                    reserve(bytes, needed, remaining)?;
+                    STANDARD
+                        .decode_vec(first.as_bytes(), bytes)
+                        .map_err(|_| Ambiguous)?;
+                    STANDARD
+                        .decode_vec(fragment, bytes)
+                        .map_err(|_| Ambiguous)?;
+                }
             }
             Blob::Joined(bytes) => {
                 let needed = bytes.len().checked_add(estimate).ok_or(Limit)?;
@@ -225,7 +245,9 @@ impl RedactedStream {
     }
 
     fn finish_first_block(&mut self) -> Result<String, RedactedStreamError> {
-        let (_, blob) = self.pending.pop_front().ok_or(Incomplete)?;
+        let (source, blob) = self.pending.pop_front().ok_or(Incomplete)?;
+        self.slots.remove(&source);
+        self.finished += 1;
         if self.pending.is_empty() {
             self.pending = VecDeque::new();
         }
