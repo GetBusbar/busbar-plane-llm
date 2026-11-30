@@ -753,6 +753,14 @@ fn joined_text(parts: Option<Raw<'_>>, text: &mut String) {
     }
 }
 
+/// The text `parts` joined as the next entry of `texts`, the list the IR keeps.
+fn push_joined_text(parts: Option<Raw<'_>>, texts: &mut Vec<String>) {
+    texts.push(String::new());
+    if let Some(text) = texts.last_mut() {
+        joined_text(parts, text);
+    }
+}
+
 /// Wire to concrete `TranscriptionReq`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_transcription_request(
     body: &[u8],
@@ -911,23 +919,23 @@ pub fn read_speech_request(
         "invalid Gemini speech body",
         IngressReject::BadRequest,
     )?;
-    let mut input = String::new();
+    // Read straight into the request the IR keeps: its text, voice and speakers.
+    let mut request = crate::codec::ir::audio::SpeechReq::default();
     joined_text(
         leaf_at(wire, &[FIELD_CONTENTS, "0", FIELD_PARTS]),
-        &mut input,
+        &mut request.input,
     );
-    if input.is_empty() {
+    if request.input.is_empty() {
         return Err(IngressReject::BadRequest(
             "speech requires a text part".into(),
         ));
     }
     let speech = leaf_at(wire, &[FIELD_GENERATION_CONFIG, "speechConfig"]);
-    let timbre = speech
+    request.timbre = speech
         .and_then(prebuilt_voice)
         .map(Str::decode)
         .unwrap_or_default();
 
-    let mut speakers = Vec::new();
     for config in speech
         .and_then(|speech| leaf_at(speech, &["multiSpeakerVoiceConfig", "speakerVoiceConfigs"]))
         .filter(|configs| configs.is_array())
@@ -936,19 +944,14 @@ pub fn read_speech_request(
     {
         if let Some(speaker) = config.member(keys::SPEAKER).and_then(Raw::str) {
             let timbre_name = prebuilt_voice(config).map(Str::decode).unwrap_or_default();
-            speakers.push((speaker.decode(), timbre_name));
+            request.speakers.push((speaker.decode(), timbre_name));
         }
     }
-    Ok(crate::codec::ir::audio::SpeechReq {
-        input,
-        timbre,
-        speakers,
-        // Gemini's TTS answer is always headerless 16-bit 24 kHz mono PCM (the
-        // `audio/L16;codec=pcm;rate=24000` `read_speech_response` defaults to): OpenAI's `pcm`. A
-        // writer that names a format asks for the bytes this caller reads, not its own default.
-        response_format: Some(String::from(GEMINI_SPEECH_FORMAT)),
-        ..Default::default()
-    })
+    // Gemini's TTS answer is always headerless 16-bit 24 kHz mono PCM (the
+    // `audio/L16;codec=pcm;rate=24000` `read_speech_response` defaults to): OpenAI's `pcm`. A
+    // writer that names a format asks for the bytes this caller reads, not its own default.
+    request.response_format = Some(String::from(GEMINI_SPEECH_FORMAT));
+    Ok(request)
 }
 
 const DEFAULT_SPEECH_MIME: &str = "audio/L16;codec=pcm;rate=24000";
@@ -1162,7 +1165,8 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
         .ok_or_else(|| {
             CodecError::Malformed("image response requires a predictions array".into())
         })?;
-    let mut images = Vec::new();
+    // Read straight into the answer the IR keeps.
+    let mut answer = crate::codec::ir::image::ImageResp::default();
     for prediction in predictions.elems() {
         let [b64, url, rai, mime] = prediction.pick([
             FIELD_BYTES_BASE64_ENCODED,
@@ -1180,7 +1184,7 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
                 "image prediction requires bytesBase64Encoded, gcsUri or raiFilteredReason".into(),
             ));
         }
-        images.push(crate::codec::framework::ImageOutput {
+        answer.images.push(crate::codec::framework::ImageOutput {
             b64: b64.map(Str::decode),
             url: url.map(Str::decode),
             mime_type: mime.and_then(Raw::str).map(Str::decode),
@@ -1189,15 +1193,11 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
     }
 
     // Billed per image whatever `usageMetadata` said (noted above).
-    let cost_basis = Some(crate::codec::ir::image::CostBasis {
-        count: u32::try_from(images.len()).unwrap_or(u32::MAX),
+    answer.cost_basis = Some(crate::codec::ir::image::CostBasis {
+        count: u32::try_from(answer.images.len()).unwrap_or(u32::MAX),
         ..Default::default()
     });
-    Ok(crate::codec::ir::image::ImageResp {
-        images,
-        cost_basis,
-        ..Default::default()
-    })
+    Ok(answer)
 }
 
 fn embedding_task_type(request: Raw<'_>) -> Option<Str<'_>> {
@@ -1229,18 +1229,18 @@ pub fn read_embeddings_request(
         "invalid Gemini embeddings body",
         IngressReject::BadRequest,
     )?;
+    // Read straight into the request the IR keeps: one text per `EmbedContentRequest`.
+    let mut read = crate::codec::ir::embeddings::EmbeddingsReq::default();
+    let EmbInput::Text(texts) = &mut read.input;
     // `:batchEmbedContents` carries `requests[]`, each an `EmbedContentRequest`; `:embedContent` is
     // one. Read the first request's options and check whether one task type can cover the batch.
-    let (texts, options, mixed_task_types) = match wire
+    let (options, mixed_task_types) = match wire
         .member(FIELD_REQUESTS)
         .filter(|requests| requests.is_array())
     {
         Some(requests) => {
-            let mut texts = Vec::new();
             for request in requests.elems() {
-                let mut text = String::new();
-                joined_text(leaf_at(request, &[keys::CONTENT, FIELD_PARTS]), &mut text);
-                texts.push(text);
+                push_joined_text(leaf_at(request, &[keys::CONTENT, FIELD_PARTS]), texts);
             }
             if texts.is_empty() || texts.iter().any(String::is_empty) {
                 return Err(IngressReject::BadRequest(
@@ -1253,34 +1253,30 @@ pub fn read_embeddings_request(
                 .elems()
                 .skip(1)
                 .any(|request| !same_task_type(embedding_task_type(request), first_task_type));
-            (texts, first, mixed)
+            (first, mixed)
         }
         None => {
-            let mut text = String::new();
-            joined_text(leaf_at(wire, &[keys::CONTENT, FIELD_PARTS]), &mut text);
-            if text.is_empty() {
+            push_joined_text(leaf_at(wire, &[keys::CONTENT, FIELD_PARTS]), texts);
+            if texts.iter().any(String::is_empty) {
                 return Err(IngressReject::BadRequest(
                     "embedContent requires `content.parts[].text`".into(),
                 ));
             }
-            (vec![text], wire, false)
+            (wire, false)
         }
     };
-    Ok(crate::codec::ir::embeddings::EmbeddingsReq {
-        input: EmbInput::Text(texts),
-        task_type: embedding_task_type(options).map(Str::decode),
-        origin: EmbeddingsOrigin::Gemini { mixed_task_types },
-        title: options
-            .member(keys::TITLE)
-            .and_then(Raw::str)
-            .map(Str::decode),
-        dimensions: options
-            .member(FIELD_OUTPUT_DIMENSIONALITY)
-            .and_then(Raw::as_u64)
-            .and_then(|d| u32::try_from(d).ok()),
-        encoding_formats: vec![EncFmt::Float],
-        ..Default::default()
-    })
+    read.task_type = embedding_task_type(options).map(Str::decode);
+    read.origin = EmbeddingsOrigin::Gemini { mixed_task_types };
+    read.title = options
+        .member(keys::TITLE)
+        .and_then(Raw::str)
+        .map(Str::decode);
+    read.dimensions = options
+        .member(FIELD_OUTPUT_DIMENSIONALITY)
+        .and_then(Raw::as_u64)
+        .and_then(|d| u32::try_from(d).ok());
+    read.encoding_formats = vec![EncFmt::Float];
+    Ok(read)
 }
 
 /// Wire to concrete `EmbeddingsResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.

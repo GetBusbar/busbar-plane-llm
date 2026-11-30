@@ -3166,7 +3166,8 @@ mod rehomed_answers {
             .and_then(|decl| decl.dialect())
             .and_then(|codec| codec.make_array_stream_framer())
             .expect("gemini frames an array stream");
-        let closed = framer.finish_with_server_error(wire::MID_STREAM_GENERIC_DETAIL);
+        let mut closed = Vec::new();
+        framer.finish_with_server_error(wire::MID_STREAM_GENERIC_DETAIL, &mut closed);
         let closed = String::from_utf8_lossy(&closed);
         assert!(closed.contains(wire::MID_STREAM_GENERIC_DETAIL), "{closed}");
         for marker in ["https://", "reqwest", "hyper", "amazonaws"] {

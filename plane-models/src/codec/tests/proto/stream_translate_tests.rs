@@ -1146,7 +1146,8 @@ fn test_gemini_json_array_framer_empty_and_done() {
 #[test]
 fn test_finish_with_server_error_through_trait_object_is_gemini_500_internal() {
     let mut framer: Box<dyn ArrayStreamFramer> = Box::new(gemini::GeminiJsonArrayFramer::new());
-    let out = framer.finish_with_server_error("boom");
+    let mut out = Vec::new();
+    framer.finish_with_server_error("boom", &mut out);
     let parsed: Value = tree::read(&out);
     let arr = parsed.as_array().expect("array");
     assert_eq!(arr.len(), 1, "empty stream → single trailing error element");

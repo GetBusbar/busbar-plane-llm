@@ -483,9 +483,7 @@ const FIELD_CREATE_TIME: &str = "createTime";
 /// Read Gemini/Vertex's top-level `createTime` verbatim (a foreign timestamp parser could reject a
 /// Vertex precision/zone quirk).
 fn read_gemini_create_time<'a, J: crate::codec::wire::Json<'a>>(body: J) -> Option<String> {
-    body.member(FIELD_CREATE_TIME)
-        .and_then(J::text)
-        .map(|time| String::from(&*time))
+    body.member(FIELD_CREATE_TIME).and_then(J::string)
 }
 
 const GRPC_INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
@@ -741,12 +739,7 @@ impl GeminiCallLedger {
 fn read_gemini_media_part<'a, J: crate::codec::wire::Json<'a>>(
     part: J,
 ) -> Option<crate::codec::ir::IrBlock> {
-    let owned_text = |value: Option<J>| {
-        value
-            .and_then(J::text)
-            .map(|text| String::from(&*text))
-            .unwrap_or_default()
-    };
+    let owned_text = |value: Option<J>| value.and_then(J::string).unwrap_or_default();
     if let Some(inline_data) = part.member(FIELD_INLINE_DATA) {
         let mime_type = owned_text(inline_data.member(FIELD_MIME_TYPE));
         let data = owned_text(inline_data.member(keys::DATA));
@@ -775,34 +768,32 @@ fn read_gemini_media_part<'a, J: crate::codec::wire::Json<'a>>(
     }
     if let Some(file_data) = part.member(FIELD_FILE_DATA) {
         let uri = owned_text(file_data.member(FIELD_FILE_URI));
-        let mime = file_data.member(FIELD_MIME_TYPE).and_then(J::text);
-        let mime = mime.as_deref().unwrap_or("");
+        let mime = owned_text(file_data.member(FIELD_MIME_TYPE));
+        let kind = (!mime.is_empty() && !starts_with_ascii_ci(&mime, keys::IMAGE_))
+            .then(|| crate::codec::ir::IrMediaKind::from_media_type(&mime));
         let source = if mime.is_empty() {
             crate::codec::ir::IrImageSource::Url(uri)
         } else {
             crate::codec::ir::IrImageSource::UrlWithMime {
                 url: uri,
-                media_type: String::from(mime),
+                media_type: mime,
             }
         };
-        return Some(
-            if mime.is_empty() || starts_with_ascii_ci(mime, keys::IMAGE_) {
-                crate::codec::ir::IrBlock::Image {
-                    source,
-                    cache_control: None,
-                    detail: None,
-                }
-            } else {
-                crate::codec::ir::IrBlock::Media {
-                    kind: crate::codec::ir::IrMediaKind::from_media_type(mime),
-                    source,
-                    name: None,
-                    cache_control: None,
-                    citations: None,
-                    context: None,
-                }
+        return Some(match kind {
+            None => crate::codec::ir::IrBlock::Image {
+                source,
+                cache_control: None,
+                detail: None,
             },
-        );
+            Some(kind) => crate::codec::ir::IrBlock::Media {
+                kind,
+                source,
+                name: None,
+                cache_control: None,
+                citations: None,
+                context: None,
+            },
+        });
     }
     None
 }
@@ -1115,14 +1106,20 @@ fn read_gemini_logprobs<'a, J: crate::codec::wire::Json<'a>>(
     read
 }
 
-/// One chosen token and the alternatives at its position.
+/// One chosen token and the alternatives at its position, read straight into the IR entry.
 fn read_gemini_logprob<'a, J: crate::codec::wire::Json<'a>>(
     chosen: J,
     top: Option<J>,
 ) -> Option<crate::codec::ir::IrTokenLogprob> {
-    let token = chosen.member(keys::TOKEN)?.text()?;
+    let token = chosen.member(keys::TOKEN)?.string()?;
     let logprob = chosen.member(FIELD_LOG_PROBABILITY)?.as_f64()?;
-    let mut alternatives = Vec::new();
+    let mut entry = crate::codec::ir::IrTokenLogprob {
+        token,
+        logprob,
+        bytes: None,
+        bytes_null: false,
+        top: Vec::new(),
+    };
     for t in top
         .and_then(|t| t.member(FIELD_CANDIDATES))
         .filter(|c| c.kind() == crate::codec::wire::Kind::Array)
@@ -1130,25 +1127,19 @@ fn read_gemini_logprob<'a, J: crate::codec::wire::Json<'a>>(
         .flat_map(J::elems)
     {
         let (Some(alt), Some(alt_logprob)) = (
-            t.member(keys::TOKEN).and_then(J::text),
+            t.member(keys::TOKEN).and_then(J::string),
             t.member(FIELD_LOG_PROBABILITY).and_then(J::as_f64),
         ) else {
             continue;
         };
-        alternatives.push(crate::codec::ir::IrTopLogprob {
-            token: String::from(&*alt),
+        entry.top.push(crate::codec::ir::IrTopLogprob {
+            token: alt,
             logprob: alt_logprob,
             bytes: None,
             bytes_null: false,
         });
     }
-    Some(crate::codec::ir::IrTokenLogprob {
-        token: String::from(&*token),
-        logprob,
-        bytes: None,
-        bytes_null: false,
-        top: alternatives,
-    })
+    Some(entry)
 }
 
 /// One `{logProbability, token}` entry.
@@ -1630,7 +1621,7 @@ fn read_safety_ratings<'a, J: crate::codec::wire::Json<'a>>(
     .flatten()
     {
         for r in ratings.elems() {
-            let Some(category) = r.member(FIELD_CATEGORY).and_then(J::text) else {
+            let Some(category) = r.member(FIELD_CATEGORY).and_then(J::string) else {
                 continue;
             };
             let blocked = r
@@ -1638,7 +1629,7 @@ fn read_safety_ratings<'a, J: crate::codec::wire::Json<'a>>(
                 .and_then(J::as_bool)
                 .unwrap_or(false);
             verdicts.push(crate::codec::ir::IrSafetyVerdict {
-                category: String::from(&*category),
+                category,
                 flagged: blocked,
                 blocked,
             });
