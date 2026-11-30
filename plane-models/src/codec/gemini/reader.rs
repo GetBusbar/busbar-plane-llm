@@ -81,7 +81,7 @@ static LOGPROBS_SOURCE: IrBlockSource = IrBlockSource {
 };
 
 use super::*;
-use crate::codec::dialect::ir_parse_error;
+use crate::codec::cold::ir_parse_error;
 use crate::codec::keys;
 use crate::codec::wire::{Raw, Str};
 
@@ -376,7 +376,7 @@ fn stream_error<'a, J: crate::codec::wire::Json<'a>>(
     let class = gemini_error_status_class(status.as_deref(), code);
     Some(IrError {
         class,
-        provider_signal: message.or(status).map(|text| String::from(&*text)),
+        provider_signal: message.or(status).map(crate::codec::cold::refusal),
         retry_after: None,
     })
 }
@@ -385,7 +385,7 @@ fn stream_generation_error(reason: &str, usage: &mut StreamUsage) -> IrError {
     usage.note_failure(StreamFailure::Generation);
     IrError {
         class: StatusClass::ServerError,
-        provider_signal: Some(String::from(reason)),
+        provider_signal: Some(crate::codec::cold::refusal(reason)),
         retry_after: None,
     }
 }
