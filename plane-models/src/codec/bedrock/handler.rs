@@ -182,47 +182,20 @@ fn invoke_drop(name: &'static str) {
     );
 }
 
-/// The most the InvokeModel body stage keeps between bodies.
-const BODY_STAGE_KEEP: usize = 1 << 20;
-
-thread_local! {
-    /// This thread's InvokeModel body stage: every leaf body is serialized here, reused across
-    /// bodies and cleared per use, then copied once into the exactly-sized handle the leaf seam
-    /// owns. Taken out for the write, so a nested write finds an empty stage, never a lent one.
-    static BODY_STAGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
-}
-
-/// This thread's body stage, cleared.
-fn take_stage() -> Vec<u8> {
-    let mut stage = BODY_STAGE.take();
-    stage.clear();
-    stage
-}
-
-/// Give the stage back; an outsized one is let go rather than held by the thread.
-fn keep_stage(stage: Vec<u8>) {
-    if stage.capacity() <= BODY_STAGE_KEEP {
-        BODY_STAGE.set(stage);
-    }
-}
-
-/// `body` serialized (members in key order; a body that does not serialize is empty) through the
-/// thread's stage, as the request bytes the leaf seam owns.
+/// `body` serialized (members in key order; a body that does not serialize is empty) on the thread's
+/// stage ([`crate::codec::wire::stage`]), as the request bytes the leaf seam owns.
 fn body_bytes<T: serde::Serialize>(body: &T) -> Bytes {
-    let mut stage = take_stage();
-    crate::codec::json::legacy::write_into(&mut stage, body);
-    let bytes = Bytes::copy_from_slice(&stage);
-    keep_stage(stage);
-    bytes
+    crate::codec::wire::stage::request_bytes(|out| {
+        crate::codec::json::legacy::write_into(out, body);
+    })
 }
 
 /// `body` serialized as [`body_bytes`] does, as the answer slab the leaf seam owns.
 fn body_slab<T: serde::Serialize>(body: &T) -> SlabBytes {
-    let mut stage = take_stage();
-    crate::codec::json::legacy::write_into(&mut stage, body);
-    let slab = SlabBytes::from(stage.as_slice());
-    keep_stage(stage);
-    slab
+    crate::codec::wire::stage::answer_slab(|out| {
+        crate::codec::json::legacy::write_into(out, body);
+        true
+    })
 }
 
 /// IR to Titan image request wire ([`BedrockImage::write_request`]): `taskType`, prompt `text` and

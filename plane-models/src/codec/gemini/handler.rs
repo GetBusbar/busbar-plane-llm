@@ -208,12 +208,16 @@ fn b64_payload(payload: &MediaPayload) -> std::borrow::Cow<'_, str> {
 /// `inlineData` (`{mimeType, data}`, the discovery document's spelling). Written once, members in
 /// key order.
 pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq) -> Bytes {
+    wire::stage::request_bytes(|out| transcription_request_into(r, out))
+}
+
+/// [`write_transcription_request`]'s body, written onto `out`.
+fn transcription_request_into(r: &crate::codec::ir::audio::TranscriptionReq, out: &mut Vec<u8>) {
     let (mime, data) = match &r.audio {
         Some(blob) => (blob.mime_type.as_str(), b64_payload(&blob.payload)),
         None => ("", std::borrow::Cow::Borrowed("")),
     };
-    let mut out = Vec::new();
-    let mut body = Obj::open(&mut out);
+    let mut body = Obj::open(out);
     if let Some(mut contents) = body.arr(FIELD_CONTENTS) {
         let mut content = contents.obj();
         if let Some(mut parts) = content.arr(FIELD_PARTS) {
@@ -256,7 +260,6 @@ pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq
         }
     }
     body.close();
-    Bytes::from(out)
 }
 
 /// One `candidates[0]` whose content is the model's `part` and whose finish reason is `STOP`.
@@ -281,8 +284,15 @@ fn write_model_candidate(body: &mut Obj<'_, '_>, part: impl FnOnce(&mut Obj<'_, 
 
 /// IR to Gemini transcription response wire ([`GeminiTranscription::write_response`]).
 pub fn write_transcription_response(r: &crate::codec::ir::audio::TranscriptionResp) -> WireBody {
-    let mut out = Vec::new();
-    let mut body = Obj::open(&mut out);
+    WireBody::json(wire::stage::answer_slab(|out| {
+        transcription_response_into(r, out);
+        true
+    }))
+}
+
+/// [`write_transcription_response`]'s body, written onto `out`.
+fn transcription_response_into(r: &crate::codec::ir::audio::TranscriptionResp, out: &mut Vec<u8>) {
+    let mut body = Obj::open(out);
     write_model_candidate(&mut body, |part| part.str(keys::TEXT, &r.text));
     if let Some(busbar_plugin_sdk::billing::Billing::Tokens(t)) = &r.usage {
         // Google's `promptTokenCount` includes the cached slice, so the uncached input and the
@@ -307,7 +317,6 @@ pub fn write_transcription_response(r: &crate::codec::ir::audio::TranscriptionRe
         }
     }
     body.close();
-    WireBody::json(SlabBytes::from(out))
 }
 
 /// Gemini speech (TTS): `models/{id}:generateContent` with `responseModalities: [AUDIO]`. It returns
@@ -334,8 +343,12 @@ fn write_prebuilt_speaker(config: &mut Obj<'_, '_>, name: &str) {
 
 /// IR to Gemini TTS request wire ([`GeminiSpeech::write_request`]).
 pub fn write_speech_request(r: &crate::codec::ir::audio::SpeechReq) -> Bytes {
-    let mut out = Vec::new();
-    let mut body = Obj::open(&mut out);
+    wire::stage::request_bytes(|out| speech_request_into(r, out))
+}
+
+/// [`write_speech_request`]'s body, written onto `out`.
+fn speech_request_into(r: &crate::codec::ir::audio::SpeechReq, out: &mut Vec<u8>) {
+    let mut body = Obj::open(out);
     if let Some(mut contents) = body.arr(FIELD_CONTENTS) {
         let mut content = contents.obj();
         if let Some(mut parts) = content.arr(FIELD_PARTS) {
@@ -380,17 +393,23 @@ pub fn write_speech_request(r: &crate::codec::ir::audio::SpeechReq) -> Bytes {
         config.close();
     }
     body.close();
-    Bytes::from(out)
 }
 
 /// IR to Gemini TTS response wire ([`GeminiSpeech::write_response`]).
 pub fn write_speech_response(r: &SpeechResp) -> WireBody {
+    WireBody::json(wire::stage::answer_slab(|out| {
+        speech_response_into(r, out);
+        true
+    }))
+}
+
+/// [`write_speech_response`]'s body, written onto `out`.
+fn speech_response_into(r: &SpeechResp, out: &mut Vec<u8>) {
     let (data, mime) = match &r.audio {
         Some(blob) => (b64_payload(&blob.payload), blob.mime_type.as_str()),
         None => (std::borrow::Cow::Borrowed(""), keys::AUDIO_MPEG),
     };
-    let mut out = Vec::new();
-    let mut body = Obj::open(&mut out);
+    let mut body = Obj::open(out);
     write_model_candidate(&mut body, |part| {
         if let Some(mut inline) = part.obj(FIELD_INLINE_DATA) {
             inline.str(keys::DATA, &data);
@@ -399,7 +418,6 @@ pub fn write_speech_response(r: &SpeechResp) -> WireBody {
         }
     });
     body.close();
-    WireBody::json(SlabBytes::from(out))
 }
 
 /// Gemini/Imagen image generation (`models/{id}:predict`): prompt in, `predictions[].bytesBase64Encoded`
@@ -445,8 +463,12 @@ leaf_op! {
 
 /// IR to Imagen `:predict` request wire ([`GeminiImage::write_request`]).
 pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
-    let mut out = Vec::new();
-    let mut body = Obj::open(&mut out);
+    wire::stage::request_bytes(|out| image_request_into(r, out))
+}
+
+/// [`write_image_request`]'s body, written onto `out`.
+fn image_request_into(r: &crate::codec::ir::image::ImageReq, out: &mut Vec<u8>) {
+    let mut body = Obj::open(out);
     if let Some(mut instances) = body.arr("instances") {
         let mut instance = instances.obj();
         instance.str("prompt", r.prompt.as_deref().unwrap_or_default());
@@ -478,20 +500,24 @@ pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
         params.close();
     }
     body.close();
-    Bytes::from(out)
 }
 
 /// IR to Imagen `:predict` response wire ([`GeminiImage::write_response`]). An image with neither
 /// valid bytes nor a Cloud Storage object writes no answer.
 pub fn write_image_response(r: &crate::codec::ir::image::ImageResp) -> WireBody {
-    let mut out = Vec::new();
-    let mut body = Obj::open(&mut out);
+    WireBody::json(wire::stage::answer_slab(|out| image_response_into(r, out)))
+}
+
+/// [`write_image_response`]'s body, written onto `out`; `false` (no answer) when an image has
+/// neither valid bytes nor a Cloud Storage object.
+fn image_response_into(r: &crate::codec::ir::image::ImageResp, out: &mut Vec<u8>) -> bool {
+    let mut body = Obj::open(out);
     if let Some(mut predictions) = body.arr(FIELD_PREDICTIONS) {
         for img in &r.images {
             let b64 = img.b64.as_deref().filter(|b64| valid_prediction_bytes(b64));
             let gcs_uri = img.url.as_deref().filter(|url| is_gcs_object_uri(url));
             if b64.is_none() && gcs_uri.is_none() {
-                return WireBody::json(SlabBytes::default());
+                return false;
             }
             let mut p = predictions.obj();
             if let Some(b64) = b64 {
@@ -509,7 +535,7 @@ pub fn write_image_response(r: &crate::codec::ir::image::ImageResp) -> WireBody 
         predictions.close();
     }
     body.close();
-    WireBody::json(SlabBytes::from(out))
+    true
 }
 
 /// Validate the bytes carrier without allocating a decoded copy of the image.
@@ -591,6 +617,11 @@ leaf_op! {
 
 /// IR to Gemini `:embedContent` request wire (the embeddings `OperationHandler::write_request`).
 pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
+    wire::stage::request_bytes(|out| embeddings_request_into(r, out))
+}
+
+/// [`write_embeddings_request`]'s body, written onto `out`.
+fn embeddings_request_into(r: &EmbeddingsReq, out: &mut Vec<u8>) {
     let EmbInput::Text(v) = &r.input;
     if v.len() > 1 {
         crate::codec::drops::writer_drop!(
@@ -603,8 +634,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     }
     let text = v.first().map_or("", String::as_str);
 
-    let mut out = Vec::new();
-    let mut body = Obj::open(&mut out);
+    let mut body = Obj::open(out);
     if let Some(mut content) = body.obj(keys::CONTENT) {
         if let Some(mut parts) = content.arr(FIELD_PARTS) {
             let mut part = parts.obj();
@@ -624,7 +654,6 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
         body.str(keys::TITLE, t);
     }
     body.close();
-    Bytes::from(out)
 }
 
 fn float_values(item: &EmbeddingItem) -> Option<&[f32]> {
@@ -677,23 +706,30 @@ fn write_batch_embeddings(items: &[EmbeddingItem], expected: usize, out: &mut Ve
 /// `EmbedContentResponse` (`embedding.values`), or, for a caller's `:batchEmbedContents`, a
 /// `BatchEmbedContentsResponse` (`embeddings[].values`, one per request, in request order).
 pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
-    let mut out = Vec::new();
+    WireBody::json(wire::stage::answer_slab(|out| {
+        embeddings_response_into(r, out)
+    }))
+}
+
+/// [`write_embeddings_response`]'s body, written onto `out`; `false` (no answer) when the
+/// embeddings are not the vectors the caller's request asked for.
+fn embeddings_response_into(r: &EmbeddingsResp, out: &mut Vec<u8>) -> bool {
     if let Some(expected) = r.gemini_batch_count {
-        if !write_batch_embeddings(&r.embeddings, expected, &mut out) {
-            return WireBody::json(SlabBytes::default());
+        if !write_batch_embeddings(&r.embeddings, expected, out) {
+            return false;
         }
     } else {
         let Some(values) = r.embeddings.first().and_then(float_values) else {
-            return WireBody::json(SlabBytes::default());
+            return false;
         };
-        let mut body = Obj::open(&mut out);
+        let mut body = Obj::open(out);
         if let Some(mut embedding) = body.obj(keys::EMBEDDING) {
             write_values(&mut embedding, values);
             embedding.close();
         }
         body.close();
     }
-    WireBody::json(SlabBytes::from(out))
+    true
 }
 
 #[cfg(test)]
@@ -950,7 +986,7 @@ pub fn read_speech_request(
     // Gemini's TTS answer is always headerless 16-bit 24 kHz mono PCM (the
     // `audio/L16;codec=pcm;rate=24000` `read_speech_response` defaults to): OpenAI's `pcm`. A
     // writer that names a format asks for the bytes this caller reads, not its own default.
-    request.response_format = Some(String::from(GEMINI_SPEECH_FORMAT));
+    request.response_format = Some(std::borrow::Cow::Borrowed(GEMINI_SPEECH_FORMAT));
     Ok(request)
 }
 
@@ -1076,34 +1112,42 @@ pub fn read_speech_response(
                     .into(),
             ));
         };
-        let mut bytes = Vec::with_capacity(first.len());
-        bytes.extend_from_slice(&first);
-        for part in std::iter::once(Ok(second)).chain(audio_parts) {
-            let (next_mime, next_data, _) = part?;
-            if speech_pcm_format(&next_mime) != Some(format) {
-                return Err(CodecError::Malformed(
-                    "gemini speech parts use different or unknown audio formats".into(),
-                ));
-            }
-            bytes.extend_from_slice(&read_audio(&next_data)?);
-        }
-        MediaPayload::Bytes(SlabBytes::from(bytes))
+        // The clips are joined on the thread's stage, then copied once into the slab the IR keeps.
+        let joined = crate::codec::wire::stage::with_stage(
+            |bytes: &mut Vec<u8>| -> Result<SlabBytes, CodecError> {
+                bytes.extend_from_slice(&first);
+                for part in std::iter::once(Ok(second)).chain(audio_parts) {
+                    let (next_mime, next_data, _) = part?;
+                    if speech_pcm_format(&next_mime) != Some(format) {
+                        return Err(CodecError::Malformed(
+                            "gemini speech parts use different or unknown audio formats".into(),
+                        ));
+                    }
+                    bytes.extend_from_slice(&read_audio(&next_data)?);
+                }
+                Ok(SlabBytes::from(bytes.as_slice()))
+            },
+        )?;
+        MediaPayload::Bytes(joined)
     } else {
         MediaPayload::B64(data_str.map(Str::decode).unwrap_or_default())
     };
     let pcm = format.map(|(_, params)| params);
-    let mut mime_type = String::with_capacity(mime.len());
-    mime_type.push_str(&mime);
-    Ok(SpeechResp {
+    // The MIME type is written straight into the blob the IR keeps.
+    let mut answer = SpeechResp {
         audio: Some(MediaBlob {
             payload,
-            mime_type,
+            mime_type: String::new(),
             pcm,
         }),
 
         usage: Some(busbar_plugin_sdk::billing::Billing::Flat),
         ..Default::default()
-    })
+    };
+    if let Some(blob) = &mut answer.audio {
+        blob.mime_type.push_str(&mime);
+    }
+    Ok(answer)
 }
 
 /// Wire to concrete `ImageReq`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
@@ -1275,7 +1319,7 @@ pub fn read_embeddings_request(
         .member(FIELD_OUTPUT_DIMENSIONALITY)
         .and_then(Raw::as_u64)
         .and_then(|d| u32::try_from(d).ok());
-    read.encoding_formats = vec![EncFmt::Float];
+    read.encoding_formats.push(EncFmt::Float);
     Ok(read)
 }
 
@@ -1288,29 +1332,30 @@ pub fn read_embeddings_response(
         "invalid Gemini embeddings answer",
         CodecError::Malformed,
     )?;
-    let mut item = EmbeddingItem::default();
+    // Read straight into the answer the IR keeps: the one item and its float vector.
+    let mut answer = EmbeddingsResp::default();
+    answer.embeddings.push(EmbeddingItem::default());
     let malformed = || CodecError::Malformed("invalid Gemini embedding values".into());
     let values = v
         .member(keys::EMBEDDING)
         .and_then(|e| e.member(FIELD_VALUES))
         .filter(|values| values.is_array())
         .ok_or_else(malformed)?;
-    let mut coordinates = Vec::new();
-    for value in values.elems() {
-        let coordinate = value.as_f64().ok_or_else(malformed)? as f32;
-        if !coordinate.is_finite() {
-            return Err(malformed());
+    let mut vector = VectorData::Float(Vec::new());
+    if let VectorData::Float(coordinates) = &mut vector {
+        for value in values.elems() {
+            let coordinate = value.as_f64().ok_or_else(malformed)? as f32;
+            if !coordinate.is_finite() {
+                return Err(malformed());
+            }
+            coordinates.push(coordinate);
         }
-        coordinates.push(coordinate);
     }
-    item.vectors
-        .insert(EncFmt::Float, VectorData::Float(coordinates));
-    let usage = read_embeddings_usage(v);
-    Ok(EmbeddingsResp {
-        embeddings: vec![item],
-        usage,
-        ..Default::default()
-    })
+    if let Some(item) = answer.embeddings.last_mut() {
+        item.vectors.insert(EncFmt::Float, vector);
+    }
+    answer.usage = read_embeddings_usage(v);
+    Ok(answer)
 }
 
 /// Count usage independently of vector decoding so a refused vector still reports provider work.

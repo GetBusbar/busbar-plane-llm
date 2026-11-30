@@ -1260,7 +1260,7 @@ pub fn read_speech_request(
         response_format: wire
             .get(keys::RESPONSE_FORMAT)
             .and_then(Value::as_str)
-            .map(str::to_string),
+            .map(|format| std::borrow::Cow::Owned(format.to_string())),
         instructions: wire
             .get(keys::INSTRUCTIONS)
             .and_then(Value::as_str)

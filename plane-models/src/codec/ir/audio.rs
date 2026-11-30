@@ -158,7 +158,8 @@ pub struct SpeechReq {
     pub model: String,
     /// The provider's speaker id: OpenAI's `voice` member, Gemini's `prebuiltVoiceConfig.voiceName`.
     pub timbre: String,
-    pub response_format: Option<String>,
+    /// The audio format asked for: a constant a reader names (Gemini's `pcm`) is borrowed, never copied.
+    pub response_format: Option<std::borrow::Cow<'static, str>>,
     pub speed: Option<f32>,
     pub instructions: Option<String>,
     pub speakers: Vec<(String, String)>,
