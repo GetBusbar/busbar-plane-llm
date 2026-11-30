@@ -29,24 +29,24 @@ use crate::codec::keys;
 pub(super) const TOOL_CHOICE_ALLOWED_TOOLS: &str = "allowed_tools";
 
 /// IR-10: the allowed-tools subset of `tool_choice`, then the `tool_choice` fidelity park, read off
-/// the caller's member where it lies.
+/// the caller's member where it lies. The writer's spelling of the member is staged in the read's
+/// `scratch` text.
 pub(super) fn read_tool_choice_slots(
     tool_choice: Option<crate::codec::wire::Raw<'_>>,
     ir: &mut IrRequest,
+    scratch: &mut crate::codec::wire::Scratch,
 ) {
     let Some(raw) = tool_choice else {
         return;
     };
-    if let Some((names, mode)) = read_allowed_tools(raw) {
-        ir.allowed_tools = Some(names);
-        ir.tool_choice = Some(mode);
-    }
+    read_allowed_tools(raw, ir);
     // The caller's member crosses as the writer would spell it, or it is parked verbatim.
-    let mut mine = Vec::new();
+    scratch.text.clear();
     if has_tool_choice(ir) {
-        write_tool_choice_into(ir, &mut mine);
+        write_tool_choice_into(ir, &mut scratch.text);
     }
-    let crosses = crate::codec::wire::document(&mine).is_ok_and(|written| written.same(raw));
+    let crosses =
+        crate::codec::wire::document(&scratch.text).is_ok_and(|written| written.same(raw));
     if !crosses {
         super::cold::park_tool_choice(ir, raw);
     }
@@ -78,8 +78,9 @@ fn is_text(v: crate::codec::wire::Raw<'_>, want: &str) -> bool {
 }
 
 /// Chat `tool_choice:{type:"allowed_tools", allowed_tools:{mode, tools:[{type:"function",
-/// function:{name}}]}}` → (the FUNCTION tool names, the directive).
-fn read_allowed_tools(v: crate::codec::wire::Raw<'_>) -> Option<(Vec<String>, IrToolChoice)> {
+/// function:{name}}]}}` → the FUNCTION tool names, read straight into `ir.allowed_tools`, and the
+/// directive into `ir.tool_choice`. Neither is touched unless the subset names a function.
+fn read_allowed_tools(v: crate::codec::wire::Raw<'_>, ir: &mut IrRequest) -> Option<()> {
     if v.member(keys::TYPE)
         .is_none_or(|t| !is_text(t, TOOL_CHOICE_ALLOWED_TOOLS))
     {
@@ -95,7 +96,8 @@ fn read_allowed_tools(v: crate::codec::wire::Raw<'_>) -> Option<(Vec<String>, Ir
         return None;
     };
     let tools = at.member(keys::TOOLS).filter(|t| t.is_array())?;
-    let mut names = Vec::new();
+    let before = ir.allowed_tools.take();
+    let names = ir.allowed_tools.insert(Vec::new());
     for tool in tools.elems() {
         if tool
             .member(keys::TYPE)
@@ -111,7 +113,12 @@ fn read_allowed_tools(v: crate::codec::wire::Raw<'_>) -> Option<(Vec<String>, Ir
             names.push(name.decode());
         }
     }
-    (!names.is_empty()).then_some((names, mode))
+    if names.is_empty() {
+        ir.allowed_tools = before;
+        return None;
+    }
+    ir.tool_choice = Some(mode);
+    Some(())
 }
 
 /// Whether the IR carries a custom tool (a Chat `tools[]` entry of its own).
@@ -217,14 +224,17 @@ pub(crate) fn read_modalities<'a, J: crate::codec::wire::Json<'a>>(v: J, ir: &mu
     if v.kind() != crate::codec::wire::Kind::Array {
         return;
     }
-    let mut words = Vec::new();
+    // Read straight into the slot; one unknown word leaves it absent.
+    let words = ir.output_modalities.insert(Vec::new());
     for entry in v.elems() {
         match entry.text().as_deref().and_then(IrModality::parse) {
             Some(word) => words.push(word),
-            None => return,
+            None => {
+                ir.output_modalities = None;
+                return;
+            }
         }
     }
-    ir.output_modalities = Some(words);
 }
 
 /// Hook (`modalities`, IR-19). Chat accepts `text` and `audio`. `audio` output also REQUIRES the
