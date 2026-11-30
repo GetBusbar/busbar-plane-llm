@@ -1,28 +1,40 @@
-use crate::codec::ir::arrival::{percent_decode, ModelSource, PathError, PathModel};
+use crate::codec::ir::arrival::{ModelSource, PathError, PathModel};
+
+/// `%XX` decoding of the path's model segment straight into the model the arrival owns (a
+/// malformed escape is left as it was; invalid UTF-8 a valid escape produces is U+FFFD), with no
+/// intermediate copy.
+fn decode_model_into(segment: &str, model: &mut String) {
+    model.push_str(&percent_encoding::percent_decode_str(segment).decode_utf8_lossy());
+}
+
 pub(crate) fn model_source(path: &str, body: &[u8]) -> Result<ModelSource, PathError> {
     let rh = super::DECL.handler;
-    let model = rh.and_then(|rh| rh.path_model(path)).map(percent_decode);
+    let segment = rh.and_then(|rh| rh.path_model(path));
     let suffix = path.rsplit_once('/').map(|(_, suffix)| suffix);
     match suffix {
         Some(suffix @ ("converse" | "converse-stream")) => {
             let operation = rh
                 .and_then(|rh| rh.resolve_operation(path, body))
                 .ok_or(PathError::Unsupported)?;
-            Ok(ModelSource::Path {
-                model: model.unwrap_or_default(),
+            let mut source = ModelSource::Path {
+                model: String::new(),
                 operation,
                 facts: PathModel {
                     stream: suffix == "converse-stream",
                     json_array: false,
                     model_not_found_version: None,
                 },
-            })
+            };
+            if let (ModelSource::Path { model, .. }, Some(segment)) = (&mut source, segment) {
+                decode_model_into(segment, model);
+            }
+            Ok(source)
         }
         Some("invoke") => {
             let invalid = || {
                 PathError::InvalidInvoke("InvokeModel body is not a supported operation (expected inputText or textToImageParams).")
             };
-            let model = model.ok_or_else(invalid)?;
+            let segment = segment.ok_or_else(invalid)?;
             let parsed = crate::codec::ir::IrJson::parse(body).ok_or(PathError::BodyParse)?;
             let operation = parsed
                 .tree()
@@ -33,11 +45,15 @@ pub(crate) fn model_source(path: &str, body: &[u8]) -> Result<ModelSource, PathE
                     )
                 })
                 .ok_or_else(invalid)?;
-            Ok(ModelSource::ParsedBody {
-                model,
+            let mut source = ModelSource::ParsedBody {
+                model: String::new(),
                 operation,
                 parsed,
-            })
+            };
+            if let ModelSource::ParsedBody { model, .. } = &mut source {
+                decode_model_into(segment, model);
+            }
+            Ok(source)
         }
         _ => Err(PathError::NoResource),
     }
