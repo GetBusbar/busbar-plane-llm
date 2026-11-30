@@ -327,12 +327,39 @@ pub(crate) fn prepare_validated_tool_choice(
     else {
         return Ok(());
     };
-    // The subset is read straight into the IR's slot; a refused or empty list leaves it unset.
-    let filled = validated_subset(
-        config.get(FIELD_ALLOWED_FUNCTION_NAMES),
-        &req.tools,
-        req.allowed_tools.insert(Vec::new()),
-    );
+    // The VALIDATED subset is read straight into the IR's slot: each entry must name a declared
+    // function, else the list is refused; a refused or empty list leaves the slot unset.
+    let invalid_subset = || {
+        crate::codec::cells::CodecError::Malformed(
+            "toolConfig.functionCallingConfig.allowedFunctionNames must be an array of declared function names".into(),
+        )
+    };
+    let subset = req.allowed_tools.insert(Vec::new());
+    let filled = 'subset: {
+        let Some(names) = config.get(FIELD_ALLOWED_FUNCTION_NAMES) else {
+            break 'subset Ok(());
+        };
+        let Some(names) = names.as_array() else {
+            break 'subset Err(invalid_subset());
+        };
+        for name in names {
+            let Some(name) = name.as_str().filter(|name| {
+                !name.is_empty()
+                    && req
+                        .tools
+                        .iter()
+                        .any(|tool| tool.hosted.is_none() && tool.name == *name)
+            }) else {
+                break 'subset Err(invalid_subset());
+            };
+            // The name is written into the slot's own new entry.
+            subset.push(String::with_capacity(name.len()));
+            if let Some(entry) = subset.last_mut() {
+                entry.push_str(name);
+            }
+        }
+        Ok(())
+    };
     if filled.is_err() || req.allowed_tools.as_ref().is_some_and(Vec::is_empty) {
         req.allowed_tools = None;
     }
@@ -344,40 +371,6 @@ pub(crate) fn prepare_validated_tool_choice(
         &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
         "Gemini VALIDATED uses constrained decoding, which the target dialect cannot guarantee.",
     ));
-    Ok(())
-}
-
-/// A VALIDATED selector's `allowedFunctionNames`, pushed onto `subset` (the IR's slot): each entry
-/// must name a declared function, else the list is refused.
-fn validated_subset(
-    names: Option<&serde_json::Value>,
-    tools: &[IrTool],
-    subset: &mut Vec<String>,
-) -> Result<(), crate::codec::cells::CodecError> {
-    let Some(names) = names else {
-        return Ok(());
-    };
-    let invalid_subset = || {
-        crate::codec::cells::CodecError::Malformed(
-            "toolConfig.functionCallingConfig.allowedFunctionNames must be an array of declared function names".into(),
-        )
-    };
-    for name in names.as_array().ok_or_else(invalid_subset)? {
-        let name = name
-            .as_str()
-            .filter(|name| {
-                !name.is_empty()
-                    && tools
-                        .iter()
-                        .any(|tool| tool.hosted.is_none() && tool.name == *name)
-            })
-            .ok_or_else(invalid_subset)?;
-        // The name is written into the slot's own new entry.
-        subset.push(String::with_capacity(name.len()));
-        if let Some(entry) = subset.last_mut() {
-            entry.push_str(name);
-        }
-    }
     Ok(())
 }
 
