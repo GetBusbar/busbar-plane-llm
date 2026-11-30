@@ -175,7 +175,7 @@ pub struct NativeStream {
     provider_id: Option<Inline<MAX_ID>>,
     reported_model: Option<Inline<MAX_MODEL>>,
     reported_tier: Option<&'static str>,
-    event_ids: BTreeSet<Box<str>>,
+    event_ids: SeenIds,
     steps: BTreeMap<u32, (StepKind, bool)>,
     /// How many of `steps` have started but not stopped.
     open_steps: usize,
@@ -187,6 +187,40 @@ pub struct NativeStream {
     diagnostics: ProfileDiagnostics,
     /// A multi-line frame's data lines, joined; reused frame to frame.
     joined: Vec<u8>,
+}
+
+/// Every event id a stream has seen: the ids end to end in one buffer, indexed by hash (a hit is
+/// confirmed by its text), so remembering an id costs no allocation of its own.
+#[derive(Default)]
+struct SeenIds {
+    text: String,
+    /// Each id's span of `text`, and the index of the id seen before it with the same hash.
+    spans: Vec<(usize, usize, Option<usize>)>,
+    /// The index of the latest id seen with each hash.
+    heads: foldhash::HashMap<u64, usize>,
+}
+
+impl SeenIds {
+    /// Remember `id`; `false` when it was seen before.
+    fn insert(&mut self, id: &str) -> bool {
+        use std::hash::BuildHasher as _;
+        let hash = self.heads.hasher().hash_one(id);
+        let mut at = self.heads.get(&hash).copied();
+        while let Some(index) = at {
+            let Some(&(start, end, earlier)) = self.spans.get(index) else {
+                break;
+            };
+            if self.text.get(start..end) == Some(id) {
+                return false;
+            }
+            at = earlier;
+        }
+        let start = self.text.len();
+        self.text.push_str(id);
+        let earlier = self.heads.insert(hash, self.spans.len());
+        self.spans.push((start, self.text.len(), earlier));
+        true
+    }
 }
 
 /// A frame's data: one line, read where it lies, or several, joined in the stream's buffer.
@@ -217,7 +251,7 @@ impl NativeStream {
             provider_id,
             reported_model: None,
             reported_tier: None,
-            event_ids: BTreeSet::new(),
+            event_ids: SeenIds::default(),
             steps: BTreeMap::new(),
             open_steps: 0,
             next_step: 0,
@@ -445,7 +479,7 @@ impl NativeStream {
             if !valid_cursor(id) {
                 return Err(StreamIssue::MalformedEvent);
             }
-            if !self.event_ids.insert(Box::from(id)) {
+            if !self.event_ids.insert(id) {
                 return Err(StreamIssue::DuplicateEventId);
             }
         }
