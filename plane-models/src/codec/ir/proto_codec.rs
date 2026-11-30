@@ -268,16 +268,30 @@ pub fn bridge_doc_bytes(doc: Doc<'_>) -> Option<Vec<u8>> {
     doc.tree().and_then(|tree| serde_json::to_vec(tree).ok())
 }
 
-/// The operation bridge (`OperationHandler::read_response_doc`'s default; Stage B: native): the
-/// answer's bridge tree written as `serde_json` writes it, the bytes the operation's reader was
-/// handed before.
+/// The operation bridge (`OperationHandler::read_response_doc`'s default; Stage B: native): `read`
+/// is handed the answer's bridge tree written as `serde_json` writes it, the bytes the operation's
+/// reader was handed before. The bytes are written into this thread's bridge buffer, reused across
+/// answers and cleared per use, so the bridge grows no fresh buffer per answer.
 ///
 /// # Errors
 /// The serializer's refusal text.
 #[cold]
 #[inline(never)]
-pub fn bridge_answer_bytes(answer: AnswerDoc<'_>) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(answer.tree()).map_err(|e| e.to_string())
+pub fn read_bridge_answer<R>(
+    answer: AnswerDoc<'_>,
+    read: impl FnOnce(&[u8]) -> R,
+) -> Result<R, String> {
+    thread_local! {
+        static BRIDGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    // Taken out for the read: a bridge nested inside `read` finds an empty buffer, never a lent one.
+    let mut bytes = BRIDGE.take();
+    bytes.clear();
+    let answered = serde_json::to_writer(&mut bytes, answer.tree())
+        .map(|()| read(&bytes))
+        .map_err(|e| e.to_string());
+    BRIDGE.set(bytes);
+    answered
 }
 
 /// Test-only: a test's answer tree as the bytes and kept bridge tree an [`AnswerDoc`] reads.
