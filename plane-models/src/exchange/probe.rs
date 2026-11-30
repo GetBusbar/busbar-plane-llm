@@ -43,15 +43,24 @@ pub fn probe_body(
 
 /// The path a probe of `lane` is sent to, before encoding: the provider's fixed path, else the
 /// dialect's single-answer path for the wire model.
+#[cfg(test)]
 #[must_use]
 pub fn probe_path(lane: &Lane) -> String {
-    lane.path.clone().unwrap_or_else(|| {
-        let mut path = String::new();
-        if let Some(dc) = decl(lane.dialect).and_then(|d| d.dialect()) {
-            dc.write_upstream_path(lane.wire_model(), false, &mut path);
+    let mut path = String::new();
+    write_probe_path(lane, &mut path);
+    path
+}
+
+/// [`probe_path`] appended to `path` (the probe request's own target).
+fn write_probe_path(lane: &Lane, path: &mut String) {
+    match &lane.path {
+        Some(fixed) => path.push_str(fixed),
+        None => {
+            if let Some(dc) = decl(lane.dialect).and_then(|d| d.dialect()) {
+                dc.write_upstream_path(lane.wire_model(), false, path);
+            }
         }
-        path
-    })
+    }
 }
 
 /// THE PROBE REQUEST for `lane`; `None` for a lane under a path base, which is not probed.
@@ -67,9 +76,6 @@ pub fn request(host: &dyn crate::codec::cells::CodecHost, lane: &Lane) -> Option
     } else {
         body
     };
-    let target =
-        bedrock_wire_path(lane, OpVerb::CHAT, false).unwrap_or_else(|| wire_path(probe_path(lane)));
-    let target = with_option_query(lane, target);
     let user_agent = decl(lane.dialect).map_or(EGRESS_UA_DEFAULT, |d| d.egress_user_agent);
 
     let (mut fields, forced) = default_head_fields(
@@ -81,12 +87,22 @@ pub fn request(host: &dyn crate::codec::cells::CodecHost, lane: &Lane) -> Option
         ],
     );
     fields.extend(forced);
-    Some(FarRequest {
+    let mut request = FarRequest {
         verb: "POST",
-        target,
+        target: String::new(),
         fields,
         body: body.into(),
         pristine: false,
         dropped_controls: Vec::new(),
-    })
+    };
+    // The probe path is written straight into the request's own target.
+    let target = match bedrock_wire_path(lane, OpVerb::CHAT, false) {
+        Some(target) => target,
+        None => {
+            write_probe_path(lane, &mut request.target);
+            wire_path(std::mem::take(&mut request.target))
+        }
+    };
+    request.target = with_option_query(lane, target);
+    Some(request)
 }

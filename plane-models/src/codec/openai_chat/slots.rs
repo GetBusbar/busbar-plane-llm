@@ -28,16 +28,17 @@ use crate::codec::keys;
 /// The `tool_choice.type` of a Chat allowed-tools subset.
 pub(super) const TOOL_CHOICE_ALLOWED_TOOLS: &str = "allowed_tools";
 
-/// IR-10: the allowed-tools subset of `tool_choice`, then the `tool_choice` fidelity park, read off
-/// the caller's member where it lies. The writer's spelling of the member is staged in the read's
-/// `scratch` text.
+/// IR-10: the allowed-tools subset of `tool_choice`, read off the caller's member where it lies;
+/// `true` when the member does not cross as the writer would spell it, so the reader parks it
+/// verbatim (its fidelity park, beside the reader's other parked members). The writer's spelling of
+/// the member is staged in the read's `scratch` text.
 pub(super) fn read_tool_choice_slots(
     tool_choice: Option<crate::codec::wire::Raw<'_>>,
     ir: &mut IrRequest,
     scratch: &mut crate::codec::wire::Scratch,
-) {
+) -> bool {
     let Some(raw) = tool_choice else {
-        return;
+        return false;
     };
     read_allowed_tools(raw, ir);
     // The caller's member crosses as the writer would spell it, or it is parked verbatim.
@@ -45,11 +46,7 @@ pub(super) fn read_tool_choice_slots(
     if has_tool_choice(ir) {
         write_tool_choice_into(ir, &mut scratch.text);
     }
-    let crosses =
-        crate::codec::wire::document(&scratch.text).is_ok_and(|written| written.same(raw));
-    if !crosses {
-        super::cold::park_tool_choice(ir, raw);
-    }
+    !crate::codec::wire::document(&scratch.text).is_ok_and(|written| written.same(raw))
 }
 
 /// OAI-09: a Chat `{"type":"custom","custom":{name, description?, format?}}`

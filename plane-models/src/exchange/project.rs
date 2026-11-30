@@ -150,7 +150,11 @@ fn prompt(
             slot => {
                 let i = slot.turn_index().unwrap_or(0);
                 while turns.len() <= i {
-                    turns.push((String::from(item.author()), String::new()));
+                    // The role is written straight into the turn's own slot.
+                    turns.push((String::new(), String::new()));
+                    if let Some((role, _)) = turns.last_mut() {
+                        role.push_str(item.author());
+                    }
                 }
                 // Terminate each piece while building the final turn text. Even an empty
                 // piece contributes its separator; unvisited gaps remain empty.
@@ -272,12 +276,18 @@ pub fn apply_rewrite_keeping(
     }
     let dialect = decl(arrived.dialect).and_then(|d| d.dialect())?;
     let doc = arrived.doc()?;
-    let mut out = Vec::new();
-    match dialect.rewrite_ingress_body_into(doc, messages, tools, &mut out) {
-        RewriteOutcome::Refused => None,
-        RewriteOutcome::Unchanged => Some((arrived.body.clone(), arrived.body.clone())),
-        RewriteOutcome::Written => {
-            let bytes = bytes::Bytes::from(out);
+    // The rewritten body is written on the thread's stage, then copied once into the bytes the
+    // arrival keeps. `None`: refused; `Some(None)`: unchanged.
+    let written = crate::codec::wire::stage::with_stage(|out| {
+        match dialect.rewrite_ingress_body_into(doc, messages, tools, out) {
+            RewriteOutcome::Refused => None,
+            RewriteOutcome::Unchanged => Some(None),
+            RewriteOutcome::Written => Some(Some(bytes::Bytes::copy_from_slice(out))),
+        }
+    })?;
+    match written {
+        None => Some((arrived.body.clone(), arrived.body.clone())),
+        Some(bytes) => {
             let prior = arrived.replace_body(bytes.clone());
             Some((bytes, prior))
         }

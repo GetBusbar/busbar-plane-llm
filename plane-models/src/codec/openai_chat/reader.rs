@@ -1579,6 +1579,16 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
     };
 
     crate::codec::carry::read_fields(super::map::REQUEST, obj, &mut ir);
-    super::slots::read_tool_choice_slots(doc.member(keys::TOOL_CHOICE), &mut ir, &mut scratch);
+    let tool_choice_member = doc.member(keys::TOOL_CHOICE);
+    if super::slots::read_tool_choice_slots(tool_choice_member, &mut ir, &mut scratch) {
+        // The IR's slots do not reproduce the caller's `tool_choice`: a same-dialect hop carries
+        // it verbatim in `extra`.
+        if let Some(raw) = tool_choice_member {
+            ir.extra.insert(
+                keys::TOOL_CHOICE.to_string(),
+                crate::codec::json::legacy::tree(raw),
+            );
+        }
+    }
     Ok(ir)
 }

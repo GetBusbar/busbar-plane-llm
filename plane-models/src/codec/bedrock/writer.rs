@@ -304,13 +304,15 @@ impl ProtocolWriter for BedrockWriter {
         Box::<BedrockStreamFraming>::default()
     }
 
-    fn wrap_buffered_as_stream(
+    fn write_buffered_as_stream(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         ir: &crate::codec::ir::IrResponse,
         elapsed_ms: Option<u64>,
-    ) -> Option<Vec<u8>> {
-        Some(bedrock_response_to_eventstream(host, ir, elapsed_ms))
+        out: &mut Vec<u8>,
+    ) -> bool {
+        bedrock_response_to_eventstream_into(host, ir, elapsed_ms, out);
+        true
     }
 
     fn carries_response_metrics(&self) -> bool {

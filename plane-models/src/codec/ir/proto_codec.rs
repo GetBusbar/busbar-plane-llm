@@ -1743,14 +1743,29 @@ pub trait ProtocolWriter: Send + Sync {
 
     /// When a Bedrock-ingress client asked for a stream but the upstream answered with a buffered
     /// (non-SSE) 2xx, the translated `IrResponse` must be re-emitted as native binary eventstream
-    /// frames: a `ConverseStream` decoder cannot parse a bare JSON body.
-    fn wrap_buffered_as_stream(
+    /// frames: a `ConverseStream` decoder cannot parse a bare JSON body. The frames are written onto
+    /// `out` (the caller's buffer); `false` (nothing written) when the dialect has no such form.
+    fn write_buffered_as_stream(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         _ir: &crate::codec::ir::IrResponse,
         _elapsed_ms: Option<u64>,
+        _out: &mut Vec<u8>,
+    ) -> bool {
+        false
+    }
+
+    /// [`Self::write_buffered_as_stream`] as bytes of their own (`None`: no stream form).
+    #[cfg(test)]
+    fn wrap_buffered_as_stream(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ir: &crate::codec::ir::IrResponse,
+        elapsed_ms: Option<u64>,
     ) -> Option<Vec<u8>> {
-        None
+        let mut out = Vec::new();
+        self.write_buffered_as_stream(host, ir, elapsed_ms, &mut out)
+            .then_some(out)
     }
 
     /// Whether this dialect's whole answer carries a per-response `metrics.latencyMs` (Bedrock):

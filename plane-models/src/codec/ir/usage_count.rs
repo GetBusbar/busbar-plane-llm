@@ -165,6 +165,28 @@ pub fn wire_token_total_out(
     )
 }
 
+/// Add `n` to `class`'s exact count in `exact` (the store's class-keyed map): a class already held
+/// is summed in place, a new one keyed once. `false`, with `exact` unchanged, when the sum leaves
+/// the store's 64-bit column.
+pub fn add_exact_count(
+    exact: &mut std::collections::BTreeMap<String, Count>,
+    class: &str,
+    n: Count,
+) -> bool {
+    let previous = exact.get(class).copied().unwrap_or(Count::ZERO);
+    let sum = match previous.checked_add(n) {
+        Ok(sum) if sum.fits_a_64_bit_column() => sum,
+        _ => return false,
+    };
+    match exact.get_mut(class) {
+        Some(held) => *held = sum,
+        None => {
+            exact.insert(class.to_owned(), sum);
+        }
+    }
+    true
+}
+
 /// Read a reporting total without putting a priced parent beside its priced children.
 /// Split cache writes are stored only as open classes in the authoritative billed map.
 pub fn exact_class(

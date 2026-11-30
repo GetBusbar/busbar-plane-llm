@@ -1817,19 +1817,13 @@ fn add_guardrail_usage<'a, J: wire::Json<'a>>(
                     .exact_counts
                     .as_mut()
                     .expect("exact guardrail carrier");
-                let previous = exact
-                    .get(class)
-                    .copied()
-                    .unwrap_or(busbar_plugin_sdk::count::Count::ZERO);
-                match previous.checked_add(n) {
-                    Ok(sum) if sum.fits_a_64_bit_column() => {
-                        exact.insert(String::from(class), sum);
-                    }
-                    _ => units
+                // The class is summed in the store's own map, keyed once by the usage module.
+                if !crate::codec::usage_count::add_exact_count(exact, class, n) {
+                    units
                         .refused_counts
                         .push(crate::codec::cold::refusal(format_args!(
                             "guardrail count {class} exceeds the store range"
-                        ))),
+                        )));
                 }
                 if let Some(whole) = usage
                     .member(count)
@@ -2133,12 +2127,13 @@ impl BedrockWriter {
     }
 }
 
-/// Wrap one non-stream `IrResponse` into a ConverseStream binary `eventstream`
-pub fn bedrock_response_to_eventstream(
+/// Wrap one non-stream `IrResponse` into a ConverseStream binary `eventstream`, written onto `out`.
+pub fn bedrock_response_to_eventstream_into(
     _host: &dyn crate::codec::cells::CodecHost,
     ir: &crate::codec::ir::IrResponse,
     elapsed_ms: Option<u64>,
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
     use crate::codec::ir::IrBlock;
     if ir.audio.is_some() {
         crate::codec::drops::writer_drop!(
@@ -2148,8 +2143,7 @@ pub fn bedrock_response_to_eventstream(
             "dropping native Chat audio on Bedrock stream synthesis: no native output-audio member"
         );
     }
-    let mut out = Vec::new();
-    write_stream_frame(ET_MESSAGE_START, &mut out, |obj| {
+    write_stream_frame(ET_MESSAGE_START, out, |obj| {
         obj.str(keys::ROLE, keys::ASSISTANT);
     });
     let mut index = 0usize;
@@ -2160,11 +2154,11 @@ pub fn bedrock_response_to_eventstream(
             IrBlock::Text {
                 text, citations, ..
             } => {
-                write_stream_delta(index, &mut out, |delta| delta.str(keys::TEXT, text));
+                write_stream_delta(index, out, |delta| delta.str(keys::TEXT, text));
                 for citation in citations {
                     // Shared projection retains citation validation and drop diagnostics.
                     if let Some(citation) = self::citations::Citation::project(citation) {
-                        write_stream_delta(index, &mut out, |delta| {
+                        write_stream_delta(index, out, |delta| {
                             if let Some(out) = delta.key(keys::CITATION) {
                                 citation.write(out);
                             }
@@ -2185,7 +2179,7 @@ pub fn bedrock_response_to_eventstream(
                 id, name, input, ..
             } => {
                 has_tool = true;
-                write_stream_frame(ET_CONTENT_BLOCK_START, &mut out, |obj| {
+                write_stream_frame(ET_CONTENT_BLOCK_START, out, |obj| {
                     obj.u64(CONTENT_BLOCK_INDEX, index as u64);
                     if let Some(mut start) = obj.obj(keys::START) {
                         if let Some(mut tool) = start.obj(TOOL_USE_CAMEL) {
@@ -2196,7 +2190,7 @@ pub fn bedrock_response_to_eventstream(
                         start.close();
                     }
                 });
-                write_stream_delta(index, &mut out, |delta| {
+                write_stream_delta(index, out, |delta| {
                     if let Some(mut tool) = delta.obj(TOOL_USE_CAMEL) {
                         crate::codec::dialect::write_tool_arguments(&mut tool, keys::INPUT, input);
                         tool.close();
@@ -2209,7 +2203,7 @@ pub fn bedrock_response_to_eventstream(
                 redacted,
                 ..
             } => {
-                write_stream_delta(index, &mut out, |delta| {
+                write_stream_delta(index, out, |delta| {
                     if let Some(mut reasoning) = delta.obj(REASONING_CONTENT) {
                         reasoning.str(
                             if *redacted {
@@ -2224,7 +2218,7 @@ pub fn bedrock_response_to_eventstream(
                 });
                 if !redacted {
                     if let Some(signature) = signature {
-                        write_stream_delta(index, &mut out, |delta| {
+                        write_stream_delta(index, out, |delta| {
                             if let Some(mut reasoning) = delta.obj(REASONING_CONTENT) {
                                 reasoning.str(keys::SIGNATURE, signature);
                                 reasoning.close();
@@ -2247,7 +2241,7 @@ pub fn bedrock_response_to_eventstream(
                 continue;
             }
         }
-        write_stream_frame(ET_CONTENT_BLOCK_STOP, &mut out, |obj| {
+        write_stream_frame(ET_CONTENT_BLOCK_STOP, out, |obj| {
             obj.u64(CONTENT_BLOCK_INDEX, index as u64);
         });
         index += 1;
@@ -2257,7 +2251,7 @@ pub fn bedrock_response_to_eventstream(
     } else {
         crate::codec::ir::IrStopReason::EndTurn
     };
-    write_stream_frame(ET_MESSAGE_STOP, &mut out, |obj| {
+    write_stream_frame(ET_MESSAGE_STOP, out, |obj| {
         obj.str(
             STOP_REASON,
             stop_reason_reverse_detailed(
@@ -2266,13 +2260,24 @@ pub fn bedrock_response_to_eventstream(
             ),
         );
     });
-    write_stream_frame(ET_METADATA, &mut out, |obj| {
+    write_stream_frame(ET_METADATA, out, |obj| {
         if let Some(mut metrics) = obj.obj(FIELD_METRICS) {
             metrics.u64(FIELD_LATENCY_MS, elapsed_ms.unwrap_or(0));
             metrics.close();
         }
         write_stream_usage(obj, &ir.usage);
     });
+}
+
+/// [`bedrock_response_to_eventstream_into`] as bytes of their own.
+#[cfg(test)]
+pub fn bedrock_response_to_eventstream(
+    host: &dyn crate::codec::cells::CodecHost,
+    ir: &crate::codec::ir::IrResponse,
+    elapsed_ms: Option<u64>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    bedrock_response_to_eventstream_into(host, ir, elapsed_ms, &mut out);
     out
 }
 

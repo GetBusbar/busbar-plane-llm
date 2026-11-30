@@ -521,8 +521,11 @@ impl IrHandle for ChatRespHandle {
     ) -> Option<Vec<u8>> {
         super::proto_codec::protocol_for(ingress_protocol)
             .and_then(|p| {
+                // The answer this re-emission becomes: the frames are written into it.
+                let mut frames = Vec::new();
                 p.writer()
-                    .wrap_buffered_as_stream(host, &self.0, elapsed_ms)
+                    .write_buffered_as_stream(host, &self.0, elapsed_ms, &mut frames)
+                    .then_some(frames)
             })
             .or_else(|| {
                 if self.2 {
