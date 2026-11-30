@@ -51,14 +51,14 @@ struct RefWork {
     token: String,
 }
 
-impl RefWork {
-    /// Whether the pointer decoded at `pointers[start..]` is one already being inlined.
-    fn is_active(&self, start: usize) -> bool {
-        let pointer = self.pointers.get(start..).unwrap_or_default();
-        self.active
-            .iter()
-            .any(|&(from, to)| self.pointers.get(from..to) == Some(pointer))
-    }
+/// Whether the pointer decoded at `pointers[start..]` is one already being inlined: a read of the
+/// walk's own stack of references being inlined (`active`, spans of `pointers`), which lives for one
+/// projection and is as deep as the schema's reference chain.
+fn pointer_active(pointers: &[u8], active: &[(usize, usize)], start: usize) -> bool {
+    let pointer = pointers.get(start..).unwrap_or_default();
+    active
+        .iter()
+        .any(|&(from, to)| pointers.get(from..to) == Some(pointer))
 }
 
 /// Write `write`'s text into the scratch text buffer and hand it to `read` as one value.
@@ -816,7 +816,7 @@ fn inline_within_budget<'a, J: Json<'a>>(
     // An unresolved reference must not become an unconstrained schema when the sanitizer removes
     // $ref, and a recursive one cannot be inlined: refuse the whole projection instead.
     let target = match target {
-        Some(target) if !refs.is_active(start) => target,
+        Some(target) if !pointer_active(&refs.pointers, &refs.active, start) => target,
         _ => {
             refs.pointers.truncate(start);
             budget.failed = true;
