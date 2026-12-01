@@ -4,7 +4,7 @@
 //! CROSS-PROTOCOL extra-key round-trip tests, RELOCATED here from `busbar-core`'s `proxy/tests/`
 
 use super::*;
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait};
+use crate::common::tree::{self, json};
 
 /// Structural class fix: on a CROSS-protocol request hop the source-protocol-only passthrough
 /// keys swept into `IrRequest.extra` (e.g. OpenAI `logit_bias`) must NOT reach the foreign

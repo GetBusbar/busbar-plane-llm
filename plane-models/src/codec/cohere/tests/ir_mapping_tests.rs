@@ -370,6 +370,7 @@ fn translate_request(ingress: &'static str, egress: &str, body: &Value) -> Value
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
@@ -837,7 +838,7 @@ fn coh04_request_user_document_part_is_carried() {
         parts[1]["inlineData"],
         json!({
             "mimeType": "text/plain",
-            "data": busbar_contract::media::base64_encode(b"doc text")
+            "data": busbar_plugin_sdk::media::base64_encode(b"doc text")
         }),
         "COH-04: {out}"
     );
@@ -929,7 +930,7 @@ fn coh17_citations_without_a_text_part_still_reach_the_client() {
 /// top-level `documents`; a PDF still has no Cohere form and is dropped.
 #[test]
 fn coh18_text_document_lifts_into_cohere_documents() {
-    let data = busbar_contract::media::base64_encode(b"the doc");
+    let data = busbar_plugin_sdk::media::base64_encode(b"the doc");
     let body = json!({
         "model": "gpt",
         "messages": [{"role": "user", "content": [
@@ -1147,7 +1148,7 @@ fn function_tool(name: &str) -> crate::codec::ir::IrTool {
     crate::codec::ir::IrTool {
         name: name.to_string(),
         description: None,
-        input_schema: json!({"type": "object"}),
+        input_schema: json!({"type": "object"}).into(),
         cache_control: None,
         hosted: None,
         strict: None,

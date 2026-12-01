@@ -23,7 +23,6 @@
 use crate::codec::json::Value;
 use crate::codec::keys;
 use crate::codec::wire::{Json, Kind};
-use busbar_contract::json::{JsonContainerTrait, JsonValueTrait};
 /// A borrowed projection shared by buffered and streaming writes. Deciding the union member
 /// records each drop once; writing it never allocates a member tree or copies citation strings.
 pub(super) struct Citation<'a> {
@@ -197,13 +196,19 @@ impl<'a> Citation<'a> {
     }
 }
 
-/// The tree API still used by the request writer and its callers. The final tree is read from
-/// the same borrowed projection the buffered response writes directly into its output.
-pub(super) fn write_bedrock_citation(c: &crate::codec::ir::IrCitation) -> Option<Value> {
+/// The tree API still used by the request writer. The final tree is read from the same borrowed
+/// projection the buffered response writes directly into its output, written onto the end of the
+/// caller's `scratch` and read back from there; `scratch` is left as it was given.
+pub(super) fn write_bedrock_citation(
+    c: &crate::codec::ir::IrCitation,
+    scratch: &mut Vec<u8>,
+) -> Option<Value> {
     let citation = Citation::project(c)?;
-    let mut out = Vec::new();
-    citation.write(&mut out);
-    crate::codec::json::parse(&out).ok()
+    let mark = scratch.len();
+    citation.write(scratch);
+    let tree = crate::codec::json::parse(&scratch[mark..]).ok();
+    scratch.truncate(mark);
+    tree
 }
 
 /// Read one Converse `Citation` (buffered `citationsContent.citations[]` entry, or streamed
@@ -239,9 +244,7 @@ pub(super) fn read_bedrock_citation<'a, J: Json<'a>>(c: J) -> crate::codec::ir::
                 int(Some(m), keys::START),
                 int(Some(m), keys::END),
                 if *kind == keys::SEARCH_RESULT_LOCATION {
-                    c.member(keys::SOURCE)
-                        .and_then(Json::text)
-                        .map(std::borrow::Cow::into_owned)
+                    c.member(keys::SOURCE).and_then(Json::string)
                 } else {
                     None
                 },
@@ -255,23 +258,17 @@ pub(super) fn read_bedrock_citation<'a, J: Json<'a>>(c: J) -> crate::codec::ir::
                 None,
                 None,
                 None,
-                m.member(keys::URL)
-                    .and_then(Json::text)
-                    .map(std::borrow::Cow::into_owned),
+                m.member(keys::URL).and_then(Json::string),
             ),
             None => (None, None, None, None, None),
         });
     let domain = member(keys::WEB)
         .and_then(|m| m.member(keys::DOMAIN))
-        .and_then(Json::text)
-        .map(std::borrow::Cow::into_owned);
+        .and_then(Json::string);
     let mut citation = crate::codec::ir::IrCitation {
         domain,
-        kind: kind.map(String::from),
-        title: c
-            .member(keys::TITLE)
-            .and_then(Json::text)
-            .map(std::borrow::Cow::into_owned),
+        kind: kind.map(std::borrow::Cow::Borrowed),
+        title: c.member(keys::TITLE).and_then(Json::string),
         url,
         document_index,
         start_index,

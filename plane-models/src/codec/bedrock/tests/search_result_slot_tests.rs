@@ -24,7 +24,7 @@ fn xreq(ingress: &'static str, egress: &str, body: &Value) -> Value {
     let mut out = egress_p
         .writer()
         .write_request(crate::codec::test_host::HOST, &req);
-    crate::codec::wire_shim::strip_router_shim_keys(&mut out, egress);
+    crate::codec::json::legacy::strip_router_shim_keys(&mut out, egress);
     out
 }
 
@@ -42,6 +42,7 @@ fn prepare(req: &mut crate::codec::ir::IrRequest, ingress: &'static str, max_tok
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
@@ -122,7 +123,10 @@ fn a_bedrock_search_result_reads_into_the_search_result_slot() {
         sr.parts,
         ["Refunds within 30 days.\nRead the policy.", "Étude 🧾"]
     );
-    assert_eq!(sr.citations_config, Some(&json!({ "enabled": true })));
+    assert_eq!(
+        sr.citations_config.map(crate::codec::ir::IrJson::tree),
+        Some(&json!({ "enabled": true }))
+    );
     let crate::codec::ir::IrBlock::ToolResult { content, .. } = &ir.messages[2].content[0] else {
         panic!("tool result: {:?}", ir.messages[2].content);
     };
@@ -130,7 +134,10 @@ fn a_bedrock_search_result_reads_into_the_search_result_slot() {
         .as_search_result()
         .expect("toolResult searchResult");
     assert_eq!(inner.parts, ["", "Receipts required.", ""]);
-    assert_eq!(inner.citations_config, Some(&json!({ "enabled": false })));
+    assert_eq!(
+        inner.citations_config.map(crate::codec::ir::IrJson::tree),
+        Some(&json!({ "enabled": false }))
+    );
 }
 
 #[test]

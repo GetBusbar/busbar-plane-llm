@@ -3,10 +3,10 @@
 
 //! An upstream's error as a dialect extracts it, and the canonical signal a normalizer places it in.
 //!
-//! Moved from `busbar_contract::upstream` (busbar 6a5b41305b^): the engine names neither, so they
+//! Moved from `busbar_plugin_sdk::upstream` (busbar 6a5b41305b^): the engine names neither, so they
 //! live with the one plane that does. `StatusClass` and `Disposition` stay in the contract.
 
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::upstream::StatusClass;
 
 /// Raw upstream error extracted from HTTP response (Stage 1a output).
 #[derive(Debug, Clone)]

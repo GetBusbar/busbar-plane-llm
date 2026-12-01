@@ -82,7 +82,7 @@ fn the_last_of_duplicate_members_is_the_one_kept() {
 
 #[test]
 fn a_non_finite_float_is_written_as_null() {
-    let value = busbar_contract::json::json!({"x": f64::NAN, "y": f64::INFINITY});
+    let value = busbar_plugin_sdk::json::json!({"x": f64::NAN, "y": f64::INFINITY});
     assert_eq!(to_string(&value).expect("writes"), r#"{"x":null,"y":null}"#);
 }
 
@@ -134,7 +134,7 @@ fn the_contract_hand_off_keeps_the_bytes_both_ways() {
         let plane = parse::<Value>(body.as_bytes()).expect("reads");
         let contract = to_contract(plane).expect("crosses to the contract");
         assert_eq!(
-            busbar_contract::json::to_vec(&contract).expect("the contract writes"),
+            busbar_plugin_sdk::json::to_vec(&contract).expect("the contract writes"),
             body.as_bytes(),
             "plane to contract: {body}"
         );

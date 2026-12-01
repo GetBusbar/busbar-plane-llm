@@ -179,7 +179,7 @@ fn exhausted_literal_or_schema_budget_refuses_the_entire_projection() {
         depth: 0,
         failed: false,
     };
-    let _ = inline_gemini_schema_refs(&schema, &schema, &mut Vec::new(), &mut budget);
+    let _ = inline_gemini_schema_refs(&schema, &mut budget);
     assert!(budget.failed);
     let schema = json!({"$defs": {"A": {"type": "string"}}, "$ref": "#/$defs/A"});
     let mut budget = GeminiInlineBudget {
@@ -188,7 +188,7 @@ fn exhausted_literal_or_schema_budget_refuses_the_entire_projection() {
         depth: 0,
         failed: false,
     };
-    let _ = inline_gemini_schema_refs(&schema, &schema, &mut Vec::new(), &mut budget);
+    let _ = inline_gemini_schema_refs(&schema, &mut budget);
     assert!(budget.failed);
 }
 
@@ -262,17 +262,25 @@ fn repeated_reference_descriptions_share_one_byte_allowance() {
 fn reference_pointer_scratch_is_reserved_before_decoding_or_lookup() {
     let pointer = format!("#/$defs/{}", "x".repeat(64));
     let mut budget = byte_budget(32);
-    assert!(super::local_schema_pointer(&pointer, &mut budget).is_none());
+    let mut decoded = Vec::new();
+    assert!(!super::local_schema_pointer(
+        &pointer,
+        &mut budget,
+        &mut decoded
+    ));
+    assert!(decoded.is_empty());
     assert!(budget.failed);
     assert_eq!(
         budget.remaining_bytes, 32,
         "failed reservation does not underflow"
     );
     let mut budget = byte_budget(30);
-    assert_eq!(
-        super::local_schema_pointer("#/a~1b", &mut budget).as_deref(),
-        Some("/a~1b")
-    );
+    assert!(super::local_schema_pointer(
+        "#/a~1b",
+        &mut budget,
+        &mut decoded
+    ));
+    assert_eq!(decoded, b"/a~1b");
     assert_eq!(
         budget.remaining_bytes, 15,
         "decode and both pointer token replacements are charged"
@@ -280,16 +288,12 @@ fn reference_pointer_scratch_is_reserved_before_decoding_or_lookup() {
 }
 
 #[test]
-fn schema_intersection_moves_owned_strings_without_copying_them() {
+fn schema_intersection_spends_no_byte_allowance_on_existing_strings() {
+    // The intersection copies its operands' text; only new keys (a conjunction's `allOf`) are
+    // charged, so an exhausted byte allowance still merges.
     let mut budget = byte_budget(0);
     let left = json!({"type": "string", "description": "x".repeat(64), "minLength": 5});
-    let original_allocation = left["description"].as_str().unwrap().as_ptr();
     let output = super::intersect_gemini_schemas(left, json!({"minLength": 2}), &mut budget);
-    assert_eq!(
-        output["description"].as_str().unwrap().as_ptr(),
-        original_allocation,
-        "intersection transfers the existing allocation instead of cloning its bytes"
-    );
     assert!(!budget.failed);
     assert_eq!(
         output,
@@ -335,7 +339,7 @@ fn large_required_intersections_keep_order_and_deduplicate() {
         depth: 0,
         failed: false,
     };
-    let expanded = inline_gemini_schema_refs(&schema, &schema, &mut Vec::new(), &mut budget);
+    let expanded = inline_gemini_schema_refs(&schema, &mut budget);
     assert!(!budget.failed);
     assert_eq!(expanded.get("required"), Some(&json!(expected)));
 }
@@ -349,7 +353,7 @@ fn malformed_required_intersections_retain_conjunction() {
         depth: 0,
         failed: false,
     };
-    let expanded = inline_gemini_schema_refs(&schema, &schema, &mut Vec::new(), &mut budget);
+    let expanded = inline_gemini_schema_refs(&schema, &mut budget);
     assert!(!budget.failed);
     assert_eq!(
         expanded.get("allOf"),

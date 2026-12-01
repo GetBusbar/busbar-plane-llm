@@ -11,7 +11,7 @@ use crate::codec::wire::{
     self, doc, document, put_bool, put_embedded, put_f64, put_i64, put_lexeme, put_null, put_num,
     put_str, put_text, put_u64, respell, Arr, Canon, Clash, Json, Kind, NumOut, Obj, Raw, Scratch,
 };
-use busbar_contract::spans::scan;
+use busbar_plugin_sdk::spans::scan;
 
 fn goldens() -> Vec<(String, Vec<u8>)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/codec/tests/proto/golden");
@@ -325,7 +325,7 @@ fn scalars_are_written_as_the_tree_wrote_them() {
 
 #[test]
 fn a_decided_number_displays_the_text_put_num_writes() {
-    let count = busbar_contract::Count::parse("27.5").expect("a count");
+    let count = busbar_plugin_sdk::count::Count::parse("27.5").expect("a count");
     for number in [
         NumOut::U64(7),
         NumOut::I64(-7),
@@ -684,8 +684,10 @@ mod carry_sink {
 
     #[test]
     fn the_write_walk_hands_each_carried_value_to_the_record_in_table_order() {
-        let mut req = IrRequest::default();
-        req.metadata = Some(vec![("a".into(), "1".into())]);
+        let mut req = IrRequest {
+            metadata: Some(vec![("a".into(), "1".into())]),
+            ..IrRequest::default()
+        };
         req.service_tier = Some(IrServiceTier::Auto);
         req.temperature = Some(1.5);
         req.seed = Some(-7);

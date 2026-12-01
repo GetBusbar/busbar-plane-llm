@@ -13,7 +13,7 @@
 
 use crate::codec::cells::{IngressReject, OperationHandler};
 use crate::codec::{bedrock, cohere, gemini, openai_chat};
-use busbar_contract::codec::CodecError;
+use crate::sdk::codec::CodecError;
 
 fn nested(depth: usize) -> String {
     format!("{}{}", "[".repeat(depth), "]".repeat(depth))

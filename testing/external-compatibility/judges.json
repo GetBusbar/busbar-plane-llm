@@ -20,17 +20,6 @@
     "not_served_ids": ["websocket-response", "websocket-sequential-responses", "websocket-continuation", "websocket-reconnect-store-false-recovery", "websocket-previous-response-not-found", "websocket-failed-continuation-evicts-cache", "websocket-compact-new-chain"],
     "published_as": "Open Responses compliance"
   },
-  "openai_python": {
-    "repository": "https://github.com/openai/openai-python",
-    "tag": "v3.56.0",
-    "commit": "de5720ee96e6b8da24a4b6116e92bb24adda70fd",
-    "archive_sha256": "9e8b15126c8221244667f3a48a384c107c294cbb937c03b900940e795e3aac44",
-    "license": "Apache-2.0",
-    "package": "openai 3.56.0 (PyPI)",
-    "command": "./scripts/test <selected node ids> -rA, with TEST_API_BASE_URL at the address under test",
-    "upstream_mock": "the SDK's own Steady mock (scripts/steady/manifest.json pin) serving api_reference/openapi.transformed.yml",
-    "launcher": "testing/conformance/third-party-openai-sdk.sh"
-  },
   "llm_comply": {
     "repository": "https://github.com/Oaklight/llm-comply",
     "package": "llm-comply 0.5.0 (PyPI)",

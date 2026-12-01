@@ -24,8 +24,8 @@ static CELLS: &[crate::codec::cells::Cell] = &[(OpVerb::CHAT, &CHAT)];
 
 impl RequestHandler for ResponsesRequestHandler {
     dialect_identity!(super::VENDOR_NAME);
-    fn upstream_path(&self, _ctx: &EgressCtx) -> String {
-        PATH_RESPONSES.into()
+    fn write_upstream_path(&self, _ctx: &EgressCtx, out: &mut String) {
+        out.push_str(PATH_RESPONSES);
     }
     fn resolve_operation(&self, path: &str, _body: &[u8]) -> Option<OpVerb> {
         path.ends_with(PATH_RESPONSES).then_some(OpVerb::CHAT)

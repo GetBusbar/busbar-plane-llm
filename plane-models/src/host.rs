@@ -8,7 +8,8 @@
 
 use std::fmt::{self, Write as _};
 
-use busbar_plugin_abi::host::{level, Host, HostExt};
+use busbar_plugin_sdk::host::{level, HostExt as _};
+use busbar_plugin_sdk::typed::Ctx;
 
 /// The most bytes one `random_into` call fills (IF §5.1).
 const RANDOM_CHUNK: usize = 65_536;
@@ -21,30 +22,30 @@ const MAX_LINE: usize = 2_048;
 /// (`None`); a failed draw answers no entropy.
 #[derive(Clone, Copy)]
 pub struct PlaneHost<'a> {
-    host: &'a Host,
+    cx: Ctx<'a>,
 }
 
 impl<'a> PlaneHost<'a> {
-    /// The codec host over `host`.
+    /// The codec host over the call's context.
     #[must_use]
-    pub fn new(host: &'a Host) -> Self {
-        PlaneHost { host }
+    pub fn new(cx: Ctx<'a>) -> Self {
+        PlaneHost { cx }
     }
 }
 
 impl crate::codec::cells::CodecHost for PlaneHost<'_> {
     fn fill_entropy(&self, out: &mut [u8]) -> bool {
         out.chunks_mut(RANDOM_CHUNK)
-            .all(|chunk| self.host.random_into(chunk).is_ok())
+            .all(|chunk| self.cx.services().random_into(chunk).is_ok())
     }
 
     fn wall_clock_now(&self) -> Option<u64> {
-        let now = self.host.now_ns();
+        let now = self.cx.services().now_ns();
         (now != 0).then_some(now / 1_000_000_000)
     }
 
     fn monotonic_ns(&self) -> Option<u64> {
-        let now = self.host.mono_ns();
+        let now = self.cx.services().mono_ns();
         (now != 0).then_some(now)
     }
 }
@@ -54,14 +55,14 @@ impl crate::codec::cells::CodecHost for PlaneHost<'_> {
 /// calling instance, and a coded one (`diag = <number>`, a number of [`crate::describe::ERRORS`])
 /// carries that number. Spans are not kept.
 pub struct LogBridge {
-    host: &'static Host,
+    cx: Ctx<'static>,
 }
 
 impl LogBridge {
-    /// The bridge over `host`, as a dispatcher.
+    /// The bridge over the instance's context, as a dispatcher.
     #[must_use]
-    pub fn dispatch(host: &'static Host) -> tracing::Dispatch {
-        tracing::Dispatch::new(LogBridge { host })
+    pub fn dispatch(cx: Ctx<'static>) -> tracing::Dispatch {
+        tracing::Dispatch::new(LogBridge { cx })
     }
 }
 
@@ -133,7 +134,7 @@ fn bounded(text: &str) -> &str {
 
 impl tracing::Subscriber for LogBridge {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        self.host.log_enabled(level_of(metadata.level()))
+        self.cx.services().log_enabled(level_of(metadata.level()))
     }
 
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -154,8 +155,11 @@ impl tracing::Subscriber for LogBridge {
             .and_then(|n| u16::try_from(n).ok())
             .filter(|n| crate::describe::ERRORS.binary_search(n).is_ok());
         match declared {
-            Some(number) => self.host.log_error(at, number, bounded(&line.message)),
-            None => self.host.log(at, bounded(&line.message)),
+            Some(number) => self
+                .cx
+                .services()
+                .log_error(at, number, bounded(&line.message)),
+            None => self.cx.services().log(at, bounded(&line.message)),
         }
     }
 

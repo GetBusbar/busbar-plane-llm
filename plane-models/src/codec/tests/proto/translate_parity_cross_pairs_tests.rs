@@ -31,13 +31,14 @@ fn translate_request(ingress: &'static str, egress: &str, body: &str) -> Vec<u8>
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
     let mut out = egress_p
         .writer()
         .write_request(crate::codec::test_host::HOST, &req);
-    crate::codec::wire_shim::strip_router_shim_keys(&mut out, egress);
+    crate::codec::json::legacy::strip_router_shim_keys(&mut out, egress);
     egress_p
         .writer()
         .rewrite_model_if_needed(&mut out, LANE_MODEL);

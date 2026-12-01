@@ -30,7 +30,7 @@
 //! current one.
 
 pub(crate) use crate::codec::ir::provider_settings::DefaultModels;
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_sdk::fail::{refused, Fail};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};

@@ -9,7 +9,7 @@
 use super::*;
 use crate::codec::ir::{IrStreamEvent, IrUsage, IrUsageDetail};
 use crate::codec_diagnostics::warnings;
-use busbar_contract::Count;
+use busbar_plugin_sdk::count::Count;
 use serde_json::{json, Value};
 
 fn native(usage: Value) -> Value {
@@ -451,7 +451,7 @@ fn anthropic_gemini_usage(
     start: Value,
     intermediate: Option<Value>,
     terminal: Value,
-) -> (Value, busbar_contract::billing::TokenUsage) {
+) -> (Value, busbar_plugin_sdk::billing::TokenUsage) {
     use crate::codec::proto_stream::StreamTranslate;
 
     let start = json!({"type": "message_start",
@@ -491,11 +491,11 @@ fn anthropic_gemini_usage(
     (terminal["usageMetadata"].clone(), billed)
 }
 
-fn billed_rows(usage: &busbar_contract::billing::TokenUsage) -> Vec<(&'static str, u64)> {
+fn billed_rows(usage: &busbar_plugin_sdk::billing::TokenUsage) -> Vec<(&'static str, u64)> {
     let usage = crate::exchange::reply::Units::of(Some(usage), Default::default());
     crate::plane::usage_rows(&usage)
         .into_iter()
-        .map(|row| (row.class, row.amount))
+        .map(|row| (row.class, row.total_micros / crate::ledger::MICROS))
         .collect()
 }
 

@@ -10,13 +10,20 @@ impl ProtocolWriter for CohereWriter {
     }
 
     /// The typed request slots Cohere v2 `/chat` has no form for:
-    fn dropped_egress_controls(&self, req: &crate::codec::ir::IrRequest) -> Vec<&'static str> {
-        crate::codec::carry::dropped(super::map::REQUEST, super::map::CONTROLS, req)
-            .map(crate::codec::carry::Slot::name)
-            .chain(req.hosted_tools.iter().map(|h| h.kind_str()))
-            .collect()
+    fn dropped_egress_controls_for_lane(
+        &self,
+        req: &crate::codec::ir::IrRequest,
+        _caps: &crate::codec::egress_prep::LaneCaps,
+        out: &mut Vec<&'static str>,
+    ) {
+        out.extend(
+            crate::codec::carry::dropped(super::map::REQUEST, super::map::CONTROLS, req)
+                .map(crate::codec::carry::Slot::name)
+                .chain(req.hosted_tools.iter().map(|h| h.kind_str())),
+        );
     }
 
+    #[cfg(test)]
     fn write_request_for_lane(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -27,6 +34,7 @@ impl ProtocolWriter for CohereWriter {
         legacy::from_contract(&self.request_tree(req)).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn write_response_event(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -36,6 +44,7 @@ impl ProtocolWriter for CohereWriter {
             .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default()))
     }
 
+    #[cfg(test)]
     fn write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -47,6 +56,7 @@ impl ProtocolWriter for CohereWriter {
             .collect()
     }
 
+    #[cfg(test)]
     fn write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -58,6 +68,7 @@ impl ProtocolWriter for CohereWriter {
         legacy::from_contract(&tree).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn try_write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -71,6 +82,7 @@ impl ProtocolWriter for CohereWriter {
         })
     }
 
+    #[cfg(test)]
     fn try_write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -80,6 +92,7 @@ impl ProtocolWriter for CohereWriter {
             .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
     }
 
+    #[cfg(test)]
     fn try_write_request_contract(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -90,6 +103,7 @@ impl ProtocolWriter for CohereWriter {
         Ok(crate::codec::json::to_contract(self.request_tree(req)))
     }
 
+    #[cfg(test)]
     fn try_write_response_contract(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -102,6 +116,7 @@ impl ProtocolWriter for CohereWriter {
     /// NATIVE Cohere v2 error envelope. The Cohere v2 chat API conveys the error *category* via the
     /// HTTP status (400/401/404/429/5xx) and carries only a human-readable `{"message": <detail>}`
     /// body — it has no typed `error.type`/`code` field the way OpenAI/Anthropic do.
+    #[cfg(test)]
     fn write_error(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -115,6 +130,64 @@ impl ProtocolWriter for CohereWriter {
         .unwrap_or_default()
     }
 
+    fn write_request_into(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        lane: &EgressLane<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal> {
+        let mut tree = crate::codec::json::to_contract(self.request_tree(req))
+            .ok_or(WriteRefusal::Unencodable)?;
+        shape_request_tree(&mut tree, lane);
+        write_document(out, &tree)
+    }
+
+    fn write_response_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+        _metrics: Option<crate::sdk::codec::ResponseMetrics>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal> {
+        let tree = self.response_tree(host, resp).map_err(WriteRefusal::Ir)?;
+        let tree = crate::codec::json::to_contract(tree).ok_or(WriteRefusal::Unencodable)?;
+        write_document(out, &tree)
+    }
+
+    fn write_response_frames(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ev: &IrStreamEvent,
+        out: &mut Frames,
+    ) -> Result<(), IrError> {
+        for (event, tree) in self.try_events_tree(host, ev)? {
+            out.push(&event, |buf| crate::codec::json::write_into(buf, &tree));
+        }
+        Ok(())
+    }
+
+    fn write_error_into(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _status: u16,
+        _kind: &str,
+        message: &str,
+        out: &mut Vec<u8>,
+    ) {
+        crate::codec::json::write_into(out, &json!({ (keys::MESSAGE): message }));
+    }
+
+    fn encoding_failure_into(&self, host: &dyn crate::codec::cells::CodecHost, out: &mut Vec<u8>) {
+        self.write_error_into(
+            host,
+            500,
+            "server_error",
+            "identifier entropy unavailable",
+            out,
+        );
+    }
+
     fn clone_box(&self) -> Box<dyn ProtocolWriter> {
         Box::new(self.clone())
     }
@@ -123,7 +196,9 @@ impl ProtocolWriter for CohereWriter {
 impl CohereWriter {
     /// The failure body as the plane's tree.
     fn failure_tree(&self, host: &dyn crate::codec::cells::CodecHost) -> Value {
-        legacy::to_contract(&self.encoding_failure(host)).unwrap_or_default()
+        let mut out = Vec::new();
+        self.encoding_failure_into(host, &mut out);
+        crate::codec::json::parse::<Value>(&out).unwrap_or_default()
     }
 
     /// The request body written as the plane's tree.
@@ -326,7 +401,7 @@ impl CohereWriter {
                                     text_run.push_str(text);
                                 }
                                 crate::codec::ir::IrBlock::Json(v) => {
-                                    if let Some(text) = legacy::to_contract(v)
+                                    if let Some(text) = legacy::to_contract(v.tree())
                                         .and_then(|v| crate::codec::json::to_string(&v).ok())
                                     {
                                         text_run.push_str(&text);
@@ -339,9 +414,9 @@ impl CohereWriter {
                                         crate::codec::ir::IrImageSource::Vendor {
                                             vendor,
                                             value,
-                                        } if *vendor == VENDOR_NAME => {
-                                            Some(legacy::to_contract(value).unwrap_or_default())
-                                        }
+                                        } if *vendor == VENDOR_NAME => Some(
+                                            legacy::to_contract(value.tree()).unwrap_or_default(),
+                                        ),
                                         _ if *kind == crate::codec::ir::IrMediaKind::Document => {
                                             write_cohere_document(source, name.as_deref())
                                         }
@@ -486,7 +561,7 @@ impl CohereWriter {
                     func_obj.insert(keys::DESCRIPTION, json!(desc));
                 }
                 let params = if !tool.input_schema.is_null() {
-                    legacy::to_contract(&tool.input_schema).unwrap_or_default()
+                    tool.input_schema.to_tree()
                 } else {
                     json!({})
                 };
@@ -1150,4 +1225,31 @@ impl CohereWriter {
 
         Ok(Value::from(out))
     }
+}
+
+/// The router's shaping of a request tree for its lane, in place: the dialect-foreign shim keys are
+/// never written, and the lane's wire `model` is written where the far end reads it from the body
+/// (this dialect has no `path_base` reshape and its body names no model in the URL).
+fn shape_request_tree(tree: &mut Value, lane: &EgressLane<'_>) {
+    let Some(obj) = tree.as_object_mut() else {
+        return;
+    };
+    for dialect in crate::codec::DIALECTS {
+        if let Some(key) = dialect.decl.array_stream_shim_key {
+            obj.remove(&key);
+        }
+    }
+    if lane.shape.names_model {
+        obj.remove(&keys::MODEL);
+        obj.insert(keys::MODEL, lane.model);
+    }
+}
+
+/// Write a document onto `out`; a document that does not write leaves `out` as it was.
+fn write_document(out: &mut Vec<u8>, tree: &Value) -> Result<(), WriteRefusal> {
+    let mark = out.len();
+    busbar_plugin_sdk::json::to_writer(&mut *out, tree).map_err(|_| {
+        out.truncate(mark);
+        WriteRefusal::Internal
+    })
 }

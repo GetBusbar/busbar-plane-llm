@@ -283,7 +283,7 @@ fn cohere_cached_tokens_split_from_the_input() {
     assert!(!exact.contains_key("cache_read"), "{exact:?}");
     assert_eq!(
         exact["input"],
-        busbar_contract::Count::from(reported_billed)
+        busbar_plugin_sdk::count::Count::from(reported_billed)
     );
 
     // The raw turn (no billed_units): the cache hit splits off the raw input.
@@ -312,10 +312,13 @@ fn cohere_cached_tokens_split_from_the_input() {
         reported_input
     );
     let exact = ledgered.exact_counts.as_ref().expect("exact usage");
-    assert_eq!(exact["cache_read"], busbar_contract::Count::from(4u64));
+    assert_eq!(
+        exact["cache_read"],
+        busbar_plugin_sdk::count::Count::from(4u64)
+    );
     assert_eq!(
         exact["input"],
-        busbar_contract::Count::from(reported_input - 4)
+        busbar_plugin_sdk::count::Count::from(reported_input - 4)
     );
 }
 
@@ -471,11 +474,17 @@ fn responses_cache_write_tokens_split_from_the_input() {
         reported_input
     );
     let exact = ledgered.exact_counts.as_ref().expect("exact usage");
-    assert_eq!(exact["cache_read"], busbar_contract::Count::from(2u64));
-    assert_eq!(exact["cache_write"], busbar_contract::Count::from(6u64));
+    assert_eq!(
+        exact["cache_read"],
+        busbar_plugin_sdk::count::Count::from(2u64)
+    );
+    assert_eq!(
+        exact["cache_write"],
+        busbar_plugin_sdk::count::Count::from(6u64)
+    );
     assert_eq!(
         exact["input"],
-        busbar_contract::Count::from(reported_input - 8)
+        busbar_plugin_sdk::count::Count::from(reported_input - 8)
     );
 }
 
@@ -586,11 +595,17 @@ fn openai_chat_cache_write_tokens_split_from_the_input() {
         reported_prompt
     );
     let exact = ledgered.exact_counts.as_ref().expect("exact usage");
-    assert_eq!(exact["cache_read"], busbar_contract::Count::from(2u64));
-    assert_eq!(exact["cache_write"], busbar_contract::Count::from(6u64));
+    assert_eq!(
+        exact["cache_read"],
+        busbar_plugin_sdk::count::Count::from(2u64)
+    );
+    assert_eq!(
+        exact["cache_write"],
+        busbar_plugin_sdk::count::Count::from(6u64)
+    );
     assert_eq!(
         exact["input"],
-        busbar_contract::Count::from(reported_prompt - 8)
+        busbar_plugin_sdk::count::Count::from(reported_prompt - 8)
     );
 }
 
@@ -622,10 +637,16 @@ fn openai_chat_cache_write_tokens_ride_the_usage_chunk_split_from_the_input() {
     );
     let ledgered = usage.to_token_usage();
     let exact = ledgered.exact_counts.as_ref().expect("exact usage");
-    assert_eq!(exact["input"], busbar_contract::Count::from(3u64));
-    assert_eq!(exact["cache_read"], busbar_contract::Count::from(2u64));
-    assert_eq!(exact["cache_write"], busbar_contract::Count::from(6u64));
-    assert_eq!(exact["output"], busbar_contract::Count::from(7u64));
+    assert_eq!(exact["input"], busbar_plugin_sdk::count::Count::from(3u64));
+    assert_eq!(
+        exact["cache_read"],
+        busbar_plugin_sdk::count::Count::from(2u64)
+    );
+    assert_eq!(
+        exact["cache_write"],
+        busbar_plugin_sdk::count::Count::from(6u64)
+    );
+    assert_eq!(exact["output"], busbar_plugin_sdk::count::Count::from(7u64));
 }
 
 /// BUSBAR NEVER CHARGES MORE INPUT THAN THE PROVIDER STATED — including on the Cohere billed path.

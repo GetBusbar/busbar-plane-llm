@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plane's own pure seams (`crate::plane`): the USAGE rows a far end's units become, the far end's
+//! The plane's own pure seams (`crate::plane`): the LEDGER rows a far end's units become, the far end's
 //! head and core's REFUSAL as the plane reads them, and the operator reason an ATTEMPT carries. The
 //! request/upstream/piece/end flows run through the SDK's safe test host in the plugin crate's
 //! `tests/flows.rs`.
 
 use super::*;
-use crate::common::tree::{self, json};
-use busbar_contract::upstream::{Disposition, StatusClass};
-use busbar_plugin_abi::records::Reply;
+use busbar_plugin_sdk::plane::{tag, RefusalRec};
+use busbar_plugin_sdk::records::{tag as rtag, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::typed::plane::Staged;
+use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
 
 use crate::exchange::reply::{Fault, Units};
 
-fn rows(units: &Units) -> Vec<(&'static str, u64, u32)> {
+fn rows(units: &Units) -> Vec<(&'static str, u64)> {
     usage_rows(units)
         .iter()
-        .map(|r| (r.class, r.amount, r.source))
+        .map(|r| (r.class, r.total_micros))
         .collect()
 }
 
@@ -35,16 +36,16 @@ fn the_token_classes_are_stated_in_order_and_nothing_before_one_is_reported() {
     assert_eq!(
         rows(&units),
         vec![
-            ("input", 7, plane::SRC_REPORTED),
-            ("output", 3, plane::SRC_REPORTED),
-            ("cache_read", 2, plane::SRC_REPORTED),
-            ("cache_write", 1, plane::SRC_REPORTED),
+            ("input", 7_000_000),
+            ("output", 3_000_000),
+            ("cache_read", 2_000_000),
+            ("cache_write", 1_000_000),
         ]
     );
-    // INTERFACE-MOVE row 20: there is no floor source; every row the plane states is one it read.
+    // Every row the plane states is one it read, a whole count in millionths.
     assert!(usage_rows(&units)
         .iter()
-        .all(|r| r.source == plane::SRC_REPORTED && r.scale == 0));
+        .all(|r| r.total_micros % ledger::MICROS == 0));
     let stated_zero = Units {
         stated: true,
         ..Units::default()
@@ -63,7 +64,7 @@ fn an_open_count_is_stated_in_its_declared_class_and_an_unknown_one_never_under_
         open: std::collections::BTreeMap::from([("search_units".to_string(), 12)]),
         ..Units::default()
     };
-    assert_eq!(rows(&open), vec![("search_units", 12, plane::SRC_REPORTED)]);
+    assert_eq!(rows(&open), vec![("search_units", 12_000_000)]);
     let both = Units {
         tokens_in: 5,
         ..open.clone()
@@ -90,11 +91,11 @@ fn an_open_count_is_stated_in_its_declared_class_and_an_unknown_one_never_under_
 }
 
 /// Ports `every_open_class_becomes_one_reported_count_at_its_tail_index`: every open class becomes one
-/// reported row, and every class a row can name is one this plane declares (D_USAGE_CLASS), so core
+/// reported row, and every class a row can name is one this plane declares (D_LEDGER), so core
 /// never meets an undeclared class.
 #[test]
 fn every_open_class_becomes_one_declared_reported_row() {
-    let declared: Vec<&str> = crate::describe::usage_classes().map(|(c, _)| c).collect();
+    let declared: Vec<&str> = crate::describe::ledger_things().collect();
     for class in describe::TOKEN_CLASSES
         .iter()
         .chain(std::iter::once(&FEE_CLASS))
@@ -106,20 +107,16 @@ fn every_open_class_becomes_one_declared_reported_row() {
             open: std::collections::BTreeMap::from([((*class).to_string(), 7)]),
             ..Units::default()
         };
-        assert_eq!(
-            rows(&units),
-            vec![(*class, 7, plane::SRC_REPORTED)],
-            "{class}"
-        );
+        assert_eq!(rows(&units), vec![(*class, 7_000_000)], "{class}");
         assert!(declared.contains(class), "{class} is declared");
     }
 }
 
-/// An exact count is stated whole when it is whole, else in micro-units, and one outside the store's
+/// An exact count is stated in millionths, fraction kept, and one outside the store's
 /// range is refused, never floored or replaced.
 #[test]
 fn an_exact_count_keeps_its_fraction_and_one_out_of_range_is_refused() {
-    use busbar_contract::Count;
+    use busbar_plugin_sdk::count::Count;
     let exact = |pairs: &[(&str, &str)]| Units {
         exact_counts: Some(std::sync::Arc::new(
             pairs
@@ -133,9 +130,9 @@ fn an_exact_count_keeps_its_fraction_and_one_out_of_range_is_refused() {
     let got = usage_rows(&units);
     assert_eq!(
         got.iter()
-            .map(|r| (r.class, r.amount, r.scale))
+            .map(|r| (r.class, r.total_micros))
             .collect::<Vec<_>>(),
-        vec![("input", 27, 0), ("output", 27_100_000, 6)]
+        vec![("input", 27_000_000), ("output", 27_100_000)]
     );
     for row in &got {
         assert_eq!(
@@ -156,9 +153,8 @@ fn an_exact_count_keeps_its_fraction_and_one_out_of_range_is_refused() {
 
 #[test]
 fn an_exact_snapshot_replaces_a_whole_report_and_a_refund_withdraws_it() {
-    // INTERFACE-MOVE row 20: SRC_FLOOR is retired, so the prior whole report and the exact snapshot share
-    // the one source (SRC_REPORTED) and the snapshot replaces it in place.
-    use busbar_contract::Count;
+    // Every row is a total in millionths; the exact snapshot replaces the prior whole report in place.
+    use busbar_plugin_sdk::count::Count;
 
     let mut keys = BTreeMap::new();
     let whole = Units {
@@ -175,25 +171,22 @@ fn an_exact_snapshot_replaces_a_whole_report_and_a_refund_withdraws_it() {
     let units = |rows: Vec<UsageRow>| {
         rows.into_iter()
             .filter(|r| r.class == "input")
-            .map(|r| (r.amount, r.scale, r.source))
+            .map(|r| r.total_micros)
             .collect::<Vec<_>>()
     };
     assert_eq!(
         units(reconcile_usage_rows(&mut keys, Some(&whole), UsageUpdate::Retain).0),
-        [(5, 0, plane::SRC_REPORTED)]
+        [5_000_000]
     );
-    let after = [(3_500_000, 6, plane::SRC_REPORTED)];
+    let after = [3_500_000];
     let (rows, decreases) = reconcile_usage_rows(&mut keys, Some(&exact), UsageUpdate::Snapshot);
     assert!(decreases);
     assert_eq!(units(rows), after);
     assert_eq!(units(final_usage_rows(Some(&exact), &keys)), after);
     let (rows, decreases) = reconcile_usage_rows(&mut keys, None, UsageUpdate::Refund);
     assert!(decreases);
-    assert_eq!(units(rows), [(0, 0, plane::SRC_REPORTED)]);
-    assert_eq!(
-        units(final_usage_rows(None, &keys)),
-        [(0, 0, plane::SRC_REPORTED)]
-    );
+    assert_eq!(units(rows), [0]);
+    assert_eq!(units(final_usage_rows(None, &keys)), [0]);
 }
 
 #[test]
@@ -377,17 +370,18 @@ fn chat_declares_its_capabilities() {
     assert!(chat.streaming(), "chat streams");
     assert!(chat.taps_usage(), "chat bills tokens from the body");
     assert!(
-        chat.wants_stream(&tree::shared(&json!({"stream": true}))),
+        chat.wants_stream(crate::codec::wire::doc(r#"{"stream": true}"#)),
         "chat reads the stream boolean"
     );
-    assert!(!chat.wants_stream(&tree::shared(&json!({}))));
-    assert!(!chat.wants_stream(&tree::shared(&json!({"stream": false}))));
+    assert!(!chat.wants_stream(crate::codec::wire::doc("{}")));
+    assert!(!chat.wants_stream(crate::codec::wire::doc(r#"{"stream": false}"#)));
     assert_eq!(
-        chat.body_affinity_key(&tree::shared(&json!({"system": "you are helpful"}))),
+        chat.body_affinity_key(crate::codec::wire::doc(r#"{"system": "you are helpful"}"#))
+            .as_deref(),
         Some("you are helpful")
     );
     assert_eq!(
-        chat.body_affinity_key(&tree::shared(&json!({"system": ""}))),
+        chat.body_affinity_key(crate::codec::wire::doc(r#"{"system": ""}"#)),
         None
     );
 }
@@ -416,7 +410,7 @@ fn count_tokens_states_no_usage_and_no_fee_on_the_unit_it_opens() {
 /// class raises a need: a relayed answer is the caller's, every other failure is not about size.
 #[test]
 fn a_size_refusal_raises_a_larger_window_for_the_later_members() {
-    use busbar_plugin_abi::plane::{
+    use busbar_plugin_sdk::plane::{
         ATT_HARD, ATT_OK, ATT_RELAY, ATT_RETRY, FC_CLIENT, FC_CONTEXT_LENGTH, FC_RATE_LIMIT,
         FC_SERVER,
     };
@@ -461,7 +455,7 @@ fn a_size_refusal_raises_a_larger_window_for_the_later_members() {
 /// is exactly the one that raises the need.
 #[test]
 fn the_context_length_verdict_is_the_one_that_raises_the_need() {
-    use busbar_plugin_abi::plane::{ATT_RETRY, FC_CONTEXT_LENGTH};
+    use busbar_plugin_sdk::plane::{ATT_RETRY, FC_CONTEXT_LENGTH};
     let (verdict, class) = (ATT_RETRY, fc_of(StatusClass::ContextLength));
     assert_eq!(class, FC_CONTEXT_LENGTH);
     assert_eq!(
@@ -476,23 +470,7 @@ fn the_context_length_verdict_is_the_one_that_raises_the_need() {
 /// holding the signed class's bits and every other caller class are refused (the one 401).
 #[test]
 fn the_webhook_receiver_serves_exactly_caller_signed() {
-    use busbar_plugin_abi::types::{Bytes as AbiBytes, Slice, Str};
-    let request = |auth: u32| PlaneReq {
-        route: 0,
-        flags: 0,
-        auth,
-        _r: 0,
-        method: Str::new("POST"),
-        path: Str::new("/v1/llm/webhooks/openai"),
-        query: Str::new(""),
-        headers: Slice::new(&[]),
-        identity: AbiBytes::new(&[]),
-        request_id: 0,
-        carrier: 0,
-        work: Str::new(""),
-        ticket_record: AbiBytes::new(&[]),
-    };
-    assert!(webhook_sender_admitted(&request(plane::CALLER_SIGNED)));
+    assert!(webhook_sender_admitted(plane::CALLER_SIGNED));
     for auth in [
         0,
         4,
@@ -508,8 +486,71 @@ fn the_webhook_receiver_serves_exactly_caller_signed() {
         u32::MAX,
     ] {
         assert!(
-            !webhook_sender_admitted(&request(auth)),
+            !webhook_sender_admitted(auth),
             "auth {auth} is no signed sender and is refused 401"
         );
     }
+}
+
+/// The LEDGER rows of a writer, as (thing, total_micros): the row is the total (u64) and
+/// the thing as tail.
+fn ledger_rows(out: &Staged) -> Vec<(String, u64)> {
+    use busbar_plugin_sdk::records::Records;
+    Records::new(out.as_bytes())
+        .map(|r| r.expect("framed"))
+        .filter(|r| r.tag == busbar_plugin_sdk::records::tag::LEDGER)
+        .map(|r| {
+            let total = u64::from_le_bytes(r.body[..8].try_into().unwrap());
+            (String::from_utf8(r.body[8..].to_vec()).unwrap(), total)
+        })
+        .collect()
+}
+
+/// A refund states a LOWER total (zero), never a negative or a flag: core keeps the latest row per thing
+/// and bills the lower one. The request fee, still incurred, stays stated whole.
+#[test]
+fn a_refund_states_a_lower_total_and_the_fee_stays_whole() {
+    let mut keys = BTreeMap::new();
+    let units = Units {
+        tokens_in: 5,
+        tokens_out: 2,
+        ..Units::default()
+    };
+    let mut out = Staged::new();
+    let (rows, _) = reconcile_usage_rows(&mut keys, Some(&units), UsageUpdate::Retain);
+    put_usage_rows(&mut out, &rows, true).unwrap();
+    let (rows, decreases) = reconcile_usage_rows(&mut keys, None, UsageUpdate::Refund);
+    assert!(decreases);
+    put_usage_rows(&mut out, &rows, true).unwrap();
+    let stated = ledger_rows(&out);
+    let last = |thing: &str| stated.iter().rev().find(|(t, _)| t == thing).unwrap().1;
+    assert_eq!(last("input"), 0, "{stated:?}");
+    assert_eq!(last("output"), 0, "{stated:?}");
+    assert_eq!(last(FEE_CLASS), 1_000_000, "{stated:?}");
+    assert!(stated.iter().any(|(t, n)| t == "input" && *n == 5_000_000));
+}
+
+/// A total stated twice is the same row twice: stating it again changes nothing for a core that keeps the
+/// latest row per thing, so the plane need not remember what it said.
+#[test]
+fn a_total_stated_twice_is_the_same_row() {
+    let units = Units {
+        tokens_in: 7,
+        tokens_out: 3,
+        ..Units::default()
+    };
+    let (mut once, mut twice) = (Staged::new(), Staged::new());
+    put_usage(&mut once, Some(&units), true).unwrap();
+    put_usage(&mut twice, Some(&units), true).unwrap();
+    put_usage(&mut twice, Some(&units), true).unwrap();
+    let one = ledger_rows(&once);
+    let mut latest = BTreeMap::new();
+    for (thing, total) in ledger_rows(&twice) {
+        latest.insert(thing, total);
+    }
+    assert_eq!(latest.into_iter().collect::<Vec<_>>(), {
+        let mut sorted = one.clone();
+        sorted.sort();
+        sorted
+    });
 }

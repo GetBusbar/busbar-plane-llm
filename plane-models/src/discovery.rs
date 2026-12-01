@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_sdk::fail::{refused, Fail};
 use foldhash::HashMap;
 use serde::{Deserialize, Serialize};
 

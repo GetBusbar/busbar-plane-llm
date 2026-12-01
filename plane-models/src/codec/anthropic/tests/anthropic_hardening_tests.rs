@@ -656,7 +656,7 @@ fn stream_error_overloaded_is_transient_not_client_fault() {
     };
     assert_eq!(
         sig.class.disposition(),
-        busbar_contract::upstream::Disposition::TransientUpstream,
+        busbar_plugin_sdk::upstream::Disposition::TransientUpstream,
         "a mid-stream overloaded_error is a transient upstream fault, not a client fault"
     );
 }
@@ -674,7 +674,7 @@ fn stream_error_rate_limit_is_rate_limit_class() {
     };
     assert_eq!(
         sig.class.disposition(),
-        busbar_contract::upstream::Disposition::TransientUpstream
+        busbar_plugin_sdk::upstream::Disposition::TransientUpstream
     );
 }
 
@@ -691,7 +691,7 @@ fn stream_error_api_error_is_server_error_class() {
     };
     assert_eq!(
         sig.class.disposition(),
-        busbar_contract::upstream::Disposition::TransientUpstream
+        busbar_plugin_sdk::upstream::Disposition::TransientUpstream
     );
 }
 
@@ -716,7 +716,7 @@ fn stream_error_authentication_is_auth_hard_down() {
     };
     assert_eq!(
         sig.class.disposition(),
-        busbar_contract::upstream::Disposition::HardDown,
+        busbar_plugin_sdk::upstream::Disposition::HardDown,
         "a mid-stream authentication_error must hard-down the lane, not record nothing"
     );
 }
@@ -742,7 +742,7 @@ fn stream_error_billing_is_billing_hard_down() {
     };
     assert_eq!(
         sig.class.disposition(),
-        busbar_contract::upstream::Disposition::HardDown
+        busbar_plugin_sdk::upstream::Disposition::HardDown
     );
 }
 
@@ -759,7 +759,7 @@ fn stream_error_invalid_request_stays_client_error() {
     };
     assert_eq!(
         sig.class.disposition(),
-        busbar_contract::upstream::Disposition::ClientFault,
+        busbar_plugin_sdk::upstream::Disposition::ClientFault,
         "a genuine client-fault error type must still classify as ClientFault"
     );
 }
@@ -2545,7 +2545,9 @@ fn anthropic_reader_preserves_explicit_zero_max_tokens() {
 #[test]
 fn test_anthropic_unknown_tool_choice_type_is_none() {
     assert_eq!(
-        read_anthropic_tool_choice(Some(&busbar_contract::json::json!({"type": "future_mode"}))),
+        read_anthropic_tool_choice(Some(
+            &busbar_plugin_sdk::json::json!({"type": "future_mode"})
+        )),
         None
     );
 }
@@ -2553,7 +2555,7 @@ fn test_anthropic_unknown_tool_choice_type_is_none() {
 #[test]
 fn test_anthropic_tool_choice_tool_without_name_is_none() {
     assert_eq!(
-        read_anthropic_tool_choice(Some(&busbar_contract::json::json!({"type": "tool"}))),
+        read_anthropic_tool_choice(Some(&busbar_plugin_sdk::json::json!({"type": "tool"}))),
         None
     );
 }
@@ -2697,7 +2699,7 @@ fn write_request_downgrades_forced_tool_choice_to_auto_when_thinking_emitted() {
             tools: vec![crate::codec::ir::IrTool {
                 name: "get_weather".to_string(),
                 description: Some("look up weather".to_string()),
-                input_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({"type": "object"}).into(),
                 cache_control: None,
 
                 hosted: None,
@@ -2788,7 +2790,7 @@ fn write_request_projects_response_format_to_native_output_config() {
         max_tokens: Some(64),
         response_format: Some(crate::codec::ir::IrResponseFormat {
             json: true,
-            schema: Some(schema.clone()),
+            schema: Some(schema.clone().into()),
             name: Some("out".to_string()),
             strict: None,
             description: None,
@@ -2880,7 +2882,7 @@ fn write_request_carries_json_tool_result_block_as_text() {
                         citations: Vec::new(),
                         refusal: false,
                     },
-                    crate::codec::ir::IrBlock::Json(serde_json::json!({ "answer": 42 })),
+                    crate::codec::ir::IrBlock::Json(serde_json::json!({ "answer": 42 }).into()),
                 ],
                 is_error: false,
                 cache_control: None,
@@ -3063,7 +3065,7 @@ fn test_write_request_file_id_image_dropped_not_corrupted() {
                 crate::codec::ir::IrBlock::Image {
                     source: crate::codec::ir::IrImageSource::Vendor {
                         vendor: "responses",
-                        value: serde_json::json!({ "file_id": "file-abc123" }),
+                        value: serde_json::json!({ "file_id": "file-abc123" }).into(),
                     },
                     cache_control: None,
                     detail: None,
@@ -3118,7 +3120,7 @@ fn test_write_request_image_s3_dropped_not_corrupted() {
                 crate::codec::ir::IrBlock::Image {
                     source: crate::codec::ir::IrImageSource::Vendor {
                         vendor: "bedrock",
-                        value: serde_json::json!({ "format": "png", "s3Location": { "uri": "s3://bucket/key.png" } }),
+                        value: serde_json::json!({ "format": "png", "s3Location": { "uri": "s3://bucket/key.png" } }).into(),
                     },
                     cache_control: None,
                     detail: None,
@@ -3262,7 +3264,7 @@ fn anthropic_writes_web_search_citation_from_neutral_fields() {
         cache_control: None,
         citations: vec![crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("web_search_result_location".to_string()),
+            kind: Some("web_search_result_location".to_string().into()),
             cited_text: Some("quoted passage".to_string()),
             title: Some("Source Title".to_string()),
             url: Some("https://grounding.example/doc".to_string()),
@@ -3359,7 +3361,13 @@ fn read_write_streaming_citations_delta_roundtrips_byte_exact() {
         citations[0].encrypted_index.as_deref(),
         Some("opaque-cursor-123")
     );
-    assert_eq!(citations[0].raw.as_ref(), Some(&native_citation));
+    assert_eq!(
+        citations[0]
+            .raw
+            .as_ref()
+            .map(crate::codec::ir::IrJson::tree),
+        Some(&native_citation)
+    );
 
     let (event_type, body) = anthropic_writer()
         .write_response_event(crate::codec::test_host::HOST, &ev)

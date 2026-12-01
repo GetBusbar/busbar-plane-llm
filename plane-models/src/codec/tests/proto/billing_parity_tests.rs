@@ -82,7 +82,7 @@ fn nonstream_same_proto_all_protocols() {
 #[test]
 fn buffered_billing_and_stream_tap_agree_on_cohere_billed_units() {
     use crate::sdk::ir::handle::IrHandle;
-    use busbar_contract::billing::Billing;
+    use busbar_plugin_sdk::billing::Billing;
 
     let body = br#"{"id":"c1","finish_reason":"COMPLETE","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]},"usage":{"billed_units":{"input_tokens":120,"output_tokens":50},"tokens":{"input_tokens":100,"output_tokens":40}}}"#;
     let v: Value = tree::read(body);

@@ -483,6 +483,29 @@ pub fn read_fields(table: Table, obj: &Map<String, Value>, ir: &mut IrRequest) {
     }
 }
 
+/// [`read_fields`] over the wire body as it lies: the top-level members `table` names are read out
+/// of `obj` (the last of a repeated name, as the tree read keeps it) into the shared tree the slots
+/// fill from; no other member is built. A body that is not an object fills nothing, as an empty
+/// object does.
+pub fn read_fields_doc(table: Table, obj: crate::codec::wire::Raw<'_>, ir: &mut IrRequest) {
+    let mut members = Map::new();
+    for f in rows(table) {
+        if matches!(f.codec, ValueCodec::Prim(_)) && !f.park {
+            continue;
+        }
+        let Some(key) = f.path.first() else {
+            continue;
+        };
+        if members.contains_key(*key) {
+            continue;
+        }
+        if let Some(raw) = obj.member(key) {
+            members.insert((*key).to_string(), crate::codec::json::legacy::tree(raw));
+        }
+    }
+    read_fields(table, &members, ir);
+}
+
 /// The wire value of `f` for `req` before any modifier.
 fn value_of(f: &Field, req: &IrRequest) -> Option<Value> {
     match f.codec {
@@ -648,8 +671,8 @@ impl Member<'_> {
 /// writer opens its record over (`wire::Obj::open_over_extra`), numbers as the request holds them.
 /// A row at `[under.0, name]` goes to the nested record `under.1` as a typed member. Any other row
 /// whose path nests is gathered as a tree in `nested` and written when the walk ends.
-struct ExtraSink<'m, 'r> {
-    out: &'m mut crate::codec::json::Extra,
+struct ExtraSink<'m, 'r, 'k> {
+    out: &'m mut crate::codec::json::ExtraOf<'k>,
     under: Option<(&'static str, &'m mut Record<'r>)>,
     nested: Map<String, Value>,
     req: &'m IrRequest,
@@ -679,11 +702,18 @@ fn carried_text(
         }),
         // A map: a repeated name keeps its last value and members go in name order.
         Carried::Pairs(_) => legacy::raw(&value.to_value(), scratch),
-        Carried::Hook(hook) => legacy::raw(&hook.write(req)?, scratch),
+        Carried::Hook(hook) => {
+            let mut written = false;
+            let text = RawJson::written(|out| written = hook.write_into(req, out));
+            if !written {
+                return None;
+            }
+            text
+        }
     })
 }
 
-impl CarrySink for ExtraSink<'_, '_> {
+impl CarrySink for ExtraSink<'_, '_, '_> {
     fn put(&mut self, path: &[&'static str], value: Carried<'_>) -> bool {
         use crate::codec::wire::NumOut;
         if let (Some((name, record)), [head, key]) = (&mut self.under, path) {
@@ -735,11 +765,11 @@ pub fn write_fields_extra(
 
 /// As [`write_fields_extra`], with every row at `[under.0, name]` gathered into the nested record
 /// `under.1` (the writer adds its own members to it and writes it once, over the caller's object).
-pub fn write_fields_split<'r>(
+pub fn write_fields_split<'r, 'k>(
     table: Table,
     req: &IrRequest,
     egress: Egress,
-    out: &mut crate::codec::json::Extra,
+    out: &mut crate::codec::json::ExtraOf<'k>,
     under: Option<(&'static str, &mut Record<'r>)>,
     scratch: &mut crate::codec::wire::Scratch,
 ) {
@@ -965,7 +995,11 @@ fn warn_slot(slot: Slot, text: &str, value: bool, req: &IrRequest) {
 
 /// Keep in `extra` every top-level member of `obj` that `table` does not model (same-dialect
 /// fidelity for what the dialect has no row or structural code for).
-pub fn keep_unmodelled(table: Table, obj: &Map<String, Value>, extra: &mut Map<String, Value>) {
+pub fn keep_unmodelled(
+    table: Table,
+    obj: &Map<String, Value>,
+    extra: &mut crate::codec::ir::IrMembers,
+) {
     for (key, value) in obj {
         if !models(table, key) {
             extra.insert(key.clone(), value.clone());

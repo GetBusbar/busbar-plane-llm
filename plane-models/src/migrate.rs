@@ -34,7 +34,7 @@
 //! words in the block are handed back untouched. The plane holds no data of its own (its records are
 //! core's), so there is nothing else to convert.
 
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_sdk::fail::{refused, Fail};
 use serde_json::{json, Map, Value};
 
 use crate::pools::{

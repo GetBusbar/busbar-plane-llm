@@ -25,7 +25,11 @@ fn translate(ingress: &str, egress: &str, body: &Value) -> (Vec<String>, Diagnos
     let out = tracing::dispatcher::with_default(&cap_subscriber, || {
         handler.translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(&tree::shared(body)),
+            TranslateReqInput::Json(
+                crate::codec::proto_codec::DocBuf::of_tree(&tree::shared(body))
+                    .doc()
+                    .expect("a JSON document"),
+            ),
             Some(egress),
             &prep,
             "m",
@@ -283,7 +287,11 @@ fn refused_natively(ingress: &str, egress: &str, body: &Value) {
     let prep = prep(ingress);
     let out = handler.translate_request(
         crate::codec::test_host::HOST,
-        TranslateReqInput::Json(&tree::shared(body)),
+        TranslateReqInput::Json(
+            crate::codec::proto_codec::DocBuf::of_tree(&tree::shared(body))
+                .doc()
+                .expect("a JSON document"),
+        ),
         Some(egress),
         &prep,
         "m",
@@ -1006,5 +1014,43 @@ fn cohere_bounds_same_dialect_request_relay_preserves_native_bytes() {
         diagnostic_texts(&cap).is_empty(),
         "{:?}",
         diagnostic_texts(&cap)
+    );
+}
+
+/// AN IMAGE ANSWER IS NO CHAT ANSWER: the answer walk reads the far end's chat grammar, so only a
+/// chat answer is walked. An OpenAI image answer translated for a Bedrock caller carries both images
+/// and names no drop; the chat grammar named its carried `data` array dropped (`data from openai`,
+/// engine e2e_xdialect llm bedrock->openai image_generate, check 4).
+#[test]
+fn an_image_answer_is_not_walked_by_the_chat_grammar() {
+    let _ = protocol_for("openai");
+    let ctx = crate::exchange::reply::whole::WholeCtx {
+        ingress: "bedrock",
+        egress: "openai",
+        operation: OpVerb::IMAGE,
+        model: "m",
+        wants_stream: false,
+        json_array: false,
+        request: None,
+        now_s: 1,
+        elapsed_ms: None,
+        translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        keeps_output: false,
+    };
+    let bytes = tree::bytes(&json!({"created": 1700000000, "data": [
+        {"b64_json": "iVBORw0KGgo="},
+        {"b64_json": "iVBORw0KGgoBAg=="}
+    ]}));
+    let whole =
+        crate::exchange::reply::whole::translate(crate::codec::test_host::HOST, &ctx, 200, &bytes);
+    assert_eq!(
+        whole.end,
+        crate::exchange::reply::whole::WholeEnd::Delivered,
+        "the image answer is delivered: {whole:?}"
+    );
+    assert!(
+        whole.dropped.is_empty(),
+        "an image answer names no chat-grammar drop: {:?}",
+        whole.dropped
     );
 }

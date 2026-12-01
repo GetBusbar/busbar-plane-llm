@@ -212,7 +212,7 @@ fn the_schema_and_open_agree_on_every_shape() {
 /// R_VERSION, text starting NEWER for a newer one; nothing is converted or guessed.
 #[test]
 fn a_format_the_plugin_does_not_write_passes_the_schema_and_is_refused_by_open() {
-    use busbar_plugin_abi::fail::refused;
+    use busbar_plugin_sdk::fail::refused;
     let schema = schema();
     let validator =
         settings_profile::validator(&tree::shared(&schema)).expect("the schema compiles");

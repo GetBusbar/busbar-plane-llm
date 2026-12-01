@@ -3,7 +3,7 @@
 
 //! READ → WRITE round-trip fidelity, per protocol, on a RICH body.
 
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, json, JsonContainerTrait, Value};
 
 /// One field-level divergence between an original body and its round-tripped form.
 ///
@@ -272,7 +272,7 @@ fn openai_attachments_survive_the_ir_rather_than_becoming_empty_text() {
             crate::codec::ir::IrBlock::Media {
                 source: crate::codec::ir::IrImageSource::Vendor { value, .. },
                 ..
-            } if value["file_id"] == "file-1"
+            } if value.tree()["file_id"] == "file-1"
         ),
         "a file_id must ride the opaque vendor escape, got {:?}",
         blocks[2]
@@ -559,9 +559,9 @@ fn cohere_tool_result_document_is_not_stringified() {
     };
     assert_eq!(
         content,
-        &vec![crate::codec::ir::IrBlock::Json(tree::shared(
-            &json!({"t": "x"})
-        ))],
+        &vec![crate::codec::ir::IrBlock::Json(
+            tree::shared(&json!({"t": "x"})).into()
+        )],
         "a tool-result document's data must reach the IR as a structured Json block"
     );
     let anthropic = crate::codec::proto_codec::protocol_for("anthropic").expect("anthropic");
@@ -727,7 +727,7 @@ fn gemini_thoughts_token_count_is_the_reasoning_sub_bucket() {
 fn streamed_citations_reach_openai_and_cohere_clients() {
     let citation = crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some("web_search_result_location".to_string().into()),
         cited_text: Some("quoted".to_string()),
         title: Some("T".to_string()),
         url: Some("https://x".to_string()),
@@ -927,7 +927,7 @@ fn streamed_citations_reach_a_bedrock_client() {
         index: 3,
         delta: crate::codec::ir::IrDelta::CitationsDelta(vec![crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("char_location".to_string()),
+            kind: Some("char_location".to_string().into()),
             cited_text: Some("Paris".to_string()),
             title: Some("Atlas".to_string()),
             url: None,
@@ -961,7 +961,7 @@ fn bedrock_citation_preserves_page_location_without_character_offsets() {
         index: 0,
         delta: crate::codec::ir::IrDelta::CitationsDelta(vec![crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("page_location".to_string()),
+            kind: Some("page_location".to_string().into()),
             cited_text: Some("clause 4".to_string()),
             title: Some("Contract".to_string()),
             url: None,

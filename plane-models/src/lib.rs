@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE LLM PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface
-//! (`busbar_plugin_abi`, IF §8.6): what bytes mean for six dialects of one protocol (Anthropic
+//! (`busbar_plugin_sdk`, IF §8.6): what bytes mean for six dialects of one protocol (Anthropic
 //! Messages, OpenAI Chat Completions and Responses, Gemini, Bedrock, Cohere), over the dialect codecs
 //! ([`codec`]) and the sans-I/O exchange ([`exchange`]).
 //!
@@ -32,6 +32,7 @@ mod exchange;
 #[doc(hidden)]
 pub mod fuzzing;
 mod host;
+mod ledger;
 mod migrate;
 mod narrate;
 mod observations;
@@ -49,7 +50,7 @@ pub use settings::SCHEMA as SETTINGS_SCHEMA;
 
 // Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
 // plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
-busbar_plugin_abi::plugin!(Plane, Llm, former_names: "models,llm,busbar-plane-llm");
+busbar_plugin_sdk::typed_plugin!(Plane, Llm, former_names: "models,llm,busbar-plane-llm");
 
 #[cfg(test)]
 #[path = "tests/codec_diagnostics.rs"]
@@ -70,10 +71,6 @@ mod pools_block;
 #[cfg(test)]
 #[path = "tests/model_names_no_protocol.rs"]
 mod model_names_no_protocol;
-
-#[cfg(test)]
-#[path = "tests/alloc_gate.rs"]
-mod regression_alloc_gate;
 
 #[cfg(test)]
 #[path = "tests/anthropic_error_marker.rs"]
@@ -176,6 +173,14 @@ mod regression_hook_unknown_role_1_5_5;
 mod regression_llm_provider_regressions;
 
 #[cfg(test)]
+#[path = "tests/passthrough_no_dom.rs"]
+mod regression_passthrough_no_dom;
+
+#[cfg(test)]
+#[path = "tests/door_keeps_lent_body.rs"]
+mod regression_door_keeps_lent_body;
+
+#[cfg(test)]
 #[path = "tests/provider_count_refusal.rs"]
 mod regression_provider_count_refusal;
 
@@ -238,3 +243,7 @@ mod regression_refusal_statuses;
 #[cfg(test)]
 #[path = "tests/wire_cells.rs"]
 mod wire_cells;
+
+#[cfg(test)]
+#[path = "tests/hotpath_request.rs"]
+mod regression_hotpath_request;

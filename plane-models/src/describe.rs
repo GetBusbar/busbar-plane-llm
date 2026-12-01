@@ -10,12 +10,12 @@
 //! The tables are plain data so a test reads them without a host; [`describe`] writes them through the
 //! SDK's `Describe`, the one writer.
 
-use busbar_contract::plane::metric_labels;
-use busbar_plugin_abi::plane::{self, tag, RouteCallerRec, RouteRec, UsageClassRec};
-use busbar_plugin_abi::plugin::Describe;
-use busbar_plugin_abi::records::{tag as rec, FormatsRec, Pod, Writer, FMT_NARRATES};
+use busbar_plugin_sdk::plane;
+use busbar_plugin_sdk::plane_words::metric_labels;
+use busbar_plugin_sdk::plugin::Describe;
+use busbar_plugin_sdk::typed::plane::Items as _;
 
-use crate::codec::ir::open_class::{OPEN_CLASSES, PRICE_OPTIONAL_CLASSES};
+use crate::codec::ir::open_class::OPEN_CLASSES;
 #[cfg(test)]
 use crate::codec::ir::provider::Presentation;
 #[cfg(test)]
@@ -31,7 +31,6 @@ use crate::codec::registry::PROTOCOL_AUTH;
 pub(crate) use crate::codec::registry::ROUTES;
 use crate::dialect::DIALECTS;
 use crate::observations::profiles::CLASSES as TIER_CLASSES;
-use crate::route_record;
 
 /// The error numbers this plane's failures and log lines may carry (D_ERRORS): strictly ascending, the
 /// live rows of `docs/diagnostics.json` (a test holds the two equal). Core renders
@@ -65,15 +64,34 @@ pub(crate) const LABEL_FACTS: &[(u32, &str)] = &[(FACT_INGRESS, "ingress"), (FAC
 pub(crate) const FIELD_MAX_TOKENS: &str = "max_tokens";
 /// The request field the count of the client's declared tools is stated under (PROJECT_FIELD, decimal text).
 pub(crate) const FIELD_TOOL_COUNT: &str = "tool_count";
+/// The request field the client's wire turn count is stated under (PROJECT_FIELD, decimal text).
+pub(crate) const FIELD_MESSAGE_COUNT: &str = "message_count";
+/// The request field the chars of the protocol's own system field are stated under (PROJECT_FIELD,
+/// decimal text).
+pub(crate) const FIELD_SYSTEM_CHARS: &str = "system_chars";
 /// The projection keys this plane declares (D_PROJECT_KEY) and may state on RQ_PROJECT as PROJECT_FIELD.
-pub(crate) const PROJECT_KEYS: &[&str] = &[FIELD_MAX_TOKENS, FIELD_TOOL_COUNT];
+pub(crate) const PROJECT_KEYS: &[&str] = &[
+    FIELD_MAX_TOKENS,
+    FIELD_TOOL_COUNT,
+    FIELD_MESSAGE_COUNT,
+    FIELD_SYSTEM_CHARS,
+];
+/// The REWRITE key of the conversation's turns (`exchange::project::read_rewrite`).
+pub(crate) const REWRITE_MESSAGES: &str = "messages";
+/// The REWRITE key of the request's tool definitions (`exchange::project::read_rewrite`).
+pub(crate) const REWRITE_TOOLS: &str = "tools";
+/// The top-level keys of a hook's REWRITE this plane applies (D_REWRITE_KEY, PT2b F13G): exactly the keys
+/// `exchange::project::read_rewrite` reads. Core hands the plane no REWRITE carrying any other key, so a key this
+/// plane would ignore (`system`, which the projection shows but the rewrite does not apply, or a key a
+/// later rename retires) refuses the rewrite (the hook's `on_error` decides) instead of half-applying it.
+pub(crate) const REWRITE_KEYS: &[&str] = &[REWRITE_MESSAGES, REWRITE_TOOLS];
 /// The client head fields this plane reads (D_HEAD_READ; a trailing `*` is a prefix). Core lends a plane no
 /// client head field it did not state, and never a credential carrier. The plane reads `content-type` to
 /// classify an arrival, and a same-protocol relay hands the far end the caller's own head (busbar is invisible
 /// to upstreams): the vendor SDK families (`anthropic-version`, `anthropic-beta`, `openai-beta`,
 /// `x-stainless-*`, `x-goog-api-client`, Cohere's `x-client-name`) and the caller's `user-agent`. A carrier
 /// inside a prefix (`x-goog-api-key`) is withheld by core whatever is stated here.
-pub const HEAD_READ: &[&str] = &[
+const HEAD_READ: &[&str] = &[
     "content-type",
     "user-agent",
     "x-client-name",
@@ -81,17 +99,6 @@ pub const HEAD_READ: &[&str] = &[
     "openai-*",
     "x-stainless-*",
     "x-goog-*",
-];
-
-/// The head fields this plane's upstream protocols carry a credential in (D_UPSTREAM_CARRIER): Anthropic's
-/// `x-api-key`, Azure OpenAI's `api-key`, Gemini's `x-goog-api-key` and Bedrock's SigV4 session
-/// `x-amz-security-token` (`authorization` is core's own carrier already). Core adds them to its declared
-/// carrier set, so a caller's copy is never lent to this plane, labelled or seen by a hook.
-pub const UPSTREAM_CARRIERS: &[&str] = &[
-    "x-api-key",
-    "api-key",
-    "x-goog-api-key",
-    "x-amz-security-token",
 ];
 
 /// INTERFACE-MOVE row 15 (BYOK-MODEL rule 1, D_PROTOCOL_CALLER_CARRIER): the head fields a caller may present
@@ -211,6 +218,7 @@ pub(crate) const LEGACY_CLASSES: &[(&str, &str)] = &[
 /// - `cohere`: v1.5.5 read no cached count (`input = tokens.input_tokens`), so cached reads were
 ///   billed inside the input; this plane counts `usage.cached_tokens` apart (codec/cohere `USAGE`):
 ///   `cache_read` -> `input`. No write count in either release.
+///
 /// Kept apart from the frozen [`LEGACY_CLASSES`] (the first rung's map).
 pub(crate) const LEGACY_PROTOCOL_CLASSES: &[(&str, &str)] = &[
     ("input_utok.anthropic", "input"),
@@ -268,48 +276,27 @@ pub(crate) const FEE_CLASS: &str = "per_request";
 /// The four token classes every dialect reports, in the order the ledger knows them.
 pub(crate) const TOKEN_CLASSES: [&str; 4] = crate::codec::ir::open_class::TOKEN_CLASSES;
 
-/// The one unit sum this plane declares (D_UNIT_SUM): the count of its four token classes together, a
+/// The one ledger sum this plane declares (D_LEDGER_SUM): the count of its four token classes together, a
 /// unit in the same list as the classes, priced, limited and budgeted under this name.
 pub(crate) const TOKENS_SUM: &str = "tokens";
 
-/// The body of the `D_UNIT_SUM` item: [`TOKENS_SUM`] over exactly [`TOKEN_CLASSES`].
+/// The body of the `D_LEDGER_SUM` item: [`TOKENS_SUM`] over exactly [`TOKEN_CLASSES`] (the tests read it back;
+/// describe writes it with `Describe::ledger_sum`).
+#[cfg(test)]
 pub(crate) fn tokens_sum_item() -> Vec<u8> {
-    busbar_plugin_abi::unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES)
+    busbar_plugin_sdk::unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES)
         .expect("each text fits one length byte")
 }
 
-/// The unit a class is counted in, by the family the codec files it under: a duration in milliseconds,
-/// everything else (tokens included) a count; the class text is the unit word core prices (ARCH D3).
-fn unit_of(family: &str) -> u32 {
-    match family {
-        "duration" => plane::UNIT_MILLISECONDS,
-        _ => plane::UNIT_COUNT,
-    }
-}
-
-/// Every billable class this plane may report: the four token classes, the open classes a far end
-/// counts beside them (each priced under `rate_card.<model>.units`), the native-Interactions tier
-/// classes and the request fee, as `(class, unit)`.
-pub(crate) fn usage_classes() -> impl Iterator<Item = (&'static str, u32)> {
+/// Every billable thing this plane may state: the four token classes, the open classes a far end counts
+/// beside them (each priced under `rate_card.<model>.units`), the native-Interactions tier classes and the
+/// request fee. Each is stated as a total in millionths (1 token = 1_000_000); its unit is in its name.
+pub(crate) fn ledger_things() -> impl Iterator<Item = &'static str> {
     TOKEN_CLASSES
         .into_iter()
-        .map(|c| (c, plane::UNIT_COUNT))
-        .chain(OPEN_CLASSES.iter().map(|&(c, family)| (c, unit_of(family))))
-        .chain(TIER_CLASSES.into_iter().map(|c| (c, plane::UNIT_COUNT)))
-        .chain(std::iter::once((FEE_CLASS, plane::UNIT_COUNT)))
-}
-
-/// The units of `class` one request is expected to use when the request states no EXPECT for it
-/// (`UsageClassRec.expected_units`; NaN = none, the class stays out of candidate cost recipes). The input
-/// and output token classes weigh one half each: a candidate's cost term is the mean of its input and
-/// output token rates, the 1.5.5 default routing score (its route cost weights, 0.5 each).
-#[must_use]
-pub(crate) fn expected_units(class: &str) -> f64 {
-    if class == TOKEN_CLASSES[0] || class == TOKEN_CLASSES[1] {
-        0.5
-    } else {
-        f64::NAN
-    }
+        .chain(OPEN_CLASSES.iter().map(|&(c, _)| c))
+        .chain(TIER_CLASSES)
+        .chain(std::iter::once(FEE_CLASS))
 }
 
 /// The JSON Schema of the provider keys this plane owns in a resolved `providers:` entry
@@ -363,7 +350,7 @@ pub(crate) fn provider_schema() -> String {
 }
 
 /// The slot of the noun core says for one member set (`D_METRIC_LABEL`, GENERIC-MEMBERS 3.1), as
-/// `busbar_contract::plane::metric_labels` names it.
+/// `busbar_plugin_sdk::plane_words::metric_labels` names it.
 pub(crate) const NOUN_MEMBER_SET: &str = metric_labels::NOUN_MEMBER_SET;
 /// The slot of the noun core says for several member sets.
 pub(crate) const NOUN_MEMBER_SETS: &str = metric_labels::NOUN_MEMBER_SETS;
@@ -380,7 +367,7 @@ pub(crate) const NOUN_SLOTS: [&str; 4] =
 /// THE METRIC WORDS THIS PLANE OWNS ON CORE'S SERIES (D287, one `D_METRIC_LABEL` item each): the label
 /// key core publishes a member set under (`pool`) and one member under (`model`), the name of this plane's
 /// producer drive in core's timing series, and the help text of every family whose help spells those
-/// words. Each `(slot, word)` is a slot `busbar_contract::plane::metric_labels` names and the word the
+/// words. Each `(slot, word)` is a slot `busbar_plugin_sdk::plane_words::metric_labels` names and the word the
 /// 1.5.5 exposition carries there, byte for byte (core's catalogue spelled them until this plane did).
 pub(crate) const METRIC_LABELS: &[(&str, &str)] = &[
     (metric_labels::MEMBER_SET_LABEL, "pool"),
@@ -462,199 +449,130 @@ pub(crate) const METRIC_LABELS: &[(&str, &str)] = &[
     ),
 ];
 
-/// One describe item body: the fixed record, then its tail (text or nested records).
-fn body_of<T: Pod>(rec: &T, tail: &[u8]) -> Vec<u8> {
-    let mut body = rec.as_bytes().to_vec();
-    body.extend_from_slice(tail);
-    body
-}
-
 /// The session ceiling this plane states, in whole seconds (D_SESSION_CEILING_S): the owner's decision
 /// "llm 300 s" (PLAN-MECHANICS.md; merge/ENGINE-OPEN-3-PM.md). The engine enforces exactly this value and
 /// borrows no number of its own.
 const SESSION_CEILING_S: u64 = 300;
 
-/// The body of the `D_SESSION_CEILING_S` item: a U64Rec of whole seconds.
-pub(crate) fn session_ceiling_item() -> Vec<u8> {
-    let rec = busbar_plugin_abi::records::U64Rec {
-        value: SESSION_CEILING_S,
-    };
-    body_of(&rec, &[])
-}
-
 /// D_FORMATS: the bag format this plane writes (`settings::FORMAT`), the oldest it converts (0, the 1.5.5
-/// block), no data of its own, `FMT_CHECK_SETTLES` (MG-5: `check` emits its settlement records) and
-/// `FMT_NARRATES` (D295: it answers the `narrate` call with its boot lines). One item: core refuses a second.
-const FORMATS: FormatsRec = FormatsRec {
-    settings: crate::settings::FORMAT as u32,
-    settings_oldest: 0,
-    data: 0,
-    data_oldest: 0,
-    flags: busbar_plugin_abi::records::FMT_CHECK_SETTLES | FMT_NARRATES,
-    _r: 0,
+/// block), no data of its own, `check_settles` (MG-5: `check` emits its settlement records) and
+/// `narrates` (D295: it answers the `narrate` call with its boot lines). One item: core refuses a second.
+pub(crate) const FORMATS: Formats = Formats {
+    settings: [crate::settings::FORMAT as u32, 0],
+    data: [0, 0],
+    check_settles: true,
+    narrates: true,
 };
 
-/// Write everything the plane declares. A row that does not fit makes the whole answer FAILED F_LIMIT
-/// (the SDK's rule), never a short one.
+/// What D_FORMATS states, in the SDK's typed `Items::stated_formats` terms: each format pair is
+/// `[current, oldest]`, and the two flags say whether `check` settles and whether the plane narrates.
+#[derive(Clone, Copy)]
+pub(crate) struct Formats {
+    pub(crate) settings: [u32; 2],
+    pub(crate) data: [u32; 2],
+    pub(crate) check_settles: bool,
+    pub(crate) narrates: bool,
+}
+
+/// Write everything the plane declares after its schema (the SDK writes `INSTANCE_SCHEMA` first). A row that
+/// does not fit makes the whole answer FAILED F_LIMIT (the SDK's rule), never a short one.
 pub(crate) fn describe(d: &mut Describe<'_>) {
-    d.schema(INSTANCE_SCHEMA)
-        .methods(METHODS)
-        .facts(plane::FB_PROBES)
-        .errors(ERRORS)
-        .formats(FORMATS);
-    d.item_text(tag::D_ROOT_TERM, crate::pools::ROOT_TERM);
+    d.methods(METHODS).facts(plane::FB_PROBES).errors(ERRORS);
+    d.stated_formats(
+        FORMATS.settings,
+        FORMATS.data,
+        FORMATS.check_settles,
+        FORMATS.narrates,
+    );
+    d.root_term(crate::pools::ROOT_TERM);
     for &(from, into) in ADOPTED_ROOTS {
         // A row that does not fit sets the Describe's own full flag; nothing to do here.
-        d.item_nested(tag::D_ADOPTS_ROOT, |w| {
-            w.put_text(tag::AR_FROM, from)?;
-            w.put_text(tag::AR_INTO, into)
-        });
+        d.adopts_root(from, into);
     }
     d.upstream_path(MEMBER_PATH);
-    d.item_text(tag::D_GROUP_PATH, GROUP_PATH);
+    d.group_path(GROUP_PATH);
     for &kind in CHECKED_KINDS {
-        d.item_text(tag::D_CHECKED_KIND, kind);
+        d.checked_kind(kind);
     }
     for &key in WANT_KEYS {
-        d.item_text(tag::D_WANT_KEY, key);
+        d.want_key(key);
     }
     for &section in REQUIRED_SECTIONS {
-        d.item_text(tag::D_REQUIRES_SECTION, section);
+        d.requires_section(section);
     }
     for &(from, class) in LEGACY_CLASSES.iter().chain(LEGACY_PROTOCOL_CLASSES) {
-        d.item_nested(tag::D_LEGACY_CLASS, |w| {
-            w.put_text(tag::LG_FROM, from)?;
-            w.put_text(tag::LG_CLASS, class)
-        });
+        d.legacy_class(from, class);
     }
-    d.item(tag::D_SESSION_CEILING_S, &session_ceiling_item());
+    d.session_ceiling_s(SESSION_CEILING_S);
     for &(slot, word) in METRIC_LABELS {
         // A row that does not fit sets the Describe's own full flag; nothing to do here.
-        d.item_nested(tag::D_METRIC_LABEL, |w| {
-            w.put_text(tag::ML_SLOT, slot)?;
-            w.put_text(tag::ML_WORD, word)
-        });
+        d.metric_label(slot, word);
     }
     for &(key, name) in LABEL_FACTS {
-        let rec = plane::KeyDeclRec {
-            key,
-            flags: plane::FK_TEXT | plane::FK_LABEL,
-        };
-        d.item(tag::D_FACT_KEY, &body_of(&rec, name.as_bytes()));
+        d.fact_key(key, plane::FK_TEXT | plane::FK_LABEL, name);
     }
     for &(key, source, name) in RECORD_FACTS {
-        let rec = plane::KeyDeclRec {
-            key,
-            flags: plane::FK_TEXT | source,
-        };
-        d.item(tag::D_FACT_KEY, &body_of(&rec, name.as_bytes()));
+        d.fact_key(key, plane::FK_TEXT | source, name);
     }
     for key in PROJECT_KEYS {
-        d.item_text(tag::D_PROJECT_KEY, key);
+        d.project_key(key);
     }
     for name in HEAD_READ {
         plane::head_read(d, name);
     }
-    for name in UPSTREAM_CARRIERS {
-        plane::upstream_carrier(d, name);
+    for key in REWRITE_KEYS {
+        plane::rewrite_key(d, key);
     }
     for route in ROUTES {
-        let rec = RouteRec {
-            route: route.id,
-            methods: route.methods,
-            flags: route.flags,
-            // No mask: the route's callers are its D_ROUTE_CALLER class alone.
-            auth: 0,
-        };
-        d.item(tag::D_ROUTE, &body_of(&rec, route.path.as_bytes()));
-        let caller = RouteCallerRec {
-            route: route.id,
-            class: route.caller,
-        };
-        d.item(tag::D_ROUTE_CALLER, &body_of(&caller, &[]));
-        // The route's record: every route states it, so none can be mounted unadmitted.
-        d.item(
-            route_record::D_ROUTE_ADMISSION,
-            &route.admission.item(route.id),
+        // No mask: the route's callers are its D_ROUTE_CALLER class alone.
+        d.route(
+            route.id,
+            route.methods,
+            route.flags,
+            route.path,
+            route.caller,
         );
+        // The route's record: every route states it, so none can be mounted unadmitted.
+        let (scope, money, callers, kind) = route.admission.words();
+        d.route_admission(route.id, scope, money, callers, kind);
         if let Some(span) = route.span {
-            let rec = plane::RouteHeaderRec {
-                route: route.id,
-                _r: 0,
-            };
-            d.item(tag::D_ROUTE_SPAN, &body_of(&rec, span.as_bytes()));
+            d.route_span(route.id, span);
         }
         // The money units the route may charge, where it states them (a counted unit states none).
         // A body that cannot be written states no item: the route then charges every class.
-        if let Some(body) = route
-            .charges
-            .and_then(|names| busbar_plugin_abi::vocab::route1::charges_body(route.id, names))
-        {
-            d.item(tag::D_ROUTE_CHARGES, &body);
+        if let Some(names) = route.charges {
+            d.route_charges(route.id, names);
         }
         if route.refusal_envelope {
-            let rec = plane::RouteHeaderRec {
-                route: route.id,
-                _r: 0,
-            };
-            d.item(tag::D_REFUSAL_ENVELOPE, &body_of(&rec, &[]));
+            d.refusal_envelope(route.id);
         }
     }
     for &(field, prefix, span, own) in HEAD_SPANS {
-        d.item_nested(tag::D_HEAD_SPAN, |w| {
-            w.put_text(tag::HS_FIELD, field)?;
-            if let Some(prefix) = prefix {
-                w.put_text(tag::HS_PREFIX, prefix)?;
-            }
-            if let Some(span) = span {
-                w.put_text(tag::HS_SPAN, span)?;
-            }
-            for route in ROUTES.iter().filter(|r| read_by_ladder(r.id)) {
-                let at = plane::HeadRouteRec {
-                    route: route.id,
-                    own: u32::from(own.contains(&route.id)),
-                };
-                w.put_pod(tag::HS_ROUTE, &at)?;
-            }
-            Ok(())
-        });
+        let mut routes = ROUTES
+            .iter()
+            .filter(|r| read_by_ladder(r.id))
+            .map(|r| (r.id, u32::from(own.contains(&r.id))));
+        d.head_span(field, prefix, span, &mut routes);
     }
     for dialect in dialect_words() {
-        d.item_text(tag::D_PROVIDER_PROTOCOL, dialect);
+        d.provider_protocol(dialect);
     }
-    for (class, unit) in usage_classes() {
-        let rec = UsageClassRec {
-            unit,
-            // INTERFACE-MOVE row 10: a class is PRICE-REQUIRED (no UC_* flag, fail closed) unless this
-            // plane declares it price-optional (UNITS-COUNT-DRIFT C1: the Gemini tool-use prompt count).
-            flags: if PRICE_OPTIONAL_CLASSES.contains(&class) {
-                plane::UC_PRICE_OPTIONAL
-            } else {
-                0
-            },
-            expected_units: expected_units(class),
-        };
-        d.item(tag::D_USAGE_CLASS, &body_of(&rec, class.as_bytes()));
+    // No expectation is stated: the operator's `expected_units` is core's.
+    for thing in ledger_things() {
+        d.ledger(thing);
     }
-    d.item(tag::D_UNIT_SUM, &tokens_sum_item());
-    d.item_text(tag::D_PROVIDER_SCHEMA, &provider_schema());
-    d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);
+    d.ledger_sum(TOKENS_SUM, &TOKEN_CLASSES);
+    d.provider_schema(&provider_schema());
+    d.admin_openapi(ADMIN_OPENAPI);
     // OUTPUT-GATE: the plane states what a unit answered (assistant text, refusal text, tool calls) from its
     // IR as OUTPUT under RQ_OUTPUT, so an output gate may screen the scopes it serves.
-    d.item_text(
-        tag::D_OUTPUT_CONTENT_TYPE,
-        crate::exchange::reply::output::CONTENT_TYPE,
-    );
+    d.output_content_type(crate::exchange::reply::output::CONTENT_TYPE);
     // The default outbound binding of a keyed provider entry per protocol word (D_PROTOCOL_AUTH): the
     // auth-kind style word and its settings, which core binds opaquely when an entry states a key and no
     // `auth:`; the plane never sees the key. A row that does not fit sets the Describe's own full flag.
     for &(word, presentation) in PROTOCOL_AUTH {
         let (style, settings) = presentation.binding(word);
-        d.item_nested(tag::D_PROTOCOL_AUTH, |w| {
-            w.put_text(rec::TEXT, word)?;
-            w.put_text(rec::TEXT, style)?;
-            w.put_text(rec::TEXT, &settings)
-        });
+        d.protocol_auth(word, style, &settings);
     }
     // INTERFACE-MOVE row 15: per protocol word, the carriers a passthrough caller presents its own upstream key
     // on (D_PROTOCOL_CALLER_CARRIER, [`CALLER_CARRIERS`]), beside the word's default outbound binding above.

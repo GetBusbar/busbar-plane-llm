@@ -31,7 +31,7 @@ fn hop<'a>(ingress: &str, egress: &'static str, body: &Value, raw: &'a [u8]) -> 
         100,
         [1024, 4096, 8192, 16384],
         false,
-        Some(&tree::shared(body)),
+        crate::codec::proto_codec::DocBuf::of_tree(&tree::shared(body)).doc(),
         "application/json",
         raw,
     )
@@ -65,7 +65,7 @@ fn absent_openai_parameters_reach_anthropic_as_an_empty_object_schema() {
         tree::at(&tree::own(&wire), "/tools/0/input_schema"),
         Some(&expected)
     );
-    assert_eq!(tree::own(&ir.tools[0].input_schema), expected);
+    assert_eq!(ir.tools[0].input_schema.to_tree(), expected);
 
     let raw = tree::bytes(&body);
     let translated = hop("openai", "anthropic", &body, &raw);
@@ -99,7 +99,7 @@ fn present_openai_schemas_are_preserved_instead_of_normalized_as_absent() {
             .reader()
             .read_request(&tree::shared(&body))
             .expect("retain existing present-schema reader behavior");
-        assert_eq!(tree::own(&ir.tools[0].input_schema), schema);
+        assert_eq!(ir.tools[0].input_schema.to_tree(), schema);
     }
     let body = openai_request(json!({"name":"weather","parameters":valid}));
     let raw = tree::bytes(&body);
@@ -131,7 +131,7 @@ fn openai_schema_alias_and_parameters_precedence_keep_present_values() {
             .reader()
             .read_request(&tree::shared(&body))
             .expect("the existing schema precedence remains accepted");
-        assert_eq!(tree::own(&ir.tools[0].input_schema), expected);
+        assert_eq!(ir.tools[0].input_schema.to_tree(), expected);
     }
 }
 
@@ -294,7 +294,12 @@ fn anthropic_model_list_emits_required_nullable_unknown_metadata() {
     let required = spec["components"]["schemas"]["ModelInfo"]["required"]
         .as_array()
         .unwrap();
-    let wire = tree::own(&envelope(&["first", "last"]));
+    let render = |names: &[&str]| {
+        let mut written = Vec::new();
+        envelope(names, &mut written);
+        tree::own(&serde_json::from_slice::<serde_json::Value>(&written).unwrap())
+    };
+    let wire = render(&["first", "last"]);
     assert_eq!(wire["has_more"], false);
     assert_eq!(wire["first_id"], "first");
     assert_eq!(wire["last_id"], "last");
@@ -323,7 +328,7 @@ fn anthropic_model_list_emits_required_nullable_unknown_metadata() {
         assert_eq!(model["created_at"], "1970-01-01T00:00:00Z");
     }
     assert_eq!(
-        tree::own(&envelope(&[])),
+        render(&[]),
         json!({"data":[],"has_more":false,"first_id":null,"last_id":null})
     );
 }

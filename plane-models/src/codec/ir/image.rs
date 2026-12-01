@@ -5,7 +5,7 @@
 
 use crate::codec::framework::ImageOutput;
 use crate::sdk::ir::SourceScopedExtra;
-use busbar_contract::billing::{Billing, TokenUsage};
+use busbar_plugin_sdk::billing::{Billing, TokenUsage};
 
 /// Which image operation: generation only. Readers refuse image edits and variations, so the IR
 /// carries no such variant. Support is non-uniform per model → unsupported `(op, model)` = 404.

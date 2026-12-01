@@ -5,7 +5,7 @@
 //! API).
 
 use crate::sdk::ir::SourceScopedExtra;
-use busbar_contract::billing::{Billing, TokenUsage};
+use busbar_plugin_sdk::billing::{Billing, TokenUsage};
 use std::collections::BTreeMap;
 
 /// Output vector encoding. Also the KEY into [`EmbeddingItem::vectors`], so multi-encoding responses

@@ -17,8 +17,8 @@ use crate::codec::proto_codec::{ProtocolReader, ProtocolWriter};
 use crate::codec::proto_stream::StreamTranslate;
 use crate::codec::test_host::HOST;
 use crate::common::tree::{self, json, Value};
-use busbar_contract::billing::TokenUsage;
-use busbar_contract::Count;
+use busbar_plugin_sdk::billing::TokenUsage;
+use busbar_plugin_sdk::count::Count;
 
 /// The usage one OpenAI answer reports, spelled for Chat (`prompt_tokens`) and Responses
 /// (`input_tokens`) from one set of figures. `details` is the cache detail object.

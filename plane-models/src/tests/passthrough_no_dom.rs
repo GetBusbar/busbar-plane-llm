@@ -1,0 +1,941 @@
+//! SR5: a same-dialect passthrough builds no JSON tree (DOM) of the caller's body. The arrival
+//! validates the body with one span scan (the same refusal set as the DOM read), reads the model and
+//! the stream intent where they lie, and the attempt relays the caller's bytes with byte-level
+//! splices only. A crossing attempt still reads the tree, once. Each case also pins the wire: the
+//! bytes the far end is sent and the bytes the caller is answered with.
+
+use crate::common::tree::{self, json};
+use crate::exchange::arrive::dom_count;
+use crate::exchange::attempt::{build, intent_of};
+use crate::exchange::reply::{At, Reply, ReplyCtx};
+use crate::exchange::shaping::Shaping;
+
+/// Host inputs: deterministic entropy and no clock.
+struct FixedHost;
+
+impl crate::codec::cells::CodecHost for FixedHost {
+    fn fill_entropy(&self, out: &mut [u8]) -> bool {
+        out.fill(7);
+        true
+    }
+
+    fn wall_clock_now(&self) -> Option<u64> {
+        None
+    }
+}
+
+const HOST: &dyn crate::codec::cells::CodecHost = &FixedHost;
+
+const AT: At = At {
+    now_s: 1_752_000_000,
+    elapsed_ms: Some(1),
+};
+
+/// One openai and one anthropic far end, each under its own pool.
+fn shaping() -> Shaping {
+    Shaping::from_settings(&tree::shared(&json!({
+        "providers": {
+            "oai": { "protocol": "openai", "base_url": "https://openai.invalid" },
+            "ant": { "protocol": "anthropic", "base_url": "https://anthropic.invalid" }
+        },
+        "models": {
+            "gpt-4o": { "provider": "oai" },
+            "claude": { "provider": "ant", "default_max_tokens": 64 }
+        },
+        "pools": { "p": { "members": ["gpt-4o"] }, "q": { "members": ["claude"] } }
+    })))
+    .expect("a well-formed generation reads")
+}
+
+/// What one served forward put on the wire.
+struct Wire {
+    /// The far end's request body.
+    sent: Vec<u8>,
+    /// The caller's answer body, every piece in order.
+    answered: Vec<u8>,
+    /// The caller's answer status.
+    status: u16,
+    /// The uncached input tokens the answer's last piece bills.
+    tokens_in: u64,
+    /// The output tokens the answer's last piece bills.
+    tokens_out: u64,
+    /// The usage tap's fault, on the last piece.
+    tap_fault: Option<crate::codec::cells::UsageTapFault>,
+    /// The unread mark, on the last piece.
+    unread: Option<crate::exchange::reply::Unread>,
+}
+
+/// ONE served forward as the door runs it: arrive, write the attempt for `member` of `pool`, relay
+/// the far end's `far` answer (content type `far_ct`) back, in pieces of `piece` bytes.
+fn forward(
+    path: &str,
+    body: &[u8],
+    pool: &str,
+    member: &str,
+    far_ct: &[u8],
+    far: &[u8],
+    piece: usize,
+) -> Wire {
+    let shaping = shaping();
+    let caller: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let arrived = crate::exchange::arrive::arrive("POST", path, caller, body, &shaping)
+        .expect("the caller's request arrives");
+    let attempt = build(HOST, &arrived, caller, &shaping, pool, member).expect("the attempt");
+    let lane = shaping.lane(member).expect("the member's lane");
+    let ctx = ReplyCtx {
+        arrived: &arrived,
+        lane,
+        intent: intent_of(&arrived),
+        caller_owned: false,
+        translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+    };
+    let head: &[(&[u8], &[u8])] = &[(b"content-type", far_ct)];
+    let mut reply = Reply::new(HOST, &ctx, 200, head);
+    let mut answered = Vec::new();
+    let mut status = 0;
+    let (mut tokens_in, mut tokens_out, mut tap_fault, mut unread) = (0, 0, None, None);
+    let pieces: Vec<&[u8]> = far.chunks(piece.max(1)).collect();
+    for (i, bytes) in pieces.iter().enumerate() {
+        let last = i + 1 == pieces.len();
+        let p = reply.feed(HOST, &ctx, bytes, last, AT);
+        if let Some(h) = p.head.as_ref() {
+            status = h.status;
+        }
+        answered.extend_from_slice(&p.bytes);
+        assert_eq!(p.done, last, "the answer ends on its last piece");
+        if last {
+            (tokens_in, tokens_out) = (p.units.tokens_in, p.units.tokens_out);
+            (tap_fault, unread) = (p.tap_fault, p.unread);
+        }
+    }
+    Wire {
+        sent: attempt.body.to_vec(),
+        answered,
+        status,
+        tokens_in,
+        tokens_out,
+        tap_fault,
+        unread,
+    }
+}
+
+const OPENAI_ANSWER: &[u8] = br#"{"id":"chatcmpl-sr5","object":"chat.completion","created":0,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}"#;
+
+const OPENAI_STREAM: &[u8] = b"data: {\"id\":\"chatcmpl-sr5\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-sr5\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"chatcmpl-sr5\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4}}\n\ndata: [DONE]\n\n";
+
+const ANTHROPIC_ANSWER: &[u8] = br#"{"id":"msg_sr5","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":1}}"#;
+
+/// The same-dialect passthroughs SR5 covers, each with its wire: openai chat buffered, openai chat
+/// streamed (the caller already opted into usage, so nothing is injected), anthropic messages
+/// buffered. The far end is sent the caller's bytes with only the routed model spliced in place.
+#[test]
+fn a_same_dialect_passthrough_builds_no_request_dom() {
+    let openai = br#"{"model":"p","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#;
+    let openai_sent =
+        br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#;
+    let streamed = br#"{"model":"p","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}"#;
+    let streamed_sent = br#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}"#;
+    let anthropic = br#"{"model":"q","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let anthropic_sent =
+        br#"{"model":"claude","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    // name, path, body, the bytes sent, pool, member, the far end's content type, its answer.
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a [u8],
+        &'a [u8],
+        &'a str,
+        &'a str,
+        &'a [u8],
+        &'a [u8],
+    );
+    let cases: [Case<'_>; 3] = [
+        (
+            "openai buffered",
+            "/v1/chat/completions",
+            openai,
+            openai_sent,
+            "p",
+            "gpt-4o",
+            b"application/json",
+            OPENAI_ANSWER,
+        ),
+        (
+            "openai streamed",
+            "/v1/chat/completions",
+            streamed,
+            streamed_sent,
+            "p",
+            "gpt-4o",
+            b"text/event-stream",
+            OPENAI_STREAM,
+        ),
+        (
+            "anthropic buffered",
+            "/v1/messages",
+            anthropic,
+            anthropic_sent,
+            "q",
+            "claude",
+            b"application/json",
+            ANTHROPIC_ANSWER,
+        ),
+    ];
+    for (name, path, body, sent, pool, member, far_ct, far) in cases {
+        dom_count::reset();
+        let wire = forward(path, body, pool, member, far_ct, far, 64);
+        assert_eq!(
+            dom_count::builds(),
+            0,
+            "{name}: a same-dialect passthrough built a DOM of the caller's body"
+        );
+        assert_eq!(wire.status, 200, "{name}: the answer status");
+        assert_eq!(
+            String::from_utf8_lossy(&wire.sent),
+            String::from_utf8_lossy(sent),
+            "{name}: the far end is sent the caller's bytes, the model spliced in place"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&wire.answered),
+            String::from_utf8_lossy(far),
+            "{name}: the caller is answered with the far end's bytes"
+        );
+    }
+}
+
+/// A crossing attempt (openai caller, anthropic far end) still reads the caller's body as a tree,
+/// exactly once for the whole forward (the arrival's tree is shared by the attempt and the reply).
+#[test]
+fn a_crossing_forward_builds_the_request_dom_once() {
+    let body = br#"{"model":"q","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#;
+    dom_count::reset();
+    let wire = forward(
+        "/v1/chat/completions",
+        body,
+        "q",
+        "claude",
+        b"application/json",
+        ANTHROPIC_ANSWER,
+        4096,
+    );
+    assert_eq!(wire.status, 200, "the crossing answer status");
+    assert_eq!(
+        dom_count::builds(),
+        1,
+        "a crossing forward reads the caller's body as a tree once"
+    );
+}
+
+const GEMINI_ANSWER: &[u8] = br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4},"modelVersion":"gemini-2.0-flash"}"#;
+
+/// SR5 ASK-1: the usage read at the END of a buffered same-dialect chat answer builds no tree of the
+/// answer and no copy of it: the dialect's reader reads the relayed bytes where they lie, once. The
+/// answer still bills what it reported and relays byte for byte.
+#[test]
+fn a_buffered_same_dialect_answer_usage_read_builds_no_answer_dom() {
+    use crate::codec::chat_handle::{answer_dom_count, inspect_response_usage};
+    let openai = br#"{"model":"p","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#;
+    answer_dom_count::reset();
+    let wire = forward(
+        "/v1/chat/completions",
+        openai,
+        "p",
+        "gpt-4o",
+        b"application/json",
+        OPENAI_ANSWER,
+        64,
+    );
+    assert_eq!(
+        answer_dom_count::builds(),
+        0,
+        "openai buffered: the END usage read built a DOM (and a copy) of the answer"
+    );
+    assert_eq!(wire.status, 200, "openai buffered: the answer status");
+    assert_eq!(
+        String::from_utf8_lossy(&wire.answered),
+        String::from_utf8_lossy(OPENAI_ANSWER),
+        "openai buffered: the caller is answered with the far end's bytes"
+    );
+    assert_eq!(
+        (wire.tokens_in, wire.tokens_out, wire.tap_fault, wire.unread),
+        (3, 1, None, None),
+        "openai buffered: the answer bills what it reported, with no fault and no unread mark"
+    );
+
+    // The tap itself, on each dialect whose reader reads the answer in place.
+    for (dialect, answer) in [
+        (crate::codec::registry::PROTO_OPENAI, OPENAI_ANSWER),
+        (crate::codec::registry::PROTO_GEMINI, GEMINI_ANSWER),
+    ] {
+        answer_dom_count::reset();
+        let (failed, tapped, refused) = inspect_response_usage(HOST, dialect, answer, |_| {});
+        assert_eq!(
+            answer_dom_count::builds(),
+            0,
+            "{dialect}: the usage tap built a DOM of the answer"
+        );
+        assert!(!failed && !refused, "{dialect}: the answer reads");
+        let usage = tapped
+            .expect("the tap reads the answer")
+            .expect("the answer reports usage");
+        assert_eq!(
+            (usage.input, usage.output),
+            (3, 1),
+            "{dialect}: the tap reads what the answer reported"
+        );
+    }
+}
+
+const RESPONSES_ANSWER: &[u8] = br#"{"id":"resp_sr5","object":"response","created_at":0,"status":"completed","model":"gpt-4o","output":[{"type":"message","id":"msg_sr5","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}"#;
+
+const BEDROCK_ANSWER: &[u8] = br#"{"output":{"message":{"role":"assistant","content":[{"text":"ok"}]}},"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":1,"totalTokens":4},"metrics":{"latencyMs":1}}"#;
+
+const COHERE_ANSWER: &[u8] = br#"{"id":"c_sr5","finish_reason":"COMPLETE","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]},"usage":{"billed_units":{"input_tokens":3,"output_tokens":1},"tokens":{"input_tokens":3,"output_tokens":1}}}"#;
+
+/// SR5 ASK-1, every chat dialect: the END usage read of a buffered same-dialect answer builds no
+/// whole-answer tree of the shared kind and no copy of the answer, on each of the six chat
+/// dialects, and bills what the answer reported with no fault.
+#[test]
+fn every_chat_dialect_reads_its_buffered_answer_with_no_answer_dom() {
+    use crate::codec::chat_handle::{answer_dom_count, inspect_response_usage};
+    use crate::codec::registry::{
+        PROTO_ANTHROPIC, PROTO_BEDROCK, PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI, PROTO_RESPONSES,
+    };
+    for (dialect, answer) in [
+        (PROTO_ANTHROPIC, ANTHROPIC_ANSWER),
+        (PROTO_RESPONSES, RESPONSES_ANSWER),
+        (PROTO_BEDROCK, BEDROCK_ANSWER),
+        (PROTO_COHERE, COHERE_ANSWER),
+        (PROTO_OPENAI, OPENAI_ANSWER),
+        (PROTO_GEMINI, GEMINI_ANSWER),
+    ] {
+        answer_dom_count::reset();
+        let (failed, tapped, refused) = inspect_response_usage(HOST, dialect, answer, |_| {});
+        assert_eq!(
+            answer_dom_count::builds(),
+            0,
+            "{dialect}: the END usage read built a DOM (and a copy) of the answer"
+        );
+        assert!(!failed && !refused, "{dialect}: the answer reads");
+        let usage = tapped
+            .expect("the tap reads the answer")
+            .expect("the answer reports usage");
+        assert_eq!(
+            (usage.input, usage.output),
+            (3, 1),
+            "{dialect}: the tap reads what the answer reported"
+        );
+    }
+}
+
+/// Edge documents for the validator: each is accepted by the span scan exactly when the tree read
+/// accepts it (the fuzz partner's corpus seeds; the differential fuzz covers the rest).
+const EDGES: &[&[u8]] = &[
+    b"",
+    b" ",
+    b"{}",
+    b" {} ",
+    b"[]",
+    b"[ ]",
+    b"{ }",
+    b"null",
+    b"true",
+    b"false",
+    b"nul",
+    b"truex",
+    b"0",
+    b"-0",
+    b"01",
+    b"-",
+    b"1.",
+    b".5",
+    b"1e",
+    b"1e+",
+    b"1E-7",
+    b"1.5e+400",
+    b"123456789012345678901234567890",
+    b"+1",
+    b"NaN",
+    b"[1,]",
+    b"{\"a\":1,}",
+    b"{\"a\" 1}",
+    b"{a:1}",
+    b"{\"a\":1}{",
+    b"{\"a\":1} x",
+    b"\"\\u0041\"",
+    b"\"\\uD83D\\uDE00\"",
+    b"\"\\uD83D\"",
+    b"\"\\uDE00\"",
+    b"\"\\uD83Dx\"",
+    b"\"\\uD83D\\n\"",
+    b"\"\\uD83D\\uD83D\"",
+    b"\"\\u00zz\"",
+    b"\"\\x\"",
+    b"\"\\/\"",
+    b"\"tab\there\"",
+    b"\"\x7f\"",
+    b"\"\xc3\xa9\"",
+    b"\"\xc3\"",
+    b"\"\xed\xa0\x80\"",
+    b"\xef\xbb\xbf{}",
+    b"{\"model\":\"p\",\"model\":\"q\"}",
+    b"{\"mod\\u0065l\":\"p\"}",
+    b"[[[[[[[[[[]]]]]]]]]]",
+    b"\x0c{}",
+    b"{}\x00",
+];
+
+/// `n` nested arrays.
+fn nested(n: usize) -> Vec<u8> {
+    let mut out = vec![b'['; n];
+    out.extend(std::iter::repeat_n(b']', n));
+    out
+}
+
+#[test]
+fn the_scan_accepts_exactly_what_the_tree_read_accepts() {
+    let deep: Vec<Vec<u8>> = [1, 127, 128, 129, 400].into_iter().map(nested).collect();
+    for doc in EDGES.iter().copied().chain(deep.iter().map(Vec::as_slice)) {
+        assert_eq!(
+            crate::exchange::arrive::scan::valid(doc),
+            crate::codec::json::legacy::parse::<serde_json::Value>(doc).is_ok(),
+            "the scan and the tree read disagree on {:?}",
+            String::from_utf8_lossy(doc)
+        );
+    }
+}
+
+/// The door's refusal or acceptance is the same on both reads, byte for byte, for every edge body
+/// on a chat route.
+#[test]
+fn the_scan_door_refuses_what_the_dom_door_refuses() {
+    use crate::exchange::arrive::arrive_with;
+    let fields: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let bodies: Vec<&[u8]> = EDGES
+        .iter()
+        .copied()
+        .chain([
+            br#"{"model":1}"#.as_slice(),
+            br#"{"model":""}"#,
+            br#"{"messages":[]}"#,
+            br#"{"model":"p","stream":true,"stream":false}"#,
+            br#"{"model":"p","stream_options":{"include_usage":true},"stream":true}"#,
+            br#"{"model":"p\u0021","str\u0065am":true}"#,
+        ])
+        .collect();
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+        for body in &bodies {
+            let scan = arrive_with(false, "POST", path, fields, body, &());
+            let dom = arrive_with(true, "POST", path, fields, body, &());
+            let shown = String::from_utf8_lossy(body);
+            match (scan, dom) {
+                (Err(s), Err(d)) => assert_eq!(s, d, "{path} {shown}: the refusals differ"),
+                (Ok(s), Ok(d)) => {
+                    assert_eq!(
+                        (s.dialect, s.operation, &s.model, s.is_json(), &s.body),
+                        (d.dialect, d.operation, &d.model, d.is_json(), &d.body),
+                        "{path} {shown}: the arrivals differ"
+                    );
+                    assert_eq!(
+                        intent_of(&s),
+                        intent_of(&d),
+                        "{path} {shown}: the stream intents differ"
+                    );
+                }
+                (s, d) => panic!("{path} {shown}: scan {s:?} but dom {d:?}"),
+            }
+        }
+    }
+}
+
+/// A fixed-seed xorshift: the same mutations on every run.
+struct Xorshift(u64);
+
+impl Xorshift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// One byte-level mutation of `doc`: flip, replace with a JSON-significant byte, insert, delete,
+/// truncate or duplicate a span.
+fn mutate(rng: &mut Xorshift, doc: &[u8]) -> Vec<u8> {
+    const SIGNIFICANT: &[u8] = b"{}[]\",:\\ue+-.0123456789 \t\n\x00\xc3\xed\xff";
+    let mut out = doc.to_vec();
+    let at = if out.is_empty() {
+        0
+    } else {
+        rng.below(out.len())
+    };
+    match rng.below(6) {
+        0 if !out.is_empty() => out[at] ^= 1 << rng.below(8),
+        1 if !out.is_empty() => out[at] = SIGNIFICANT[rng.below(SIGNIFICANT.len())],
+        2 => out.insert(at, SIGNIFICANT[rng.below(SIGNIFICANT.len())]),
+        3 if !out.is_empty() => {
+            out.remove(at);
+        }
+        4 => out.truncate(at),
+        _ if !out.is_empty() => {
+            let end = (at + 1 + rng.below(8)).min(out.len());
+            let span = out[at..end].to_vec();
+            out.splice(at..at, span);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The deterministic floor under the differential fuzz targets (`fuzz/`): a bounded, seeded
+/// byte-mutation walk over the edge documents, one to three mutations deep, checking that the scan
+/// and the tree read agree on validity and, on every route, on the whole arrival.
+#[test]
+fn mutated_edges_keep_the_scan_and_the_tree_read_equal() {
+    use crate::exchange::arrive::arrive_with;
+    let fields: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let paths = [
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/responses",
+        "/v1/embeddings",
+    ];
+    let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
+    for edge in EDGES {
+        for _ in 0..48 {
+            let mut doc = mutate(&mut rng, edge);
+            for _ in 0..rng.below(3) {
+                doc = mutate(&mut rng, &doc);
+            }
+            let shown = String::from_utf8_lossy(&doc);
+            assert_eq!(
+                crate::exchange::arrive::scan::valid(&doc),
+                crate::codec::json::legacy::parse::<serde_json::Value>(&doc).is_ok(),
+                "the scan and the tree read disagree on {shown:?}"
+            );
+            for path in paths {
+                let scan = arrive_with(false, "POST", path, fields, &doc, &());
+                let dom = arrive_with(true, "POST", path, fields, &doc, &());
+                match (scan, dom) {
+                    (Err(s), Err(d)) => assert_eq!(s, d, "{path} {shown:?}: the refusals differ"),
+                    (Ok(s), Ok(d)) => {
+                        assert_eq!(
+                            (s.dialect, s.operation, &s.model, s.is_json(), &s.body),
+                            (d.dialect, d.operation, &d.model, d.is_json(), &d.body),
+                            "{path} {shown:?}: the arrivals differ"
+                        );
+                        assert_eq!(
+                            intent_of(&s),
+                            intent_of(&d),
+                            "{path} {shown:?}: the stream intents differ"
+                        );
+                    }
+                    (s, d) => panic!("{path} {shown:?}: scan {s:?} but dom {d:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// Answer bodies for the END usage read's differential (the `usage_scan_vs_dom` fuzz seeds): well
+/// formed, repeated and escaped names, unusual number spellings, tool calls, refused shapes, a
+/// failure in a 2xx, bodies that are not JSON, a lone surrogate, cut short.
+const ANSWERS: &[&[u8]] = &[
+    OPENAI_ANSWER,
+    GEMINI_ANSWER,
+    br#"{"choices":[{"message":{"role":"assistant","content":"a"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":9},"usage":{"prompt_tokens":2,"completion_tokens":5}}"#,
+    br#"{"choices":[{"message":{"content":"a"},"finish_reason":"stop"}],"\u0075sage":{"prompt_tokens":2,"completion_tokens":1}}"#,
+    br#"{"usage":{"prompt_tokens":2,"completion_tokens":1}}"#,
+    br#"{"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#,
+    br#"{"choices":[{"message":"x"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#,
+    br#"{"choices":[{"message":{"content":"\ud800"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#,
+    br#"{"choices":[{"message":{"content":"a"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1e2,"completion_tokens":-0,"total_tokens":1.0}}"#,
+    br#"{"choices":[{"message":{"content":"a"},"finish_reason":"stop"}],"usage":{"prompt_tokens":123456789012345678901234567890,"completion_tokens":1}}"#,
+    br#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"b\": 1, \"a\": [1e2, \"\\u00e9\"], \"b\": 2}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1}}}"#,
+    b"  {\n \"choices\" : [ { \"message\" : { \"content\" : \"ok\\/\\u00e9\" } , \"finish_reason\" : \"length\" } ] ,\n \"usage\" : { \"prompt_tokens\" : 1 , \"completion_tokens\" : 1 } }\n",
+    br#"{"id":"chatcmpl-sr5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"comple"#,
+    br#"{"error":{"message":"boom","type":"server_error","code":"x"}}"#,
+    br#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"f","args":{"b":1,"a":[1e2,"\u00e9"],"b":2}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"thoughtsTokenCount":1,"cachedContentTokenCount":1}}"#,
+    br#"{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":3,"totalTokenCount":3}}"#,
+    br#"{"candidates":[{"content":{"parts":[{"text":"a"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":9},"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1}}"#,
+    br#"{"candidates":[{"content":{"parts":[{"text":"a","thought":true},{"text":"b"}]},"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1}}"#,
+    b"",
+    b"null",
+    b"{}",
+    b"[]",
+    b"\xef\xbb\xbf{}",
+    b"{\"choices\":[{\"message\":{\"content\":\"\xc3\"}}]}",
+    ANTHROPIC_ANSWER,
+    RESPONSES_ANSWER,
+    BEDROCK_ANSWER,
+    COHERE_ANSWER,
+    br#"{"id":"msg_t","type":"message","role":"assistant","model":"claude","content":[{"type":"thinking","thinking":"t","signature":"s"},{"type":"tool_use","id":"tu","name":"f","input":{"b":1,"a":[1e2,"\u00e9"]}}],"stop_reason":"tool_use","usage":{"input_tokens":4,"output_tokens":2,"cache_read_input_tokens":1,"cache_creation_input_tokens":-0}}"#,
+    br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"a"}],"usage":{"input_tokens":2,"output_tokens":1},"usage":{"input_tokens":9,"output_tokens":9}}"#,
+    br#"{"role":"user","content":[],"usage":{"input_tokens":2,"output_tokens":1}}"#,
+    br#"{"id":"resp_t","object":"response","status":"completed","model":"m","output":[{"type":"function_call","id":"fc","call_id":"c1","name":"f","arguments":"{\"b\": 1, \"a\": [1e2], \"b\": 2}","status":"completed"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"\u00e9"}]}],"usage":{"input_tokens":4,"output_tokens":2,"input_tokens_details":{"cached_tokens":1},"output_tokens_details":{"reasoning_tokens":1}},"tool_usage":{"web_search":{"num_requests":1}}}"#,
+    br#"{"id":"resp_t","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1},"usage":{"input_tokens":5,"output_tokens":5},"output":[]}"#,
+    br#"{"id":"resp_f","status":"failed","output":[],"error":{"code":"server_error","message":"boom"},"usage":{"input_tokens":5,"output_tokens":2}}"#,
+    br#"{"output":{"message":{"role":"assistant","content":[{"toolUse":{"toolUseId":"t1","name":"f","input":{"b":1,"a":[1e2,-0,"\u00e9"],"b":2}}},{"reasoningContent":{"reasoningText":{"text":"r","signature":"s"}}},{"image":{"format":"png","source":{"s3Location":{"uri":"s3://b/k","uri":"s3://b/j","bucketOwner":"1"}}}}]}},"stopReason":"tool_use","usage":{"inputTokens":4,"outputTokens":2,"totalTokens":6,"cacheReadInputTokens":1},"serviceTier":{"type":"priority"}}"#,
+    br#"{"output":{"message":{"content":[{"text":"a"}]}},"stopReason":"guardrail_intervened","usage":{"inputTokens":{"b":1,"a":2},"outputTokens":1e2},"trace":{"guardrail":{"inputAssessment":{"z":{"contentPolicy":{"filters":[{"type":"HATE","detected":true,"action":"BLOCKED"}]},"invocationMetrics":{"usage":{"contentPolicyUnits":2}}},"a":{"invocationMetrics":{"usage":{"contentPolicyUnits":1}}},"z":{"invocationMetrics":{"usage":{"contentPolicyUnits":3}}}},"outputAssessments":{"y":[{"contentPolicy":{"filters":[{"type":"VIOLENCE","action":"NONE","detected":true}]}}]}}}}"#,
+    br#"{"output":{"message":{"content":[{"citationsContent":{"content":[{"text":"c"}],"citations":[{"location":{"documentChar":{"documentIndex":0,"start":1,"end":-0}},"sourceContent":[{"text":"q"}]}]}}]}},"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":1},"additionalModelResponseFields":{"stop_sequence":"\u0024"}}"#,
+    br#"{"output":{"message":"x"},"usage":{"inputTokens":3,"outputTokens":1}}"#,
+    br#"{"id":"c_t","finish_reason":"TOOL_CALL","message":{"role":"assistant","tool_plan":"p","tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{\"b\":1,\"a\":[1e2]}"}}],"citations":[{"start":0,"end":1,"text":"a","sources":[{"type":"document","id":"d"}]}]},"usage":{"billed_units":{"input_tokens":4,"output_tokens":2},"tokens":{"input_tokens":5,"output_tokens":2}}}"#,
+    br#"{"finish_reason":"COMPLETE","message":{"content":[{"type":"text","text":"a"}]},"usage":{"tokens":{"input_tokens":2,"output_tokens":1}},"usage":{"billed_units":{"input_tokens":3,"output_tokens":"x"}}}"#,
+];
+/// The lexeme fix (!304) the value comparison would not see: where the in-place read's OUTPUT
+/// document is not the tree read's byte for byte, it differs only by keeping the caller's number
+/// spelling (`1e2`), never the tree's (`1e+2`).
+fn assert_in_place_keeps_the_lexeme(
+    dialect: &str,
+    body: &[u8],
+    in_place: Option<Vec<u8>>,
+    tree: Option<Vec<u8>>,
+) {
+    let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    let (Some(in_place), Some(tree)) = (in_place, tree) else {
+        return;
+    };
+    if in_place != tree {
+        assert!(
+            has(body, b"1e2") && has(&in_place, b"1e2") && !has(&in_place, b"1e+2"),
+            "{dialect} {:?}: the in-place read must keep the caller's `1e2`, got {:?} (tree {:?})",
+            String::from_utf8_lossy(body),
+            String::from_utf8_lossy(&in_place),
+            String::from_utf8_lossy(&tree)
+        );
+    }
+}
+
+/// The END usage read's OUTPUT document as written, in place (`dom` false) or over the tree.
+fn usage_output(dom: bool, dialect: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let mut output = None;
+    let _ =
+        crate::codec::chat_handle::inspect_response_usage_with(dom, HOST, dialect, body, |ir| {
+            output = crate::exchange::reply::output::document(ir)
+        });
+    output
+}
+
+/// The whole-answer read's OUTPUT document as written, in place (`dom` false) or over the tree.
+fn whole_output(dom: bool, dialect: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let p = crate::codec::proto_codec::protocol_for(dialect).expect("a chat dialect");
+    let ir = if dom {
+        let mut tree = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+        crate::codec::registry::mask_ambiguous_usage(dialect, body, &mut tree);
+        p.reader().read_response(HOST, &tree).ok()?
+    } else {
+        p.reader().read_response_body(HOST, body).ok()?
+    };
+    crate::exchange::reply::output::document(&ir)
+}
+
+/// An OUTPUT document with every non-integer number read as its value: the in-place read keeps the
+/// caller's number spelling (`1e2`, the lexeme fix), the tree read writes the tree's (`1e+2`),
+/// and the two documents are compared as the same values.
+fn same_values(document: Option<Vec<u8>>) -> Option<serde_json::Value> {
+    fn canon(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Number(n) if n.as_u64().is_none() && n.as_i64().is_none() => n
+                .as_f64()
+                .and_then(serde_json::Number::from_f64)
+                .map_or(serde_json::Value::Number(n), serde_json::Value::Number),
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.into_iter().map(canon).collect())
+            }
+            serde_json::Value::Object(members) => {
+                serde_json::Value::Object(members.into_iter().map(|(k, v)| (k, canon(v))).collect())
+            }
+            other => other,
+        }
+    }
+    document.map(|bytes| canon(serde_json::from_slice(&bytes).unwrap_or_default()))
+}
+
+/// The END usage read's outcome, on the in-place read (`dom` false) or the tree read: the failure
+/// signal, the usage or fault, the refused flag and the OUTPUT document of the IR it read.
+fn usage_read(dom: bool, dialect: &str, body: &[u8]) -> impl PartialEq + std::fmt::Debug {
+    let mut output = None;
+    let (failed, tapped, refused) =
+        crate::codec::chat_handle::inspect_response_usage_with(dom, HOST, dialect, body, |ir| {
+            output = same_values(crate::exchange::reply::output::document(ir))
+        });
+    (failed, tapped, refused, output)
+}
+
+/// The deterministic floor under the `usage_scan_vs_dom` fuzz target: every answer on every chat
+/// dialect, then a bounded, seeded byte-mutation walk over the answers on every chat dialect, one
+/// to three mutations deep. The in-place read and the tree read agree on every one.
+#[test]
+fn mutated_answers_keep_the_in_place_usage_read_and_the_tree_read_equal() {
+    use crate::codec::registry::{
+        PROTO_ANTHROPIC, PROTO_BEDROCK, PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI, PROTO_RESPONSES,
+    };
+    let deep = deep_bodies();
+    let all = [
+        PROTO_OPENAI,
+        PROTO_GEMINI,
+        PROTO_ANTHROPIC,
+        PROTO_RESPONSES,
+        PROTO_BEDROCK,
+        PROTO_COHERE,
+    ];
+    for body in ANSWERS
+        .iter()
+        .copied()
+        .chain(deep.iter().map(Vec::as_slice))
+    {
+        for dialect in all {
+            assert_eq!(
+                usage_read(false, dialect, body),
+                usage_read(true, dialect, body),
+                "{dialect} {:?}: the in-place and tree usage reads differ",
+                String::from_utf8_lossy(body)
+            );
+            assert_in_place_keeps_the_lexeme(
+                dialect,
+                body,
+                usage_output(false, dialect, body),
+                usage_output(true, dialect, body),
+            );
+        }
+    }
+    let mut rng = Xorshift(0x2545_f491_4f6c_dd1d);
+    for answer in ANSWERS {
+        for _ in 0..48 {
+            let mut doc = mutate(&mut rng, answer);
+            for _ in 0..rng.below(3) {
+                doc = mutate(&mut rng, &doc);
+            }
+            for dialect in all {
+                assert_eq!(
+                    usage_read(false, dialect, &doc),
+                    usage_read(true, dialect, &doc),
+                    "{dialect} {:?}: the in-place and tree usage reads differ",
+                    String::from_utf8_lossy(&doc)
+                );
+            }
+        }
+    }
+}
+
+/// `answer` with one more top-level member, `"x"`, holding `n` nested arrays: the answer then nests
+/// `n + 1` deep and still reads (no reader models `x`).
+fn deep_answer(answer: &[u8], n: usize) -> Vec<u8> {
+    let mut out = answer[..answer.len() - 1].to_vec();
+    out.extend_from_slice(br#","x":"#);
+    out.extend(nested(n));
+    out.push(b'}');
+    out
+}
+
+/// What a whole-answer read gave: the answer's usage and OUTPUT document, or the kind of refusal
+/// and the parser's words for a body the parser refused.
+fn whole_read(
+    read: Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused>,
+) -> Result<
+    (
+        busbar_plugin_sdk::billing::TokenUsage,
+        Option<serde_json::Value>,
+    ),
+    String,
+> {
+    use crate::codec::proto_codec::BodyRefused;
+    match read {
+        Ok(ir) => Ok((
+            ir.usage.to_token_usage(),
+            same_values(crate::exchange::reply::output::document(&ir)),
+        )),
+        Err(BodyRefused::Tree(e)) => Err(format!("tree: {e}")),
+        Err(BodyRefused::Document(e)) => Err(format!("document: {e:?}")),
+        Err(BodyRefused::Ir(e)) => Err(format!("ir: {:?}", e.provider_signal)),
+    }
+}
+
+/// A whole answer read from its bytes (`read_response_body`: the crossing read, the Gemini array
+/// answer) refuses a body nested as deep as serde_json's default recursion limit refuses (the 128th
+/// nested container) exactly as the default tree read does, on every chat dialect; one container
+/// shallower it reads. The END usage tap keeps its own bound (the shared tree's, 128).
+#[test]
+fn a_whole_answer_at_the_serde_default_depth_is_refused_as_the_tree_read_refuses_it() {
+    use crate::codec::proto_codec::{protocol_for, read_response_tree};
+    use crate::codec::registry::{
+        PROTO_ANTHROPIC, PROTO_BEDROCK, PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI, PROTO_RESPONSES,
+    };
+    for (dialect, answer) in [
+        (PROTO_OPENAI, OPENAI_ANSWER),
+        (PROTO_GEMINI, GEMINI_ANSWER),
+        (PROTO_ANTHROPIC, ANTHROPIC_ANSWER),
+        (PROTO_RESPONSES, RESPONSES_ANSWER),
+        (PROTO_BEDROCK, BEDROCK_ANSWER),
+        (PROTO_COHERE, COHERE_ANSWER),
+    ] {
+        let p = protocol_for(dialect).expect("a chat dialect");
+        let at_limit = deep_answer(answer, 127);
+        let in_place = whole_read(p.reader().read_response_body(HOST, &at_limit));
+        let tree = whole_read(read_response_tree(p.reader(), HOST, &at_limit));
+        assert!(
+            in_place.is_err(),
+            "{dialect}: a body at serde's default depth limit was read in place"
+        );
+        assert_eq!(
+            in_place, tree,
+            "{dialect}: a body at the limit is refused as the tree read refuses it"
+        );
+        let within = deep_answer(answer, 126);
+        assert_eq!(
+            whole_read(p.reader().read_response_body(HOST, &within)),
+            whole_read(read_response_tree(p.reader(), HOST, &within)),
+            "{dialect}: a body one container shallower reads as the tree read reads it"
+        );
+    }
+}
+
+/// SR5 ASK-1 (rc.2, no DOMs): anthropic, responses and cohere read a buffered answer over spans as
+/// openai and gemini do, building no tree of the whole answer (`proto_codec::whole_answer_tree`, the
+/// whole-answer tree they read before), at the END usage tap and in the whole-answer read; each
+/// still bills what the answer reported.
+#[test]
+fn anthropic_responses_and_cohere_read_the_answer_over_spans() {
+    use crate::codec::chat_handle::inspect_response_usage;
+    use crate::codec::proto_codec::{answer_tree_count, protocol_for};
+    use crate::codec::registry::{PROTO_ANTHROPIC, PROTO_COHERE, PROTO_RESPONSES};
+    for (dialect, answer) in [
+        (PROTO_ANTHROPIC, ANTHROPIC_ANSWER),
+        (PROTO_RESPONSES, RESPONSES_ANSWER),
+        (PROTO_COHERE, COHERE_ANSWER),
+    ] {
+        answer_tree_count::reset();
+        let (failed, tapped, refused) = inspect_response_usage(HOST, dialect, answer, |_| {});
+        assert_eq!(
+            answer_tree_count::builds(),
+            0,
+            "{dialect}: the END usage read built a tree of the whole answer"
+        );
+        assert!(!failed && !refused, "{dialect}: the answer reads");
+        let usage = tapped
+            .expect("the tap reads the answer")
+            .expect("the answer reports usage");
+        assert_eq!(
+            (usage.input, usage.output),
+            (3, 1),
+            "{dialect}: the tap bills"
+        );
+        let p = protocol_for(dialect).expect("a chat dialect");
+        p.reader()
+            .read_response_body(HOST, answer)
+            .expect("the whole answer reads");
+        assert_eq!(
+            answer_tree_count::builds(),
+            0,
+            "{dialect}: the whole-answer read built a tree of the whole answer"
+        );
+    }
+}
+
+/// Deep bodies for the differentials: bare nesting 127, 128 and 129 deep, and each dialect's plain
+/// answer with one member nesting it 127, 128 and 129 deep (serde's default limit refuses the
+/// 128th container; the plane's own bound, the 129th).
+fn deep_bodies() -> Vec<Vec<u8>> {
+    let mut deep: Vec<Vec<u8>> = [127, 128, 129].into_iter().map(nested).collect();
+    for answer in [
+        OPENAI_ANSWER,
+        GEMINI_ANSWER,
+        ANTHROPIC_ANSWER,
+        RESPONSES_ANSWER,
+        BEDROCK_ANSWER,
+        COHERE_ANSWER,
+    ] {
+        deep.extend([126, 127, 128].into_iter().map(|n| deep_answer(answer, n)));
+    }
+    deep
+}
+
+/// The whole-answer read's outcome (`read_response_body`, the crossing read), or (`dom`) the tree
+/// read it replaced (`serde_json::from_slice`, the dialect's accounting mask, `read_response`): the
+/// usage, stop reason and OUTPUT document, or the refusal text a crossing read answers with.
+fn whole_answer_read(dom: bool, dialect: &str, body: &[u8]) -> impl PartialEq + std::fmt::Debug {
+    use crate::codec::proto_codec::{protocol_for, BodyRefused};
+    let p = protocol_for(dialect).expect("a chat dialect");
+    let read = if dom {
+        serde_json::from_slice::<serde_json::Value>(body)
+            .map_err(BodyRefused::Tree)
+            .and_then(|mut tree| {
+                crate::codec::registry::mask_ambiguous_usage(dialect, body, &mut tree);
+                p.reader()
+                    .read_response(HOST, &tree)
+                    .map_err(BodyRefused::Ir)
+            })
+    } else {
+        p.reader().read_response_body(HOST, body)
+    };
+    match read {
+        Ok(ir) => Ok((
+            ir.usage.to_token_usage(),
+            format!("{:?}", ir.stop_reason),
+            same_values(crate::exchange::reply::output::document(&ir)),
+        )),
+        Err(refused) => Err(crate::codec::chat_handle::refused_text(body, &refused)),
+    }
+}
+
+/// The deterministic floor under the `whole_scan_vs_dom` fuzz target: every answer and every deep
+/// body on every chat dialect, then a bounded, seeded byte-mutation walk over the answers. The
+/// whole-answer read and the tree read it replaced agree on every one, at serde's default depth
+/// limit included.
+#[test]
+fn mutated_answers_keep_the_whole_answer_read_and_the_tree_read_equal() {
+    use crate::codec::registry::{
+        PROTO_ANTHROPIC, PROTO_BEDROCK, PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI, PROTO_RESPONSES,
+    };
+    let all = [
+        PROTO_OPENAI,
+        PROTO_GEMINI,
+        PROTO_ANTHROPIC,
+        PROTO_RESPONSES,
+        PROTO_BEDROCK,
+        PROTO_COHERE,
+    ];
+    let deep = deep_bodies();
+    for body in ANSWERS
+        .iter()
+        .copied()
+        .chain(deep.iter().map(Vec::as_slice))
+    {
+        for dialect in all {
+            assert_eq!(
+                whole_answer_read(false, dialect, body),
+                whole_answer_read(true, dialect, body),
+                "{dialect} {:?}: the whole-answer read and its tree read differ",
+                String::from_utf8_lossy(body)
+            );
+            assert_in_place_keeps_the_lexeme(
+                dialect,
+                body,
+                whole_output(false, dialect, body),
+                whole_output(true, dialect, body),
+            );
+        }
+    }
+    let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
+    for answer in ANSWERS {
+        for _ in 0..24 {
+            let mut doc = mutate(&mut rng, answer);
+            for _ in 0..rng.below(3) {
+                doc = mutate(&mut rng, &doc);
+            }
+            for dialect in all {
+                assert_eq!(
+                    whole_answer_read(false, dialect, &doc),
+                    whole_answer_read(true, dialect, &doc),
+                    "{dialect} {:?}: the whole-answer read and its tree read differ",
+                    String::from_utf8_lossy(&doc)
+                );
+            }
+        }
+    }
+}

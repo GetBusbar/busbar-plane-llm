@@ -130,7 +130,7 @@ fn oversized_metadata_expansion_fails_before_any_overlap_clone() {
     let mut blocks: Vec<_> = (0..10000).map(|_| IrBlock::text("x")).collect();
     let mut large = citation(0, 10000);
     large.raw =
-        Some(serde_json::json!({"sources":[{"document":{"text":"x".repeat(1024 * 1024)}}]}));
+        Some(serde_json::json!({"sources":[{"document":{"text":"x".repeat(1024 * 1024)}}]}).into());
     assert!(attach_cohere_citations(
         &mut blocks,
         vec![large],

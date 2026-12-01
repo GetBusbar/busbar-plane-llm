@@ -468,7 +468,13 @@ fn assert_schema_slots(schema: Value, expected: Value, json_schema: bool) {
         assert!(wire.pointer(omitted).is_none());
     }
     assert_eq!(
-        request.response_format.as_ref().unwrap().schema.as_ref(),
+        request
+            .response_format
+            .as_ref()
+            .unwrap()
+            .schema
+            .as_ref()
+            .map(crate::codec::ir::IrJson::tree),
         Some(&schema)
     );
     assert_eq!(request.tools[0].input_schema, schema);
@@ -596,7 +602,7 @@ fn regenerating_native_generation_config_keeps_only_the_projected_schema_field()
                 "contents":[{"role":"user","parts":[{"text":"hello"}]}], "generationConfig":config,
             }))
             .unwrap();
-        let wire = GeminiWriter.write_request(crate::codec::test_host::HOST, &request);
+        let wire = GeminiWriter::new().write_request(crate::codec::test_host::HOST, &request);
         let written = &wire["generationConfig"];
         assert!(written.get(wanted).is_some());
         assert!(written.get(other).is_none());
@@ -619,6 +625,7 @@ fn native_nullable_schemas_survive_the_existing_reader_writer_path() {
     assert_eq!(
         request.tools[0]
             .input_schema
+            .to_serde()
             .pointer("/properties/value/type"),
         Some(&json!(["string", "null"]))
     );
@@ -862,7 +869,7 @@ fn reflected_bad_key_phrases_remain_lane_healthy_client_errors() {
         assert_ne!(signal.class, StatusClass::Auth, "{raw:?}");
         assert_ne!(
             signal.class.disposition(),
-            busbar_contract::upstream::Disposition::HardDown
+            busbar_plugin_sdk::upstream::Disposition::HardDown
         );
     }
 }
@@ -1160,7 +1167,7 @@ fn citation_list_revisions_keep_distinct_native_sources_and_occurrences() {
         );
         let sources: Vec<_> = citations(&events)
             .into_iter()
-            .map(|c| c.raw.unwrap())
+            .map(|c| c.raw.unwrap().into_tree())
             .collect();
         assert_eq!(json!(sources), expected);
     }
@@ -1270,7 +1277,7 @@ fn crossing_span_is_local_to_each_responses_part_and_round_trips_to_one_native_s
     let ir = GeminiReader
         .read_response_body(crate::codec::test_host::HOST, &bytes)
         .unwrap();
-    let native = GeminiWriter.write_response(crate::codec::test_host::HOST, &ir);
+    let native = GeminiWriter::new().write_response(crate::codec::test_host::HOST, &ir);
     assert_eq!(
         native.pointer("/candidates/0/citationMetadata/citationSources"),
         candidate.pointer("/citationMetadata/citationSources")

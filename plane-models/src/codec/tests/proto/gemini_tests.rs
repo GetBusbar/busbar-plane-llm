@@ -1,7 +1,7 @@
 use super::*;
 use crate::codec::ir::{IrBlockMeta, IrDelta, IrRole, IrStreamEvent};
 use crate::codec_diagnostics::{debug_diagnostics, diagnostic_texts, warnings};
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 
 #[test]
 fn test_gemini_read_response_decode() {
@@ -728,6 +728,7 @@ fn gemini_cached_content_warns_naming_truncation_and_billing() {
         reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
         prompt_caching_allowed: true,
         cache_control_cap: None,
+        egress_shape: Default::default(),
         lane_caps: Default::default(),
     };
 

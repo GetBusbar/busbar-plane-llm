@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 
 use crate::codec::cells::{EgressCtx, EgressWire, IngressReject, OperationHandler};
 use crate::codec::egress_prep::EgressPrep;
+use crate::codec::proto_codec::Doc;
 use crate::codec::protocol::{
     HeadFields, ProtocolDecl, APPLICATION_JSON, KIND_API_ERROR, KIND_INVALID_REQUEST,
     KIND_NOT_FOUND, KIND_REQUEST_TOO_LARGE,
@@ -15,8 +16,8 @@ use crate::codec::registry::{
     BATCH_EMBED_CONTENTS_ACTION, EMBED_CONTENT_ACTION, PROTO_BEDROCK, PROTO_GEMINI, PROTO_OPENAI,
     TRANSCRIPT_PATH, TRANSLATION_PATH,
 };
+use crate::codec::wire::Raw;
 use crate::sdk::operation::OpVerb;
-use serde_json::Value;
 
 use super::arrive::Arrived;
 use super::decl;
@@ -26,7 +27,7 @@ use crate::codec::translate::{TranslateCodec as _, TranslateReqInput, TranslateR
 use crate::codec::DECLS;
 use crate::dialect::DIALECTS;
 use crate::options::{Place, Precedence, SetOption};
-use busbar_contract::spans::{self, Edit};
+use busbar_plugin_sdk::spans::{self, Edit};
 
 /// A refusal the attempt answers the caller with instead of reaching the far end.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,17 +76,27 @@ pub struct StreamIntent {
 
 /// The caller's stream intent under `handler` (an operation that never streams asks for none).
 #[must_use]
-pub fn stream_intent(handler: &dyn OperationHandler, body: Option<&Value>) -> StreamIntent {
+pub fn stream_intent(handler: &dyn OperationHandler, body: Option<Raw<'_>>) -> StreamIntent {
     let wants_stream = body.is_some_and(|v| handler.wants_stream(v));
     let client_include_usage = wants_stream
         && body
-            .and_then(|v| v.pointer("/stream_options/include_usage"))
-            .and_then(Value::as_bool)
+            .and_then(|v| v.at(&["stream_options", "include_usage"]))
+            .and_then(Raw::as_bool)
             .unwrap_or(false);
     StreamIntent {
         wants_stream,
         client_include_usage,
     }
+}
+
+/// The stream intent of one arrival, read by its operation's handler (none: no stream). Builds no
+/// tree of a scanned body ([`Arrived::intent_view`]).
+#[must_use]
+#[cfg(any(test, feature = "fuzzing"))]
+pub fn intent_of(arrived: &Arrived) -> StreamIntent {
+    super::handler_of(arrived)
+        .map(|h| stream_intent(h, arrived.intent_view()))
+        .unwrap_or_default()
 }
 
 /// The message a request the plane cannot write is answered with.
@@ -162,9 +173,27 @@ fn relays_json(ingress: &str, content_type: &str) -> bool {
         || super::arrive::json_or_unspecified(crate::codec::ir::media_type_essence(content_type))
 }
 
+/// A far end's reshape members, built once: they are fixed by its dialect, so a request reads them.
+///
+/// A dialect is told apart by name, in the order of [`DECLS`].
+fn path_base_members(far: &ProtocolDecl) -> &'static [(String, Option<Vec<u8>>)] {
+    static RESHAPES: std::sync::OnceLock<Vec<std::sync::OnceLock<Vec<(String, Option<Vec<u8>>)>>>> =
+        std::sync::OnceLock::new();
+    let slots = RESHAPES.get_or_init(|| DECLS.iter().map(|_| std::sync::OnceLock::new()).collect());
+    DECLS
+        .iter()
+        .position(|d| d.name == far.name)
+        .and_then(|i| slots.get(i))
+        .map_or(&[][..], |slot| {
+            slot.get_or_init(|| build_path_base_members(far)).as_slice()
+        })
+}
+
 /// The members a far end at a `path_base` needs reshaped, read off its own writer: each member the
 /// reshape removes and each it sets (Claude-on-Vertex: no `model`, an `anthropic_version`).
-fn path_base_members(far: &ProtocolDecl) -> Vec<(String, Option<Vec<u8>>)> {
+fn build_path_base_members(far: &ProtocolDecl) -> Vec<(String, Option<Vec<u8>>)> {
+    #[cfg(test)]
+    super::work::bump(&super::work::RESHAPE_BUILDS);
     let mut probe = serde_json::json!({ "model": "" });
     let reshaped = far
         .dialect()
@@ -432,6 +461,8 @@ fn relay_gemini_batch_models(
     if cuts.is_empty() {
         return Ok(());
     }
+    #[cfg(test)]
+    super::work::bump(&super::work::MODEL_ENCODES);
     let replacement =
         serde_json::to_vec(&format!("models/{wire_model}")).map_err(|_| internal(PROTO_GEMINI))?;
     // All bytes outside the cuts, including the trailing bytes, stay on the wire.
@@ -457,8 +488,27 @@ fn relay_gemini_batch_models(
     Ok(())
 }
 
+/// The room for a wire model's JSON spelling on the stack.
+const INLINE_MODEL: usize = 96;
+
+/// The JSON spelling of `model` (as serde_json writes the string) in `buf`, for a model of plain
+/// printable ASCII that needs no escape and fits; `None` for any other, which is encoded.
+fn spell_inline<'b>(model: &str, buf: &'b mut [u8; INLINE_MODEL]) -> Option<&'b [u8]> {
+    let bytes = model.as_bytes();
+    let plain = bytes
+        .iter()
+        .all(|b| (0x20..0x7f).contains(b) && *b != b'"' && *b != b'\\');
+    if !plain || bytes.len() + 2 > buf.len() {
+        return None;
+    }
+    buf[0] = b'"';
+    buf[1..=bytes.len()].copy_from_slice(bytes);
+    buf[bytes.len() + 1] = b'"';
+    Some(&buf[..bytes.len() + 2])
+}
+
 /// The relay of one same-dialect body: the caller's bytes with the governed splices only, each a
-/// byte-level member edit (`busbar_contract::spans`), never a re-serialization (dialect fidelity).
+/// byte-level member edit (`busbar_plugin_sdk::spans`), never a re-serialization (dialect fidelity).
 /// A JSON body that names a member busbar decides on twice ([`DECIDED`]) is refused, whichever
 /// path it would take: its bytes say one thing to busbar and may say another to the far end.
 ///
@@ -483,10 +533,17 @@ pub fn relay_request<'a>(
                 .next()
                 .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/form-data"))
         {
+            // The rewritten body is the hop's own: written once, straight into the bytes it sends.
+            let mut bytes = Vec::new();
             return Ok(
-                match super::multipart::rewrite_model(content_type, hop_bytes, lane.wire_model) {
-                    Some(bytes) if bytes == hop_bytes => unchanged,
-                    Some(bytes) => Translated {
+                match super::multipart::rewrite_model(
+                    content_type,
+                    hop_bytes,
+                    lane.wire_model,
+                    &mut bytes,
+                ) {
+                    Some(()) if bytes == hop_bytes => unchanged,
+                    Some(()) => Translated {
                         bytes: Cow::Owned(bytes),
                         pristine: false,
                     },
@@ -508,7 +565,15 @@ pub fn relay_request<'a>(
     if !far.has_model_in_url && lane.path_base.is_none() && scan.needs_no_splice() {
         return Ok(unchanged);
     }
-    let model = serde_json::to_vec(lane.wire_model).unwrap_or_default();
+    let mut inline = [0u8; INLINE_MODEL];
+    let model: Cow<'_, [u8]> = match spell_inline(lane.wire_model, &mut inline) {
+        Some(spelled) => Cow::Borrowed(spelled),
+        None => {
+            #[cfg(test)]
+            super::work::bump(&super::work::MODEL_ENCODES);
+            Cow::Owned(serde_json::to_vec(lane.wire_model).unwrap_or_default())
+        }
+    };
     if !far.has_model_in_url && lane.path_base.is_none() {
         if let Some(spliced) = splice_model_only(hop_bytes, &model) {
             return Ok(match spliced {
@@ -520,10 +585,10 @@ pub fn relay_request<'a>(
             });
         }
     }
-    let reshape = if lane.path_base.is_some() {
+    let reshape: &[(String, Option<Vec<u8>>)] = if lane.path_base.is_some() {
         path_base_members(far)
     } else {
-        Vec::new()
+        &[]
     };
     let mut edits: Vec<Edit<'_>> = DECLS
         .iter()
@@ -534,9 +599,9 @@ pub fn relay_request<'a>(
         edits.push(Edit::Remove("stream"));
         edits.push(Edit::Remove("model"));
     } else {
-        edits.push(Edit::Set("model", Cow::Borrowed(&model)));
+        edits.push(Edit::Set("model", Cow::Borrowed(&*model)));
     }
-    for (k, v) in &reshape {
+    for (k, v) in reshape {
         edits.push(match v {
             Some(v) => Edit::Set(k, Cow::Borrowed(v)),
             None => Edit::Remove(k),
@@ -659,7 +724,7 @@ pub fn translate_request<'a>(
     default_max_tokens: u32,
     reasoning_budgets: [u32; 4],
     reasoning_allowed: bool,
-    body: Option<&Value>,
+    body: Option<Doc<'_>>,
     content_type: &str,
     hop_bytes: &'a [u8],
 ) -> Translation<'a> {
@@ -701,18 +766,24 @@ fn translate_into<'a>(
     default_max_tokens: u32,
     reasoning_budgets: [u32; 4],
     reasoning_allowed: bool,
-    body: Option<&Value>,
+    body: Option<Doc<'_>>,
     content_type: &str,
     hop_bytes: &'a [u8],
 ) -> Result<Translated<'a>, Answer> {
     let egress = lane.dialect;
     if ingress == egress {
         if operation == OpVerb::CHAT {
-            super::cache::validate_request_bytes(ingress, egress, lane.caps, body, hop_bytes)
-                .map_err(|message| Answer {
-                    audit: Some(Cow::Borrowed(message)),
-                    ..answer(envelope, 400, KIND_INVALID_REQUEST, message)
-                })?;
+            super::cache::validate_request_bytes(
+                ingress,
+                egress,
+                lane.caps,
+                body.map(Doc::raw),
+                hop_bytes,
+            )
+            .map_err(|message| Answer {
+                audit: Some(Cow::Borrowed(message)),
+                ..answer(envelope, 400, KIND_INVALID_REQUEST, message)
+            })?;
         }
         let relayed = relay_request(lane, content_type, hop_bytes)?;
         if relayed.bytes.is_empty() && !hop_bytes.is_empty() {
@@ -726,6 +797,19 @@ fn translate_into<'a>(
         return Ok(relayed);
     }
     let far = decl(egress);
+    let handler_of = |p: &str| {
+        decl(p)
+            .and_then(|d| d.handler)
+            .and_then(|rh| rh.operation_handler(operation))
+    };
+    // The router's shaping of a translated JSON body, which the far end's writer writes in place:
+    // its model where its body names one, its `path_base` reshape behind a `path_base`.
+    let far_has_dialect = far.and_then(|d| d.dialect()).is_some();
+    let egress_shape = crate::codec::cells::EgressShape {
+        names_model: far_has_dialect
+            && handler_of(egress).is_none_or(|h| h.egress_body_names_model()),
+        path_base: far_has_dialect && lane.path_base.is_some(),
+    };
     let prep = EgressPrep {
         ingress_protocol: envelope,
         ingress_audio_translation: t.audio_translation,
@@ -740,11 +824,7 @@ fn translate_into<'a>(
         lane_caps: lane.caps,
         thought_signature_fill: far.is_some_and(|d| d.fills_thought_signature)
             && lane.path_base.is_none(),
-    };
-    let handler_of = |p: &str| {
-        decl(p)
-            .and_then(|d| d.handler)
-            .and_then(|rh| rh.operation_handler(operation))
+        egress_shape,
     };
     let Some(body) = body else {
         let (Some(ih), Some(_eh)) = (handler_of(ingress), handler_of(egress)) else {
@@ -770,8 +850,9 @@ fn translate_into<'a>(
         t.audio_translation = translated.audio_translation;
         let bytes = match translated.wire {
             EgressWire::Bytes(b) => Cow::Owned(b.as_slice().to_vec()),
+            EgressWire::Body(b) => Cow::Owned(b),
             EgressWire::Json(v) => {
-                Cow::Owned(busbar_contract::json::to_vec(&v).map_err(|_| internal(envelope))?)
+                Cow::Owned(busbar_plugin_sdk::json::to_vec(&v).map_err(|_| internal(envelope))?)
             }
             EgressWire::Unrepresentable { reason } => {
                 return Err(translate_reject(
@@ -786,15 +867,14 @@ fn translate_into<'a>(
         });
     };
     t.crossed = true;
-    let Some(ingress_protocol) = decl(ingress).and_then(|d| d.dialect()) else {
+    if decl(ingress).and_then(|d| d.dialect()).is_none() {
         return Err(answer(
             envelope,
             400,
             KIND_INVALID_REQUEST,
             DETAIL_INTERNAL_ERROR,
         ));
-    };
-    let _ = ingress_protocol.requested_candidate_count(body);
+    }
     let Some(ingress_handler) = handler_of(ingress) else {
         return Err(answer(
             envelope,
@@ -824,6 +904,13 @@ fn translate_into<'a>(
                 pristine: false,
             })
         }
+        // The far end's writer wrote the final body, the shaping below already applied.
+        EgressWire::Body(b) => {
+            return Ok(Translated {
+                bytes: Cow::Owned(b),
+                pristine: false,
+            })
+        }
         EgressWire::Unrepresentable { reason } => {
             return Err(translate_reject(
                 envelope,
@@ -831,13 +918,13 @@ fn translate_into<'a>(
             ))
         }
     };
-    crate::codec::wire_shim::strip_router_shim_keys(&mut body, egress);
+    crate::codec::json::legacy::strip_router_shim_keys(&mut body, egress);
     let far_dialect = far.and_then(|d| d.dialect());
     if let Some(dc) = far_dialect.as_ref() {
-        if handler_of(egress).is_none_or(|h| h.egress_body_names_model()) {
+        if egress_shape.names_model {
             dc.rewrite_model_if_needed(&mut body, lane.wire_model);
         }
-        if lane.path_base.is_some() {
+        if egress_shape.path_base {
             dc.reshape_for_path_base(&mut body);
         }
     }
@@ -859,13 +946,24 @@ fn upstream_path_for(lane: &Lane, operation: OpVerb, stream: bool, model: &str) 
     let rh = decl(lane.dialect).and_then(|d| d.handler)?;
     Some(match &lane.path {
         Some(p) => p.clone(),
-        None if lane.invoke => super::invoke::path(model, stream),
-        None => rh.upstream_path(&EgressCtx {
-            operation,
-            model,
-            stream,
-            path_base: lane.path_base.as_deref(),
-        }),
+        None if lane.invoke => {
+            let mut path = String::new();
+            super::invoke::write_path(model, stream, &mut path);
+            path
+        }
+        None => {
+            let mut path = String::new();
+            rh.write_upstream_path(
+                &EgressCtx {
+                    operation,
+                    model,
+                    stream,
+                    path_base: lane.path_base.as_deref(),
+                },
+                &mut path,
+            );
+            path
+        }
     })
 }
 
@@ -1102,10 +1200,21 @@ pub(crate) fn default_head_fields(
     lane: &Lane,
     standard: [(&str, &[u8]); 3],
 ) -> (Vec<HeadField>, Vec<HeadField>) {
+    head_fields_where(lane, standard, |_| true)
+}
+
+/// [`default_head_fields`] holding only the fields `keep` names (the forced options are returned whole:
+/// the caller filters them as it appends them).
+pub(crate) fn head_fields_where(
+    lane: &Lane,
+    standard: [(&str, &[u8]); 3],
+    keep: impl Fn(&str) -> bool,
+) -> (Vec<HeadField>, Vec<HeadField>) {
     let (defaults, forced) = option_fields(lane);
     let mut fields: Vec<HeadField> = lane
         .statics
         .iter()
+        .filter(|(n, _)| keep(n))
         .map(|(n, v)| {
             let value = defaults
                 .iter()
@@ -1118,12 +1227,13 @@ pub(crate) fn default_head_fields(
     fields.extend(
         standard
             .into_iter()
+            .filter(|(name, _)| keep(name))
             .map(|(name, value)| (name.to_string(), value.to_vec())),
     );
     fields.extend(
-        defaults
-            .into_iter()
-            .filter(|(d, _)| !lane.statics.iter().any(|(n, _)| n.eq_ignore_ascii_case(d))),
+        defaults.into_iter().filter(|(d, _)| {
+            keep(d) && !lane.statics.iter().any(|(n, _)| n.eq_ignore_ascii_case(d))
+        }),
     );
     (fields, forced)
 }
@@ -1353,10 +1463,11 @@ pub fn build(
         .and_then(|d| d.handler)
         .and_then(|rh| rh.operation_handler(arrived.operation))
         .ok_or_else(|| internal(ingress))?;
-    let body_is_json = arrived.parsed.is_some();
-    let intent = stream_intent(handler, arrived.parsed.as_ref());
-    // Native relay also uses the already-parsed view to validate lane-bound controls.
-    let hop_v = arrived.parsed.as_ref();
+    let body_is_json = arrived.is_json();
+    let intent = stream_intent(handler, arrived.intent_view());
+    // The caller's checked document: a crossing reads it, a same-dialect relay reads only its prompt
+    // cache controls off it in place (SR5: its body goes out as byte-level splices, no tree).
+    let hop_v = arrived.doc();
     let reasoning = shaping.reasoning(pool, member).unwrap_or(lane.reasoning);
     let t = translate_request(
         host,

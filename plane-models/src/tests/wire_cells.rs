@@ -35,7 +35,7 @@ use crate::codec::protocol::{
 };
 use crate::codec::test_host::HOST;
 use crate::common::tree::{self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
-use busbar_contract::http::StatusCode;
+use http::StatusCode;
 
 const CELLS: &str = include_str!("../../tests/fixtures/wire-cells/cells.json");
 
@@ -127,6 +127,7 @@ fn request_hop(ingress: &str, egress: &str, body: &serde_json::Value) -> Result<
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
@@ -385,8 +386,9 @@ fn stream_cell(ingress: &str, egress: &str, whole: bool, array: bool) -> Result<
             .writer()
             .make_array_stream_framer()
             .ok_or("the ingress dialect has no JSON-array framer")?;
-        let mut arr = framer.feed(&out);
-        arr.extend_from_slice(&framer.finish_for_translate(false));
+        let mut arr = Vec::new();
+        framer.feed(&out, &mut arr);
+        framer.finish_for_translate(false, &mut arr);
         let doc = tree::try_read(&arr).ok_or("the array stream is not one JSON document")?;
         let items = doc.as_array().ok_or("the array stream is not an array")?;
         items.iter().map(|d| (String::new(), d.clone())).collect()
@@ -433,7 +435,7 @@ fn special_cell(outcome: &str, ingress: &str, egress: &str) -> Result<(), String
                 .to_token_usage()
                 .exact_counts
                 .and_then(|exact| exact.get("tool_use_prompt_tokens").copied());
-            if ledgered != Some(busbar_contract::Count::from(32_u64)) {
+            if ledgered != Some(busbar_plugin_sdk::count::Count::from(32_u64)) {
                 return Err(format!(
                     "ledgered tool_use_prompt_tokens {ledgered:?}, not 32"
                 ));

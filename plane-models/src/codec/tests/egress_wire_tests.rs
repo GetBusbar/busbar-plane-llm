@@ -23,6 +23,7 @@ fn prep() -> EgressPrep {
         reasoning_budgets: [0; 4],
         prompt_caching_allowed: true,
         cache_control_cap: None,
+        egress_shape: Default::default(),
         lane_caps: Default::default(),
         thought_signature_fill: false,
     }
@@ -32,7 +33,7 @@ fn a_request() -> InvokeReqHandle {
     InvokeReqHandle(std::sync::Arc::new(InvokeReq {
         tool: "search".to_string(),
         arguments: crate::sdk::secret_json::SecretJson::from_secure(
-            busbar_contract::secure::SecureVec::from(
+            busbar_plugin_sdk::secure::SecureVec::from(
                 r#"{"q":"the caller's own words"}"#.as_bytes(),
             ),
         )
@@ -57,6 +58,10 @@ fn the_write_default_is_unrepresentable_and_names_the_dialect() {
         ),
         EgressWire::Json(v) => panic!("the write default must not invent a body, got {v}"),
         EgressWire::Bytes(b) => panic!(
+            "the write default must not answer with a body, got {} bytes",
+            b.len()
+        ),
+        EgressWire::Body(b) => panic!(
             "the write default must not answer with a body, got {} bytes",
             b.len()
         ),
@@ -98,7 +103,11 @@ fn the_translate_seam_refuses_an_unrepresentable_write() {
     let reject = DefaultWriteCodec
         .translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(&body),
+            TranslateReqInput::Json(
+                crate::codec::proto_codec::DocBuf::of_tree(&body)
+                    .doc()
+                    .expect("a JSON document"),
+            ),
             Some("some-other-dialect"),
             &prep(),
             "a-model",
@@ -158,14 +167,18 @@ fn prepared_chat_wire(
     let translated = crate::codec::chat_handle::ChatOperation(ingress)
         .translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(body),
+            TranslateReqInput::Json(
+                crate::codec::proto_codec::DocBuf::of_tree(body)
+                    .doc()
+                    .expect("a JSON document"),
+            ),
             Some(egress),
             &context,
             "m",
         )
         .unwrap_or_else(|_| panic!("registered chat dialects must translate"));
-    match translated.wire {
-        EgressWire::Json(value) => {
+    match translated.wire.json_tree() {
+        Some(value) => {
             crate::codec::json::legacy::from_contract(&value).expect("the written request reads")
         }
         _ => panic!("the real chat writer must produce JSON"),
@@ -249,7 +262,11 @@ fn translate_gemini_validated(
     context.ingress_protocol = "gemini";
     crate::codec::chat_handle::ChatOperation("gemini").translate_request(
         crate::codec::test_host::HOST,
-        TranslateReqInput::Json(body),
+        TranslateReqInput::Json(
+            crate::codec::proto_codec::DocBuf::of_tree(body)
+                .doc()
+                .expect("a JSON document"),
+        ),
         Some(egress),
         &context,
         "m",
@@ -283,7 +300,7 @@ fn gemini_validated_crosses_as_an_optional_tool_subset_and_audits_the_decoding_l
             .dropped_controls
             .iter()
             .any(|path| path == "toolConfig.functionCallingConfig.mode"));
-        let EgressWire::Json(wire) = translated.wire else {
+        let Some(wire) = translated.wire.json_tree() else {
             panic!("{dialect}: expected JSON");
         };
         let wire = crate::codec::json::legacy::from_contract(&wire).expect("JSON");

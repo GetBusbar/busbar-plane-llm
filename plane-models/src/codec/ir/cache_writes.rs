@@ -14,7 +14,7 @@ use crate::codec::ir::{
     IrUsage, OpenAiCacheEvidence, OpenAiCacheRead, OpenAiCacheWrites, OpenAiPromptRefusalScope,
     OpenAiPromptReport,
 };
-use busbar_contract::Count;
+use busbar_plugin_sdk::count::Count;
 use serde_json::Value;
 
 /// Where one OpenAI dialect spells its cache slices, and how its refusals name it.

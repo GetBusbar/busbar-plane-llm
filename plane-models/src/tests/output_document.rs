@@ -25,7 +25,7 @@ fn arrived(dialect: &'static str) -> Arrived {
         model: "m".to_string(),
         content_type: "application/json".into(),
         body: tree::bytes(&request).into(),
-        parsed: Some(tree::shared(&request)),
+        dom: crate::exchange::arrive::LazyDom::held(tree::shared(&request)),
         path: String::new(),
         query: None,
         adhoc_provider: None,

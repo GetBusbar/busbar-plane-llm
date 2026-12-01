@@ -67,7 +67,7 @@ fn the_names_are_rendered_in_the_order_the_kernel_hands_them() {
 #[test]
 fn the_listing_paths_are_catalog_routes_on_get() {
     use crate::describe::{id, GET, POST, ROUTES};
-    use busbar_plugin_abi::plane::ROUTE_CATALOG;
+    use busbar_plugin_sdk::plane::ROUTE_CATALOG;
     let gemini = ROUTES
         .iter()
         .find(|r| r.id == id::GEMINI_STABLE)

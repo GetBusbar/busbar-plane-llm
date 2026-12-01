@@ -11,7 +11,7 @@
 use crate::sdk::ir::facts::IrFacts as _;
 use crate::sdk::ir::invoke::InvokeReq;
 use crate::sdk::secret_json::{JsonView, SecretJson};
-use busbar_contract::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// `(input, canonical text)`.
 const CORPUS: &[(&str, &str)] = &[

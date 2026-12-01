@@ -8,7 +8,7 @@
 use crate::codec::cells::{EgressWire, OperationHandler};
 use crate::codec::chat_handle::ChatOperation;
 use crate::codec::json::MAX_JSON_DEPTH;
-use busbar_contract::spans::exceeds_max_depth;
+use busbar_plugin_sdk::spans::exceeds_max_depth;
 
 /// An Anthropic body whose tool schema reaches one container short of the bound: it reads, and
 /// Converse writes that schema three containers deeper (`toolConfig.tools[].toolSpec.inputSchema.json`).
@@ -40,6 +40,10 @@ fn a_request_written_past_the_bound_is_refused_not_sent_as_null() {
         }
         EgressWire::Json(v) => panic!("a body past the bound must not cross, got {v}"),
         EgressWire::Bytes(b) => panic!(
+            "a body past the bound must not cross, got {} bytes",
+            b.len()
+        ),
+        EgressWire::Body(b) => panic!(
             "a body past the bound must not cross, got {} bytes",
             b.len()
         ),

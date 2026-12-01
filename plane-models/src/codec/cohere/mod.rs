@@ -9,10 +9,10 @@ use crate::codec::keys;
 use crate::codec::protocol::*;
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_contract::http::StatusCode;
-use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 #[cfg(test)]
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::upstream::StatusClass;
+use http::StatusCode;
 
 use super::proto_codec::*;
 
@@ -84,7 +84,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     frame_after_message_start: None,
     max_cache_control_breakpoints: None,
     #[cfg(test)]
-    quota_exceeded_status: busbar_contract::http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
+    quota_exceeded_status: http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
     ingress_is_eventstream: false,
     emits_sse_done_terminator: false,
 
@@ -93,7 +93,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     egress_user_agent: "cohere-python/5.11.0",
     has_model_in_url: false,
     auth_failure_status_and_kind: (
-        busbar_contract::http::StatusCode::UNAUTHORIZED.as_u16(),
+        http::StatusCode::UNAUTHORIZED.as_u16(),
         crate::codec::protocol::ERR_TYPE_AUTHENTICATION,
     ),
     ingress_relayed_response_header_names: &[],
@@ -146,12 +146,12 @@ fn read_cohere_citation(entry: &Value) -> Option<crate::codec::ir::IrCitation> {
     }
 
     let mut citation = crate::codec::ir::IrCitation {
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some(std::borrow::Cow::Borrowed("web_search_result_location")),
         cited_text,
         start_index,
         end_index,
         cohere: Some(IrCohereCitation {
-            group: Some(legacy::from_contract(entry)?),
+            group: Some(legacy::from_contract(entry)?.into()),
             answer_start: 0,
         }),
         ..Default::default()
@@ -180,7 +180,7 @@ fn cohere_document_sources(
 ) -> impl Iterator<Item = (Option<&str>, Option<&str>)> {
     citation
         .cohere_group()
-        .and_then(|raw| raw.get(SOURCES))
+        .and_then(|raw| raw.tree().get(SOURCES))
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
@@ -206,13 +206,14 @@ fn cohere_document_sources(
 fn cohere_text_citation(citation: &crate::codec::ir::IrCitation) -> bool {
     citation
         .cohere_group()
-        .and_then(|raw| raw.get(keys::TYPE))
+        .and_then(|raw| raw.tree().get(keys::TYPE))
         .is_none_or(|kind| kind.as_str() == Some("TEXT_CONTENT"))
 }
 
 fn cohere_citation_index(citation: &crate::codec::ir::IrCitation) -> Option<Option<usize>> {
     citation
         .cohere_group()?
+        .tree()
         .get(CITATION_CONTENT_INDEX)
         .map(|index| index.as_u64().and_then(|index| usize::try_from(index).ok()))
 }
@@ -409,8 +410,10 @@ fn cohere_citation_cost(citation: &crate::codec::ir::IrCitation) -> Result<usize
     }
     let mut budget = CohereCitationBudget::default();
     budget.charge(std::mem::size_of::<crate::codec::ir::IrCitation>(), 0)?;
+    if let Some(kind) = citation.kind.as_deref() {
+        budget.charge(kind.len(), 0)?;
+    }
     for text in [
-        &citation.kind,
         &citation.cited_text,
         &citation.title,
         &citation.url,
@@ -428,7 +431,7 @@ fn cohere_citation_cost(citation: &crate::codec::ir::IrCitation) -> Result<usize
         }
     }
     for raw in citation.raw.iter().chain(citation.cohere_group()) {
-        value_cost(raw, &mut budget, 0)?;
+        value_cost(raw.tree(), &mut budget, 0)?;
     }
     Ok(budget.bytes)
 }
@@ -443,7 +446,7 @@ fn charge_cohere_citation(
     let mut items = 1usize;
     if citation.url.is_some() || citation.title.is_some() {
         let overhead = std::mem::size_of::<crate::codec::ir::IrCitation>()
-            .saturating_add(citation.kind.as_ref().map_or(0, String::len))
+            .saturating_add(citation.kind.as_deref().map_or(0, str::len))
             .saturating_add(citation.cited_text.as_ref().map_or(0, String::len));
         for (url, title) in cohere_document_sources(citation).skip(1) {
             bytes = bytes
@@ -598,7 +601,7 @@ fn write_cohere_citation(
         return None;
     }
     if let Some(raw) = c.cohere_group() {
-        let mut raw = legacy::to_contract(raw)?;
+        let mut raw = legacy::to_contract(raw.tree())?;
         let span = span.filter(|_| raw.get(CITATION_CONTENT_INDEX).is_none());
         if let (Some(object), Some((start, end))) = (raw.as_object_mut(), span) {
             object.insert(keys::START, json!(start));
@@ -689,7 +692,7 @@ fn citation_representable(citation: &crate::codec::ir::IrCitation) -> bool {
 
 fn response_projection_error() -> IrError {
     IrError {
-        class: busbar_contract::upstream::StatusClass::ServerError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
         provider_signal: Some("Cohere response loses tool or citation meaning".into()),
         retry_after: None,
     }
@@ -961,7 +964,7 @@ fn write_cohere_response_format(rf: &crate::codec::ir::IrResponseFormat) -> Valu
     }
     match &rf.schema {
         Some(schema) => {
-            json!({ (keys::TYPE): keys::JSON_OBJECT, (keys::JSON_SCHEMA): legacy::to_contract(schema).unwrap_or_default() })
+            json!({ (keys::TYPE): keys::JSON_OBJECT, (keys::JSON_SCHEMA): legacy::to_contract(schema.tree()).unwrap_or_default() })
         }
         None => json!({ (keys::TYPE): keys::JSON_OBJECT }),
     }
@@ -1011,7 +1014,7 @@ fn read_cohere_document(doc: &Value) -> crate::codec::ir::IrBlock {
         kind: crate::codec::ir::IrMediaKind::Document,
         source: crate::codec::ir::IrImageSource::Base64 {
             media_type: keys::TEXT_PLAIN.to_string(),
-            data: busbar_contract::media::base64_encode(text.as_bytes()),
+            data: busbar_plugin_sdk::media::base64_encode(text.as_bytes()),
         },
         name: name.filter(|s| !s.is_empty()).map(String::from),
         cache_control: None,
@@ -1050,7 +1053,7 @@ fn read_cohere_document(doc: &Value) -> crate::codec::ir::IrBlock {
         kind: crate::codec::ir::IrMediaKind::Document,
         source: crate::codec::ir::IrImageSource::Vendor {
             vendor: VENDOR_NAME,
-            value: legacy::from_contract(doc).unwrap_or_default(),
+            value: legacy::from_contract(doc).unwrap_or_default().into(),
         },
         name: id.map(String::from),
         cache_control: None,
@@ -1083,13 +1086,13 @@ fn read_cohere_tool_result_document(doc: &Value) -> crate::codec::ir::IrBlock {
             crate::codec::ir::IrBlock::text(data.as_str().unwrap_or_default().to_string())
         }
         Some(data) if !data.is_null() => {
-            crate::codec::ir::IrBlock::Json(legacy::from_contract(data).unwrap_or_default())
+            crate::codec::ir::IrBlock::Json(legacy::from_contract(data).unwrap_or_default().into())
         }
         _ => crate::codec::ir::IrBlock::Media {
             kind: crate::codec::ir::IrMediaKind::Document,
             source: crate::codec::ir::IrImageSource::Vendor {
                 vendor: VENDOR_NAME,
-                value: legacy::from_contract(doc).unwrap_or_default(),
+                value: legacy::from_contract(doc).unwrap_or_default().into(),
             },
             name: doc
                 .get(keys::ID)
@@ -1110,14 +1113,14 @@ fn write_cohere_document(
 ) -> Option<Value> {
     match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            legacy::to_contract(value)
+            legacy::to_contract(value.tree())
         }
         crate::codec::ir::IrImageSource::Base64 { media_type, data }
             if media_type
                 .get(..5)
                 .is_some_and(|p| p.eq_ignore_ascii_case("text/")) =>
         {
-            let bytes = busbar_contract::media::base64_decode(data)?;
+            let bytes = busbar_plugin_sdk::media::base64_decode(data)?;
             let text = std::str::from_utf8(&bytes).ok()?;
             let mut d = Map::new();
             d.insert(keys::TEXT, json!(text));

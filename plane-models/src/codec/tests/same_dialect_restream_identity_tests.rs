@@ -28,6 +28,7 @@ fn request(ingress: &str) -> Value {
 /// `ingress` that asked to stream; the JSON payload of every SSE `data:` frame the caller reads.
 fn restream(ingress: &str, egress: &str, body: &Value) -> Vec<Value> {
     let req = request(ingress);
+    let req_doc = crate::codec::proto_codec::DocBuf::of_tree(&tree::shared(&req));
     let ctx = WholeCtx {
         ingress,
         egress,
@@ -35,7 +36,7 @@ fn restream(ingress: &str, egress: &str, body: &Value) -> Vec<Value> {
         model: "",
         wants_stream: true,
         json_array: false,
-        request: Some(&tree::shared(&req)),
+        request: req_doc.doc(),
         now_s: 1_700_000_000,
         elapsed_ms: None,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
@@ -58,7 +59,7 @@ fn restream(ingress: &str, egress: &str, body: &Value) -> Vec<Value> {
         .filter_map(|line| line.strip_prefix("data:"))
         .map(str::trim)
         .filter(|data| !data.is_empty() && *data != "[DONE]")
-        .map(|data| tree::read_str(data))
+        .map(tree::read_str)
         .collect();
     assert!(
         !frames.is_empty(),

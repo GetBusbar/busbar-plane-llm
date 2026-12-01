@@ -7,7 +7,8 @@
 
 use crate::codec::ir::inline::Inline;
 use crate::codec::ir::json_view::Node;
-use busbar_contract::{spans, Count};
+use busbar_plugin_sdk::count::Count;
+use busbar_plugin_sdk::spans;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,7 +56,7 @@ pub enum Operation {
         /// Stream selection.
         stream: bool,
         /// Opaque provider event cursor; never an accounting revision.
-        last_event_id: Option<Inline<MAX_CURSOR>>,
+        last_event_id: Option<Box<Inline<MAX_CURSOR>>>,
     },
     /// Request cancellation; authoritative incurred usage can still settle afterwards.
     Cancel {
@@ -302,7 +303,7 @@ pub fn operation(method: &str, target: &str) -> Result<Operation, &'static str> 
                         })
                     }
                     "last_event_id" if event.is_none() => {
-                        event = Some(decode_cursor(value)?);
+                        event = Some(Box::new(decode_cursor(value)?));
                     }
                     _ => return Err("unsupported or repeated query parameter"),
                 }
@@ -461,18 +462,38 @@ pub fn normalize(binding: &Binding, evidence: Evidence<'_>) -> Normalized {
     if !(200..300).contains(&evidence.http_status) {
         return Normalized::RetrievalFailed;
     }
-    match normalize_inner(binding, known_id, evidence.body, evidence.evidence_ref) {
-        Ok(value) => value,
-        Err(reason) => Normalized::Pending(reason),
+    // The components are read straight into the outcome that returns them.
+    let mut normalized = Normalized::Final {
+        observations: Vec::new(),
+        usage: 0..0,
+    };
+    if let Normalized::Final {
+        observations,
+        usage,
+    } = &mut normalized
+    {
+        match normalize_inner(
+            binding,
+            known_id,
+            evidence.body,
+            evidence.evidence_ref,
+            observations,
+        ) {
+            Ok(range) => *usage = range,
+            Err(reason) => return Normalized::Pending(reason),
+        }
     }
+    normalized
 }
 
+/// The run's final components pushed onto `observations`; where the usage object lies in `bytes`.
 fn normalize_inner(
     binding: &Binding,
     known_id: &str,
     bytes: &[u8],
     evidence: &[u8],
-) -> Result<Normalized, &'static str> {
+    observations: &mut Vec<Observation>,
+) -> Result<std::ops::Range<usize>, &'static str> {
     if bytes.len() > MAX_BODY {
         return Err("oversized interaction evidence");
     }
@@ -564,58 +585,73 @@ fn normalize_inner(
         integer_value(total)?;
     }
     // The host stores the SHA-256 of this preimage. The account and id are already bounded.
-    let key = serde_json::to_vec(&(binding.account_namespace.as_str(), id.as_ref()))
-        .map_err(|_| "cannot encode economic event identity")?;
-    let mut observations = Vec::new();
+    // The run's economic identity, `[account, id]` as JSON, is written into each component's key.
+    let identity = (binding.account_namespace.as_str(), id.as_ref());
     for (component, class, amount) in [
         ("prompt", binding.input_class, ordinary),
         ("cache_read", binding.cache_read_class, cache),
         ("output", binding.output_class, output),
         ("thoughts", binding.output_class, thoughts),
     ] {
-        observations.push(component_observation(
-            binding, &key, component, class, amount, evidence,
-        )?);
+        component_observation(
+            binding,
+            observations,
+            identity,
+            component,
+            class,
+            amount,
+            evidence,
+        )?;
     }
     match binding.tool_use_class {
-        Some(class) => observations.push(component_observation(
+        Some(class) => component_observation(
             binding,
-            &key,
+            observations,
+            identity,
             "tool_use_prompt",
             class,
             tools,
             evidence,
-        )?),
+        )?,
         None if tools != Count::ZERO => return Err("tool-use prompt tariff is unresolved"),
         None => {}
     }
-    Ok(Normalized::Final {
-        observations,
-        usage: usage.range(),
-    })
+    Ok(usage.range())
 }
 
+/// One component pushed onto `observations`. The observation owns its bytes (the outcome outlives
+/// the evidence it is read from): each written once, straight into it.
 fn component_observation(
     binding: &Binding,
-    key: &[u8],
+    observations: &mut Vec<Observation>,
+    identity: (&str, &str),
     component: &str,
     class: u32,
     count: Count,
     evidence: &[u8],
-) -> Result<Observation, &'static str> {
+) -> Result<(), &'static str> {
     if !binding.priced_classes.contains(&class) {
         return Err("component class has no approved price");
     }
     if count.is_negative() || !count.fits_a_64_bit_column() || component.len() > 128 {
         return Err("invalid usage observation");
     }
-    Ok(Observation {
-        event_key: key.to_vec(),
-        component: component.as_bytes().to_vec(),
-        counts: BTreeMap::from([(class, count)]),
+    let mut observation = Observation {
+        event_key: Vec::new(),
+        component: Vec::with_capacity(component.len()),
+        counts: BTreeMap::new(),
         revision: None,
-        evidence: evidence.to_vec(),
-    })
+        evidence: Vec::with_capacity(evidence.len()),
+    };
+    serde_json::to_writer(&mut observation.event_key, &identity)
+        .map_err(|_| "cannot encode economic event identity")?;
+    observation
+        .component
+        .extend_from_slice(component.as_bytes());
+    observation.counts.insert(class, count);
+    observation.evidence.extend_from_slice(evidence);
+    observations.push(observation);
+    Ok(())
 }
 
 fn integer(usage: Node<'_>, field: &str) -> Result<Count, &'static str> {

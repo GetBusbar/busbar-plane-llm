@@ -126,7 +126,7 @@ fn an_unreadable_image_count_is_refused_and_names_its_field() {
         .expect("the body reads; the refusal rides its usage");
     assert_eq!(resp.images.len(), 1);
     match resp.billing() {
-        Some(busbar_contract::billing::Billing::Tokens(t)) => {
+        Some(busbar_plugin_sdk::billing::Billing::Tokens(t)) => {
             assert_eq!(t.refused_counts.len(), 1, "{t:?}");
             assert!(
                 t.refused_counts[0]
@@ -165,7 +165,7 @@ fn an_unreadable_image_count_is_refused_and_names_its_field() {
     let resp = crate::codec::openai_chat::handler::read_image_response(ok)
         .expect("a float-spelled count reads");
     match resp.billing() {
-        Some(busbar_contract::billing::Billing::Tokens(t)) => {
+        Some(busbar_plugin_sdk::billing::Billing::Tokens(t)) => {
             assert_eq!((t.input, t.output), (27, 5));
             assert!(t.refused_counts.is_empty(), "{t:?}");
         }
@@ -191,7 +191,8 @@ fn an_unreadable_embeddings_count_refuses_itself_and_the_answer_is_served() {
 
 #[test]
 fn an_unreadable_transcription_count_refuses_itself_and_the_transcript_is_served() {
-    use busbar_contract::{billing::Billing, Count};
+    use busbar_plugin_sdk::billing::Billing;
+    use busbar_plugin_sdk::count::Count;
     for (reported, kept_class, kept, refused) in [
         (
             r#""input_tokens":"12","output_tokens":5"#,
@@ -229,7 +230,7 @@ fn an_absent_count_still_reads_as_zero_and_no_usage_object_still_reads() {
     let resp = crate::codec::openai_chat::handler::read_image_response(wire)
         .expect("absent output_tokens reads");
     match resp.billing() {
-        Some(busbar_contract::billing::Billing::Tokens(t)) => {
+        Some(busbar_plugin_sdk::billing::Billing::Tokens(t)) => {
             // Owner call ACCEPT (image-billing): the stated count bills (it was a residual).
             assert_eq!((t.input, t.output), (27, 0), "an absent count is zero");
             assert!(t.residual_units.is_empty(), "{t:?}");
@@ -249,7 +250,7 @@ fn a_whisper_duration_reads_exactly_and_echoes_the_same_bytes() {
     let r = crate::codec::openai_chat::handler::read_transcription_response(wire)
         .expect("a duration usage reads");
     match &r.usage {
-        Some(busbar_contract::billing::Billing::Duration { seconds }) => {
+        Some(busbar_plugin_sdk::billing::Billing::Duration { seconds }) => {
             assert_eq!(seconds.micros(), 12_100_000, "held as an exact decimal");
             assert_eq!(seconds.to_decimal_string(), "12.1");
         }

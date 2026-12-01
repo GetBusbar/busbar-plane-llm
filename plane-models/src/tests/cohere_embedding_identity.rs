@@ -21,7 +21,7 @@ fn answer<'a>(ingress: &'static str, egress: &'static str, body: &'a [u8]) -> Pi
         model: "model".into(),
         content_type: "application/json".into(),
         body: tree::bytes(&request).into(),
-        parsed: Some(tree::shared(&request)),
+        dom: crate::exchange::arrive::LazyDom::held(tree::shared(&request)),
         path: "/v2/embed".into(),
         query: None,
         adhoc_provider: None,
@@ -275,7 +275,7 @@ fn total_only_openai_embeddings_report_the_same_units_to_native_and_translated_c
         assert_eq!(counts.len(), 1);
         assert_eq!(
             counts[UNITEMIZED_TOKENS_CLASS],
-            busbar_contract::Count::from(12_u64)
+            busbar_plugin_sdk::count::Count::from(12_u64)
         );
         if ingress == "openai" {
             assert_eq!(piece.bytes.as_ref(), raw);

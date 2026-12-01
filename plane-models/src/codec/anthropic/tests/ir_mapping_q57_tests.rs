@@ -28,6 +28,7 @@ fn prepared(ingress: &'static str, body: &Value) -> crate::codec::ir::IrRequest 
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
@@ -346,7 +347,7 @@ fn ant07_response_format_is_native_and_leaves_tool_choice_alone() {
         .expect_err("schema-less JSON mode has no Anthropic form: refused, never dropped");
     assert_eq!(refused.provider_signal.as_deref(), Some(WITHOUT_SCHEMA));
     assert!(!w
-        .dropped_egress_controls_for_lane(&ir, &newest_lane())
+        .dropped_egress_controls_with(&ir, &newest_lane())
         .contains(&"response_format"));
 }
 
@@ -394,7 +395,7 @@ fn ant07_default_lane_drops_the_directive_as_in_1_5_5() {
             )
             .is_err());
         assert!(!w
-            .dropped_egress_controls_for_lane(&ir, &Default::default())
+            .dropped_egress_controls_with(&ir, &Default::default())
             .contains(&"response_format"));
     }
 
@@ -615,7 +616,7 @@ fn ant15_response_image_and_json_blocks_are_not_invalid_blocks() {
                 cache_control: None,
                 detail: None,
             },
-            crate::codec::ir::IrBlock::Json(json!({"k": 1})),
+            crate::codec::ir::IrBlock::Json(json!({"k": 1}).into()),
         ],
         stop_reason: Some(crate::codec::ir::IrStopReason::EndTurn),
         usage: crate::codec::ir::IrUsage {
@@ -689,7 +690,7 @@ fn ant17_tool_result_content_is_filtered_like_message_content() {
                     crate::codec::ir::IrBlock::Image {
                         source: crate::codec::ir::IrImageSource::Vendor {
                             vendor: "responses",
-                            value: json!({"file_id": "file_1"}),
+                            value: json!({"file_id": "file_1"}).into(),
                         },
                         cache_control: None,
                         detail: None,
@@ -771,7 +772,7 @@ fn openai_json_object_onto_a_default_anthropic_lane_is_dropped_and_reported() {
         .expect_err("json_object on a non-native lane is refused, never dropped");
     assert_eq!(refused.provider_signal.as_deref(), Some(NOT_NATIVE));
     assert!(!w
-        .dropped_egress_controls_for_lane(&ir, &Default::default())
+        .dropped_egress_controls_with(&ir, &Default::default())
         .contains(&"response_format"));
 }
 
@@ -810,7 +811,7 @@ fn native_structured_output_lane_drops_schema_less_json_and_reports_it() {
         .expect_err("schema-less JSON mode is refused on a native lane too");
     assert_eq!(refused.provider_signal.as_deref(), Some(WITHOUT_SCHEMA));
     assert!(!w
-        .dropped_egress_controls_for_lane(&ir, &native)
+        .dropped_egress_controls_with(&ir, &native)
         .contains(&"response_format"));
 }
 

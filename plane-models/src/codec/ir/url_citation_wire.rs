@@ -34,13 +34,51 @@ pub fn url_annotations(
     out
 }
 
-/// Build a Chat `annotations` array. Same citation rules as [`url_annotations`], different shape:
+/// Build a Chat `annotations` array. Same citation rules as [`url_annotations`], different shape.
+/// Test view of [`write_chat_url_annotations`]: the entries it writes, read back.
+#[cfg(test)]
 pub fn chat_url_annotations(
     text: &str,
     base: usize,
     citations: &[crate::codec::ir::IrCitation],
 ) -> Vec<serde_json::Value> {
-    chat_annotations(text, |_| base, citations)
+    let mut out = Vec::new();
+    let mut list = crate::codec::wire::Arr::open(&mut out);
+    write_chat_url_annotations(&mut list, text, base, citations);
+    list.close();
+    serde_json::from_slice(&out).unwrap_or_default()
+}
+
+/// The Chat `annotations` entries written onto `list` (members in name order), with no tree built.
+/// Same citation rules as [`url_annotations`], different shape: `{type, url_citation:{url, title,
+/// start_index?, end_index?}}`.
+pub fn write_chat_url_annotations(
+    list: &mut crate::codec::wire::Arr<'_>,
+    text: &str,
+    base: usize,
+    citations: &[crate::codec::ir::IrCitation],
+) {
+    for c in citations {
+        let Some(url) = c.url.as_deref().filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let span = citation_span(text, base, c);
+        if c.cohere.is_some() && span.is_none() {
+            continue;
+        }
+        let mut entry = list.obj();
+        entry.str("type", "url_citation");
+        if let Some(mut uc) = entry.obj("url_citation") {
+            if let Some((start, end)) = span {
+                uc.i64("end_index", end);
+                uc.i64("start_index", start);
+            }
+            uc.str("title", citation_title(c, url));
+            uc.str("url", url);
+            uc.close();
+        }
+        entry.close();
+    }
 }
 
 /// Chat annotations use message-global offsets, including for citations on later Cohere parts.
@@ -167,7 +205,7 @@ pub fn read_url_annotations<'a, J: Json<'a>>(annotations: J) -> Vec<crate::codec
         };
         out.push(crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("web_search_result_location".to_string()),
+            kind: Some(std::borrow::Cow::Borrowed("web_search_result_location")),
             cited_text: None,
             title,
             url: Some(url.into_owned()),
@@ -194,6 +232,7 @@ pub fn files_api_id(source: &crate::codec::ir::IrImageSource) -> Option<&str> {
             if FILES_API_VENDOR_TAGS.contains(vendor) =>
         {
             value
+                .tree()
                 .get("file_id")
                 .and_then(|i| i.as_str())
                 .filter(|id| !id.is_empty())

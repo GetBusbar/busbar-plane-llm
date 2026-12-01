@@ -5,7 +5,7 @@
 //! models via `InvokeModel`), the only protocols with a rerank surface.
 
 use crate::sdk::ir::SourceScopedExtra;
-use busbar_contract::billing::Billing;
+use busbar_plugin_sdk::billing::Billing;
 
 /// Rerank request IR — the superset over both providers.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -72,7 +72,7 @@ pub struct RerankResp {
     pub results: Vec<RerankResult>,
     pub search_units: Option<u64>,
     /// Exact provider count or refusal, authoritative when present.
-    pub exact_usage: Option<busbar_contract::billing::TokenUsage>,
+    pub exact_usage: Option<busbar_plugin_sdk::billing::TokenUsage>,
     pub extra: SourceScopedExtra,
 }
 

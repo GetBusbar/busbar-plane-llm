@@ -4,7 +4,8 @@
 //! are found where they lie: no tree, no owned keys, no copied numbers. A member read keeps the
 //! last of duplicate keys and a number keeps its original lexeme, as the exact-value reader does.
 
-use busbar_contract::{spans, Count};
+use busbar_plugin_sdk::count::Count;
+use busbar_plugin_sdk::spans;
 use std::borrow::Cow;
 
 /// One JSON value inside its document.

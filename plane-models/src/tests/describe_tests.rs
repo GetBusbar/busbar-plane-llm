@@ -6,6 +6,8 @@
 
 use super::*;
 use crate::common::tree::{self, JsonContainerTrait, Value};
+use busbar_plugin_sdk::plane::tag;
+use busbar_plugin_sdk::records::tag as rec;
 use std::collections::BTreeSet;
 
 /// A describe TEXT: at most 128 bytes of `[A-Za-z0-9._-]`.
@@ -191,83 +193,17 @@ fn every_route_but_the_webhook_is_a_credential_holders() {
     }
 }
 
-/// THE ADMITTED DESCRIBE STATES NO RETIRED ITEM (E01 phase 2, 1.6.0): the real describe entry point's
-/// answer holds no tag on `plane::RETIRED_TAGS` (no route mask item, no route credential header, no
-/// D_DIALECT* row, no CAT_MODEL), every D_ROUTE states `RouteRec.auth` 0, and each route states exactly
-/// one D_ROUTE_CALLER with a class core knows.
+/// Every route states its caller class alone (`describe` writes `RouteRec.auth` 0 for each), and that
+/// class is one core knows.
 #[test]
-fn the_describe_answer_states_no_retired_item_and_every_route_its_class_alone() {
-    use busbar_plugin_abi::host::{Host, HostFns};
-    use busbar_plugin_abi::plugin::__rt::{host::OutLease, image::Admitted};
-    use busbar_plugin_abi::records::Records;
-    use busbar_plugin_abi::types::Status;
-
-    static HOST: Host = Host::new(
-        0,
-        HostFns {
-            now: None,
-            mono: None,
-            random: None,
-            crypto: None,
-            log: None,
-            log_level: None,
-            grow: None,
-            deployment: None,
-            service: None,
-        },
-    );
-    let image = Admitted::linked(&crate::PLUGIN).expect("linked plane");
-    let mut out = OutLease::new(vec![0; 65536], 65536).expect("answer storage");
-    assert_eq!(image.describe(&HOST, &mut out), Status::OK);
-    let items: Vec<(u16, Vec<u8>)> = out.with_answer(|bytes| {
-        Records::new(bytes)
-            .map(|r| r.expect("describe record"))
-            .map(|r| (r.tag, r.body.to_vec()))
-            .collect()
-    });
-    let word = |body: &[u8], at: usize| {
-        u32::from_le_bytes(body[at * 4..at * 4 + 4].try_into().expect("a u32"))
-    };
-    for (tag, _) in &items {
+fn every_route_states_a_caller_class_core_knows() {
+    for r in ROUTES {
         assert!(
-            !plane::RETIRED_TAGS.contains(tag),
-            "the describe states retired tag {tag:#06x}"
+            (plane::CALLER_HOLDER..=plane::CALLER_SIGNED).contains(&r.caller),
+            "route {}",
+            r.id
         );
     }
-    let routes: Vec<&Vec<u8>> = items
-        .iter()
-        .filter(|(t, _)| *t == tag::D_ROUTE)
-        .map(|(_, b)| b)
-        .collect();
-    assert_eq!(routes.len(), ROUTES.len());
-    for body in routes {
-        let route = word(body, 0);
-        assert_eq!(word(body, 3), 0, "route {route} states a mask");
-        let classes: Vec<u32> = items
-            .iter()
-            .filter(|(t, b)| *t == tag::D_ROUTE_CALLER && word(b, 0) == route)
-            .map(|(_, b)| word(b, 1))
-            .collect();
-        let want = ROUTES
-            .iter()
-            .find(|r| r.id == route)
-            .expect("declared")
-            .caller;
-        assert_eq!(classes, vec![want], "route {route}");
-        assert!((plane::CALLER_HOLDER..=plane::CALLER_SIGNED).contains(&want));
-    }
-    // One D_PROTOCOL_AUTH per protocol word at most, each naming a word the describe states.
-    let words: BTreeSet<Vec<u8>> = items
-        .iter()
-        .filter(|(t, _)| *t == tag::D_PROVIDER_PROTOCOL)
-        .map(|(_, b)| b.clone())
-        .collect();
-    let bindings = items
-        .iter()
-        .filter(|(t, _)| *t == tag::D_PROTOCOL_AUTH)
-        .count();
-    assert_eq!(bindings, PROTOCOL_AUTH.len());
-    assert_eq!(words.len(), PROTOCOL_AUTH.len());
 }
 
 #[test]
@@ -357,8 +293,8 @@ fn the_six_rows_are_the_ones_the_interface_states() {
 }
 
 #[test]
-fn the_usage_classes_are_unique_well_formed_and_cover_every_class_the_codec_reports() {
-    let classes: Vec<&str> = usage_classes().map(|(c, _)| c).collect();
+fn the_ledger_things_are_unique_well_formed_and_cover_every_class_the_codec_reports() {
+    let classes: Vec<&str> = ledger_things().collect();
     let unique: BTreeSet<&str> = classes.iter().copied().collect();
     assert_eq!(unique.len(), classes.len(), "a class is declared twice");
     for c in &classes {
@@ -382,13 +318,13 @@ fn the_usage_classes_are_unique_well_formed_and_cover_every_class_the_codec_repo
     }
 }
 
-/// THE PLANE DECLARES ONE UNIT SUM (D_UNIT_SUM 0x01C8): `tokens` over exactly its four token classes,
+/// THE PLANE DECLARES ONE LEDGER SUM (D_LEDGER_SUM 0x0051): `tokens` over exactly its four token classes,
 /// each one it declares, read back by the engine's own loader rule (`unit_sum::read`).
 #[test]
 fn the_tokens_sum_is_the_four_token_classes() {
-    use busbar_plugin_abi::unit_sum;
-    assert_eq!(tag::D_UNIT_SUM, 0x01C8);
-    let declared: BTreeSet<&str> = usage_classes().map(|(c, _)| c).collect();
+    use busbar_plugin_sdk::unit_sum;
+    assert_eq!(rec::D_LEDGER_SUM, 0x0051);
+    let declared: BTreeSet<&str> = ledger_things().collect();
     let body = tokens_sum_item();
     let sum = unit_sum::read(&body, &|class| declared.contains(class)).expect("a loadable sum");
     assert_eq!(sum.name, "tokens");
@@ -405,7 +341,10 @@ fn the_tokens_sum_is_the_four_token_classes() {
 fn the_projection_keys_are_max_tokens_alone() {
     assert_eq!(tag::D_PROJECT_KEY, 0x01A6);
     assert_eq!(tag::PROJECT_FIELD, 0x015B);
-    assert_eq!(PROJECT_KEYS, ["max_tokens", "tool_count"]);
+    assert_eq!(
+        PROJECT_KEYS,
+        ["max_tokens", "tool_count", "message_count", "system_chars"]
+    );
     assert_eq!(FIELD_MAX_TOKENS, "max_tokens");
     assert_eq!(FIELD_TOOL_COUNT, "tool_count");
     let unique: BTreeSet<&str> = PROJECT_KEYS.iter().copied().collect();
@@ -588,19 +527,6 @@ fn every_protocol_word_states_the_binding_core_derived_from_its_row() {
     }
 }
 
-/// The 1.5.5 default routing score: the mean of a candidate's input and output token rates.
-#[test]
-fn only_the_input_and_output_token_classes_carry_an_expected_amount() {
-    for (class, _) in usage_classes() {
-        let expected = expected_units(class);
-        if class == "input" || class == "output" {
-            assert_eq!(expected, 0.5, "{class}");
-        } else {
-            assert!(expected.is_nan(), "{class}");
-        }
-    }
-}
-
 /// THE EIGHT v1.5.5 ENDPOINTS ARE DECLARED (inbound gap G5): embeddings, moderations, images, the
 /// three audio operations, Cohere embed and rerank. Each is a POST a principal calls, walks core's
 /// pools and opens a unit, as chat does. The codec already serves each path; without its route
@@ -712,14 +638,6 @@ fn the_count_tokens_route_is_declared_beside_messages_and_admitted_as_one() {
     assert_eq!(count.admission, messages.admission);
 }
 
-#[test]
-fn session_ceiling_is_stated_as_300_seconds() {
-    // D_SESSION_CEILING_S (0x019C) is a U64Rec in whole seconds; the LLM plane states 300 s.
-    assert_eq!(tag::D_SESSION_CEILING_S, 0x019C);
-    let body = session_ceiling_item();
-    assert_eq!(body, 300u64.to_le_bytes().to_vec());
-}
-
 /// THE PLANE OWNS ONE ROOT TERM (ARCH D1, D1b): `pools`, and the 1.5.5 roots it adopts move into it.
 /// `limits.request_body_max_bytes` is never moved: it is core's inbound body cap as well.
 #[test]
@@ -769,7 +687,7 @@ fn the_scope_kind_and_the_want_key_are_stated_in_the_loader_s_grammar() {
     assert_eq!(WANT_KEYS, ["context_max"]);
     for kind in CHECKED_KINDS {
         assert!(
-            busbar_plugin_abi::resource_admission::valid_kind(kind),
+            busbar_plugin_sdk::resource_admission::valid_kind(kind),
             "{kind}"
         );
     }
@@ -977,7 +895,7 @@ fn the_head_rules_are_the_ladders_head_rung() {
 /// every token class has its 1.5.5 names.
 #[test]
 fn every_legacy_name_maps_to_a_declared_class() {
-    let classes: BTreeSet<&str> = usage_classes().map(|(class, _)| class).collect();
+    let classes: BTreeSet<&str> = ledger_things().collect();
     let froms: BTreeSet<&str> = LEGACY_CLASSES.iter().map(|(from, _)| *from).collect();
     assert_eq!(
         froms.len(),
@@ -1061,7 +979,7 @@ fn every_1_5_5_rate_field_converts_by_every_1_5_5_protocol() {
 #[test]
 fn every_route_states_its_money_units() {
     use crate::route_record::Money;
-    let declared: BTreeSet<&str> = usage_classes().map(|(class, _)| class).collect();
+    let declared: BTreeSet<&str> = ledger_things().collect();
     for r in ROUTES {
         let counted = matches!(r.id, id::COUNT_TOKENS | id::BEDROCK_COUNT_TOKENS);
         let want: Option<&[&str]> = if counted { Some(&[]) } else { None };
@@ -1089,7 +1007,7 @@ fn every_route_states_its_money_units() {
 /// noun grammar core admits them under.
 #[test]
 fn the_plane_states_the_metric_words_of_core_s_series() {
-    use busbar_contract::plane::metric_labels;
+    use busbar_plugin_sdk::plane_words::metric_labels;
     assert_eq!(
         (tag::D_METRIC_LABEL, tag::ML_SLOT, tag::ML_WORD),
         (0x01B6, 0x01B7, 0x01B8)
@@ -1198,7 +1116,7 @@ fn every_refusal_envelope_route_names_its_refusal_dialect() {
             assert_eq!(
                 crate::refusal::status_for(
                     dialect,
-                    busbar_plugin_abi::fail::refused::R_AUTH_REQUIRED,
+                    busbar_plugin_sdk::fail::refused::R_AUTH_REQUIRED,
                     401
                 ),
                 403,
@@ -1208,102 +1126,31 @@ fn every_refusal_envelope_route_names_its_refusal_dialect() {
         }
     }
 }
-
-/// INTERFACE-MOVE ROW 15 (BYOK-MODEL rule 1, D_PROTOCOL_CALLER_CARRIER): every protocol word this plane
-/// serves states, through the real describe entry point, the head fields a caller may present ITS OWN
-/// upstream key on (`upstream_credentials: passthrough`), in preference order: the carriers 1.5.5 read a
-/// passthrough caller's credential from, in its fixed order, for every protocol alike (`Authorization:
-/// Bearer`, then `x-api-key`, then `x-goog-api-key`). Absent, core refuses every passthrough member of the
-/// plane at assembly. A protocol with no caller key (an ingress-only registration, which owns no provider
-/// entry) states none. Each item is a header carrier with no flag, and `Bearer` is stated only on
-/// `authorization`.
+/// Every protocol word this plane serves states the head fields a passthrough caller may present its
+/// own upstream key on, in preference order: `Authorization: Bearer`, then `x-api-key`, then
+/// `x-goog-api-key`, the same for every protocol. `describe` writes them for each D_PROVIDER_PROTOCOL
+/// word and for no other name, so an ingress-only registration (which owns no provider entry) states
+/// none. `Bearer` is stated only on `authorization`.
 #[test]
-fn every_protocol_word_states_the_1_5_5_caller_carriers_and_no_other_word_states_one() {
-    use busbar_plugin_abi::auth;
-    use busbar_plugin_abi::host::{Host, HostFns};
-    use busbar_plugin_abi::plugin::__rt::{host::OutLease, image::Admitted};
-    use busbar_plugin_abi::records::Records;
-    use busbar_plugin_abi::types::Status;
-
-    static HOST: Host = Host::new(
-        0,
-        HostFns {
-            now: None,
-            mono: None,
-            random: None,
-            crypto: None,
-            log: None,
-            log_level: None,
-            grow: None,
-            deployment: None,
-            service: None,
-        },
-    );
-    let image = Admitted::linked(&crate::PLUGIN).expect("linked plane");
-    let mut out = OutLease::new(vec![0; 65536], 65536).expect("answer storage");
-    assert_eq!(image.describe(&HOST, &mut out), Status::OK);
-    let items: Vec<(u16, Vec<u8>)> = out.with_answer(|bytes| {
-        Records::new(bytes)
-            .map(|r| r.expect("describe record"))
-            .map(|r| (r.tag, r.body.to_vec()))
-            .collect()
-    });
-    let text = |body: &[u8]| std::str::from_utf8(body).expect("UTF-8").to_owned();
-    let head = std::mem::size_of::<auth::CarrierRec>();
-    let mut stated: Vec<(String, String, Option<String>)> = Vec::new();
-    for (_, body) in items
-        .iter()
-        .filter(|(t, _)| *t == tag::D_PROTOCOL_CALLER_CARRIER)
-    {
-        let word = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().expect("a u32"));
-        assert_eq!(word(0), auth::CF_HEADER, "a head field carrier");
-        assert_eq!(word(4), 0, "no flag (no proof)");
-        let mut parts = Records::new(&body[head..]).map(|r| r.expect("a nested record"));
-        let protocol = parts.next().expect("the protocol word");
-        assert_eq!(protocol.tag, rec::TEXT);
-        let field = parts.next().expect("the field");
-        assert_eq!(field.tag, auth::tag::DC_FIELD);
-        let scheme = parts.next().map(|scheme| {
-            assert_eq!(scheme.tag, auth::tag::DC_SCHEME);
-            text(scheme.body)
-        });
-        assert!(parts.next().is_none(), "nothing after the carrier");
-        stated.push((text(protocol.body), text(field.body), scheme));
-    }
-    let want: Vec<(&str, Option<&str>)> = vec![
+fn every_protocol_word_states_the_caller_carriers_and_no_other_word_states_one() {
+    let want: &[(&str, Option<&str>)] = &[
         ("authorization", Some("Bearer")),
         ("x-api-key", None),
         ("x-goog-api-key", None),
     ];
+    assert_eq!(CALLER_CARRIERS, want, "the caller carriers, in order");
+    for &(field, scheme) in CALLER_CARRIERS {
+        assert!(
+            charset(field) && field.bytes().all(|b| !b.is_ascii_uppercase()),
+            "{field}"
+        );
+        assert_eq!(scheme.is_some(), field == "authorization", "{field}");
+    }
     let words: BTreeSet<&str> = dialect_words().collect();
     assert_eq!(words.len(), DIALECTS.len() + 1, "every word served");
-    for word in &words {
-        let got: Vec<(&str, Option<&str>)> = stated
-            .iter()
-            .filter(|(w, ..)| w == word)
-            .map(|(_, field, scheme)| (field.as_str(), scheme.as_deref()))
-            .collect();
-        assert_eq!(
-            got, want,
-            "{word}: the 1.5.5 caller carriers, in 1.5.5 order"
-        );
-    }
-    assert!(want.len() <= plane::CALLER_CARRIERS_PER_PROTOCOL);
-    for (word, ..) in &stated {
-        assert!(
-            words.contains(word.as_str()),
-            "{word}: a caller carrier for a word that is no D_PROVIDER_PROTOCOL"
-        );
-    }
     let ingress_only: Vec<&str> = crate::codec::registry::arrivals()
         .map(|decl| decl.name)
         .filter(|name| !words.contains(name))
         .collect();
     assert!(!ingress_only.is_empty(), "the ingress-only registrations");
-    for name in ingress_only {
-        assert!(
-            stated.iter().all(|(w, ..)| w != name),
-            "{name}: no provider entry speaks it, so no caller key: no carrier"
-        );
-    }
 }

@@ -36,14 +36,17 @@
 // [`read::Num`], [`read::Unescaped`], [`read::Refused`]) are named by their path, not re-exported.
 pub(crate) mod canon;
 pub(crate) mod read;
+pub mod scan;
+pub mod stage;
 mod write;
 
 pub use canon::{respell, Canon, Scratch};
 pub use read::{document, Json, Kind, Raw, Str};
 pub use write::{
-    put_bool, put_embedded, put_f64, put_i64, put_lexeme, put_null, put_num, put_str, put_text,
-    put_u64, Arr, Clash, Mark, NumOut, Obj,
+    put_bool, put_null, put_num, put_str, put_str_iter, put_str_parts, Arr, Clash, NumOut, Obj,
 };
+#[cfg(test)]
+pub use write::{put_embedded, put_f64, put_i64, put_lexeme, put_text, put_u64};
 
 /// The document `text` holds, for a test: panics when it is refused.
 ///

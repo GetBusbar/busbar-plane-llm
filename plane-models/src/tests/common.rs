@@ -37,7 +37,7 @@ impl crate::codec::cells::CodecHost for SevensHost {
 /// constants keep the reply engine's own classification under test.
 pub mod breaker {
     use crate::exchange::reply::Fault;
-    use busbar_contract::upstream::{Disposition, StatusClass};
+    use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
 
     /// No fault of the far end.
     pub const FAULT_NONE: u8 = 0;
@@ -77,8 +77,10 @@ pub mod breaker {
 pub mod tree {
     pub use crate::codec::json::{Map, Value};
     /// The member of `value` at the JSON pointer `path`, as serde_json's `Value::pointer` reads it.
-    pub use busbar_contract::json::pointer as at;
-    pub use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+    pub use busbar_plugin_sdk::json::pointer as at;
+    pub use busbar_plugin_sdk::json::{
+        json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait,
+    };
 
     /// The shared (`serde_json`) form of a facade tree: what a dialect trait method takes.
     ///
@@ -95,7 +97,7 @@ pub mod tree {
     /// When `value` nests beyond the document bound.
     #[must_use]
     pub fn own(value: &serde_json::Value) -> Value {
-        read(&crate::codec::json::legacy::to_vec(value).expect("a tree within the bound"))
+        read(crate::codec::json::legacy::to_vec(value).expect("a tree within the bound"))
     }
 
     /// Read one document the way a typed field reads it, through the engine's reader: a number is a `u64`, an
@@ -106,7 +108,8 @@ pub mod tree {
     /// When `bytes` is not one JSON document.
     #[must_use]
     pub fn read(bytes: impl AsRef<[u8]>) -> Value {
-        busbar_contract::json::parse_typed(bytes.as_ref()).expect("the bytes are one JSON document")
+        busbar_plugin_sdk::json::parse_typed(bytes.as_ref())
+            .expect("the bytes are one JSON document")
     }
 
     /// Read one document keeping every number's lexeme as written (`1e2`, `0.0000001`, a 19-digit integer), through the
@@ -122,7 +125,7 @@ pub mod tree {
     /// [`read`], or `None` when the bytes are not one JSON document.
     #[must_use]
     pub fn try_read(bytes: impl AsRef<[u8]>) -> Option<Value> {
-        busbar_contract::json::parse_typed(bytes.as_ref()).ok()
+        busbar_plugin_sdk::json::parse_typed(bytes.as_ref()).ok()
     }
 
     /// Read one document from text through the plane's seam.
@@ -140,7 +143,7 @@ pub mod tree {
     /// When `bytes` is not one such document.
     #[must_use]
     pub fn read_as<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> T {
-        busbar_contract::json::parse(bytes).expect("the bytes are one such document")
+        busbar_plugin_sdk::json::parse(bytes).expect("the bytes are one such document")
     }
 
     /// The text of `value`, through the plane's seam.
@@ -189,7 +192,7 @@ pub mod tree {
     /// When `value` cannot be written.
     #[must_use]
     pub fn bytes_pretty<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
-        busbar_contract::json::to_vec_pretty(value).expect("the value is written")
+        busbar_plugin_sdk::json::to_vec_pretty(value).expect("the value is written")
     }
 
     /// The bytes of a shared (`serde_json`) tree, written as the shared types write it today (every number

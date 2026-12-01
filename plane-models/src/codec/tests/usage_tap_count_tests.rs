@@ -94,7 +94,7 @@ fn assert_exact_numeric_body(raw: &str, leaf: bool, refused: bool) {
     } else {
         assert_eq!(
             input.unwrap().count().unwrap(),
-            busbar_contract::Count::parse(raw).unwrap()
+            busbar_plugin_sdk::count::Count::parse(raw).unwrap()
         );
     }
 }

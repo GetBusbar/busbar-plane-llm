@@ -5,7 +5,7 @@
 //! Kernel hook grants and access amendments require kernel integration coverage; these tests
 //! exercise only the plane's RQ_PROJECT facts, CONVERSATION, and rewrite/upstream contract.
 
-use busbar_plugin_abi::plane::RQ_PROJECT;
+use busbar_plugin_sdk::plane::RQ_PROJECT;
 use serde_json::{json, Value};
 
 use super::native::{port, Flight, CANONICAL};

@@ -56,7 +56,7 @@ fn cohere_citation_groups_preserve_all_sources_and_keep_private_locators_out_of_
         .as_array()
         .unwrap();
     assert_eq!(annotations.len(), 4, "{chat}");
-    for pair in annotations.chunks_exact(2) {
+    for pair in annotations.as_chunks::<2>().0 {
         for (entry, (url, title)) in pair.iter().zip([(URL_A, "One"), (URL_B, "Two")]) {
             assert_eq!(
                 entry["url_citation"],
@@ -71,7 +71,8 @@ fn cohere_citation_groups_preserve_all_sources_and_keep_private_locators_out_of_
         .writer()
         .write_response(HOST, &ir);
     assert!(!gemini.to_string().contains(PRIVATE_URL), "{gemini}");
-    let native = CohereWriter.write_response(HOST, &ir);
+    let writer = CohereWriter;
+    let native = writer.write_response(HOST, &ir);
     assert_eq!(native["message"]["citations"], groups);
 
     let request = json!({"model": "m", "messages": [message]});
@@ -116,7 +117,8 @@ fn cohere_source_only_groups_reach_targets_that_accept_unanchored_metadata() {
     );
     assert_eq!(dropped, ["message.citations"]);
 
-    let native = CohereWriter.write_response(HOST, &ir);
+    let writer = CohereWriter;
+    let native = writer.write_response(HOST, &ir);
     assert_eq!(native["message"]["citations"], json!([group]));
     let gemini = protocol_for(PROTO_GEMINI)
         .unwrap()
@@ -276,7 +278,8 @@ fn cohere_empty_indexed_citation_keeps_source_metadata_without_an_answer_span() 
         assert!(!streamed.contains(URL_A), "{streamed}");
     }
 
-    let native = CohereWriter.write_response(HOST, &ir);
+    let writer = CohereWriter;
+    let native = writer.write_response(HOST, &ir);
     assert_eq!(native["message"]["citations"], json!([group]));
     let mut state = crate::codec::ir::StreamDecodeState::default();
     let writer = CohereWriter;

@@ -54,7 +54,7 @@ fn test_write_request() {
         tools: vec![crate::codec::ir::IrTool {
             name: "f".to_string(),
             description: Some("..".to_string()),
-            input_schema: serde_json::json!({}),
+            input_schema: serde_json::json!({}).into(),
             cache_control: None,
             hosted: None,
             strict: None,
@@ -1057,7 +1057,7 @@ fn test_stream_error_emits_native_message_end_not_error_event() {
     let writer = CohereWriter;
 
     let infra = IrStreamEvent::Error(crate::codec::protocol::IrError {
-        class: busbar_contract::upstream::StatusClass::ServerError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
         provider_signal: Some("internal_server_error".to_string()),
         retry_after: None,
     });
@@ -1128,7 +1128,7 @@ fn test_stream_error_emits_native_message_end_not_error_event() {
     );
 
     let toxic = IrStreamEvent::Error(crate::codec::protocol::IrError {
-        class: busbar_contract::upstream::StatusClass::ClientError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ClientError,
         provider_signal: Some("content_filter_safety".to_string()),
         retry_after: None,
     });
@@ -1149,7 +1149,7 @@ fn test_stream_error_emits_native_message_end_not_error_event() {
     );
 
     let bare = IrStreamEvent::Error(crate::codec::protocol::IrError {
-        class: busbar_contract::upstream::StatusClass::ServerError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
         provider_signal: None,
         retry_after: None,
     });
@@ -2034,7 +2034,7 @@ fn test_write_response_event_citation_start_is_single_object() {
         index: 0,
         delta: crate::codec::ir::IrDelta::CitationsDelta(vec![crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("web_search_result_location".to_string()),
+            kind: Some("web_search_result_location".to_string().into()),
             cited_text: Some("quoted".to_string()),
             title: Some("T".to_string()),
             url: Some("https://x".to_string()),
@@ -2119,7 +2119,7 @@ fn test_extract_error_synthesizes_context_length_in_production() {
         let signal = crate::codec::test_host::classified(&raw);
         assert_eq!(
             signal.class,
-            busbar_contract::upstream::StatusClass::ContextLength,
+            busbar_plugin_sdk::upstream::StatusClass::ContextLength,
             "breaker must map the synthesized code to ContextLength for body {}",
             String::from_utf8_lossy(body)
         );
@@ -2142,7 +2142,7 @@ fn test_extract_error_non_context_length_message_preserved() {
     let signal = crate::codec::test_host::classified(&raw);
     assert_ne!(
         signal.class,
-        busbar_contract::upstream::StatusClass::ContextLength,
+        busbar_plugin_sdk::upstream::StatusClass::ContextLength,
         "a non-context-length error must not be classified as ContextLength"
     );
 }
@@ -2169,7 +2169,7 @@ fn test_too_long_only_classifies_context_length_when_qualified() {
         let signal = crate::codec::test_host::classified(&raw);
         assert_ne!(
             signal.class,
-            busbar_contract::upstream::StatusClass::ContextLength,
+            busbar_plugin_sdk::upstream::StatusClass::ContextLength,
             "a generic 'too long' message must not classify as ContextLength: {}",
             String::from_utf8_lossy(body)
         );
@@ -2191,7 +2191,7 @@ fn test_too_long_only_classifies_context_length_when_qualified() {
         let signal = crate::codec::test_host::classified(&raw);
         assert_eq!(
             signal.class,
-            busbar_contract::upstream::StatusClass::ContextLength,
+            busbar_plugin_sdk::upstream::StatusClass::ContextLength,
             "a qualified 'too long' (context) message must classify as ContextLength: {}",
             String::from_utf8_lossy(body)
         );
@@ -4050,7 +4050,7 @@ fn ir_with_tool_choice(tc: Option<crate::codec::ir::IrToolChoice>) -> crate::cod
         tools: vec![crate::codec::ir::IrTool {
             name: "get_weather".to_string(),
             description: None,
-            input_schema: serde_json::json!({}),
+            input_schema: serde_json::json!({}).into(),
             cache_control: None,
 
             hosted: None,
@@ -4359,7 +4359,7 @@ fn response_format_json_schema_round_trips_cohere_shape() {
         .expect("response_format canonicalizes into the typed IR");
     assert!(rf.json, "json_object must set json=true");
     assert_eq!(
-        rf.schema.as_ref(),
+        rf.schema.as_ref().map(crate::codec::ir::IrJson::tree),
         Some(&schema),
         "the schema sits directly under json_schema in Cohere's shape"
     );
@@ -4825,7 +4825,7 @@ fn test_stream_generic_error_finish_pushes_ir_error_event() {
 fn cohere_writer_emits_every_citation_in_a_multi_citation_delta() {
     let cit = |url: &str| crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some("web_search_result_location".to_string().into()),
         cited_text: Some("quoted".to_string()),
         title: Some("t".to_string()),
         url: Some(url.to_string()),

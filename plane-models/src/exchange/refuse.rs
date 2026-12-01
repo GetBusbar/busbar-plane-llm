@@ -5,7 +5,7 @@ use crate::codec::protocol::{
     APPLICATION_JSON, KIND_API_ERROR, KIND_INSUFFICIENT_QUOTA, KIND_INVALID_REQUEST,
     KIND_NOT_FOUND, KIND_OVERLOADED, KIND_PERMISSION, KIND_RATE_LIMIT, KIND_REQUEST_TOO_LARGE,
 };
-use busbar_plugin_abi::fail::refused;
+use busbar_plugin_sdk::fail::refused;
 use serde::Serialize;
 
 use super::decl;
@@ -63,9 +63,12 @@ pub fn render(
     )];
     let body = match decl(envelope).and_then(|d| d.dialect()) {
         Some(di) => {
-            let written = di.write_error(host, status, kind, message);
-            fields.extend(di.error_response_fields(host, kind, &written));
-            crate::codec::json::legacy::to_vec(&written).unwrap_or_else(|_| agnostic())
+            let mut body = Vec::new();
+            if di.write_error_response(host, status, kind, message, &mut fields, &mut body) {
+                body
+            } else {
+                agnostic()
+            }
         }
         None => agnostic(),
     };

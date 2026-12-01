@@ -45,7 +45,11 @@ fn rows() -> Vec<(String, String)> {
             (id.to_string(), file)
         })
         .collect();
-    assert_eq!(rows.len(), 8, "the plane's suites.tsv has eight rows");
+    assert_eq!(
+        rows.len(),
+        7,
+        "the plane's suites.tsv has seven rows (llm-openai-sdk is an integration suite, owner Q2)"
+    );
     rows
 }
 
@@ -326,4 +330,23 @@ tp_report x v c "$p" "$f" "$s" "$t" pass not-run
     assert_eq!(r["passed"], 149);
     assert_eq!(r["failed"], 0);
     assert_eq!(r["total"], 149);
+}
+
+/// P9: the launchers' docker images are named by digest, never by a moving tag, and the cohere judge's build tool is
+/// installed at an exact version inside a time fence, not as whatever resolves today.
+#[test]
+fn launcher_images_are_pinned_by_digest_and_the_cohere_tool_by_version() {
+    let lib = launcher("third-party-lib.sh");
+    for needle in [
+        "TP_ENGINE_IMAGE:-ubuntu:24.04@sha256:",
+        "TP_NGINX_IMAGE:-nginx:stable@sha256:",
+        "TP_GO_IMAGE:-golang:1.26@sha256:",
+    ] {
+        assert!(lib.contains(needle), "{needle} (a moving image tag)");
+    }
+    let cohere = launcher("third-party-cohere.sh");
+    assert!(
+        cohere.contains("poetry==") && cohere.contains("--exclude-newer"),
+        "the cohere build tool must be installed at an exact version"
+    );
 }

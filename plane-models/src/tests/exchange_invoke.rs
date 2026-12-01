@@ -188,7 +188,7 @@ fn the_body_edit_keeps_every_other_byte() {
 /// One Anthropic stream event as Bedrock frames it: a `chunk` whose `bytes` are the event, base64.
 fn chunk(event: &Value) -> Vec<u8> {
     let raw = tree::bytes(event);
-    let payload = json!({ "bytes": busbar_contract::media::base64_encode(&raw) });
+    let payload = json!({ "bytes": busbar_plugin_sdk::media::base64_encode(&raw) });
     encode_frame("chunk", &tree::bytes(&payload))
 }
 
@@ -280,7 +280,7 @@ fn assert_carried_stream_usage(media_type: &[u8]) {
     let ctx = ReplyCtx {
         arrived: &a,
         lane,
-        intent: stream_intent(handler_of(&a).expect("a handler"), a.parsed.as_ref()),
+        intent: stream_intent(handler_of(&a).expect("a handler"), a.intent_view()),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -347,7 +347,7 @@ fn invoke_eof_drains_complete_frames_and_reports_one_truncation_error() {
         lane: s.lane("claude-invoke").expect("invoke lane"),
         intent: stream_intent(
             handler_of(&arrived).expect("handler"),
-            arrived.parsed.as_ref(),
+            arrived.intent_view(),
         ),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
@@ -416,7 +416,7 @@ fn a_restated_invoke_error_has_one_length_for_the_final_body() {
         lane: s.lane("claude-invoke").expect("invoke lane"),
         intent: stream_intent(
             handler_of(&arrived).expect("handler"),
-            arrived.parsed.as_ref(),
+            arrived.intent_view(),
         ),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,

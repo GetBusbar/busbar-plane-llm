@@ -44,7 +44,7 @@ fn arrived(dialect: &'static str, asked: &str, stream: bool, json_array: bool) -
         model: asked.to_string(),
         content_type: "application/json".into(),
         body: tree::bytes(&request).into(),
-        parsed: Some(tree::shared(&request)),
+        dom: crate::exchange::arrive::LazyDom::held(tree::shared(&request)),
         path: String::new(),
         query: None,
         adhoc_provider: None,
@@ -554,7 +554,7 @@ fn a_responses_writer_names_the_reported_model_on_an_early_failure() {
         .write_response_event(
             crate::codec::test_host::HOST,
             &IrStreamEvent::Error(IrError {
-                class: busbar_contract::upstream::StatusClass::ServerError,
+                class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
                 provider_signal: None,
                 retry_after: None,
             }),

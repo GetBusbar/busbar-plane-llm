@@ -6,8 +6,10 @@
 //! the only bytes they touch are `out`. An [`Obj`] that is not closed leaves `out` unbalanced.
 
 use super::canon::Canon;
-use super::read::{Num, Str, Unescaped};
-use crate::codec::json::{self, Extra};
+#[cfg(test)]
+use super::read::Num;
+use super::read::{Str, Unescaped};
+use crate::codec::json;
 use std::io::Write as _;
 
 /// `content` as a JSON string, quotes included, appended to `out`: the escapes `serde_json` writes.
@@ -23,6 +25,12 @@ pub(super) fn push_string(out: &mut Vec<u8>, content: impl Iterator<Item = u8>) 
     out.push(b'"');
 }
 
+/// `parts` joined as ONE JSON string (quotes and `serde_json`'s escapes once): the concatenation of the
+/// pieces, without building it.
+pub fn put_str_iter<'a>(out: &mut Vec<u8>, parts: impl Iterator<Item = &'a str>) {
+    push_string(out, parts.flat_map(str::bytes));
+}
+
 /// A number's lexeme, verbatim.
 pub(super) fn put_lexeme_bytes(out: &mut Vec<u8>, lexeme: &[u8]) {
     out.extend_from_slice(lexeme);
@@ -33,7 +41,13 @@ pub fn put_str(out: &mut Vec<u8>, text: &str) {
     push_string(out, text.bytes());
 }
 
+/// The pieces of one text, end to end, as one JSON string (no joined copy is made).
+pub fn put_str_parts(out: &mut Vec<u8>, parts: &[&str]) {
+    push_string(out, parts.iter().flat_map(|part| part.bytes()));
+}
+
 /// A caller's string, re-spelled as the tree wrote it (decoded, then escaped as `put_str` does).
+#[cfg(test)]
 pub fn put_text(out: &mut Vec<u8>, text: Str<'_>) {
     push_string(out, Unescaped::of(text.bytes()));
 }
@@ -68,6 +82,7 @@ pub fn put_null(out: &mut Vec<u8>) {
 }
 
 /// The caller's lexeme, verbatim.
+#[cfg(test)]
 pub fn put_lexeme(out: &mut Vec<u8>, n: Num<'_>) {
     put_lexeme_bytes(out, n.lexeme().as_bytes());
 }
@@ -87,7 +102,7 @@ pub enum NumOut {
     /// A float (`null` when not finite).
     F64(f64),
     /// An exact decimal count, written as its `Serialize` impl writes it.
-    Count(busbar_contract::Count),
+    Count(busbar_plugin_sdk::count::Count),
     /// `null`.
     Null,
 }
@@ -117,11 +132,11 @@ impl core::fmt::Display for NumOut {
             NumOut::U64(n) => write!(f, "{n}"),
             NumOut::I64(n) => write!(f, "{n}"),
             NumOut::F64(n) if n.is_finite() => {
-                busbar_contract::json::to_writer(Sink(f), &n).map_err(|_| core::fmt::Error)
+                busbar_plugin_sdk::json::to_writer(Sink(f), &n).map_err(|_| core::fmt::Error)
             }
             NumOut::F64(_) | NumOut::Null => f.write_str("null"),
             NumOut::Count(count) => {
-                busbar_contract::json::to_writer(Sink(f), &count).map_err(|_| core::fmt::Error)
+                busbar_plugin_sdk::json::to_writer(Sink(f), &count).map_err(|_| core::fmt::Error)
             }
         }
     }
@@ -186,7 +201,7 @@ type RestItem<'r> = (RestKey<'r>, &'r [u8]);
 enum Rest<'r> {
     None,
     Canon(super::canon::Members<'r>),
-    Extra(std::collections::btree_map::Iter<'r, std::borrow::Cow<'static, str>, json::RawJson>),
+    Extra(std::collections::btree_map::Iter<'r, std::borrow::Cow<'r, str>, json::RawJson>),
 }
 
 impl<'r> Rest<'r> {
@@ -258,7 +273,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     /// As [`Obj::open_over`], the pass-through members read from the IR's ordered map.
     pub fn open_over_extra(
         out: &'o mut Vec<u8>,
-        extra: &'r Extra,
+        extra: &'r json::ExtraOf<'r>,
         skip: &'r [&'r str],
         clash: Clash,
     ) -> Self {
@@ -354,6 +369,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Member `key` as a caller's string, re-spelled.
+    #[cfg(test)]
     pub fn text(&mut self, key: &str, value: Str<'_>) {
         if let Some(out) = self.key(key) {
             put_text(out, value);
@@ -382,6 +398,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Member `key` as a float.
+    #[cfg(test)]
     pub fn f64(&mut self, key: &str, value: f64) {
         if let Some(out) = self.key(key) {
             put_f64(out, value);
@@ -512,6 +529,7 @@ impl<'o> Arr<'o> {
     }
 
     /// An element as a pass-through value: a copy.
+    #[cfg(test)]
     pub fn canon(&mut self, value: Canon<'_>) {
         self.item().extend_from_slice(value.bytes());
     }
@@ -522,6 +540,7 @@ impl<'o> Arr<'o> {
     }
 
     /// An element as a nested array.
+    #[cfg(test)]
     pub fn arr(&mut self) -> Arr<'_> {
         Arr::open(self.item())
     }

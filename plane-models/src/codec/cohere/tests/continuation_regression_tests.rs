@@ -170,7 +170,7 @@ fn crossing_citations_split_without_stale_raw_coordinates() {
     attach_cohere_citations(
         &mut blocks,
         read_cohere_citations(
-            &busbar_contract::json::json!([{"start":3,"end":8,"text":"lowor","sources":[]}]),
+            &busbar_plugin_sdk::json::json!([{"start":3,"end":8,"text":"lowor","sources":[]}]),
         ),
         &mut CohereCitationBudget::default(),
         &[],
@@ -181,8 +181,8 @@ fn crossing_citations_split_without_stale_raw_coordinates() {
     assert_eq!(
         wire,
         vec![
-            busbar_contract::json::json!({"start":3,"end":5,"text":"lo","sources":[]}),
-            busbar_contract::json::json!({"start":5,"end":8,"text":"wor","sources":[]})
+            busbar_plugin_sdk::json::json!({"start":3,"end":5,"text":"lo","sources":[]}),
+            busbar_plugin_sdk::json::json!({"start":5,"end":8,"text":"wor","sources":[]})
         ]
     );
 }

@@ -6,7 +6,7 @@
 
 use crate::codec::framework::STREAM_ABORT_DETAIL;
 use crate::codec::ir::dialect::{
-    line_spans, parse_sse_frame_checked, sse_data_start, write_sse_frame, SSE_DONE_FRAME,
+    line_spans, parse_sse_frame_checked, sse_data_start, write_sse_frame_bytes, SSE_DONE_FRAME,
     SSE_DONE_SENTINEL,
 };
 use crate::codec::ir::{IrDelta, IrStreamEvent};
@@ -18,6 +18,15 @@ use std::borrow::Cow;
 
 /// The terminal error a mid-stream upstream failure records when its reader carried no signal.
 const UPSTREAM_STREAM_ERROR: &str = "upstream stream error";
+
+/// One frame's bytes onto `out`: a binary event-stream frame for an event-stream ingress, else SSE.
+fn frame_bytes(out: &mut Vec<u8>, eventstream: bool, event_type: &str, data: &[u8]) {
+    if eventstream {
+        out.extend_from_slice(&crate::codec::eventstream::encode_frame(event_type, data));
+    } else {
+        write_sse_frame_bytes(out, event_type, data);
+    }
+}
 
 /// Pure cross-protocol response-stream translator. Feed egress-protocol SSE bytes, get ingress
 /// SSE bytes: `egress.reader().read_response_events` (wire to IR, stateful fan-out) composed with
@@ -57,6 +66,13 @@ pub struct StreamTranslate {
     /// and finish flush) live behind this vtable in the owning protocol's module
     /// ([`StreamFraming`]).
     framing: Box<dyn StreamFraming>,
+    /// The frames one translated event became, kept across events so the buffer is reused.
+    frames: crate::codec::proto_codec::Frames,
+    /// A frame the framing rewrote as bytes, and its trailing frame (reused across frames).
+    frame_edit: Vec<u8>,
+    frame_trailing: Vec<u8>,
+    /// One far-end frame's IR events, read into this list (reused across frames, emptied per read).
+    frame_events: Vec<IrStreamEvent>,
     bedrock_gemini: Option<BedrockGeminiStream>,
     bedrock_redacted: Option<RedactedStream>,
     /// A terminal frame was emitted by the Bedrock-to-Anthropic redacted block translator.
@@ -105,9 +121,9 @@ pub struct StreamTranslate {
     /// The model a cross-protocol stream reports when the far end names none: the name the caller
     /// sent ([`StreamTranslate::set_reported_model`]). Never set on a same-protocol stream.
     reported_model: Option<String>,
-    /// Test-only: counts frames that reached the `crate::codec::json::legacy::parse_str` DOM parse in the
-    /// SSE loop, proving the same-proto read probe elides the parse for frames with no usage or
-    /// failure.
+    /// Test-only: counts the SSE frames whose bridge tree was built (the one DOM parse a frame may
+    /// take, [`super::proto_codec::StreamFrame::tree`]), proving the same-proto read probe elides
+    /// the parse for frames with no usage or failure.
     #[cfg(test)]
     pub decode_calls: std::cell::Cell<usize>,
 }
@@ -167,6 +183,10 @@ impl StreamTranslate {
             ingress_eventstream,
             started_at: None,
             framing,
+            frames: crate::codec::proto_codec::Frames::default(),
+            frame_edit: Vec::new(),
+            frame_trailing: Vec::new(),
+            frame_events: Vec::new(),
             bedrock_gemini,
             bedrock_redacted,
             bedrock_redacted_terminal: None,
@@ -213,7 +233,24 @@ impl StreamTranslate {
 
     /// Forward the original ingress request body to the ingress writer for the stream's life.
     pub fn set_request_echo(&mut self, ingress_request_body: &serde_json::Value) {
-        self.ingress.writer().set_request_echo(ingress_request_body);
+        // The echo the IR kept is a tree: written once as the document the writer reads (cold: a
+        // buffered answer re-emitted as a stream).
+        let buf = crate::codec::proto_codec::DocBuf::new(
+            crate::codec::json::legacy::to_vec(ingress_request_body).unwrap_or_default(),
+        );
+        if let Some(doc) = buf.doc() {
+            self.ingress.writer().set_request_echo_doc(doc);
+        }
+    }
+
+    /// The writer's request echo over the caller's checked document (A2 request-body read seam).
+    pub fn set_request_echo_doc(
+        &mut self,
+        ingress_request_body: crate::codec::proto_codec::Doc<'_>,
+    ) {
+        self.ingress
+            .writer()
+            .set_request_echo_doc(ingress_request_body);
     }
 
     /// Hand a cross-protocol stream the model it reports when the far end names none (the name the
@@ -240,15 +277,14 @@ impl StreamTranslate {
     fn translate_event(
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
-        event_type: &str,
-        data: &serde_json::Value,
+        frame: super::proto_codec::StreamFrame<'_>,
         out: &mut Vec<u8>,
     ) {
         if self.egress.name_static() == super::proto_codec::PROTO_OPENAI
             && (self.encoding_failed || self.upstream_error)
         {
-            self.recover_unread_stream_usage(event_type, data, &[]);
-            if let Some(error) = registry::chat_stream_error(data) {
+            self.recover_unread_stream_usage(frame, &[]);
+            if let Some(error) = registry::chat_stream_error(frame) {
                 self.record_upstream_error(error.provider_signal);
             }
             return;
@@ -263,37 +299,42 @@ impl StreamTranslate {
         let reader = self.egress.reader();
         let staging = self.bedrock_redacted.as_mut();
         let open_blocks = &self.open_blocks;
-        let events = crate::codec::ir::drops::read_stream_frame(
+        // The frame's events are read into the stream's reused list, then drained out of it.
+        let mut events = std::mem::take(&mut self.frame_events);
+        events.clear();
+        let read = crate::codec::ir::drops::read_stream_frame(
             seam,
             reader,
-            event_type,
-            data,
+            frame,
             &mut self.decode,
             |state| {
                 if let Some(staging) = staging {
-                    if let Some(events) = staging.read(event_type, data, state, open_blocks)? {
-                        return Ok(events);
+                    // The Bedrock redacted-block staging reads the frame's bridge tree.
+                    if staging.read(frame.event(), frame.tree(), state, open_blocks, &mut events)? {
+                        return Ok(());
                     }
+                    // Not staged: the reader reads the frame afresh.
+                    events.clear();
                 }
-                Ok(reader.read_response_events(host, event_type, data, state))
+                reader.read_response_frame_events(host, frame, state, &mut events);
+                Ok(())
             },
         );
-        let events = match events {
-            Ok(events) => events,
-            Err(error) => {
-                self.recover_unread_stream_usage(event_type, data, &[]);
-                self.fail_bedrock_redacted(host, error, out);
-                return;
-            }
-        };
-        self.recover_unread_stream_usage(event_type, data, &events);
+        if let Err(error) = read {
+            self.frame_events = events;
+            self.recover_unread_stream_usage(frame, &[]);
+            self.fail_bedrock_redacted(host, error, out);
+            return;
+        }
+        self.recover_unread_stream_usage(frame, &events);
         if let Some(detail) = self.decode.chat_stream_tools.failure {
+            self.frame_events = events;
             self.fail_chat_stream(host, detail, out);
             return;
         }
         let failed_before_frame = self.upstream_error;
         let mut saw_stop = false;
-        for ev in events {
+        for ev in events.drain(..) {
             let is_stop = matches!(ev, IrStreamEvent::MessageStop);
             saw_stop |= is_stop;
             if !failed_before_frame && self.upstream_error && !self.message_stopped && is_stop {
@@ -303,8 +344,9 @@ impl StreamTranslate {
                 self.translate_ir_event(host, ingress_name, ev, out);
             }
         }
+        self.frame_events = events;
         self.note_source_frame(saw_stop);
-        self.capture_responses_frame(event_type, data, saw_stop);
+        self.capture_responses_frame(frame, saw_stop);
     }
 
     /// Note a far-end frame its dialect's reader closed the message on (`closed`): that dialect's own
@@ -363,7 +405,7 @@ impl StreamTranslate {
         self.pending_stop = false;
         self.terminal_error = Some(Cow::Borrowed(detail));
         let error = IrError {
-            class: busbar_contract::upstream::StatusClass::ServerError,
+            class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
             provider_signal: Some(String::from(detail)),
             retry_after: None,
         };
@@ -390,7 +432,7 @@ impl StreamTranslate {
         self.bedrock_redacted = None;
         let detail = error.detail();
         let err = IrError {
-            class: busbar_contract::upstream::StatusClass::ServerError,
+            class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
             provider_signal: Some(detail.to_owned()),
             retry_after: None,
         };
@@ -398,9 +440,14 @@ impl StreamTranslate {
             self.close_failed_blocks(host, out);
             self.encoding_failed = true;
             self.terminal_error = Some(Cow::Borrowed(detail));
-            if let Some((event, data)) = self.terminal_error_frame(host, &err) {
-                write_sse_frame(out, &event, &data);
+            let mut frames = std::mem::take(&mut self.frames);
+            frames.clear();
+            if self.terminal_error_frame_into(host, &err, &mut frames) {
+                if let Some((event, data)) = frames.iter().next() {
+                    write_sse_frame_bytes(out, event, data);
+                }
             }
+            self.frames = frames;
         } else {
             self.translate_ir_event(
                 host,
@@ -757,8 +804,7 @@ impl StreamTranslate {
     /// usage-bearing IR event keeps its existing read, warning, backfill and writer path.
     fn recover_unread_stream_usage(
         &mut self,
-        event_type: &str,
-        data: &serde_json::Value,
+        frame: super::proto_codec::StreamFrame<'_>,
         events: &[crate::codec::ir::IrStreamEvent],
     ) {
         if events.iter().any(|event| {
@@ -770,7 +816,7 @@ impl StreamTranslate {
         }) {
             return;
         }
-        match self.egress.reader().recover_stream_usage(event_type, data) {
+        match self.egress.reader().recover_frame_usage(frame) {
             Some(super::proto_codec::ReportedStreamUsage::Start(usage)) => {
                 self.start_usage = Some(usage.clone());
                 self.fold_reported_usage(&usage);
@@ -786,12 +832,15 @@ impl StreamTranslate {
     }
 
     // Account for the complete accepted terminal frame before sealing its source.
-    fn capture_responses_frame(&mut self, event: &str, data: &serde_json::Value, saw_stop: bool) {
+    fn capture_responses_frame(
+        &mut self,
+        frame: super::proto_codec::StreamFrame<'_>,
+        saw_stop: bool,
+    ) {
         if registry::has_terminal_usage_snapshot(self.egress.name_static()) {
             registry::capture_tool_usage(
                 self.egress.name_static(),
-                event,
-                data,
+                frame,
                 saw_stop,
                 &mut self.decode,
                 &mut self.last_usage,
@@ -806,21 +855,20 @@ impl StreamTranslate {
     fn extract_usage_only(
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
-        event_type: &str,
-        data: &serde_json::Value,
+        frame: super::proto_codec::StreamFrame<'_>,
     ) {
         if self.egress.name_static() == super::proto_codec::PROTO_OPENAI {
-            if let Some(error) = registry::chat_stream_error(data) {
+            if let Some(error) = registry::chat_stream_error(frame) {
                 self.record_upstream_error(error.provider_signal);
             }
-            if let Some(usage) = registry::chat_stream_usage(data) {
+            if let Some(usage) = registry::chat_stream_usage(frame) {
                 self.fold_reported_usage(&usage);
             }
             return;
         }
         if self.egress.name_static() == super::proto_codec::PROTO_GEMINI {
             if let Some(error) =
-                registry::observe_native_stream_usage(data, &mut self.decode.gemini_usage)
+                registry::observe_stream_frame_usage(frame, &mut self.decode.gemini_usage)
             {
                 self.record_upstream_error(error.provider_signal);
             }
@@ -828,13 +876,15 @@ impl StreamTranslate {
             self.note_source_frame(self.decode.gemini_usage.ended());
             return;
         }
-        let events =
-            self.egress
-                .reader()
-                .read_response_events(host, event_type, data, &mut self.decode);
-        self.recover_unread_stream_usage(event_type, data, &events);
+        // The frame's events are read into the stream's reused list, then drained out of it.
+        let mut events = std::mem::take(&mut self.frame_events);
+        events.clear();
+        self.egress
+            .reader()
+            .read_response_frame_events(host, frame, &mut self.decode, &mut events);
+        self.recover_unread_stream_usage(frame, &events);
         let mut saw_stop = false;
-        for ev in events {
+        for ev in events.drain(..) {
             saw_stop |= matches!(ev, IrStreamEvent::MessageStop);
             if let crate::codec::ir::IrStreamEvent::MessageStart { usage: Some(u), .. } = &ev {
                 self.start_usage = Some(u.clone());
@@ -852,8 +902,17 @@ impl StreamTranslate {
                 self.fold_reported_usage(&trailing);
             }
         }
+        self.frame_events = events;
         self.note_source_frame(saw_stop);
-        self.capture_responses_frame(event_type, data, saw_stop);
+        self.capture_responses_frame(frame, saw_stop);
+    }
+
+    /// Test-only: count the frame whose bridge tree `tree` holds, when a consumer built it.
+    #[cfg(test)]
+    fn count_tree_build(&self, tree: &super::proto_codec::TreeCell) {
+        if tree.get().is_some() {
+            self.decode_calls.set(self.decode_calls.get() + 1);
+        }
     }
 
     fn record_upstream_error(&mut self, signal: Option<String>) {
@@ -914,9 +973,17 @@ impl StreamTranslate {
             }
             _ => None,
         };
+        // Every stream takes the writer's bytes into the frame buffer it keeps; the framing edits
+        // each frame's bytes (`edit_frame_bytes`).
+        let mut frames = std::mem::take(&mut self.frames);
+        frames.clear();
+        let write =
+            |writer: &dyn crate::codec::proto_codec::ProtocolWriter,
+             frames: &mut crate::codec::proto_codec::Frames|
+             -> Result<(), IrError> { writer.write_response_frames(host, ev, frames) };
         let encoded = if self.ingress.name_static() == self.egress.name_static() {
             crate::codec::ir::drops::with_block_origin(origin.as_ref(), || {
-                self.ingress.writer().try_write_response_events(host, ev)
+                write(self.ingress.writer(), &mut frames)
             })
         } else {
             let mut dropped = std::mem::take(&mut self.decode.dropped);
@@ -927,67 +994,83 @@ impl StreamTranslate {
             };
             let encoded = crate::codec::ir::drops::scope_more(seam, &mut dropped, || {
                 crate::codec::ir::drops::with_block_origin(origin.as_ref(), || {
-                    self.ingress.writer().try_write_response_events(host, ev)
+                    write(self.ingress.writer(), &mut frames)
                 })
             });
             self.decode.dropped = dropped;
             encoded
         };
-        let frames = match encoded {
-            Ok(frames) => frames,
-            Err(error) => {
-                self.bedrock_redacted = None;
-                let native = self.ingress.writer().encoding_error_frame(host, &error);
-                self.encoding_failed = true;
-                if self.terminal_error.is_none() {
-                    self.terminal_error = error.provider_signal.map(Cow::Owned);
-                }
+        if let Err(error) = encoded {
+            self.bedrock_redacted = None;
+            frames.clear();
+            let native = self
+                .ingress
+                .writer()
+                .encoding_error_frame_into(host, &error, &mut frames);
+            self.encoding_failed = true;
+            if self.terminal_error.is_none() {
+                self.terminal_error = error.provider_signal.map(Cow::Owned);
+            }
 
-                if let Some((kind, frame)) = native {
-                    write_sse_frame(out, &kind, &frame);
-                    return;
+            if native {
+                for (kind, frame) in frames.iter() {
+                    write_sse_frame_bytes(out, kind, frame);
                 }
-                let error = if let crate::codec::ir::IrStreamEvent::Error(original) = ev {
-                    self.ingress.writer().write_error(
-                        host,
-                        500,
-                        "server_error",
-                        original
-                            .provider_signal
-                            .as_deref()
-                            .unwrap_or(UPSTREAM_STREAM_ERROR),
-                    )
-                } else {
-                    self.ingress.writer().encoding_failure(host)
-                };
-                write_sse_frame(out, "error", &error);
+                self.frames = frames;
                 return;
             }
-        };
+            out.extend_from_slice(b"event: error\ndata: ");
+            if let crate::codec::ir::IrStreamEvent::Error(original) = ev {
+                self.ingress.writer().write_error_into(
+                    host,
+                    500,
+                    "server_error",
+                    original
+                        .provider_signal
+                        .as_deref()
+                        .unwrap_or(UPSTREAM_STREAM_ERROR),
+                    out,
+                );
+            } else {
+                self.ingress.writer().encoding_failure_into(host, out);
+            }
+            out.extend_from_slice(b"\n\n");
+            self.frames = frames;
+            return;
+        }
+        let produced = !frames.is_empty();
         // One clock read per translated event: every frame it fans out to carries the same latency.
-        let elapsed_ms = if self.ingress_eventstream && !frames.is_empty() {
+        let elapsed_ms = if self.ingress_eventstream && produced {
             self.started_at
                 .zip(host.monotonic_ns())
                 .map(|(start, now)| now.saturating_sub(start) / 1_000_000)
         } else {
             None
         };
-        for (out_et, mut out_data) in frames {
-            if self.ingress_eventstream {
-                self.framing
-                    .inject_streaming_metrics(&out_et, &mut out_data, elapsed_ms);
-                let payload = crate::codec::json::legacy::to_vec(&out_data).unwrap_or_default();
-
-                out.extend_from_slice(&crate::codec::eventstream::encode_frame(&out_et, &payload));
+        let mut edited = std::mem::take(&mut self.frame_edit);
+        let mut trailing = std::mem::take(&mut self.frame_trailing);
+        for (out_et, written) in frames.iter() {
+            edited.clear();
+            trailing.clear();
+            let data = if self.framing.edit_frame_bytes(
+                out_et,
+                written,
+                elapsed_ms,
+                &mut edited,
+                &mut trailing,
+            ) {
+                edited.as_slice()
             } else {
-                if let Some(trailing) = self.framing.on_egress_chunk(&mut out_data) {
-                    write_sse_frame(out, &out_et, &out_data);
-                    write_sse_frame(out, &out_et, &trailing);
-                    continue;
-                }
-                write_sse_frame(out, &out_et, &out_data);
+                written
+            };
+            frame_bytes(out, self.ingress_eventstream, out_et, data);
+            if !trailing.is_empty() {
+                frame_bytes(out, self.ingress_eventstream, out_et, &trailing);
             }
         }
+        self.frame_edit = edited;
+        self.frame_trailing = trailing;
+        self.frames = frames;
     }
 
     /// Close every block awaiting a stop. `mem::take` first so re-entrant `emit_ir_event` calls
@@ -1184,23 +1267,22 @@ impl StreamTranslate {
             if self.same_proto && !self.egress.reader().same_proto_reads(&event_type, &payload) {
                 continue;
             }
-            let Ok(mut data) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+            // The payload's view: refused exactly where its tree parse refused; the tree (the
+            // `:event-type` header folded in as `type`) is built only for a consumer that bridges.
+            let tree = super::proto_codec::TreeCell::new();
+            let Some(frame) =
+                super::proto_codec::StreamFrame::eventstream(&event_type, &payload, &tree)
+            else {
                 if !self.same_proto {
                     self.abort();
                     break;
                 }
                 continue;
             };
-            if let Some(obj) = data.as_object_mut() {
-                obj.insert(
-                    "type".to_string(),
-                    serde_json::Value::String(event_type.clone()),
-                );
-            }
             if self.same_proto {
-                self.extract_usage_only(host, &event_type, &data);
+                self.extract_usage_only(host, frame);
             } else {
-                self.translate_event(host, &event_type, &data, &mut out);
+                self.translate_event(host, frame, &mut out);
             }
         }
 
@@ -1294,12 +1376,16 @@ impl StreamTranslate {
                 self.abort();
                 break;
             }
+            // The frame's view: refused exactly where its tree parse refused (one scan, no tree);
+            // the tree (`prepare_stream_event` applied) is built once, only if a consumer bridges.
+            let tree = super::proto_codec::TreeCell::new();
             if !self.same_proto {
-                #[cfg(test)]
-                self.decode_calls.set(self.decode_calls.get() + 1);
-                let Ok(mut value) =
-                    crate::codec::json::legacy::parse_str::<serde_json::Value>(&data)
-                else {
+                let Some(view) = super::proto_codec::StreamFrame::sse(
+                    self.egress.name_static(),
+                    event_type,
+                    &data,
+                    &tree,
+                ) else {
                     if self.egress.name_static() == super::proto_codec::PROTO_OPENAI {
                         self.fail_chat_stream(host, STREAM_ABORT_DETAIL, &mut out);
                         continue;
@@ -1307,13 +1393,9 @@ impl StreamTranslate {
                     self.abort();
                     break;
                 };
-                registry::prepare_stream_event(
-                    self.egress.name_static(),
-                    data.as_bytes(),
-                    event_type,
-                    &mut value,
-                );
-                self.translate_event(host, event_type, &value, &mut out);
+                self.translate_event(host, view, &mut out);
+                #[cfg(test)]
+                self.count_tree_build(&tree);
                 continue;
             }
             self.ingress
@@ -1325,20 +1407,17 @@ impl StreamTranslate {
                     .reader()
                     .same_proto_reads(event_type, data.as_bytes());
             if reads {
-                #[cfg(test)]
-                self.decode_calls.set(self.decode_calls.get() + 1);
-                let Ok(mut value) =
-                    crate::codec::json::legacy::parse_str::<serde_json::Value>(&data)
-                else {
+                let Some(view) = super::proto_codec::StreamFrame::sse(
+                    self.egress.name_static(),
+                    event_type,
+                    &data,
+                    &tree,
+                ) else {
                     continue;
                 };
-                registry::prepare_stream_event(
-                    self.egress.name_static(),
-                    data.as_bytes(),
-                    event_type,
-                    &mut value,
-                );
-                self.extract_usage_only(host, event_type, &value);
+                self.extract_usage_only(host, view);
+                #[cfg(test)]
+                self.count_tree_build(&tree);
             }
 
             let edit = self.framing.same_proto_edit(data.as_bytes());
@@ -1444,7 +1523,9 @@ impl StreamTranslate {
     }
 
     /// Frame a terminal mid-stream error through the live ingress writer this translator has driven
-    /// since the first frame, the one that latched the stream's identity.
+    /// since the first frame, the one that latched the stream's identity (test view of
+    /// [`Self::terminal_error_frame_into`]).
+    #[cfg(test)]
     pub fn terminal_error_frame(
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -1452,6 +1533,19 @@ impl StreamTranslate {
     ) -> Option<(String, serde_json::Value)> {
         self.bedrock_redacted = None;
         self.ingress.writer().write_error_frame(host, err)
+    }
+
+    /// Frame a terminal mid-stream error through the live ingress writer this translator has driven
+    /// since the first frame, the one that latched the stream's identity, appending it to `out`;
+    /// `false` when the writer frames none.
+    pub fn terminal_error_frame_into(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        err: &IrError,
+        out: &mut crate::codec::proto_codec::Frames,
+    ) -> bool {
+        self.bedrock_redacted = None;
+        self.ingress.writer().write_error_frame_into(host, err, out)
     }
 
     /// Abandon the stream as unrecoverable: release the reassembly buffer, set `aborted` so further
@@ -1544,7 +1638,7 @@ impl StreamTranslate {
 
             // TODO(cold): an aborted stream closes on its abort detail.
             let err = IrError {
-                class: busbar_contract::upstream::StatusClass::ServerError,
+                class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
                 provider_signal: Some(ABORT_DETAIL.to_string()),
                 retry_after: None,
             };

@@ -33,7 +33,7 @@ fn an_error_map_warning_allows_synchronous_subscriber_reentry() {
         let signal = crate::exchange::reply::failure::normalize(503, &raw, &map);
         assert_eq!(
             signal.class,
-            busbar_contract::upstream::StatusClass::ServerError
+            busbar_plugin_sdk::upstream::StatusClass::ServerError
         );
     });
     assert_eq!(count.load(Ordering::Relaxed), 1);

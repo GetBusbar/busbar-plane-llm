@@ -6,7 +6,7 @@ use crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH;
 use crate::codec::protocol::{HeadFields, KIND_AUTHENTICATION};
 use crate::sdk::operation::OpVerb;
 use crate::sdk::upstream::{CanonicalSignal, RawUpstreamError};
-use busbar_contract::upstream::{Disposition, StatusClass};
+use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
 
 use super::super::decl;
 use super::super::refuse::{render, Rendered};

@@ -7,15 +7,15 @@
 //! `super::proto_codec::protocol_for(proto).writer()`, without downcasting the request handle.
 
 use crate::codec::cells::{CodecError, IngressReject, OperationHandler};
-use crate::codec::cells::{EgressWire, TranslatedResponse};
+use crate::codec::cells::{EgressShape, EgressWire, ResponseMetrics, TranslatedResponse};
 use crate::codec::egress_prep::EgressPrep;
 use crate::codec::ir::drops::{self, Dropped};
 use crate::codec::ir::{IrReasoningAsk, IrRequest, IrResponse};
 use crate::sdk::ir::facts::IrFacts;
 use crate::sdk::ir::handle::sealed::Sealed;
 use crate::sdk::ir::handle::IrHandle;
-use busbar_contract::billing::Billing;
-use busbar_contract::SlabBytes;
+use busbar_plugin_sdk::billing::Billing;
+use busbar_plugin_sdk::bounded::SlabBytes;
 use serde_json::Value;
 
 /// Gemini's server-side context-cache reference: a request member no other dialect can carry.
@@ -181,7 +181,11 @@ pub fn chat_prepare_for_egress(ir: &mut IrRequest, prep: &EgressPrep) {
         }
     }
 
-    for hosted in ir.tools.iter().filter_map(|t| t.hosted.as_ref()) {
+    for hosted in ir
+        .tools
+        .iter()
+        .filter_map(|t| t.hosted.as_ref().map(crate::codec::ir::IrJson::tree))
+    {
         let path = if prep.ingress_protocol == super::registry::PROTO_GEMINI {
             hosted
                 .as_object()
@@ -250,11 +254,11 @@ pub(crate) fn drop_request_extra(ir: &mut IrRequest, ingress_protocol: &str) {
     }
 
     let paths = super::proto_codec::with_reader(ingress_protocol, |r| {
-        drops::extra_paths(&ir.extra, r.grammar().parked, |path| {
+        drops::extra_paths(ir.extra.tree(), r.grammar().parked, |path| {
             crate::codec::carry::crosses(r.grammar().request_map, path)
         })
     })
-    .unwrap_or_else(|| drops::extra_paths(&ir.extra, &[], |_| false));
+    .unwrap_or_else(|| drops::extra_paths(ir.extra.tree(), &[], |_| false));
     for path in paths {
         drops::note(Dropped::new(
             path,
@@ -270,9 +274,17 @@ pub(crate) fn drop_request_extra(ir: &mut IrRequest, ingress_protocol: &str) {
 
 /// What a translate attempt's answer drops: the far end's vendor-scoped response metadata, content
 /// blocks its reader does not model, and every other member its dialect does not carry (the answer
-/// walk), each named by wire path.
-pub fn drop_untranslatable_response(egress_protocol: &str, body: &Value) {
-    crate::codec::dialect::drop_untranslatable_response_metadata(egress_protocol, body);
+/// walk), each named by wire path. Only an open translate attempt notes a drop, so the answer's
+/// tree (which the walks read) is not built for a same-protocol answer.
+pub fn drop_untranslatable_response(
+    egress_protocol: &str,
+    answer: crate::codec::proto_codec::AnswerDoc<'_>,
+) {
+    if !drops::is_open() {
+        return;
+    }
+    let body = answer.tree();
+    crate::codec::dialect::drop_untranslatable_response_metadata(egress_protocol, answer.raw());
     super::proto_codec::with_reader(egress_protocol, |r| {
         drops::note_unmodelled_blocks(
             r.grammar().response_blocks,
@@ -379,12 +391,12 @@ impl IrHandle for ChatReqHandle {
         Ok(())
     }
     fn egress_dropped_controls(&self, egress_proto: &str) -> Vec<&'static str> {
-        super::proto_codec::protocol_for(egress_proto)
-            .map(|p| {
-                p.writer()
-                    .dropped_egress_controls_for_lane(&self.0, &self.1)
-            })
-            .unwrap_or_default()
+        let mut dropped = Vec::new();
+        if let Some(p) = super::proto_codec::protocol_for(egress_proto) {
+            p.writer()
+                .dropped_egress_controls_for_lane(&self.0, &self.1, &mut dropped);
+        }
+        dropped
     }
     fn write_egress_request(
         &mut self,
@@ -398,21 +410,80 @@ impl IrHandle for ChatReqHandle {
                 if !writer.carries_image_detail() {
                     warn_dropped_image_details(&self.0);
                 }
-                match writer.try_write_request_contract(host, &self.0, model, &self.1) {
-                    Ok(Some(value)) => EgressWire::Json(value),
-                    Ok(None) => EgressWire::Unrepresentable {
-                        reason: "request encoding failed".into(),
+                // The unshaped body as the contract's tree (the router shapes it afterwards).
+                let lane = super::proto_codec::EgressLane {
+                    egress: egress_proto,
+                    model,
+                    caps: &self.1,
+                    shape: EgressShape::default(),
+                };
+                let mut out = Vec::new();
+                match writer.write_request_into(host, &self.0, &lane, &mut out) {
+                    Ok(()) => match crate::codec::json::parse::<crate::codec::json::Value>(&out) {
+                        Ok(value) => EgressWire::Json(value),
+                        Err(_) => EgressWire::Unrepresentable {
+                            reason: REQUEST_ENCODING_FAILED.into(),
+                        },
                     },
-                    Err(error) => EgressWire::Unrepresentable {
-                        reason: error
-                            .provider_signal
-                            .unwrap_or_else(|| "request encoding failed".into()),
+                    Err(
+                        super::proto_codec::WriteRefusal::Unencodable
+                        | super::proto_codec::WriteRefusal::Internal,
+                    ) => EgressWire::Unrepresentable {
+                        reason: REQUEST_ENCODING_FAILED.into(),
                     },
+                    Err(super::proto_codec::WriteRefusal::Ir(error)) => {
+                        EgressWire::Unrepresentable {
+                            reason: error
+                                .provider_signal
+                                .unwrap_or_else(|| "request encoding failed".into()),
+                        }
+                    }
                 }
             })
             .unwrap_or_else(|| EgressWire::Bytes(SlabBytes::default()))
     }
+    fn write_egress_body(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        egress_proto: &str,
+        model: &str,
+        shape: EgressShape,
+    ) -> EgressWire {
+        let Some(p) = super::proto_codec::protocol_for(egress_proto) else {
+            return EgressWire::Bytes(SlabBytes::default());
+        };
+        let writer = p.writer();
+        if !writer.carries_image_detail() {
+            warn_dropped_image_details(&self.0);
+        }
+        let lane = super::proto_codec::EgressLane {
+            egress: egress_proto,
+            model,
+            caps: &self.1,
+            shape,
+        };
+        let mut out = Vec::new();
+        match writer.write_request_into(host, &self.0, &lane, &mut out) {
+            Ok(()) => EgressWire::Body(out),
+            Err(super::proto_codec::WriteRefusal::Ir(error)) => EgressWire::Unrepresentable {
+                reason: error
+                    .provider_signal
+                    .unwrap_or_else(|| REQUEST_ENCODING_FAILED.into()),
+            },
+            Err(super::proto_codec::WriteRefusal::Unencodable) => EgressWire::Unrepresentable {
+                reason: REQUEST_ENCODING_FAILED.into(),
+            },
+            // The tree the bridge was handed did not read back: the router's own read of it
+            // refuses it as it always has (an internal answer).
+            Err(super::proto_codec::WriteRefusal::Internal) => {
+                self.write_egress_request(host, egress_proto, model)
+            }
+        }
+    }
 }
+
+/// The refusal a request that does not encode carries.
+const REQUEST_ENCODING_FAILED: &str = "request encoding failed";
 
 impl IrHandle for ChatRespHandle {
     fn billing(&self) -> Option<Billing> {
@@ -429,7 +500,7 @@ impl IrHandle for ChatRespHandle {
         Ok(())
     }
 
-    fn apply_request_echo(&mut self, ingress_request_body: &busbar_contract::json::Value) {
+    fn apply_request_echo(&mut self, ingress_request_body: &busbar_plugin_sdk::json::Value) {
         self.0.request_echo = crate::codec::json::legacy::from_contract(ingress_request_body);
     }
     /// Fill-only: names `model` (the name the caller sent, on a cross-protocol answer) when the far
@@ -450,8 +521,11 @@ impl IrHandle for ChatRespHandle {
     ) -> Option<Vec<u8>> {
         super::proto_codec::protocol_for(ingress_protocol)
             .and_then(|p| {
+                // The answer this re-emission becomes: the frames are written into it.
+                let mut frames = Vec::new();
                 p.writer()
-                    .wrap_buffered_as_stream(host, &self.0, elapsed_ms)
+                    .write_buffered_as_stream(host, &self.0, elapsed_ms, &mut frames)
+                    .then_some(frames)
             })
             .or_else(|| {
                 if self.2 {
@@ -482,16 +556,42 @@ impl IrHandle for ChatRespHandle {
         }
 
         match super::proto_codec::protocol_for(ingress_protocol) {
-            Some(p) => match p
-                .writer()
-                .try_write_response_contract(host, &self.0)
-                .ok()
-                .flatten()
-            {
-                Some(value) => TranslatedResponse::Json(value),
-                None => TranslatedResponse::Untranslatable,
-            },
+            Some(p) => {
+                let mut out = Vec::new();
+                match p
+                    .writer()
+                    .write_response_into(host, &self.0, None, &mut out)
+                {
+                    Ok(()) => crate::codec::json::parse::<crate::codec::json::Value>(&out)
+                        .map_or(TranslatedResponse::Untranslatable, TranslatedResponse::Json),
+                    Err(_) => TranslatedResponse::Untranslatable,
+                }
+            }
             None => TranslatedResponse::IngressUnsupported,
+        }
+    }
+    fn write_ingress_body(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ingress_protocol: &str,
+        ingress_serves_op: bool,
+        metrics: Option<ResponseMetrics>,
+    ) -> TranslatedResponse {
+        if !ingress_serves_op {
+            return TranslatedResponse::IngressUnsupported;
+        }
+        let Some(p) = super::proto_codec::protocol_for(ingress_protocol) else {
+            return TranslatedResponse::IngressUnsupported;
+        };
+        let mut out = Vec::new();
+        // Every refusal answers as the tree path's did: a document that does not cross, does not
+        // read back or does not serialize is not translatable.
+        match p
+            .writer()
+            .write_response_into(host, &self.0, metrics, &mut out)
+        {
+            Ok(()) => TranslatedResponse::Body(out),
+            Err(_) => TranslatedResponse::Untranslatable,
         }
     }
 }
@@ -532,7 +632,10 @@ fn display_text(e: &dyn std::fmt::Display) -> String {
 /// again only on this refusal path; the wire reader's own word stands when that parser takes them.
 /// A dialect refusal (Ir) takes the same path: the wire bound admits a document the parser refuses
 /// (its recursion limit), and that body keeps the parser's text.
-fn refused_text(body: &[u8], refused: &crate::codec::proto_codec::BodyRefused) -> String {
+pub(crate) fn refused_text(
+    body: &[u8],
+    refused: &crate::codec::proto_codec::BodyRefused,
+) -> String {
     use crate::codec::proto_codec::BodyRefused;
     match refused {
         BodyRefused::Tree(e) => display_text(e),
@@ -549,20 +652,49 @@ fn parser_text_or(body: &[u8], refusal: &dyn std::fmt::Debug) -> String {
     }
 }
 
+/// Count one whole-answer DOM build (test builds only).
+#[inline]
+fn counted_answer_dom() {
+    #[cfg(test)]
+    answer_dom_count::bump();
+}
+
 /// Validate a chat response once, retaining its provider-failure classification and usage tap.
 /// A caller needing output facts observes the same decoded IR before it is released.
 /// The third value is `true` when the dialect's reader REFUSED the body: any usage then given was
 /// recovered from a body the tap did not read (designer 1A, l8), never a block the tap read.
+///
+/// SR5 ASK-1: a dialect whose reader reads the answer where it lies
+/// ([`crate::codec::registry::reads_response_in_place`]: every chat dialect) is read so, with no
+/// shared tree and no copy of the answer; any other dialect reads it through the shared tree.
 pub(crate) fn inspect_response_usage(
     host: &dyn crate::codec::cells::CodecHost,
     ingress_protocol: &str,
     body: &[u8],
     observe_ir: impl FnOnce(&IrResponse),
-) -> (
+) -> Inspection {
+    inspect_response_usage_with(false, host, ingress_protocol, body, observe_ir)
+}
+
+/// What [`inspect_response_usage`] found: the far end reported a failure, the tap's usage (or its
+/// fault), and the dialect's reader refused the body.
+pub(crate) type Inspection = (
     bool,
-    Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>,
+    Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault>,
     bool,
-) {
+);
+
+/// [`inspect_response_usage`], or with `dom` the tree read every dialect took before SR5 ASK-1: the
+/// whole answer parsed into the shared tree and handed to the dialect's tree reader (which, for a
+/// reader that reads documents, writes it back to bytes). Production passes `false`; `true` is the
+/// reference the differential fuzz (`fuzzing::usage_dom`) and its seeded test compare against.
+pub(crate) fn inspect_response_usage_with(
+    dom: bool,
+    host: &dyn crate::codec::cells::CodecHost,
+    ingress_protocol: &str,
+    body: &[u8],
+    observe_ir: impl FnOnce(&IrResponse),
+) -> Inspection {
     let mut reported_failure = false;
     let mut refused = false;
     let tapped = (|| {
@@ -581,9 +713,14 @@ pub(crate) fn inspect_response_usage(
         {
             return Err(UsageTapFault::BadJson);
         }
-        let mut v = match crate::codec::json::legacy::parse::<Value>(body) {
-            Ok(v) => v,
-            Err(_e) => {
+        if !dom && crate::codec::registry::reads_response_in_place(ingress_protocol) {
+            // The answer read where it lies. `scan::valid` refuses exactly what the tree read refuses
+            // (SR5's differential proof), and over a body it accepts the reader's document check
+            // answers as it does over that tree written back to bytes (the same nesting, both UTF-8,
+            // both one document), and each in-place reader reads an accepted body as its tree read
+            // does (a body it does not read so goes to the tree read), so each outcome below is the
+            // tree read's.
+            if !crate::codec::wire::scan::valid(body) {
                 crate::codec::diagnostics::diag_debug!(crate::codec::diagnostics::USAGE_TAP_BAD_JSON,
                     protocol = ingress_protocol,
                     error = %crate::codec::json::parse_err_log(body.len()),
@@ -591,9 +728,61 @@ pub(crate) fn inspect_response_usage(
                 );
                 return Err(UsageTapFault::BadJson);
             }
+            return match p.reader().read_response_answer(host, body) {
+                Ok(ir) => {
+                    observe_ir(&ir);
+                    Ok(Some(ir.usage.to_token_usage()))
+                }
+                Err(refusal) => {
+                    use crate::codec::proto_codec::BodyRefused;
+                    refused = true;
+                    // A document the reader's check refused is the tree read's `ir_parse` refusal.
+                    reported_failure = match &refusal {
+                        BodyRefused::Ir(e) => {
+                            e.provider_signal.as_deref()
+                                != Some(crate::codec::framework::SIGNAL_IR_PARSE)
+                        }
+                        BodyRefused::Tree(_) | BodyRefused::Document(_) => false,
+                    };
+                    // Cold: only a refused answer is read again, for the usage the dialect recovers
+                    // from it independently (as the tree read did); its tree, when a bridging
+                    // reader builds one, is counted.
+                    let tree = crate::codec::proto_codec::TreeCell::new();
+                    let recovered = crate::codec::proto_codec::AnswerDoc::read(body, &tree)
+                        .and_then(|answer| {
+                            p.reader()
+                                .recover_response_usage_doc(answer.masked(ingress_protocol))
+                        });
+                    if tree.get().is_some() {
+                        counted_answer_dom();
+                    }
+                    if let Some(usage) = recovered {
+                        return Ok(Some(usage));
+                    }
+                    ::tracing::debug!(
+                        protocol = ingress_protocol,
+                        error = ?refusal,
+                        "usage tap: read_response failed to decode a same-protocol 2xx body; \
+                         billing 0 tokens for this request"
+                    );
+                    Err(UsageTapFault::Decode)
+                }
+            };
+        }
+        counted_answer_dom();
+        // The masked view: its bridge tree is the tree this read built before (`legacy::parse`,
+        // then the dialect's ambiguous-usage mask), built once for both reads below.
+        let cell = crate::codec::proto_codec::TreeCell::new();
+        let Some(answer) = crate::codec::proto_codec::AnswerDoc::read(body, &cell) else {
+            crate::codec::diagnostics::diag_debug!(crate::codec::diagnostics::USAGE_TAP_BAD_JSON,
+                protocol = ingress_protocol,
+                error = %crate::codec::json::parse_err_log(body.len()),
+                "usage tap: failed to parse a same-protocol 2xx body as JSON"
+            );
+            return Err(UsageTapFault::BadJson);
         };
-        crate::codec::registry::mask_ambiguous_usage(ingress_protocol, body, &mut v);
-        match p.reader().read_response(host, &v) {
+        let answer = answer.masked(ingress_protocol);
+        match p.reader().read_response_doc(host, answer) {
             Ok(ir) => {
                 observe_ir(&ir);
                 Ok(Some(ir.usage.to_token_usage()))
@@ -602,7 +791,7 @@ pub(crate) fn inspect_response_usage(
                 refused = true;
                 reported_failure =
                     e.provider_signal.as_deref() != Some(crate::codec::framework::SIGNAL_IR_PARSE);
-                if let Some(usage) = p.reader().recover_response_usage(&v) {
+                if let Some(usage) = p.reader().recover_response_usage_doc(answer) {
                     return Ok(Some(usage));
                 }
                 ::tracing::debug!(
@@ -629,14 +818,18 @@ impl OperationHandler for ChatOperation {
     fn taps_usage(&self) -> bool {
         true
     }
-    fn wants_stream(&self, body: &Value) -> bool {
-        body.get("stream")
-            .and_then(|s| s.as_bool())
+    fn wants_stream(&self, body: crate::codec::wire::Raw<'_>) -> bool {
+        body.member("stream")
+            .and_then(crate::codec::wire::Raw::as_bool)
             .unwrap_or(false)
     }
-    fn body_affinity_key<'a>(&self, body: &'a Value) -> Option<&'a str> {
-        body.get("system")
-            .and_then(|s| s.as_str())
+    fn body_affinity_key<'a>(
+        &self,
+        body: crate::codec::wire::Raw<'a>,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        use crate::codec::wire::Json as _;
+        body.member("system")
+            .and_then(|s| s.text())
             .filter(|s| !s.is_empty())
     }
     fn extract_usage(
@@ -644,7 +837,7 @@ impl OperationHandler for ChatOperation {
         host: &dyn crate::codec::cells::CodecHost,
         ingress_protocol: &str,
         body: &[u8],
-    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
         inspect_response_usage(host, ingress_protocol, body, |_| {}).1
     }
@@ -654,20 +847,22 @@ impl OperationHandler for ChatOperation {
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<Billing> {
-        let mut value = crate::codec::json::legacy::parse::<Value>(body).ok()?;
-        crate::codec::registry::mask_ambiguous_usage(self.0, body, &mut value);
-        let body = value;
+        let tree = crate::codec::proto_codec::TreeCell::new();
+        let answer = crate::codec::proto_codec::AnswerDoc::read(body, &tree)?.masked(self.0);
         let protocol = self.proto()?;
         let reader = protocol.reader();
 
-        if reader.read_response(host, &body).is_err_and(|error| {
+        if reader.read_response_doc(host, answer).is_err_and(|error| {
             error.provider_signal.as_deref() != Some(crate::codec::framework::SIGNAL_IR_PARSE)
         }) {
             return None;
         }
-        reader.recover_response_usage(&body).map(Billing::Tokens)
+        reader
+            .recover_response_usage_doc(answer)
+            .map(Billing::Tokens)
     }
 
+    #[cfg(test)]
     fn read_request_value(&self, v: &Value) -> Result<Box<dyn IrHandle>, IngressReject> {
         let p = self
             .proto()
@@ -677,6 +872,19 @@ impl OperationHandler for ChatOperation {
             .map(|r| Box::new(ChatReqHandle(r, Default::default())) as Box<dyn IrHandle>)
             .map_err(|e| IngressReject::BadRequest(debug_text(&e)))
     }
+    fn read_request_doc(
+        &self,
+        doc: crate::codec::proto_codec::Doc<'_>,
+    ) -> Result<Box<dyn IrHandle>, IngressReject> {
+        let p = self
+            .proto()
+            .ok_or_else(|| IngressReject::BadRequest(unknown_protocol(self.0)))?;
+        p.reader()
+            .read_request_doc(doc)
+            .map(|r| Box::new(ChatReqHandle(r, Default::default())) as Box<dyn IrHandle>)
+            .map_err(|e| IngressReject::BadRequest(debug_text(&e)))
+    }
+    #[cfg(test)]
     fn read_response_value(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -687,6 +895,25 @@ impl OperationHandler for ChatOperation {
             .ok_or_else(|| CodecError::Malformed(unknown_protocol(self.0)))?;
         p.reader()
             .read_response(host, v)
+            .map(|r| {
+                Box::new(ChatRespHandle(
+                    r,
+                    crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+                    false,
+                )) as Box<dyn IrHandle>
+            })
+            .map_err(|e| CodecError::Malformed(debug_text(&e)))
+    }
+    fn read_response_doc(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
+    ) -> Result<Box<dyn IrHandle>, CodecError> {
+        let p = self
+            .proto()
+            .ok_or_else(|| CodecError::Malformed(unknown_protocol(self.0)))?;
+        p.reader()
+            .read_response_doc(host, answer)
             .map(|r| {
                 Box::new(ChatRespHandle(
                     r,
@@ -732,5 +959,33 @@ impl OperationHandler for ChatOperation {
                 )) as Box<dyn IrHandle>
             })
             .map_err(|refused| CodecError::Malformed(refused_text(wire, &refused)))
+    }
+}
+
+/// Test-only: how many trees (DOMs) of a whole answer this thread's usage taps have built. The tree
+/// read also re-serializes the answer for a dialect reader that reads a document (a copy of the
+/// answer), so one count is one tree and one copy. SR5 ASK-1: a buffered same-dialect answer whose
+/// reader reads in place builds none.
+#[cfg(test)]
+pub(crate) mod answer_dom_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One answer DOM was built.
+    pub(crate) fn bump() {
+        BUILDS.with(|b| b.set(b.get() + 1));
+    }
+
+    /// The count since the last [`reset`].
+    pub(crate) fn builds() -> usize {
+        BUILDS.with(Cell::get)
+    }
+
+    /// Start counting from zero.
+    pub(crate) fn reset() {
+        BUILDS.with(|b| b.set(0));
     }
 }

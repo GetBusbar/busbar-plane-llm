@@ -7,7 +7,7 @@
 
 use super::read::{key_is, past_ws, Raw, Str, Unescaped};
 use super::write::{push_string, put_lexeme_bytes};
-use busbar_contract::spans::{scan, string_end, value_end};
+use busbar_plugin_sdk::spans::{scan, string_end, value_end};
 
 /// One member of an object being re-spelled: where its name and its value lie.
 #[derive(Clone, Copy, Debug)]

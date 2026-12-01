@@ -30,7 +30,7 @@ fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// The boundary, off the `Content-Type`: the one thing that says where a part begins. Every
 /// delimiter in the body is spelled from it, so a reader without it reads bytes that resemble parts.
-fn multipart_boundary(content_type: &str) -> Option<Cow<'_, str>> {
+fn multipart_boundary(content_type: &str) -> Option<ParamValue<'_>> {
     parameter(content_type, "boundary").filter(|value| !value.is_empty())
 }
 
@@ -53,21 +53,90 @@ fn split_params(value: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn parameter_value(value: &str) -> Option<Cow<'_, str>> {
+/// A header parameter's value where it lies: a token, or a quoted string's inner text in which every
+/// backslash escapes the character after it (a token holds none). It is read decoded and never
+/// copied: [`parameter_value`] has checked it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ParamValue<'a>(&'a str);
+
+impl<'a> ParamValue<'a> {
+    /// The decoded bytes: the text with each escaping backslash left out. A backslash byte never
+    /// lies inside a multi-byte character, so this is the text decoded character by character.
+    fn bytes(self) -> impl Iterator<Item = u8> + 'a {
+        let mut escaping = false;
+        self.0.bytes().filter(move |&b| {
+            if escaping {
+                escaping = false;
+                true
+            } else {
+                escaping = b == b'\\';
+                !escaping
+            }
+        })
+    }
+
+    /// Whether the decoded value is empty (exactly when the text is: an escape decodes to its
+    /// character).
+    fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The decoded value's length in bytes.
+    fn len(self) -> usize {
+        self.bytes().count()
+    }
+
+    /// Whether `hay` begins with the decoded value.
+    fn prefixes(self, hay: &[u8]) -> bool {
+        let mut hay = hay.iter();
+        self.bytes().all(|b| hay.next() == Some(&b))
+    }
+
+    /// Whether the decoded value is `text`.
+    pub(crate) fn is(self, text: &str) -> bool {
+        self.bytes().eq(text.bytes())
+    }
+
+    /// The first of `names` the decoded value is.
+    pub(crate) fn known(self, names: &[&'static str]) -> Option<&'static str> {
+        names.iter().copied().find(|name| self.is(name))
+    }
+}
+
+/// The decoded value.
+impl core::fmt::Display for ParamValue<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use core::fmt::Write as _;
+        let mut chars = self.0.chars();
+        while let Some(c) = chars.next() {
+            let c = match c {
+                '\\' => match chars.next() {
+                    Some(escaped) => escaped,
+                    None => break,
+                },
+                c => c,
+            };
+            f.write_char(c)?;
+        }
+        Ok(())
+    }
+}
+
+/// The value of one parameter (`token` or `"quoted string"`), checked: `None` for a malformed one.
+fn parameter_value(value: &str) -> Option<ParamValue<'_>> {
     let value = value.trim();
     if !value.starts_with('"') {
         let token = !value.is_empty()
             && value
                 .bytes()
                 .all(|b| b.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(&b));
-        return token.then_some(Cow::Borrowed(value));
+        return token.then_some(ParamValue(value));
     }
     let inner = value.strip_prefix('"')?.strip_suffix('"')?;
     if !inner.contains('\\') {
         return (!inner.contains('"') && !inner.chars().any(|c| c.is_control() && c != '\t'))
-            .then_some(Cow::Borrowed(inner));
+            .then_some(ParamValue(inner));
     }
-    let mut decoded = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
         let c = match c {
@@ -78,12 +147,11 @@ fn parameter_value(value: &str) -> Option<Cow<'_, str>> {
         if c.is_control() && c != '\t' {
             return None;
         }
-        decoded.push(c);
     }
-    Some(Cow::Owned(decoded))
+    Some(ParamValue(inner))
 }
 
-fn parameter<'a>(value: &'a str, attribute: &str) -> Option<Cow<'a, str>> {
+fn parameter<'a>(value: &'a str, attribute: &str) -> Option<ParamValue<'a>> {
     let mut found = None;
     for param in split_params(value).skip(1) {
         let Some((key, value)) = param.split_once('=') else {
@@ -101,7 +169,7 @@ fn parameter<'a>(value: &'a str, attribute: &str) -> Option<Cow<'a, str>> {
 
 /// Only the whole `name` parameter of Content-Disposition names a field. A filename, quoted
 /// semicolon or another header cannot supply it.
-pub(crate) fn multipart_field_name(headers: &str) -> Option<Cow<'_, str>> {
+pub(crate) fn multipart_field_name(headers: &str) -> Option<ParamValue<'_>> {
     for line in headers.split("\r\n") {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -115,18 +183,45 @@ pub(crate) fn multipart_field_name(headers: &str) -> Option<Cow<'_, str>> {
 
 /// Borrowed multipart segments, excluding delimiter lines but retaining the CRLF before each
 /// delimiter.
-pub(crate) struct MultipartSegments<'a> {
+pub(crate) struct MultipartSegments<'a, 'b> {
     body: &'a [u8],
-    delimiter: String,
+    /// The boundary parameter; every delimiter is `--` then this, decoded.
+    boundary: ParamValue<'b>,
+    /// The decoded boundary's length.
+    boundary_len: usize,
     next: Option<usize>,
     closed: bool,
 }
 
-impl MultipartSegments<'_> {
+impl MultipartSegments<'_, '_> {
+    /// The first `--boundary` in `hay`, spelled without building the delimiter string.
+    fn find_delimiter(&self, hay: &[u8]) -> Option<usize> {
+        let mut from = 0;
+        while let Some(at) = find_sub(&hay[from..], b"--") {
+            let at = from + at;
+            if self.boundary.prefixes(&hay[at + 2..]) {
+                return Some(at);
+            }
+            from = at + 1;
+        }
+        None
+    }
+
+    /// The delimiter `--boundary`'s length.
+    fn delimiter_len(&self) -> usize {
+        2 + self.boundary_len
+    }
+
+    /// Whether `text` begins with the delimiter.
+    fn starts_with_delimiter(&self, text: &str) -> bool {
+        text.strip_prefix("--")
+            .is_some_and(|rest| self.boundary.prefixes(rest.as_bytes()))
+    }
+
     fn delimiter_after(&self, mut at: usize) -> Option<(usize, usize, bool)> {
         while at < self.body.len() {
-            let start = at + find_sub(&self.body[at..], self.delimiter.as_bytes())?;
-            at = start + self.delimiter.len();
+            let start = at + self.find_delimiter(&self.body[at..])?;
+            at = start + self.delimiter_len();
             if start != 0 && !self.body[..start].ends_with(b"\r\n") {
                 continue;
             }
@@ -150,7 +245,7 @@ impl MultipartSegments<'_> {
     }
 }
 
-impl<'a> Iterator for MultipartSegments<'a> {
+impl<'a> Iterator for MultipartSegments<'a, '_> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -162,14 +257,15 @@ impl<'a> Iterator for MultipartSegments<'a> {
     }
 }
 
-pub(crate) fn multipart_segments<'a>(
-    content_type: &str,
+pub(crate) fn multipart_segments<'a, 'b>(
+    content_type: &'b str,
     body: &'a [u8],
-) -> Option<MultipartSegments<'a>> {
+) -> Option<MultipartSegments<'a, 'b>> {
     let boundary = multipart_boundary(content_type)?;
     let mut parts = MultipartSegments {
         body,
-        delimiter: format!("--{boundary}"),
+        boundary,
+        boundary_len: boundary.len(),
         next: None,
         closed: false,
     };
@@ -180,10 +276,19 @@ pub(crate) fn multipart_segments<'a>(
 }
 
 /// Rung 2 of the model ladder: the `model` form field of a multipart arrival, read as a document.
-pub fn multipart_model(content_type: &str, body: &[u8]) -> Option<String> {
-    multipart_field_value(content_type, body, "model", true)
-        .map(|value| String::from_utf8_lossy(value).trim().to_string())
-        .filter(|m| !m.is_empty())
+pub fn multipart_model<'a>(content_type: &str, body: &'a [u8]) -> Option<Cow<'a, str>> {
+    let value = String::from_utf8_lossy(multipart_field_value(content_type, body, "model", true)?);
+    let trimmed = match value {
+        Cow::Borrowed(text) => Cow::Borrowed(text.trim()),
+        // A lossy decode only owns when the bytes were not UTF-8; trim it in place.
+        Cow::Owned(mut text) => {
+            text.truncate(text.trim_end().len());
+            let lead = text.len() - text.trim_start().len();
+            text.drain(..lead);
+            Cow::Owned(text)
+        }
+    };
+    Some(trimmed).filter(|m| !m.is_empty())
 }
 
 /// The last form field, as the transcription reader resolves repeated format fields, borrowed
@@ -195,7 +300,7 @@ pub(crate) fn multipart_field<'a>(
 ) -> Option<&'a [u8]> {
     let mut found = None;
     let complete = visit_transcription_fields(content_type, body, |field, _, value| {
-        if field == name {
+        if field.is(name) {
             found = Some(value);
         }
     });
@@ -212,7 +317,7 @@ pub(crate) fn multipart_field<'a>(
 pub(crate) fn visit_transcription_fields<'a>(
     content_type: &str,
     body: &'a [u8],
-    mut each: impl FnMut(&str, Option<&str>, &'a [u8]),
+    mut each: impl FnMut(ParamValue<'_>, Option<&str>, &'a [u8]),
 ) -> bool {
     let Some(mut parts) = multipart_segments(content_type, body) else {
         return false;
@@ -237,7 +342,7 @@ pub(crate) fn visit_transcription_fields<'a>(
                 .eq_ignore_ascii_case("content-type")
                 .then(|| value.trim())
         });
-        each(&name, content_type, value);
+        each(name, content_type, value);
         fields += 1;
         if fields >= MAX_MULTIPART_PARTS {
             break;
@@ -262,7 +367,7 @@ fn multipart_field_value<'a>(
         // Use lossy UTF-8 so a non-UTF-8 filename in a file part does not prevent reading
         // the model form field (RFC 7578 permits legacy 8-bit filenames).
         let headers = String::from_utf8_lossy(&part[..hdr_len]);
-        if multipart_field_name(&headers)? == name {
+        if multipart_field_name(&headers)?.is(name) {
             if unique && found.is_some() {
                 return None;
             }
@@ -276,14 +381,21 @@ fn multipart_field_value<'a>(
     found
 }
 
-/// Replace the unique routed model without reserializing any other multipart bytes.
-pub(crate) fn rewrite_model(content_type: &str, body: &[u8], model: &str) -> Option<Vec<u8>> {
+/// Replace the unique routed model without reserializing any other multipart bytes: the rewritten
+/// body is appended onto `out`. `None` (the multipart structure does not admit the rewrite) leaves
+/// `out` as it was.
+pub(crate) fn rewrite_model(
+    content_type: &str,
+    body: &[u8],
+    model: &str,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let mut parts = multipart_segments(content_type, body)?;
-    if model.starts_with(&parts.delimiter)
+    if parts.starts_with_delimiter(model)
         || model
             .split('\n')
             .skip(1)
-            .any(|line| line.starts_with(&parts.delimiter))
+            .any(|line| parts.starts_with_delimiter(line))
     {
         return None;
     }
@@ -294,7 +406,7 @@ pub(crate) fn rewrite_model(content_type: &str, body: &[u8], model: &str) -> Opt
         // Use lossy UTF-8 so a non-UTF-8 filename in a file part does not prevent
         // rewriting the model form field (RFC 7578 permits legacy 8-bit filenames).
         let headers = String::from_utf8_lossy(&part[..header_end]);
-        if multipart_field_name(&headers)?.as_ref() == "model" {
+        if multipart_field_name(&headers)?.is("model") {
             if value_range.is_some() {
                 return None;
             }
@@ -307,7 +419,6 @@ pub(crate) fn rewrite_model(content_type: &str, body: &[u8], model: &str) -> Opt
     if !parts.closed {
         return None;
     }
-    let mut out = Vec::new();
     if let Some(range) = value_range {
         out.extend_from_slice(&body[..range.start]);
         out.extend_from_slice(model.as_bytes());
@@ -317,9 +428,10 @@ pub(crate) fn rewrite_model(content_type: &str, body: &[u8], model: &str) -> Opt
         out.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
         out.extend_from_slice(model.as_bytes());
         out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(parts.delimiter.as_bytes());
+        out.extend_from_slice(b"--");
+        out.extend(parts.boundary.bytes());
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(&body[insertion..]);
     }
-    Some(out)
+    Some(())
 }

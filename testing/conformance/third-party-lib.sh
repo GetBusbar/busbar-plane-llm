@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Shared steps of the third-party judge launchers (third-party-anthropic.sh, third-party-cohere.sh, third-party-openai-sdk.sh,
-# third-party-open-responses.sh, third-party-realtime.sh, third-party-llm-comply.sh): they run on the conformance build machine (the conformance-product job),
+# Shared steps of the third-party judge launchers (third-party-anthropic.sh, third-party-cohere.sh,
+# third-party-open-responses.sh, third-party-realtime.sh, third-party-llm-comply.sh) and of the integration suites
+# (testing/integration/openai-sdk.sh, which ends on tp_exit_by_verdict): they run on the conformance build machine (the conformance-product job),
 # where a third party's suite runs AS ITS AUTHORS PROVIDE IT. Nothing here edits a judge: a launcher
 # stages the pinned source, boots the binary under test, and gives the judge an address and a key.
 #
@@ -9,6 +10,9 @@
 #                      BUSBAR_BIN       the engine release binary under test (an absolute path)
 #                      TP_HOME          staged judges (the harness sets it: the staged tools directory)
 #                      TP_PORT_BASE     first of the loopback ports one launcher uses (default 18480)
+#                      CONFORMANCE_SELECTION  the row's selection cell (`select=...`, `deselect=...`, `preset=...`; empty
+#                                       or `-`: everything the judge runs), set by the product driver or stated on the
+#                                       gate row; tp_selection passes it verbatim as the judge's own selection argument
 # The binary needs a newer libc than the machine's: it runs in the ubuntu image, on the host network.
 # Secrets (admin token, signing key, caller key) are made here, kept in mode-600 files, never printed.
 set -euo pipefail
@@ -17,8 +21,8 @@ set -euo pipefail
 # sets no TP_HOME; the product driver sets TP_HOME and TP_INSTRUMENTS to that same staged directory.
 TP_HOME="${TP_HOME:-${TP_INSTRUMENTS:-/opt/busbar-conformance}}"
 TP_PORT_BASE="${TP_PORT_BASE:-18480}"
-TP_ENGINE_IMAGE="${TP_ENGINE_IMAGE:-ubuntu:24.04}"
-TP_NGINX_IMAGE="${TP_NGINX_IMAGE:-nginx:stable}"
+TP_ENGINE_IMAGE="${TP_ENGINE_IMAGE:-ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b}"
+TP_NGINX_IMAGE="${TP_NGINX_IMAGE:-nginx:stable@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9}"
 
 tp_die() { echo "third-party: $*" >&2; exit 1; }
 
@@ -175,6 +179,13 @@ tp_verdict() { # tp_verdict <pass|fail|not-run> <armed true|false> <reason, no q
   printf '{"suite":"%s","status":"%s","armed":%s,"reason":"%s"}\n' "$TP_SUITE" "$1" "$2" "$3" > "$CONFORMANCE_OUT/verdict.json"
 }
 
+tp_exit_by_verdict() { # an integration suite's last step: exit 0 only when its verdict.json status is pass (the unjudged
+  # run, busbar-conformance gate --unjudged, reads no verdict, only the exit status)
+  local s
+  s=$(sed -n 's/^{"suite":"[^"]*","status":"\([^"]*\)".*/\1/p' "$CONFORMANCE_OUT/verdict.json" 2> /dev/null || true)
+  [ "$s" = pass ] || { echo "third-party: ${TP_SUITE:-the suite}: verdict ${s:-missing}" >&2; exit 1; }
+}
+
 tp_result() { # tp_result <leg> <passed> <failed> <total> <log>: one line per leg, to stdout and result.tsv
   printf 'JUDGE\t%s\t%s\tpassed=%s\tfailed=%s\ttotal=%s\tlog=%s\n' "$TP_SUITE" "$1" "$2" "$3" "$4" "$5" | tee -a "$CONFORMANCE_OUT/result.tsv"
 }
@@ -237,6 +248,7 @@ tp_selection() { # tp_selection <pytest|open-responses|tester>: the pin row's se
     pytest: | pytest:- | open-responses: | open-responses:-) return 0 ;;
     *) tp_die "selection \`$cell\` is not one the $1 judge takes" ;;
   esac
+  case ",$ids," in *,,*) tp_die "selection \`$cell\` names an empty id" ;; esac
   case "$1:$cell" in
     pytest:select=*) IFS=, read -r -a TP_SEL <<< "$ids" ;;
     pytest:deselect=*) local i; IFS=, read -r -a i <<< "$ids"; for ids in "${i[@]}"; do TP_SEL+=(--deselect "$ids"); done ;;
@@ -267,7 +279,7 @@ tp_beranekio_build() {
   echo "$TP_BERANEKIO_SHA256  $a" | sha256sum -c - > /dev/null || tp_die "the beranekio archive does not match its pinned digest"
   tar -xzf "$a" -C "$d/src" --strip-components 1
   docker run --rm -u "$(id -u):$(id -g)" -v "$d:/b" -w /b/src -e GOCACHE=/b/go-cache -e GOMODCACHE=/b/go-mod -e GOPATH=/b/go-path \
-    -e GOFLAGS=-mod=readonly -e CGO_ENABLED=0 "${TP_GO_IMAGE:-golang:1.26}" \
+    -e GOFLAGS=-mod=readonly -e CGO_ENABLED=0 "${TP_GO_IMAGE:-golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62}" \
     sh -c 'go build -modcacherw -o /b/tester ./cmd/openai-compatibility-tester && go build -modcacherw -o /b/mock ./cmd/mockserver' \
     || tp_die "the tester did not build"
   echo "$TP_BERANEKIO_REF" > "$d/revision"

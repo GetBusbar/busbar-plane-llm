@@ -7,7 +7,7 @@
 
 use super::canon::{each_sorted, Scratch};
 use crate::codec::json;
-use busbar_contract::spans::{scan, value_end};
+use busbar_plugin_sdk::spans::{scan, value_end};
 use std::borrow::Cow;
 
 /// Why a body was refused before anything read it.
@@ -31,7 +31,7 @@ pub fn document(bytes: &[u8]) -> Result<Raw<'_>, Refused> {
     if core::str::from_utf8(bytes).is_err() {
         return Err(Refused::NotUtf8);
     }
-    if busbar_contract::json::exceeds_max_depth(bytes, json::MAX_JSON_DEPTH) {
+    if busbar_plugin_sdk::json::exceeds_max_depth(bytes, json::MAX_JSON_DEPTH) {
         return Err(Refused::TooDeep);
     }
     json::parse::<serde::de::IgnoredAny>(bytes).map_err(|_| Refused::NotJson)?;
@@ -66,6 +66,15 @@ impl<'a> Raw<'a> {
     /// span of one).
     pub(crate) const fn new(bytes: &'a [u8]) -> Self {
         Self(bytes)
+    }
+
+    /// The one value of a body another check already accepted as one JSON document within the
+    /// plane's bounds (the arrival's scan, `codec::wire::scan::valid`), outer whitespace
+    /// removed. Reads no byte twice and checks nothing again; `None` when there is no value.
+    pub(crate) fn checked(bytes: &'a [u8]) -> Option<Self> {
+        let start = past_ws(bytes, 0);
+        let end = value_end(bytes, start)?;
+        bytes.get(start..end).map(Raw)
     }
 
     /// The value's bytes, as spelled.
@@ -391,9 +400,18 @@ pub trait Json<'a>: Copy {
     fn text_is(self, want: &str) -> bool;
     /// The string, borrowed unless it spells an escape.
     fn text(self) -> Option<Cow<'a, str>>;
+    /// The string as the caller owns it: decoded once into the allocation kept (a span reads it
+    /// straight from the body, a tree copies its text).
+    fn string(self) -> Option<String>;
     /// Each member as the representation holds it, in its order (a span meets a repeated name each
     /// time it is written, a tree once): `each` meets the name and the value. False unless an object.
     fn members(self, each: impl FnMut(Cow<'a, str>, Self)) -> bool;
+    /// Each member a tree holds (the last of a repeated name), in name order: the tree read's view
+    /// of an object, whichever reading the value is. The default is [`Self::members`] (a tree
+    /// already holds one value per name, in name order).
+    fn tree_members(self, each: impl FnMut(Cow<'a, str>, Self)) -> bool {
+        self.members(each)
+    }
 }
 
 /// The text of `text`, borrowed unless it spells an escape.
@@ -445,6 +463,20 @@ impl<'a> Json<'a> for Raw<'a> {
 
     fn text(self) -> Option<Cow<'a, str>> {
         self.str().map(text_of)
+    }
+
+    fn string(self) -> Option<String> {
+        self.str().map(Str::decode)
+    }
+
+    fn tree_members(self, mut each: impl FnMut(Cow<'a, str>, Self)) -> bool {
+        self.each_member(
+            &mut crate::codec::wire::Scratch::default(),
+            |key, value, _| {
+                each(text_of(key), value);
+                true
+            },
+        )
     }
 
     fn members(self, mut each: impl FnMut(Cow<'a, str>, Self)) -> bool {

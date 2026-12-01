@@ -89,7 +89,7 @@ fn chat_body(usage: serde_json::Value) -> serde_json::Value {
 /// slice is absence.
 #[test]
 fn cache_write_tokens_keep_their_own_tier_on_every_path() {
-    let n = |s: &str| busbar_contract::Count::parse(s).unwrap();
+    let n = |s: &str| busbar_plugin_sdk::count::Count::parse(s).unwrap();
     for spelling in [
         serde_json::json!(40),
         serde_json::json!("40"),

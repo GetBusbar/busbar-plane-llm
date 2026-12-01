@@ -35,16 +35,31 @@ fn cumulative_sources_only_walk_new_citation_offsets() {
     extend_char_marks(&mut marks, &mut chars, 0, &text);
     let mut state = crate::codec::ir::stream_state::CitationState::default();
     let source = serde_json::json!({"uri":"https://example.com", "startIndex": 999});
-    let candidate = serde_json::json!({"citationMetadata":{"citationSources":vec![source; 100]}});
+    let candidate =
+        serde_json::json!({"citationMetadata":{"citationSources":vec![source; 100]}}).to_string();
+    let candidate = crate::codec::wire::doc(&candidate);
+    let mut scratch = crate::codec::wire::Scratch::default();
     assert_eq!(
-        citations::read_gemini_streamed_citations(&candidate, &text, &marks, &mut state, &mut 0)
-            .unwrap()
-            .len(),
+        citations::read_gemini_streamed_citations(
+            candidate,
+            &text,
+            &marks,
+            &mut state,
+            &mut 0,
+            &mut scratch,
+        )
+        .unwrap()
+        .len(),
         100
     );
     citations::CHARS_WALKED.with(|count| count.set(0));
     assert!(citations::read_gemini_streamed_citations(
-        &candidate, &text, &marks, &mut state, &mut 0
+        candidate,
+        &text,
+        &marks,
+        &mut state,
+        &mut 0,
+        &mut scratch
     )
     .unwrap()
     .is_empty());
