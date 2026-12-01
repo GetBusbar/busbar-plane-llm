@@ -724,7 +724,7 @@ fn test_write_request_image_s3_dropped_not_corrupted() {
                 crate::codec::ir::IrBlock::Image {
                     source: crate::codec::ir::IrImageSource::Vendor {
                         vendor: "bedrock",
-                        value: serde_json::json!({ "format": "png", "s3Location": { "uri": "s3://bucket/key.png" } }),
+                        value: serde_json::json!({ "format": "png", "s3Location": { "uri": "s3://bucket/key.png" } }).into(),
                     },
                     cache_control: None,
                     detail: None,
@@ -2805,7 +2805,7 @@ fn test_generation_config_typed_fields_override_raw_extra() {
             content: vec![crate::codec::ir::IrBlock::text("hi".to_string())],
         }],
         max_tokens: Some(999),
-        extra,
+        extra: extra.into(),
         ..Default::default()
     };
     let wire = writer.write_request(crate::codec::test_host::HOST, &ir);
@@ -4166,7 +4166,7 @@ fn tool_choice_overlay_survives_stale_raw_toolconfig_in_extra() {
     req.tools.push(crate::codec::ir::IrTool {
         name: "get_weather".to_string(),
         description: None,
-        input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        input_schema: serde_json::json!({"type": "object", "properties": {}}).into(),
         cache_control: None,
         hosted: None,
         strict: None,
@@ -4585,7 +4585,7 @@ fn base_ir_request() -> crate::codec::ir::IrRequest {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -4716,10 +4716,13 @@ fn test_response_format_maps_to_gemini_and_sanitizes_schema() {
     let mut req = base_ir_request();
     req.response_format = Some(crate::codec::ir::IrResponseFormat {
         json: true,
-        schema: Some(serde_json::json!({
-            "type": "object",
-            "$schema": "http://json-schema.org/draft-07/schema#"
-        })),
+        schema: Some(
+            serde_json::json!({
+                "type": "object",
+                "$schema": "http://json-schema.org/draft-07/schema#"
+            })
+            .into(),
+        ),
         name: None,
         strict: None,
         description: None,
@@ -4944,7 +4947,8 @@ fn test_write_request_strips_rejected_schema_keywords() {
                 }
             },
             "required": ["loc"]
-        }),
+        })
+        .into(),
         cache_control: None,
 
         hosted: None,
@@ -5606,7 +5610,7 @@ fn stream_anthropic_citation_projects_to_gemini_citation_metadata() {
     );
     let cit = crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some("web_search_result_location".to_string().into()),
         cited_text: None,
         title: Some("Doc Title".to_string()),
         url: Some("https://anthropic.example/doc".to_string()),
@@ -5614,12 +5618,15 @@ fn stream_anthropic_citation_projects_to_gemini_citation_metadata() {
         start_index: Some(3),
         end_index: Some(9),
         encrypted_index: Some("enc-xyz".to_string()),
-        raw: Some(serde_json::json!({
-            "type": "web_search_result_location",
-            "url": "https://anthropic.example/doc",
-            "title": "Doc Title",
-            "encrypted_index": "enc-xyz"
-        })),
+        raw: Some(
+            serde_json::json!({
+                "type": "web_search_result_location",
+                "url": "https://anthropic.example/doc",
+                "title": "Doc Title",
+                "encrypted_index": "enc-xyz"
+            })
+            .into(),
+        ),
         ..Default::default()
     };
     let ev = IrStreamEvent::BlockDelta {
@@ -5698,7 +5705,9 @@ fn tool_choice_variants_round_trip_via_function_calling_config() {
         ),
     ];
     for (variant, expect_mode, expect_name) in cases {
-        let wire = write_gemini_tool_choice(&variant);
+        let mut written = Vec::new();
+        write_gemini_tool_choice(&variant, None, &mut written);
+        let wire: serde_json::Value = serde_json::from_slice(&written).unwrap();
         assert_eq!(
             wire.pointer("/mode").and_then(|m| m.as_str()),
             Some(expect_mode),
@@ -5717,9 +5726,9 @@ fn tool_choice_variants_round_trip_via_function_calling_config() {
             );
         }
 
-        let tool_config = serde_json::json!({"functionCallingConfig": wire});
+        let tool_config = serde_json::json!({"functionCallingConfig": wire}).to_string();
         assert_eq!(
-            read_gemini_tool_choice(Some(&tool_config)),
+            read_gemini_tool_choice(Some(crate::codec::wire::doc(&tool_config))),
             Some(variant.clone()),
             "round-trip failed for {variant:?}"
         );
@@ -5914,6 +5923,7 @@ fn test_outage_cross_protocol_tool_use_gets_sentinel_thought_signature() {
             reasoning_budgets: [1024, 4096, 8192, 16384],
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
@@ -5970,6 +5980,7 @@ fn test_prepare_for_egress_does_not_overwrite_real_thought_signature() {
             reasoning_budgets: [1024, 4096, 8192, 16384],
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
@@ -6016,6 +6027,7 @@ fn test_vertex_lane_gets_no_sentinel_thought_signature() {
             reasoning_budgets: [1024, 4096, 8192, 16384],
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
@@ -6069,6 +6081,7 @@ fn test_prepare_for_egress_fills_only_missing_signatures_in_parallel_calls() {
             reasoning_budgets: [1024, 4096, 8192, 16384],
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );

@@ -97,7 +97,7 @@ pub mod tree {
     /// When `value` nests beyond the document bound.
     #[must_use]
     pub fn own(value: &serde_json::Value) -> Value {
-        read(&crate::codec::json::legacy::to_vec(value).expect("a tree within the bound"))
+        read(crate::codec::json::legacy::to_vec(value).expect("a tree within the bound"))
     }
 
     /// Read one document the way a typed field reads it, through the engine's reader: a number is a `u64`, an

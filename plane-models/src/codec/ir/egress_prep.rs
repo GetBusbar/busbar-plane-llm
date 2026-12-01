@@ -30,6 +30,9 @@ pub struct EgressPrep {
     /// caller from the lane's provider entry and model patterns exactly as `reasoning_allowed` /
     /// `prompt_caching_allowed` are.
     pub lane_caps: LaneCaps,
+    /// How the router shapes the translated JSON body for the far end (its `model`, its
+    /// `path_base`), written by the egress writer in place.
+    pub egress_shape: crate::sdk::codec::EgressShape,
 }
 
 /// Which key a dialect with two spellings of the output-token cap writes a CROSS-PROTOCOL cap under

@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# RENDERED by `busbar-release plugin heal busbar-plane-llm` from example-private/busbar-release template/ and
-# GetBusbar/busbar's dependency policy; a hand edit is overwritten by the next sync.
+# RENDERED by `busbar-release plugin heal`, in part: the busbar-plugin-sdk row and the block between the BEGIN
+# and END RENDERED markers in [patch.crates-io]. The row names the engine on the forge at the `.busbar-ref`
+# revision: by that commit (rev, the default) or, with `heal --sdk-tag`, by its sdk-v tag; version = the sdk's
+# version there. The block is core's root [patch.crates-io] at that revision, the rows this Cargo.lock reaches,
+# only while the sdk's json or memio feature is on (a patch applies only at the consuming root). Heal rewrites
+# both, so a hand edit is overwritten. Everything else in this file is this repository's own.
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: plane` plugin
@@ -27,7 +31,7 @@ members = [
 # SDK-SAFE-TEST-HOST §10.6 check 4: no member feature starts with `test` or forwards to a
 # contract test feature or a loader/facade feature (`dropped-in` is the packaging switch).
 [workspace.metadata.busbar]
-test-only-features = []
+test-only-features = ["golden"]
 
 [workspace.package]
 edition = "2021"
@@ -59,7 +63,7 @@ large_futures = "deny"
 
 [workspace.dependencies]
 agui-sdk = { version = "=0.9.1", default-features = false }
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "225f0c847f655c6e18063a7c39c025cac6bf8600", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "fd5897400cf0f475968dfe7fbc53606b5c8ed672", version = "=1.6.0-rc.2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -165,5 +169,11 @@ ulid = "1"
 # Forks the plugin itself uses: sonic-rs (exact numbers, via the sdk `json` seam and the plane's own readers) and http
 # (the native HTTP allocation projection `StatusCode` and `HeaderMap` come from).
 [patch.crates-io]
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 407f4613352ef2960984e4876fde31ce5a633e15 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# Dependency patches are effective only at the consuming workspace root.
+# Native HTTP allocation projection and serializer provenance (adopted transport cohort).
 http = { git = "https://github.com/MattJackson/http", rev = "7e71322105371bae475f8e68d86324e73f4a11c9" }
+# JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
+# (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
+# END RENDERED by `busbar-release plugin heal`

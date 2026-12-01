@@ -14,7 +14,7 @@ use crate::codec::ir_encode::{
 use crate::codec::keys;
 use http::StatusCode;
 
-use crate::codec::dialect::{bearer_error_code, context_length_prose_scan};
+use crate::codec::dialect::context_length_prose_scan;
 
 use crate::codec::framework::{ERR_TYPE_OVERLOADED, ERR_TYPE_SERVER_ERROR};
 use crate::codec::protocol::*;
@@ -31,6 +31,7 @@ use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;
+mod cold;
 pub mod handler;
 mod provider;
 mod reader;
@@ -49,7 +50,12 @@ pub fn protocol() -> Protocol {
 
 /// OpenAI's `GET /v1/models` envelope: `model` objects (`owned_by: "busbar"`, `created: 0`) in
 /// `{ "object": "list", "data": [...] }`.
-fn models_list_envelope(names: &[&str]) -> serde_json::Value {
+fn models_list_envelope(names: &[&str], out: &mut Vec<u8>) {
+    crate::codec::json::legacy::write_into(out, &models_list_tree(names));
+}
+
+/// The envelope [`models_list_envelope`] writes, as the shared tree.
+fn models_list_tree(names: &[&str]) -> serde_json::Value {
     let data: Vec<serde_json::Value> = names.iter().map(|id| model_object(id)).collect();
     serde_json::json!({ (keys::OBJECT): LIST, (keys::DATA): data })
 }
@@ -463,21 +469,6 @@ fn read_openai_response_format(
     }
 }
 
-/// Project [`crate::codec::ir::IrResponseFormat`] into the native `response_format`.
-fn write_openai_response_format(rf: &crate::codec::ir::IrResponseFormat) -> serde_json::Value {
-    if !rf.json {
-        return serde_json::json!({(keys::TYPE): RESP_FORMAT_TEXT});
-    }
-    match &rf.schema {
-        Some(schema) => {
-            let mut js = serde_json::Map::new();
-            rf.write_json_schema_members(schema, &mut js);
-            serde_json::json!({(keys::TYPE): RESP_FORMAT_JSON_SCHEMA, (keys::JSON_SCHEMA): js})
-        }
-        None => serde_json::json!({(keys::TYPE): RESP_FORMAT_JSON_OBJECT}),
-    }
-}
-
 /// Width of a native completion id's suffix: `chatcmpl-` plus exactly 24 base62 characters (33
 /// in all).
 const COMPLETION_ID_TOKEN_LEN: usize = 24;
@@ -782,7 +773,7 @@ fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::
                         .to_string();
                     crate::codec::ir::IrImageSource::Vendor {
                         vendor: VENDOR_NAME,
-                        value: serde_json::json!({ (keys::FILE_ID): file_id }),
+                        value: serde_json::json!({ (keys::FILE_ID): file_id }).into(),
                     }
                 }
             };
@@ -830,9 +821,9 @@ fn read_openai_tool(tool_val: &serde_json::Value) -> Result<crate::codec::ir::Ir
             return Ok(crate::codec::ir::IrTool {
                 name: String::new(),
                 description: None,
-                input_schema: serde_json::Value::Null,
+                input_schema: crate::codec::json::RawJson::null(),
                 cache_control: None,
-                hosted: Some(tool_val.clone()),
+                hosted: Some(tool_val.clone().into()),
                 strict: None,
             });
         }
@@ -860,7 +851,7 @@ fn read_openai_tool(tool_val: &serde_json::Value) -> Result<crate::codec::ir::Ir
     Ok(crate::codec::ir::IrTool {
         name,
         description,
-        input_schema,
+        input_schema: input_schema.into(),
         cache_control: None,
         hosted: None,
 
@@ -896,12 +887,13 @@ fn read_openai_tool_choice(
 }
 
 /// The stream-start identity replayed onto every `chat.completion.chunk` (see
-/// `OpenAiStreamFraming`), captured from the opening chunk so the whole stream shares one identity.
+/// `OpenAiStreamFraming`), captured from the opening chunk so the whole stream shares one identity:
+/// each member's value as the writer spelled it.
 #[derive(Clone)]
 struct OpenAiChunkIdentity {
-    id: serde_json::Value,
-    created: serde_json::Value,
-    model: Option<serde_json::Value>,
+    id: Vec<u8>,
+    created: Vec<u8>,
+    model: Option<Vec<u8>>,
 }
 
 /// OpenAI-ingress per-stream framing, applying two client-facing quirks the shared
@@ -910,6 +902,7 @@ struct OpenAiChunkIdentity {
 /// and replays them; (2) native `include_usage` puts usage on a separate trailing chunk after the
 /// finish_reason chunk, while the 1:1 writer folds it onto the finish chunk, so this un-folds it.
 /// Built per stream via [`OpenAiWriter::new_stream_framing`]; runs only on the cross-protocol path.
+/// Both edits are written as bytes ([`StreamFraming::edit_frame_bytes`]).
 #[derive(Default)]
 struct OpenAiStreamFraming {
     /// The identity latched from the first chunk that carries an `id`, replayed onto later chunks.
@@ -923,9 +916,9 @@ struct OpenAiStreamFraming {
     tool_call_index: std::collections::BTreeMap<u64, u64>,
     /// Did the original client request carry `stream_options.include_usage == true`? Busbar always
     /// injects `include_usage` upstream to bill, but a native stream surfaces the trailing
-    /// usage-only chunk only when the client opted in. When `false`, `on_egress_chunk` strips the
-    /// folded usage so the client never gets an unsolicited `{choices:[], usage}` chunk (a
-    /// `choices[0]` IndexError). Defaults `false`; the engine sets it via `set_client_include_usage`.
+    /// usage-only chunk only when the client opted in. When `false`, the edit strips the folded
+    /// usage so the client never gets an unsolicited `{choices:[], usage}` chunk (a `choices[0]`
+    /// IndexError). Defaults `false`; the engine sets it via `set_client_include_usage`.
     client_include_usage: bool,
 }
 
@@ -955,11 +948,11 @@ impl StreamFraming for OpenAiStreamFraming {
                 out.extend_from_slice(br#","finish_reason":null}]"#);
             }
         };
-        let member = |out: &mut Vec<u8>, name: &str, value: &serde_json::Value| {
+        let member = |out: &mut Vec<u8>, name: &str, value: &[u8]| {
             out.push(b',');
             write_into(out, name);
             out.push(b':');
-            write_into(out, value);
+            out.extend_from_slice(value);
         };
         out.push(b'{');
         if crate::codec::json::legacy::map_keys_sorted() {
@@ -988,6 +981,109 @@ impl StreamFraming for OpenAiStreamFraming {
         true
     }
 
+    /// The identity replay, the tool-call index remap and the include_usage un-fold, written onto
+    /// `out` (and `trailing`) from the writer's chunk bytes.
+    fn edit_frame_bytes(
+        &mut self,
+        _event_type: &str,
+        data: &[u8],
+        _elapsed_ms: Option<u64>,
+        out: &mut Vec<u8>,
+        trailing: &mut Vec<u8>,
+    ) -> bool {
+        use crate::codec::wire::{Canon, Clash, Obj, Raw};
+        let Ok(chunk) = crate::codec::wire::document(data) else {
+            return false;
+        };
+        let [object, id, created, model, choices, usage] = chunk.pick([
+            keys::OBJECT,
+            keys::ID,
+            CREATED,
+            keys::MODEL,
+            CHOICES,
+            keys::USAGE,
+        ]);
+        if !object
+            .and_then(Raw::str)
+            .is_some_and(|object| object.is(OBJ_CHUNK))
+        {
+            return false;
+        }
+        // Latch the identity from the first chunk that carries an `id`; replay it onto the later
+        // chunks that lack a member of it.
+        let replay = match &self.chunk_identity {
+            None => {
+                if let Some(id) = id {
+                    self.chunk_identity = Some(OpenAiChunkIdentity {
+                        id: id.bytes().to_vec(),
+                        created: created.map_or(b"null".to_vec(), |c| c.bytes().to_vec()),
+                        model: model.map(|m| m.bytes().to_vec()),
+                    });
+                }
+                None
+            }
+            Some(identity) => Some(identity),
+        };
+        let remap = choices.is_some_and(|choices| {
+            choices.elems().any(|choice| {
+                choice
+                    .at(&[keys::DELTA, keys::TOOL_CALLS])
+                    .is_some_and(Raw::is_array)
+            })
+        });
+        let split = self.client_include_usage && usage.is_some();
+        let skip: &[&str] = match (remap, usage.is_some()) {
+            (true, true) => &[CHOICES, keys::USAGE],
+            (true, false) => &[CHOICES],
+            (false, true) => &[keys::USAGE],
+            (false, false) => &[],
+        };
+        let mut obj = Obj::open_over(out, Canon::from_canonical(data), skip, Clash::RestWins);
+        if remap {
+            if let (Some(choices), Some(wire)) = (choices, obj.key(CHOICES)) {
+                Self::write_remapped_choices(&mut self.tool_call_index, choices, wire);
+            }
+        }
+        if let Some(identity) = replay {
+            obj.canon(CREATED, Canon::from_canonical(&identity.created));
+            obj.canon(keys::ID, Canon::from_canonical(&identity.id));
+            if let Some(model) = &identity.model {
+                obj.canon(keys::MODEL, Canon::from_canonical(model));
+            }
+        }
+        obj.close();
+        if split {
+            if let Some(usage) = usage {
+                // The trailer carries the chunk's identity (as replayed) and the folded usage.
+                let identity = replay;
+                let mut tail = Obj::open(trailing);
+                if let Some(empty) = tail.arr(CHOICES) {
+                    empty.close();
+                }
+                if let Some(value) = created
+                    .map(Raw::bytes)
+                    .or(identity.map(|i| i.created.as_slice()))
+                {
+                    tail.canon(CREATED, Canon::from_canonical(value));
+                }
+                if let Some(value) = id.map(Raw::bytes).or(identity.map(|i| i.id.as_slice())) {
+                    tail.canon(keys::ID, Canon::from_canonical(value));
+                }
+                if let Some(value) = model
+                    .map(Raw::bytes)
+                    .or(identity.and_then(|i| i.model.as_deref()))
+                {
+                    tail.canon(keys::MODEL, Canon::from_canonical(value));
+                }
+                tail.str(keys::OBJECT, OBJ_CHUNK);
+                tail.canon(keys::USAGE, Canon::from_canonical(usage.bytes()));
+                tail.close();
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
     fn on_egress_chunk(&mut self, chunk: &mut serde_json::Value) -> Option<serde_json::Value> {
         self.apply_chunk_identity(chunk);
         self.remap_tool_call_index(chunk);
@@ -1008,7 +1104,7 @@ impl StreamFraming for OpenAiStreamFraming {
     }
 
     /// Same-protocol edit. OpenAI to OpenAI re-emits upstream frames byte-for-byte and never calls
-    /// `on_egress_chunk`, so the opted-out strip above cannot fire.
+    /// `edit_frame_bytes`, so the opted-out strip above cannot fire.
     fn same_proto_edit(&self, payload: &[u8]) -> SameProtoEdit {
         if self.client_include_usage {
             return SameProtoEdit::Keep;
@@ -1043,6 +1139,77 @@ impl StreamFraming for OpenAiStreamFraming {
     }
 }
 
+impl OpenAiStreamFraming {
+    /// `choices` written onto `out` with every `delta.tool_calls[].index` remapped from the writer's
+    /// raw IR block index to a 0-based ordinal: the first distinct raw index becomes 0, the next 1,
+    /// and a repeat (argument fragments) replays its ordinal.
+    fn write_remapped_choices(
+        ordinals: &mut std::collections::BTreeMap<u64, u64>,
+        choices: crate::codec::wire::Raw<'_>,
+        out: &mut Vec<u8>,
+    ) {
+        use crate::codec::wire::{Arr, Canon, Clash, Obj};
+        let mut list = Arr::open(out);
+        for choice in choices.elems() {
+            let item = list.item();
+            let calls = choice
+                .at(&[keys::DELTA, keys::TOOL_CALLS])
+                .filter(|calls| calls.is_array());
+            let (Some(calls), Some(delta)) = (calls, choice.member(keys::DELTA)) else {
+                item.extend_from_slice(choice.bytes());
+                continue;
+            };
+            let mut wire_choice = Obj::open_over(
+                item,
+                Canon::from_canonical(choice.bytes()),
+                &[keys::DELTA],
+                Clash::RestWins,
+            );
+            if let Some(wire) = wire_choice.key(keys::DELTA) {
+                let mut wire_delta = Obj::open_over(
+                    wire,
+                    Canon::from_canonical(delta.bytes()),
+                    &[keys::TOOL_CALLS],
+                    Clash::RestWins,
+                );
+                if let Some(wire) = wire_delta.key(keys::TOOL_CALLS) {
+                    let mut wire_calls = Arr::open(wire);
+                    for call in calls.elems() {
+                        let item = wire_calls.item();
+                        let raw = call
+                            .member(keys::INDEX)
+                            .and_then(crate::codec::wire::Raw::as_u64);
+                        match raw {
+                            Some(raw)
+                                if ordinals.len() < MAX_OPEN_TOOLS
+                                    || ordinals.contains_key(&raw) =>
+                            {
+                                let next = u64::try_from(ordinals.len()).unwrap_or(u64::MAX);
+                                let ordinal = *ordinals.entry(raw).or_insert(next);
+                                let mut wire_call = Obj::open_over(
+                                    item,
+                                    Canon::from_canonical(call.bytes()),
+                                    &[keys::INDEX],
+                                    Clash::RestWins,
+                                );
+                                wire_call.u64(keys::INDEX, ordinal);
+                                wire_call.close();
+                            }
+                            _ => item.extend_from_slice(call.bytes()),
+                        }
+                    }
+                    wire_calls.close();
+                }
+                wire_delta.close();
+            }
+            wire_choice.close();
+        }
+        list.close();
+    }
+}
+
+/// The tree forms of the framing edits: the reference the byte edit is tested against.
+#[cfg(test)]
 impl OpenAiStreamFraming {
     /// Remap every `choices[].delta.tool_calls[].index` from the writer's raw IR block index to a
     /// 0-based ordinal: the first distinct raw index becomes 0, the next 1, and a repeat (argument
@@ -1087,34 +1254,33 @@ impl OpenAiStreamFraming {
     /// Latch `id`/`created`/`model` from the first chunk that carries an `id`, and inject them
     /// into every later chunk (the writer omits them there).
     fn apply_chunk_identity(&mut self, chunk: &mut serde_json::Value) {
+        use crate::codec::json::legacy::{parse, to_vec};
         let Some(obj) = chunk.as_object_mut() else {
             return;
         };
-
         if obj.get(keys::OBJECT).and_then(|v| v.as_str()) != Some(OBJ_CHUNK) {
             return;
         }
+        let bytes =
+            |v: Option<&serde_json::Value>| to_vec(v.unwrap_or(&serde_json::Value::Null)).unwrap();
         match &self.chunk_identity {
             None => {
                 if obj.contains_key(keys::ID) {
                     self.chunk_identity = Some(OpenAiChunkIdentity {
-                        id: obj
-                            .get(keys::ID)
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null),
-                        created: obj.get(CREATED).cloned().unwrap_or(serde_json::Value::Null),
-                        model: obj.get(keys::MODEL).cloned(),
+                        id: bytes(obj.get(keys::ID)),
+                        created: bytes(obj.get(CREATED)),
+                        model: obj.get(keys::MODEL).map(|m| bytes(Some(m))),
                     });
                 }
             }
             Some(identity) => {
                 obj.entry(keys::ID.to_string())
-                    .or_insert_with(|| identity.id.clone());
+                    .or_insert_with(|| parse(&identity.id).unwrap());
                 obj.entry(CREATED.to_string())
-                    .or_insert_with(|| identity.created.clone());
+                    .or_insert_with(|| parse(&identity.created).unwrap());
                 if let Some(model) = &identity.model {
                     obj.entry(keys::MODEL.to_string())
-                        .or_insert_with(|| model.clone());
+                        .or_insert_with(|| parse(model).unwrap());
                 }
             }
         }
@@ -1126,6 +1292,7 @@ impl OpenAiStreamFraming {
 /// object: the usage is removed from `chunk` in place and re-homed onto a trailing chunk shaped like
 /// a native include_usage trailer (same `id`/`created`/`model`/`object`, empty `choices`, the
 /// `usage`).
+#[cfg(test)]
 fn split_openai_trailing_usage(chunk: &mut serde_json::Value) -> Option<serde_json::Value> {
     let obj = chunk.as_object_mut()?;
     if obj.get(keys::OBJECT).and_then(|v| v.as_str()) != Some(OBJ_CHUNK) {
@@ -1158,6 +1325,7 @@ fn split_openai_trailing_usage(chunk: &mut serde_json::Value) -> Option<serde_js
 
 /// Remove a folded top-level `usage` object from a `chat.completion.chunk` in place, emitting no
 /// trailing chunk.
+#[cfg(test)]
 fn strip_folded_usage(chunk: &mut serde_json::Value) {
     let Some(obj) = chunk.as_object_mut() else {
         return;
@@ -1336,3 +1504,7 @@ const TRANSCRIPT: &str = "transcript";
 #[cfg(test)]
 #[path = "tests/audit_tool_controls_tests.rs"]
 mod audit_tool_controls_tests;
+
+#[cfg(test)]
+#[path = "tests/number_lexeme_tests.rs"]
+mod number_lexeme_tests;

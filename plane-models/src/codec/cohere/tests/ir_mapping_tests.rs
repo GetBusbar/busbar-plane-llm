@@ -370,6 +370,7 @@ fn translate_request(ingress: &'static str, egress: &str, body: &Value) -> Value
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
@@ -1147,7 +1148,7 @@ fn function_tool(name: &str) -> crate::codec::ir::IrTool {
     crate::codec::ir::IrTool {
         name: name.to_string(),
         description: None,
-        input_schema: json!({"type": "object"}),
+        input_schema: json!({"type": "object"}).into(),
         cache_control: None,
         hosted: None,
         strict: None,

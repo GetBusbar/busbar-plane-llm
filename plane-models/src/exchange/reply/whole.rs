@@ -2,11 +2,12 @@
 //! (written as the caller's own stream when the caller asked for one).
 
 use crate::codec::cells::{OperationHandler, TranslatedResponse};
-use crate::codec::proto_codec::{with_reader, BodyRefused, CheckedEntropy, PROTO_GEMINI};
+use crate::codec::proto_codec::{
+    with_reader, AnswerDoc, BodyRefused, CheckedEntropy, PROTO_GEMINI,
+};
 use crate::codec::protocol::{APPLICATION_JSON, KIND_API_ERROR, KIND_NOT_FOUND, TEXT_EVENT_STREAM};
 use crate::sdk::operation::OpVerb;
 use busbar_plugin_sdk::billing::Billing;
-use serde_json::Value;
 
 use super::super::attempt::DETAIL_ENDPOINT_UNSUPPORTED_OPERATION;
 use super::super::decl;
@@ -92,7 +93,7 @@ pub struct WholeCtx<'a> {
     pub json_array: bool,
     /// The caller's request, when it was JSON (a dialect whose answer mirrors request members
     /// reads them here).
-    pub request: Option<&'a Value>,
+    pub request: Option<crate::codec::proto_codec::Doc<'a>>,
     /// Wall-clock seconds, for a translated answer's creation stamp.
     pub now_s: u64,
     /// Milliseconds from the attempt's start, for a dialect whose answer reports its latency.
@@ -213,11 +214,13 @@ fn native_gemini_array(
             if error.provider_signal.as_deref()
                 != Some(crate::codec::framework::SIGNAL_IR_PARSE) =>
         {
-            let usage = crate::codec::json::legacy::parse::<Value>(body)
-                .ok()
-                .and_then(|value| {
-                    with_reader(PROTO_GEMINI, |reader| reader.recover_response_usage(&value))
-                        .flatten()
+            let tree = crate::codec::proto_codec::TreeCell::new();
+            let usage = AnswerDoc::read(body, &tree)
+                .and_then(|answer| {
+                    with_reader(PROTO_GEMINI, |reader| {
+                        reader.recover_response_usage_doc(answer)
+                    })
+                    .flatten()
                 })
                 .map(Billing::Tokens);
             whole(
@@ -272,12 +275,12 @@ pub fn translate(
     {
         return native_gemini_array(host, ctx, status, bytes);
     }
-    let mut body_json = crate::codec::json::legacy::parse::<Value>(bytes);
-    if let Ok(value) = &mut body_json {
-        crate::codec::registry::mask_ambiguous_usage(ctx.egress, bytes, value);
-    }
+    // The answer's view: refused exactly where its tree parse refused; its tree (the egress
+    // dialect's usage mask applied) is built once, only for a consumer that bridges.
+    let tree = crate::codec::proto_codec::TreeCell::new();
+    let answer = AnswerDoc::read(bytes, &tree).map(|answer| answer.masked(ctx.egress));
     let mut refused = None;
-    if body_json.is_err() {
+    if answer.is_none() {
         match opaque(
             host,
             ctx,
@@ -297,9 +300,9 @@ pub fn translate(
             }
         }
     }
-    if let (Ok(rv), Some(eh)) = (&body_json, egress_op) {
+    if let (Some(answer), Some(eh)) = (answer, egress_op) {
         if decl(ctx.ingress).is_some_and(|d| d.codec.is_some()) {
-            match json(host, ctx, status, eh, ingress_serves, rv) {
+            match json(host, ctx, status, eh, ingress_serves, answer) {
                 Ok(Some(w)) => return w,
                 Ok(None) => {}
                 Err(detail) => {
@@ -350,6 +353,7 @@ fn opaque(
             ctx.now_s,
             false,
             None,
+            None,
             ctx.request,
             ctx.translate_cap,
         )
@@ -386,10 +390,10 @@ fn json(
     status: u16,
     eh: &dyn OperationHandler,
     ingress_serves: bool,
-    rv: &Value,
+    answer: AnswerDoc<'_>,
 ) -> Result<Option<Whole>, String> {
     let same_protocol = ctx.ingress == ctx.egress;
-    let read = || json_inner(host, ctx, status, eh, ingress_serves, rv);
+    let read = || json_inner(host, ctx, status, eh, ingress_serves, answer);
     let (answer, dropped) = if same_protocol {
         (read(), Vec::new())
     } else {
@@ -417,7 +421,7 @@ fn json_inner(
     status: u16,
     eh: &dyn OperationHandler,
     ingress_serves: bool,
-    rv: &Value,
+    answer: AnswerDoc<'_>,
 ) -> Result<Option<Whole>, String> {
     use crate::sdk::ir::handle::IrHandle as _;
 
@@ -427,19 +431,28 @@ fn json_inner(
     let decoded = (ctx.operation == OpVerb::CHAT)
         .then(|| {
             crate::codec::proto_codec::with_reader(ctx.egress, |reader| {
-                match reader.read_response(&checked, rv) {
+                match reader.read_response_doc(&checked, answer) {
                     Ok(ir) => Ok(Ok(ir)),
                     Err(error)
                         if error.provider_signal.as_deref()
                             != Some(crate::codec::framework::SIGNAL_IR_PARSE) =>
                     {
-                        Ok(Err(reader.recover_response_usage(rv).map(Billing::Tokens)))
+                        Ok(Err(reader
+                            .recover_response_usage_doc(answer)
+                            .map(Billing::Tokens)))
                     }
                     Err(error) => Err(error_text(&error)),
                 }
             })
         })
         .flatten();
+    // A chat answer in a dialect with response metrics carries them (Bedrock's `metrics.latencyMs`),
+    // written by the caller's writer in place.
+    let metrics = (ctx.operation == OpVerb::CHAT
+        && decl(ctx.ingress).and_then(|d| d.dialect()).is_some())
+    .then_some(crate::codec::cells::ResponseMetrics {
+        elapsed_ms: ctx.elapsed_ms,
+    });
     let (usage, answered) = if let Some(decoded) = decoded {
         let mut ir = match decoded? {
             Ok(ir) => crate::codec::chat_handle::ChatRespHandle(ir, ctx.translate_cap, false),
@@ -474,13 +487,14 @@ fn json_inner(
             ctx.now_s,
             ctx.wants_stream && !ctx.json_array,
             ctx.elapsed_ms,
+            metrics,
             ctx.request,
             ctx.translate_cap,
         )
     } else {
         eh.translate_response(
             &checked,
-            TranslateRespInput::Json(rv),
+            TranslateRespInput::Json(answer),
             ingress_serves,
             ctx.ingress,
             same_protocol,
@@ -488,6 +502,7 @@ fn json_inner(
             ctx.now_s,
             ctx.wants_stream && !ctx.json_array,
             ctx.elapsed_ms,
+            metrics,
             ctx.request,
             ctx.translate_cap,
         )
@@ -498,7 +513,7 @@ fn json_inner(
     // transcription) is read into its own IR, whose writer states each member it cannot carry; the
     // chat grammar would name its carried members dropped (`data from openai` on an image).
     if ctx.operation == OpVerb::CHAT {
-        crate::codec::chat_handle::drop_untranslatable_response(ctx.egress, rv);
+        crate::codec::chat_handle::drop_untranslatable_response(ctx.egress, answer);
     }
 
     if checked.failed() {
@@ -542,6 +557,15 @@ fn json_inner(
                 wire.content_type.as_bytes(),
                 wire.bytes.as_slice().to_vec(),
             ),
+        ),
+        // The caller's dialect wrote the final answer, its response metrics already in place.
+        TranslatedResponse::Body(body) if ctx.json_array && ctx.wants_stream => {
+            synthesized_array(host, ctx, status, usage, &body)
+        }
+        TranslatedResponse::Body(body) => whole(
+            WholeEnd::Delivered,
+            usage,
+            delivered(host, ctx, status, APPLICATION_JSON.as_bytes(), body),
         ),
         TranslatedResponse::Json(translated) => {
             match crate::codec::json::legacy::from_contract(&translated) {

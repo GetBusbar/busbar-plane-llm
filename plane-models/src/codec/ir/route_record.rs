@@ -8,10 +8,6 @@
 //!
 //! The wire layout is shared by every plane; this plane states only the forms its routes use.
 
-/// `D_ROUTE_ADMISSION`: four little-endian words (route, scope, money, callers), then the walk
-/// kind as text (empty when the scope has no walk).
-pub(crate) const D_ROUTE_ADMISSION: u16 = 0x019A;
-
 const SCOPE_NONE: u32 = 1;
 const SCOPE_WALK: u32 = 2;
 const MONEY_NONE: u32 = 1;
@@ -90,8 +86,8 @@ impl Admission {
         }
     }
 
-    /// The body of this route's `D_ROUTE_ADMISSION` item.
-    pub(crate) fn item(&self, route: u32) -> Vec<u8> {
+    /// The record's words: scope, money, callers and the walk kind (empty unless the scope walks).
+    pub(crate) fn words(&self) -> (u32, u32, u32, &'static str) {
         let (scope, kind) = match self.scope {
             Scope::None => (SCOPE_NONE, ""),
             Scope::Walk(kind) => (SCOPE_WALK, kind),
@@ -104,6 +100,13 @@ impl Admission {
             Callers::Shared => CALLERS_SHARED,
             Callers::Distinct => CALLERS_DISTINCT,
         };
+        (scope, money, callers, kind)
+    }
+
+    /// The body of this route's `D_ROUTE_ADMISSION` item (the SDK writes it from `words`).
+    #[cfg(test)]
+    pub(crate) fn item(&self, route: u32) -> Vec<u8> {
+        let (scope, money, callers, kind) = self.words();
         let mut body = Vec::with_capacity(16 + kind.len());
         for word in [route, scope, money, callers] {
             body.extend_from_slice(&word.to_le_bytes());

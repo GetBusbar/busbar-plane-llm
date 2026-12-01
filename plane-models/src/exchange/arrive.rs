@@ -3,7 +3,9 @@
 
 use std::borrow::Cow;
 
+use crate::codec::proto_codec::Doc;
 use crate::codec::protocol::{HeadFields, KIND_INVALID_REQUEST, KIND_NOT_FOUND};
+use crate::codec::wire::Raw;
 use crate::sdk::operation::OpVerb;
 use serde_json::Value;
 
@@ -12,7 +14,7 @@ pub use crate::codec::ir::arrival::{percent_decode, PathModel};
 use crate::codec::ir::arrival::{ModelSource, PathError};
 use crate::codec::DECLS;
 
-pub mod scan;
+pub use crate::codec::wire::scan;
 
 /// Why an arrival was refused. The values are stable and never zero; none is renumbered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,12 +82,10 @@ pub struct Arrived {
     /// Shared: an attempt that relays it untouched (and a hook's retry copy) hands it on without
     /// copying it.
     pub body: bytes::Bytes,
-    /// The body as a JSON tree, when one was built at the door (a path-model arrival's, a body the
-    /// dialect's own model source already read, a hook's rewrite). A body-model JSON arrival builds
-    /// none: it is validated by the span scan and its tree is read on first need ([`Self::json`]).
-    pub parsed: Option<Value>,
-    /// The body's scanned facts and its tree on first need (SR5); empty when [`Self::parsed`] holds
-    /// the tree or the body is not JSON.
+    /// Whether the body is JSON, and its bridge tree once read ([`Self::doc`]). The body bytes are
+    /// always the authoritative document; no tree is held beside them unless a reader that is not
+    /// yet native asked for one (or the door already read one: a path-model arrival's, a body the
+    /// dialect's own model source read).
     pub dom: LazyDom,
     /// The request path (a same-dialect relay keeps it where the dialect serves one operation on two
     /// paths: [`super::attempt::caller_operation_path`]).
@@ -96,81 +96,72 @@ pub struct Arrived {
     pub path_model: Option<PathModel>,
 }
 
-/// A body-model JSON arrival's body without a tree (SR5): validated by [`scan::valid`] (the DOM read's
-/// refusal set), the stream-intent members read off it ([`scan::Head`]), and its tree built only when
-/// a path asks for it (a crossing attempt, a hook projection, a body affinity key, an echoing
-/// writer), then kept.
+/// A JSON arrival's body without a tree (SR5): validated by [`scan::valid`] (the DOM read's refusal
+/// set), or read into a tree at the door; its tree built only when a reader that bridges asks for
+/// it ([`crate::codec::proto_codec::Doc::tree`]), then kept.
 #[derive(Clone, Debug, Default)]
 pub struct LazyDom {
-    /// The body was validated by the scan; no tree was built at the door.
+    /// The body is one JSON document (scanned, or read into a tree at the door).
     validated: bool,
-    /// The stream-intent members, an object holding only them (`None`: the body is not an object).
-    intent: Option<Value>,
     /// The tree, once read.
     tree: std::sync::OnceLock<Option<Value>>,
 }
 
 impl LazyDom {
     /// A scanned body's lazy tree.
-    fn scanned(intent: Option<Value>) -> Self {
+    fn scanned() -> Self {
         Self {
             validated: true,
-            intent,
             tree: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// A body the door already read into `tree`: kept as its bridge tree.
+    pub(crate) fn held(tree: Value) -> Self {
+        Self {
+            validated: true,
+            tree: std::sync::OnceLock::from(Some(tree)),
         }
     }
 }
 
 impl Arrived {
-    /// Whether the body is JSON (a tree was built, or the scan validated it).
+    /// Whether the body is JSON (the scan validated it, or the door read it).
     #[must_use]
     pub fn is_json(&self) -> bool {
-        self.parsed.is_some() || self.dom.validated
+        self.dom.validated
     }
 
-    /// The body as a JSON tree: the one built at the door, or (a scanned body) read now and kept.
-    /// `None`: the body is not JSON.
+    /// The body as the caller's checked document, its bridge tree shared by every reader that
+    /// bridges. `None`: the body is not JSON.
     #[must_use]
-    pub fn json(&self) -> Option<&Value> {
-        if let Some(v) = self.parsed.as_ref() {
-            return Some(v);
-        }
+    pub fn doc(&self) -> Option<Doc<'_>> {
         if !self.dom.validated {
             return None;
         }
-        self.dom
-            .tree
-            .get_or_init(|| {
-                counted_dom();
-                crate::codec::json::legacy::parse(&self.body).ok()
-            })
-            .as_ref()
+        Raw::checked(&self.body).map(|raw| Doc::new(raw, &self.dom.tree))
     }
 
-    /// What a handler reads the stream intent off ([`super::attempt::stream_intent`]): the tree when
-    /// one is held, else the scanned intent members. Builds no tree.
+    /// The checked document itself, what a handler reads the stream intent off
+    /// ([`super::attempt::stream_intent`]). Builds no tree.
     #[must_use]
-    pub fn intent_view(&self) -> Option<&Value> {
-        self.parsed
-            .as_ref()
-            .or_else(|| self.dom.tree.get().and_then(Option::as_ref))
-            .or(self.dom.intent.as_ref())
+    pub fn intent_view(&self) -> Option<Raw<'_>> {
+        self.doc().map(Doc::raw)
     }
 
-    /// The tree a hook's rewrite edits, moved into [`Self::parsed`] (read now if it was not).
-    pub fn materialize(&mut self) {
-        if self.parsed.is_some() || !self.dom.validated {
-            return;
-        }
-        let tree = match self.dom.tree.take() {
-            Some(tree) => tree,
-            None => {
-                counted_dom();
-                crate::codec::json::legacy::parse(&self.body).ok()
-            }
-        };
-        self.parsed = tree;
-        self.dom = LazyDom::default();
+    /// Test-only: the body as a JSON tree, read now and kept ([`Doc::tree`]). `None`: the body is not
+    /// JSON.
+    #[cfg(test)]
+    #[must_use]
+    pub fn json(&self) -> Option<&Value> {
+        self.doc().and_then(Doc::tree)
+    }
+
+    /// Replace the body with `body` (a hook's rewrite, written as bytes): the old tree is dropped and
+    /// the new body's is read on first need. Hands back the body it replaced.
+    pub fn replace_body(&mut self, body: bytes::Bytes) -> bytes::Bytes {
+        self.dom = LazyDom::scanned();
+        std::mem::replace(&mut self.body, body)
     }
 }
 
@@ -408,7 +399,7 @@ fn arrive_in(
             BodyModel::Parsed {
                 model,
                 operation,
-                parsed,
+                parsed: parsed.into_tree(),
             },
         ),
         Ok(ModelSource::Path {
@@ -536,7 +527,7 @@ fn body_arrival(
             .split_once('/')
             .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("multipart")) =>
         {
-            super::multipart::multipart_model(&ct, body)
+            super::multipart::multipart_model(&ct, body).map(std::borrow::Cow::into_owned)
         }
         None => match scanned.as_mut() {
             // The scanned body: its last `model` member, read where it lies.
@@ -572,8 +563,11 @@ fn body_arrival(
         model,
         content_type: ct,
         body: kept.unwrap_or_else(|| copied(body)),
-        parsed,
-        dom: scanned.map_or_else(LazyDom::default, |head| LazyDom::scanned(head.intent)),
+        dom: match (parsed, scanned) {
+            (Some(tree), _) => LazyDom::held(tree),
+            (None, Some(_)) => LazyDom::scanned(),
+            (None, None) => LazyDom::default(),
+        },
         path: path.to_string(),
         query: query.map(str::to_string),
         adhoc_provider: None,
@@ -581,38 +575,9 @@ fn body_arrival(
     })
 }
 
-/// Test-only: how many request-body JSON trees (DOMs) this thread's arrivals have built, so a test
-/// proves which paths build none (SR5: a same-dialect passthrough builds none).
+pub(crate) use crate::codec::proto_codec::counted_dom;
 #[cfg(test)]
-pub(crate) mod dom_count {
-    use std::cell::Cell;
-
-    thread_local! {
-        static BUILDS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    /// One request-body DOM was built.
-    pub(crate) fn bump() {
-        BUILDS.with(|b| b.set(b.get() + 1));
-    }
-
-    /// The count since the last [`reset`].
-    pub(crate) fn builds() -> usize {
-        BUILDS.with(Cell::get)
-    }
-
-    /// Start counting from zero.
-    pub(crate) fn reset() {
-        BUILDS.with(|b| b.set(0));
-    }
-}
-
-/// Count one request-body DOM build (test builds only).
-#[inline]
-fn counted_dom() {
-    #[cfg(test)]
-    dom_count::bump();
-}
+pub(crate) use crate::codec::proto_codec::dom_count;
 
 /// Test-only (SR5c): how many times this thread's arrivals copied the caller's body at the door, so a
 /// test proves a body core lent past the call is kept, not copied.
@@ -763,8 +728,7 @@ fn path_model_arrival(
         model,
         content_type: content_type(fields),
         body: spliced.into(),
-        parsed: Some(v),
-        dom: LazyDom::default(),
+        dom: LazyDom::held(v),
         path: path.to_string(),
         query: query.map(str::to_string),
         adhoc_provider: None,

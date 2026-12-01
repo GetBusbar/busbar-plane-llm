@@ -394,7 +394,7 @@ fn write_request_tool_result_multi_text_concatenates_without_separator() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -463,7 +463,7 @@ fn write_request_emits_max_tokens_from_modeled_cap() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -553,7 +553,7 @@ fn response_format_survives_same_protocol_roundtrip() {
         ir.response_format,
         Some(crate::codec::ir::IrResponseFormat {
             json: true,
-            schema: Some(serde_json::json!({"type": "object"})),
+            schema: Some(serde_json::json!({"type": "object"}).into()),
             name: Some("out".to_string()),
             strict: None,
             description: None,
@@ -600,7 +600,7 @@ fn write_request_omits_token_cap_when_absent() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -654,7 +654,7 @@ fn write_request_keeps_tool_use_on_user_message() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -719,7 +719,7 @@ fn write_request_pure_tool_result_message_emits_only_flat_entries() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -791,7 +791,7 @@ fn write_request_tool_role_mixed_content_not_dropped() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -873,7 +873,7 @@ fn write_request_tool_result_on_user_message_emits_tool_message() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -1496,7 +1496,7 @@ fn write_request_tool_call_only_assistant_has_null_content() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -1755,7 +1755,7 @@ fn write_request_non_text_system_block_does_not_vanish_silently() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -1930,7 +1930,7 @@ fn write_request_assistant_tool_result_block_not_emitted_as_content() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -2004,7 +2004,7 @@ fn write_request_thinking_block_dropped_from_message_content() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -2955,7 +2955,7 @@ fn req_with_tool(
         tools: vec![crate::codec::ir::IrTool {
             name: "get_weather".to_string(),
             description: description.map(String::from),
-            input_schema,
+            input_schema: input_schema.into(),
             cache_control: None,
             hosted: None,
             strict: None,
@@ -3356,7 +3356,7 @@ fn write_request_string_tool_arguments_emitted_verbatim() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -3896,6 +3896,7 @@ fn test_n_gt_1_clamped_to_one_on_cross_protocol_egress() {
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         }
     }
@@ -3982,7 +3983,7 @@ fn test_anthropic_to_openai_tool_choice_directions() {
             tools: vec![crate::codec::ir::IrTool {
                 name: "get_weather".to_string(),
                 description: None,
-                input_schema: serde_json::json!({}),
+                input_schema: serde_json::json!({}).into(),
                 cache_control: None,
                 hosted: None,
                 strict: None,
@@ -4062,7 +4063,7 @@ fn phase0_sampling_fields_written_from_ir() {
         n: Some(4),
         response_format: Some(crate::codec::ir::IrResponseFormat {
             json: true,
-            schema: Some(serde_json::json!({"type": "object"})),
+            schema: Some(serde_json::json!({"type": "object"}).into()),
             name: Some("out".to_string()),
             strict: None,
             description: None,
@@ -4141,7 +4142,7 @@ fn test_write_request_file_id_image_dropped_not_corrupted() {
                 crate::codec::ir::IrBlock::Image {
                     source: crate::codec::ir::IrImageSource::Vendor {
                         vendor: "responses",
-                        value: serde_json::json!({ "file_id": "file-abc123" }),
+                        value: serde_json::json!({ "file_id": "file-abc123" }).into(),
                     },
                     cache_control: None,
                     detail: None,
@@ -4161,7 +4162,7 @@ fn test_write_request_file_id_image_dropped_not_corrupted() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -4222,7 +4223,7 @@ fn test_write_request_image_s3_dropped_not_corrupted() {
                 crate::codec::ir::IrBlock::Image {
                     source: crate::codec::ir::IrImageSource::Vendor {
                         vendor: "bedrock",
-                        value: serde_json::json!({ "format": "png", "s3Location": { "uri": "s3://bucket/key.png" } }),
+                        value: serde_json::json!({ "format": "png", "s3Location": { "uri": "s3://bucket/key.png" } }).into(),
                     },
                     cache_control: None,
                     detail: None,
@@ -4242,7 +4243,7 @@ fn test_write_request_image_s3_dropped_not_corrupted() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -4452,7 +4453,10 @@ fn response_format_json_schema_round_trips() {
     assert_eq!(rf.name.as_deref(), Some("Person"));
     assert_eq!(rf.strict, Some(true));
     assert_eq!(rf.description.as_deref(), Some("a person"));
-    assert_eq!(rf.schema.as_ref(), Some(&schema));
+    assert_eq!(
+        rf.schema.as_ref().map(crate::codec::ir::IrJson::tree),
+        Some(&schema)
+    );
 
     assert!(!ir.extra.contains_key("response_format"));
 
@@ -5703,4 +5707,50 @@ fn system_turn_of_unmodelled_parts_gets_no_empty_text() {
         1,
         "the caller's own empty system turn is kept"
     );
+}
+
+/// The byte frame edit is pinned to the tree hook it replaced: the same chunks through
+/// `on_egress_chunk` (tree) and `edit_frame_bytes` (bytes) give the same frames, with and without
+/// `include_usage`.
+#[test]
+fn edit_frame_bytes_matches_the_tree_hook() {
+    let chunks = [
+        serde_json::json!({"id": "chatcmpl-1", "object": OBJ_CHUNK, "created": 7, "model": "m",
+            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]}),
+        serde_json::json!({"object": OBJ_CHUNK,
+            "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": null}]}),
+        serde_json::json!({"object": OBJ_CHUNK,
+            "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 3, "id": "c1",
+                "type": "function", "function": {"name": "f", "arguments": ""}}]},
+                "finish_reason": null}]}),
+        serde_json::json!({"object": OBJ_CHUNK,
+            "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 3,
+                "function": {"arguments": "{}"}}]}, "finish_reason": null}]}),
+        serde_json::json!({"object": OBJ_CHUNK,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}}),
+        serde_json::json!({"error": {"message": "x"}}),
+    ];
+    for include in [false, true] {
+        let mut by_tree = OpenAiStreamFraming::default();
+        let mut by_bytes = OpenAiStreamFraming::default();
+        by_tree.set_client_include_usage(include);
+        by_bytes.set_client_include_usage(include);
+        for chunk in &chunks {
+            let mut tree = chunk.clone();
+            let trailing = by_tree.on_egress_chunk(&mut tree);
+            let data = crate::codec::json::legacy::to_vec(chunk).unwrap();
+            let (mut out, mut tail) = (Vec::new(), Vec::new());
+            let edited = by_bytes.edit_frame_bytes("", &data, None, &mut out, &mut tail);
+            let got: serde_json::Value = if edited {
+                serde_json::from_slice(&out).unwrap()
+            } else {
+                chunk.clone()
+            };
+            assert_eq!(got, tree, "include_usage={include}, chunk {chunk}");
+            let got_tail: Option<serde_json::Value> =
+                (!tail.is_empty()).then(|| serde_json::from_slice(&tail).unwrap());
+            assert_eq!(got_tail, trailing, "include_usage={include}, chunk {chunk}");
+        }
+    }
 }

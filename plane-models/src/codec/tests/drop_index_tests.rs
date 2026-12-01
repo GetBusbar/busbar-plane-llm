@@ -4,7 +4,6 @@
 //! Semantics and a hardware-instruction probe for caller-sized drop collections.
 
 use super::*;
-use crate::codec::cells::EgressWire;
 use crate::codec::translate::{TranslateCodec as _, TranslateReqInput};
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
 use crate::sdk::operation::OpVerb;
@@ -277,7 +276,11 @@ fn drop_index_full_request_instruction_probe() {
     let output = tracing::subscriber::with_default(CountWarnings(warnings.clone()), || {
         handler.translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(&tree::shared(&body)),
+            TranslateReqInput::Json(
+                crate::codec::proto_codec::DocBuf::of_tree(&tree::shared(&body))
+                    .doc()
+                    .expect("a JSON document"),
+            ),
             Some("anthropic"),
             &super::tests::prep("openai"),
             "m",
@@ -286,7 +289,7 @@ fn drop_index_full_request_instruction_probe() {
     let Ok(output) = output else {
         panic!("the bounded request must translate")
     };
-    let EgressWire::Json(wire) = output.wire else {
+    let Some(wire) = output.wire.json_tree() else {
         panic!("JSON output")
     };
     assert_eq!(output.dropped_controls.len(), n.min(MAX_DROP_PATHS));

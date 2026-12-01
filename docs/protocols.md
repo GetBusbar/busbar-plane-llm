@@ -99,9 +99,9 @@ Say you define a pool `fast` backed by Claude Opus (an `anthropic` backend) and 
 | AG-UI | `POST /v1/ag-ui/fast` | URL path | an AG-UI run event stream |
 | useChat | `POST /v1/ui-message-stream/fast` | URL path | a UI Message Stream |
 
-Client 1 makes an **OpenAI** request to `fast`; client 2 makes a **Bedrock** request to the *same* `fast`. Each request carries one input protocol, its own, and gets its response back in that same protocol: the OpenAI client gets an OpenAI body even when Claude (Anthropic) answered. You never declare an "input protocol" on a pool; Busbar listens on all six and accepts whatever each client speaks.
+Client 1 makes an **OpenAI** request to `fast`; client 2 makes a **Bedrock** request to the *same* `fast`. Each request carries one input protocol, its own, and gets its response back in that same protocol: the OpenAI client gets an OpenAI body even when Claude (Anthropic) answered. You never declare an "input protocol" on a pool; Busbar listens on all eight and accepts whatever each client speaks.
 
-**One protocol in (any of the six), any backend out.** The client picks the protocol; you pick the backends.
+**One protocol in (any of the eight), any backend out.** The client picks the protocol; you pick the backends.
 
 ---
 

@@ -9,7 +9,7 @@ use super::canon::Canon;
 #[cfg(test)]
 use super::read::Num;
 use super::read::{Str, Unescaped};
-use crate::codec::json::{self, Extra};
+use crate::codec::json;
 use std::io::Write as _;
 
 /// `content` as a JSON string, quotes included, appended to `out`: the escapes `serde_json` writes.
@@ -25,6 +25,12 @@ pub(super) fn push_string(out: &mut Vec<u8>, content: impl Iterator<Item = u8>) 
     out.push(b'"');
 }
 
+/// `parts` joined as ONE JSON string (quotes and `serde_json`'s escapes once): the concatenation of the
+/// pieces, without building it.
+pub fn put_str_iter<'a>(out: &mut Vec<u8>, parts: impl Iterator<Item = &'a str>) {
+    push_string(out, parts.flat_map(str::bytes));
+}
+
 /// A number's lexeme, verbatim.
 pub(super) fn put_lexeme_bytes(out: &mut Vec<u8>, lexeme: &[u8]) {
     out.extend_from_slice(lexeme);
@@ -33,6 +39,11 @@ pub(super) fn put_lexeme_bytes(out: &mut Vec<u8>, lexeme: &[u8]) {
 /// `text` as a JSON string: quotes and `serde_json`'s escapes.
 pub fn put_str(out: &mut Vec<u8>, text: &str) {
     push_string(out, text.bytes());
+}
+
+/// The pieces of one text, end to end, as one JSON string (no joined copy is made).
+pub fn put_str_parts(out: &mut Vec<u8>, parts: &[&str]) {
+    push_string(out, parts.iter().flat_map(|part| part.bytes()));
 }
 
 /// A caller's string, re-spelled as the tree wrote it (decoded, then escaped as `put_str` does).
@@ -190,7 +201,7 @@ type RestItem<'r> = (RestKey<'r>, &'r [u8]);
 enum Rest<'r> {
     None,
     Canon(super::canon::Members<'r>),
-    Extra(std::collections::btree_map::Iter<'r, std::borrow::Cow<'static, str>, json::RawJson>),
+    Extra(std::collections::btree_map::Iter<'r, std::borrow::Cow<'r, str>, json::RawJson>),
 }
 
 impl<'r> Rest<'r> {
@@ -262,7 +273,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     /// As [`Obj::open_over`], the pass-through members read from the IR's ordered map.
     pub fn open_over_extra(
         out: &'o mut Vec<u8>,
-        extra: &'r Extra,
+        extra: &'r json::ExtraOf<'r>,
         skip: &'r [&'r str],
         clash: Clash,
     ) -> Self {
@@ -513,7 +524,6 @@ impl<'o> Arr<'o> {
     }
 
     /// An element as an unsigned integer.
-    #[cfg(test)]
     pub fn u64(&mut self, value: u64) {
         put_u64(self.item(), value);
     }

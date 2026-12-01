@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use crate::codec::cells::{OperationHandler, UsageTapFault};
 use crate::codec::protocol::ArrayStreamFramer;
 use busbar_plugin_sdk::billing::{Billing, TokenUsage};
-use serde_json::Value;
 
 #[path = "gemini_array.rs"]
 mod gemini_array;
@@ -175,7 +174,7 @@ pub struct RelayCtx<'a> {
     pub client_include_usage: bool,
     /// The caller's request, when it was JSON (a dialect whose stream mirrors request members
     /// reads them).
-    pub request: Option<&'a Value>,
+    pub request: Option<crate::codec::proto_codec::Doc<'a>>,
     /// The caller's operation, as the caller's dialect serves it.
     pub handler: &'static dyn OperationHandler,
     /// Read usage from a bounded prefix and incremental root-member projection, including when
@@ -208,7 +207,7 @@ pub fn parts(ctx: &RelayCtx<'_>) -> Parts {
     .map(|mut t| {
         t.set_client_include_usage(ctx.client_include_usage);
         if let Some(body) = ctx.request {
-            t.set_request_echo(body);
+            t.set_request_echo_doc(body);
         }
         if ctx.ingress != ctx.egress && !ctx.reported_model.is_empty() {
             t.set_reported_model(ctx.reported_model);
@@ -381,7 +380,8 @@ impl Relay {
         if let Some(t) = self.translate.as_mut() {
             let out = t.feed_borrowed(host, chunk);
             if let Some(framer) = self.json_array.as_mut() {
-                let framed = framer.feed(&out);
+                let mut framed = Vec::new();
+                framer.feed(&out, &mut framed);
                 return (bytes_or_nothing(framed), false);
             }
             return (cow_or_nothing(out), false);
@@ -413,7 +413,8 @@ impl Relay {
             }
         }
         if let Some(framer) = self.json_array.as_mut() {
-            let framed = framer.feed(chunk);
+            let mut framed = Vec::new();
+            framer.feed(chunk, &mut framed);
             return (bytes_or_nothing(framed), truncated_now);
         }
         (Fed::Bytes(Cow::Borrowed(chunk)), truncated_now)
@@ -479,12 +480,11 @@ impl Relay {
                     None
                 });
         let bytes = if let Some(framer) = self.json_array.as_mut() {
-            let mut wrapped = if translate_aborted {
-                Vec::new()
-            } else {
-                framer.feed(&tail)
-            };
-            wrapped.extend_from_slice(&framer.finish_for_translate(translate_aborted));
+            let mut wrapped = Vec::new();
+            if !translate_aborted {
+                framer.feed(&tail, &mut wrapped);
+            }
+            framer.finish_for_translate(translate_aborted, &mut wrapped);
             wrapped
         } else {
             tail
@@ -735,10 +735,11 @@ impl Relay {
                 .and_then(StreamTranslate::terminal_fault_for_cut)
             {
                 return Cut {
-                    bytes: self
-                        .json_array
-                        .as_mut()
-                        .map(|framer| framer.finish_for_translate(false)),
+                    bytes: self.json_array.as_mut().map(|framer| {
+                        let mut closing = Vec::new();
+                        framer.finish_for_translate(false, &mut closing);
+                        closing
+                    }),
                     reason,
                     unread: if keep_usage { self.cut_unread() } else { None },
                     usage: if keep_usage { usage } else { None },
@@ -747,7 +748,11 @@ impl Relay {
                 };
             }
             let bytes = match self.json_array.as_mut() {
-                Some(framer) => framer.finish_with_server_error(wire::MID_STREAM_GENERIC_DETAIL),
+                Some(framer) => {
+                    let mut closing = Vec::new();
+                    framer.finish_with_server_error(wire::MID_STREAM_GENERIC_DETAIL, &mut closing);
+                    closing
+                }
                 None => wire::mid_stream_error_bytes(
                     host,
                     self.ingress,
@@ -1098,11 +1103,12 @@ fn far_reported_failure(
     protocol: &str,
     buf: &[u8],
 ) -> bool {
-    let Ok(v) = crate::codec::json::legacy::parse::<Value>(buf) else {
+    let tree = crate::codec::proto_codec::TreeCell::new();
+    let Some(answer) = crate::codec::proto_codec::AnswerDoc::read(buf, &tree) else {
         return false;
     };
     crate::codec::proto_codec::protocol_for(protocol).is_some_and(|p| {
-        p.reader().read_response(host, &v).is_err_and(|e| {
+        p.reader().read_response_doc(host, answer).is_err_and(|e| {
             e.provider_signal.as_deref() != Some(crate::codec::framework::SIGNAL_IR_PARSE)
         })
     })

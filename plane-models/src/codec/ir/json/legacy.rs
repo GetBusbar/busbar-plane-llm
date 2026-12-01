@@ -333,6 +333,51 @@ impl serde::Serialize for KeyOrdered<'_> {
     }
 }
 
+/// The tree bridge of the router shim strip (the leaf-operation crossing; a writer that writes the
+/// shaped body itself never writes these members, `wire_shim::ROUTER_SHIM_KEYS`).
+///
+/// Remove the router-internal shim keys the route layer injects for path-model ingress protocols
+/// (`gemini`, `bedrock`), whose wire carries the model in the URL and stream intent in the path.
+///
+///   - The gemini JSON-array key is never a native body field for any backend (it only affects
+///     response framing), so it is stripped unconditionally, for body-model ingress too.
+///   - `stream` is a body field for body-model protocols (openai/anthropic/cohere/responses), where
+///     the egress writer authoritatively writes `"stream": <ir.stream>`, and a path shim for
+///     path-model egress (`gemini`/`bedrock`). So it is stripped iff the egress is gemini/bedrock,
+///     never by ingress: an ingress-gated strip would delete the writer-authored `"stream": true` on a
+///     path-model-ingress to body-model-egress streaming hop, and the backend would answer non-streaming.
+///   - `model` is never stripped here: a body-model egress requires it and `rewrite_model` installs
+///     the authoritative one. Within one dialect the relay removes the spliced `model`.
+///
+/// Returns whether the body changed. It runs on a translated body only; within one dialect the relay
+/// removes the same members by byte splices (`exchange::attempt::relay_request`).
+pub fn strip_router_shim_keys(v: &mut Value, egress_protocol: &str) -> bool {
+    let mut changed = false;
+    if let Some(obj) = v.as_object_mut() {
+        for key in crate::codec::wire_shim::ROUTER_SHIM_KEYS.iter().copied() {
+            if obj.remove(key).is_some() {
+                changed = true;
+            }
+        }
+
+        if crate::codec::decl_of(egress_protocol)
+            .map(|d| d.has_model_in_url)
+            .unwrap_or(false)
+            && obj.remove("stream").is_some()
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+/// The default serde reader's refusal of `body`, when it refuses it (the text a refused body is
+/// answered with is that reader's own words); `None` when it reads.
+#[cold]
+#[inline(never)]
+pub fn serde_refusal(body: &[u8]) -> Option<serde_json::Error> {
+    serde_json::from_slice::<Value>(body).err()
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Bridges for the marked files (design 2.5). A marked file names no tree type; until F4 flips the IR
 // these three are where it meets a shared serde tree. All greppable by `legacy::`; F4 deletes them.
@@ -424,6 +469,10 @@ impl<'a> crate::codec::wire::Json<'a> for &'a Value {
 
     fn text(self) -> Option<std::borrow::Cow<'a, str>> {
         Value::as_str(self).map(std::borrow::Cow::Borrowed)
+    }
+
+    fn string(self) -> Option<String> {
+        Value::as_str(self).map(String::from)
     }
 
     fn members(self, mut each: impl FnMut(std::borrow::Cow<'a, str>, Self)) -> bool {

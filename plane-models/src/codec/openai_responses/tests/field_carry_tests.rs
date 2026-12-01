@@ -1192,7 +1192,7 @@ fn responses_reset_clears_citation_and_logprob_accumulators() {
         0,
         &[crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("web_search_result_location".to_string()),
+            kind: Some("web_search_result_location".to_string().into()),
             cited_text: None,
             title: Some("stale".to_string()),
             url: Some("https://stale".to_string()),

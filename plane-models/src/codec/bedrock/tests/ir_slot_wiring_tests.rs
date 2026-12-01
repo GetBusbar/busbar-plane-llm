@@ -25,6 +25,7 @@ fn xreq_lane(ingress: &'static str, body: &Value, model: &str, caps: LaneCaps) -
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: caps,
         },
     );
@@ -231,7 +232,7 @@ fn ir10_allowed_tools_send_only_the_listed_tools() {
             .iter()
             .map(|n| crate::codec::ir::IrTool {
                 name: (*n).to_string(),
-                input_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}).into(),
                 ..Default::default()
             })
             .collect(),

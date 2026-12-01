@@ -7,7 +7,7 @@
 //! are the engine's (`busbar_plugin_sdk::records::{tag, ledger}`, `Writer::put_ledger`); this module adds
 //! only the plane's whole-count scaling.
 
-pub(crate) use busbar_plugin_sdk::records::ledger::{LU_TRUNCATED, LU_UNREADABLE, MICROS};
+pub(crate) use busbar_plugin_sdk::typed::plane::{LU_TRUNCATED, LU_UNREADABLE, MICROS};
 
 /// `count` whole units as a ledger total, or `None` past what a total holds.
 pub(crate) fn whole(count: u64) -> Option<u64> {

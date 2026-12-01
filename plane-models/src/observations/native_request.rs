@@ -132,29 +132,28 @@ pub fn prepare_create(
     let body = if pristine {
         body
     } else {
-        spans::apply_top(
-            &body,
-            &[Edit::Set(
-                "model",
-                Cow::Owned(
-                    crate::codec::json::legacy::to_vec(&lane.wire_model())
-                        .map_err(|_| "cannot encode selected native model")?,
-                ),
-            )],
-        )
-        .ok_or("cannot splice selected native model")?
+        // The selected model is encoded on the thread's stage and spliced from there.
+        crate::codec::wire::stage::with_stage(|encoded| {
+            crate::codec::json::legacy::write_into(encoded, &lane.wire_model());
+            if encoded.is_empty() {
+                return Err("cannot encode selected native model");
+            }
+            spans::apply_top(&body, &[Edit::Set("model", Cow::Borrowed(&encoded[..]))])
+                .ok_or("cannot splice selected native model")
+        })?
         .into()
     };
-    let mut target = String::with_capacity(CREATE_TARGET.len());
-    target.push_str(CREATE_TARGET);
-    Ok(FarRequest {
+    // The target is written straight into the request's own slot.
+    let mut request = FarRequest {
         verb: "POST",
-        target,
+        target: String::new(),
         fields: default_fields(lane, create.stream)?,
         body,
         pristine,
         dropped_controls: Vec::new(),
-    })
+    };
+    request.target.push_str(CREATE_TARGET);
+    Ok(request)
 }
 
 /// The native create path.
@@ -353,7 +352,8 @@ fn default_fields(lane: &Lane, stream: bool) -> Result<Vec<(String, Vec<u8>)>, &
         .map_or(crate::codec::protocol::EGRESS_UA_DEFAULT, |decl| {
             decl.egress_user_agent
         });
-    let (mut fields, forced) = attempt::default_head_fields(
+    // No caller credentials or hop-by-hop fields can enter the prepared request: none is built.
+    let (mut fields, forced) = attempt::head_fields_where(
         lane,
         [
             ("content-type", "application/json".as_bytes()),
@@ -367,10 +367,13 @@ fn default_fields(lane: &Lane, stream: bool) -> Result<Vec<(String, Vec<u8>)>, &
                 },
             ),
         ],
+        |name| !attempt::governed(name),
     );
-    fields.extend(forced);
-    // No caller credentials or hop-by-hop fields can enter the prepared request.
-    fields.retain(|(name, _)| !attempt::governed(name));
+    fields.extend(
+        forced
+            .into_iter()
+            .filter(|(name, _)| !attempt::governed(name)),
+    );
     if fields.iter().any(|(name, value)| {
         name.is_empty()
             || !name
@@ -539,7 +542,7 @@ mod tests {
         let operation = Operation::Get {
             id: "run-1".into(),
             stream: true,
-            last_event_id: Some("opaque/+= token".into()),
+            last_event_id: Some(Box::new("opaque/+= token".into())),
         };
         let request =
             prepare_stored(&shaping().lanes["entry"], &opt_in(), &binding(), &operation).unwrap();
@@ -557,7 +560,7 @@ mod tests {
         let invalid = Operation::Get {
             id: "run-1".into(),
             stream: false,
-            last_event_id: Some("evt-1".into()),
+            last_event_id: Some(Box::new("evt-1".into())),
         };
         assert!(
             prepare_stored(&shaping().lanes["entry"], &opt_in(), &binding(), &invalid).is_err()

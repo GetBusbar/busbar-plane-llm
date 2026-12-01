@@ -6,7 +6,6 @@
 //! the seam's audit; nothing is put in a dropped block's place.
 
 use super::*;
-use crate::codec::cells::EgressWire;
 use crate::codec::egress_prep::EgressPrep;
 use crate::codec::proto_codec::protocol_for;
 use crate::codec::translate::{TranslateCodec as _, TranslateReqInput};
@@ -34,6 +33,7 @@ pub(super) fn prep(ingress: &str) -> EgressPrep {
         reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
         prompt_caching_allowed: true,
         cache_control_cap: None,
+        egress_shape: Default::default(),
         lane_caps: Default::default(),
         thought_signature_fill: false,
     }
@@ -305,7 +305,11 @@ pub(super) fn translate(
     let out = tracing::dispatcher::with_default(&cap_subscriber, || {
         handler.translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(&tree::shared(body)),
+            TranslateReqInput::Json(
+                crate::codec::proto_codec::DocBuf::of_tree(&tree::shared(body))
+                    .doc()
+                    .expect("a JSON document"),
+            ),
             Some(egress),
             &p,
             "m",
@@ -314,7 +318,7 @@ pub(super) fn translate(
     let Ok(out) = out else {
         panic!("{ingress} -> {egress}: the request must translate");
     };
-    let EgressWire::Json(wire) = out.wire else {
+    let Some(wire) = out.wire.json_tree() else {
         panic!("{ingress} -> {egress}: a chat request writes JSON");
     };
     let wire = crate::codec::json::legacy::from_contract(&wire).expect("the written request reads");
@@ -869,7 +873,7 @@ fn the_answer_walk_names_only_true_drops_over_the_golden_corpus() {
             continue;
         }
         let far = dialect(name.as_bytes()[7]);
-        let Some(body) = tree::try_read(&std::fs::read(dir.join(&name)).unwrap()) else {
+        let Some(body) = tree::try_read(std::fs::read(dir.join(&name)).unwrap()) else {
             continue;
         };
         let carried = crate::codec::proto_codec::with_reader(far, |r| r.grammar().response_carried)

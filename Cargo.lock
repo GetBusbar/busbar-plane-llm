@@ -42,6 +42,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -89,7 +98,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=225f0c847f655c6e18063a7c39c025cac6bf8600#225f0c847f655c6e18063a7c39c025cac6bf8600"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=fd5897400cf0f475968dfe7fbc53606b5c8ed672#fd5897400cf0f475968dfe7fbc53606b5c8ed672"
 dependencies = [
  "loom",
  "zerocopy",
@@ -132,11 +141,15 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-sdk"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=225f0c847f655c6e18063a7c39c025cac6bf8600#225f0c847f655c6e18063a7c39c025cac6bf8600"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=fd5897400cf0f475968dfe7fbc53606b5c8ed672#fd5897400cf0f475968dfe7fbc53606b5c8ed672"
 dependencies = [
+ "arc-swap",
  "base64",
  "busbar-ffi",
+ "crossbeam-queue",
+ "hex",
  "memchr",
+ "percent-encoding",
  "serde",
  "serde_path_to_error",
  "sonic-rs",
@@ -191,6 +204,21 @@ checksum = "01a7799fd6b852db0e61728dde9a204c423b44d689dbd432522543614b490e78"
 dependencies = [
  "cfg-if",
 ]
+
+[[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "data-encoding"

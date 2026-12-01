@@ -73,18 +73,26 @@ pub fn protocol() -> Protocol {
 /// The [`ProtocolDecl::models_list_envelope`] builder: Gemini's `GET /v1(beta)/models` shape. Each
 /// name becomes a `Model` resource (`models/{id}`, with the two generation methods busbar serves),
 /// wrapped in the `{ "models": [...] }` envelope the SDK expects.
-fn models_list_envelope(names: &[&str]) -> serde_json::Value {
-    let models: Vec<serde_json::Value> = names
-        .iter()
-        .map(|id| {
-            serde_json::json!({
-                (keys::NAME): format!("models/{id}"),
-                "displayName": id,
-                "supportedGenerationMethods": [FIELD_GENERATE_CONTENT, FIELD_STREAM_GENERATE_CONTENT]
-            })
-        })
-        .collect();
-    serde_json::json!({ "models": models })
+fn models_list_envelope(names: &[&str], out: &mut Vec<u8>) {
+    use crate::codec::wire::{put_str_parts, Obj};
+    let mut envelope = Obj::open(out);
+    if let Some(mut models) = envelope.arr("models") {
+        for id in names {
+            let mut model = models.obj();
+            model.str("displayName", id);
+            if let Some(slot) = model.key(keys::NAME) {
+                put_str_parts(slot, &["models/", id]);
+            }
+            if let Some(mut methods) = model.arr("supportedGenerationMethods") {
+                methods.str(FIELD_GENERATE_CONTENT);
+                methods.str(FIELD_STREAM_GENERATE_CONTENT);
+                methods.close();
+            }
+            model.close();
+        }
+        models.close();
+    }
+    envelope.close();
 }
 
 /// Router detection, stated here so core folds it without naming Gemini: the unique `x-goog-api-key`
@@ -218,16 +226,19 @@ pub(crate) const ENTRY: super::proto_codec::DialectEntry = super::proto_codec::D
 
 /// Response-side untranslatable metadata: `safetyRatings` under `candidates[].safetyRatings`, present
 /// only when requested.
-fn vendor_response_metadata(body: &serde_json::Value) -> Vec<&'static str> {
-    [(FIELD_SAFETY_RATINGS, "candidates[].safetyRatings")]
-        .into_iter()
-        .filter(|(k, _)| {
-            body.get(FIELD_CANDIDATES)
-                .and_then(|c| c.as_array())
-                .is_some_and(|cands| cands.iter().any(|c| c.get(k).is_some()))
-        })
-        .map(|(_, path)| path)
-        .collect()
+fn vendor_response_metadata(body: crate::codec::wire::Raw<'_>, found: &mut Vec<&'static str>) {
+    use crate::codec::wire::Kind;
+    let rated = body
+        .member(FIELD_CANDIDATES)
+        .filter(|c| c.kind() == Kind::Array)
+        .is_some_and(|cands| {
+            cands
+                .elems()
+                .any(|c| c.member(FIELD_SAFETY_RATINGS).is_some())
+        });
+    if rated {
+        found.push("candidates[].safetyRatings");
+    }
 }
 
 const FIELD_RESPONSE_JSON_SCHEMA: &str = "responseJsonSchema";
@@ -471,10 +482,8 @@ const FIELD_CREATE_TIME: &str = "createTime";
 
 /// Read Gemini/Vertex's top-level `createTime` verbatim (a foreign timestamp parser could reject a
 /// Vertex precision/zone quirk).
-fn read_gemini_create_time(body: &serde_json::Value) -> Option<String> {
-    body.get(FIELD_CREATE_TIME)
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
+fn read_gemini_create_time<'a, J: crate::codec::wire::Json<'a>>(body: J) -> Option<String> {
+    body.member(FIELD_CREATE_TIME).and_then(J::string)
 }
 
 const GRPC_INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
@@ -598,7 +607,7 @@ const RESPONSE_ID_REJECT_THRESHOLD: u8 = crate::codec::dialect::BASE62_REJECT_TH
 /// Mint a Gemini-shaped `responseId` where the backend supplied none (cross-protocol). A native id
 /// is an opaque mixed-case alphanumeric token with no hyphen, hex-only class or embedded timestamp;
 /// a `{:x}-{:x}` timestamp-and-counter form was distinguishable and leaked the host clock.
-fn synth_response_id(host: &dyn crate::codec::cells::CodecHost) -> Option<String> {
+fn synth_response_id(host: &dyn crate::codec::cells::CodecHost) -> Option<ResponseIdToken> {
     let mut token = [b'0'; RESPONSE_ID_TOKEN_LEN];
     let mut filled = 0usize;
 
@@ -627,7 +636,29 @@ fn synth_response_id(host: &dyn crate::codec::cells::CodecHost) -> Option<String
         return None;
     }
 
-    String::from_utf8(token.to_vec()).ok()
+    std::str::from_utf8(&token)
+        .is_ok()
+        .then_some(ResponseIdToken(token))
+}
+
+/// A minted `responseId`: its base62 characters, held where it was minted (a writer writes it from
+/// here; no `String` is made for it).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ResponseIdToken([u8; RESPONSE_ID_TOKEN_LEN]);
+
+impl std::ops::Deref for ResponseIdToken {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        // Minted from the base62 alphabet and checked when minted: always UTF-8.
+        std::str::from_utf8(&self.0).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Display for ResponseIdToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
 }
 
 /// Synthesize a stable, non-empty tool-call id for a Gemini `functionCall`. The wire carries none,
@@ -661,35 +692,60 @@ fn gemini_call_id<'a, J: crate::codec::wire::Json<'a>>(
 type GeminiNamedCalls = std::collections::BTreeSet<(usize, std::cmp::Reverse<usize>)>;
 
 #[derive(Default)]
-struct GeminiCallLedger {
-    calls: Vec<(String, String, usize)>,
-    by_id: std::collections::BTreeMap<String, std::collections::BTreeSet<usize>>,
-    by_name: std::collections::BTreeMap<String, GeminiNamedCalls>,
+struct GeminiCallLedger<'a> {
+    // The ids and names are the request's own text, borrowed where the wire spells no escape; a
+    // synthesized id is the one owned key.
+    calls: Vec<(LedgerText<'a>, LedgerText<'a>, usize)>,
+    by_id: std::collections::BTreeMap<LedgerText<'a>, std::collections::BTreeSet<usize>>,
+    by_name: std::collections::BTreeMap<LedgerText<'a>, GeminiNamedCalls>,
 }
 
-impl GeminiCallLedger {
-    fn record_call(&mut self, id: &str, name: &str, turn: usize) {
+/// A call's id or name as the ledger keys it.
+type LedgerText<'a> = std::borrow::Cow<'a, str>;
+
+impl<'a> GeminiCallLedger<'a> {
+    fn record_call(
+        &mut self,
+        id: impl Into<LedgerText<'a>>,
+        name: impl Into<LedgerText<'a>>,
+        turn: usize,
+    ) {
+        let (id, name) = (id.into(), name.into());
         let index = self.calls.len();
-        self.calls.push((id.to_string(), name.to_string(), turn));
-        self.by_id.entry(id.to_string()).or_default().insert(index);
+        self.by_id.entry(id.clone()).or_default().insert(index);
         self.by_name
-            .entry(name.to_string())
+            .entry(name.clone())
             .or_default()
             .insert((turn, std::cmp::Reverse(index)));
+        self.calls.push((id, name, turn));
     }
 
-    fn answer(&mut self, index: usize) -> String {
+    /// Mark call `index` answered: neither its id nor its name pairs it again.
+    fn mark_answered(&mut self, index: usize) {
         let (id, name, turn) = &self.calls[index];
-        if let Some(indices) = self.by_id.get_mut(id) {
+        if let Some(indices) = self.by_id.get_mut(id.as_ref()) {
             indices.remove(&index);
         }
-        if let Some(indices) = self.by_name.get_mut(name) {
+        if let Some(indices) = self.by_name.get_mut(name.as_ref()) {
             indices.remove(&(*turn, std::cmp::Reverse(index)));
         }
-        id.clone()
     }
 
+    /// [`Self::pair_response_into`] as a `String` of its own.
+    #[cfg(test)]
     fn pair_response(&mut self, explicit_id: Option<&str>, name: &str) -> String {
+        let mut tool_use_id = String::new();
+        self.pair_response_into(explicit_id, name, &mut tool_use_id);
+        tool_use_id
+    }
+
+    /// The id a response answers, appended to `tool_use_id` (the IR result's own slot).
+    fn pair_response_into(
+        &mut self,
+        explicit_id: Option<&str>,
+        name: &str,
+        tool_use_id: &mut String,
+    ) {
         if let Some(id) = explicit_id {
             if let Some(index) = self
                 .by_id
@@ -697,9 +753,10 @@ impl GeminiCallLedger {
                 .and_then(|indices| indices.first())
                 .copied()
             {
-                self.answer(index);
+                self.mark_answered(index);
             }
-            return id.to_string();
+            tool_use_id.push_str(id);
+            return;
         }
         if let Some((_, std::cmp::Reverse(index))) = self
             .by_name
@@ -707,7 +764,9 @@ impl GeminiCallLedger {
             .and_then(|indices| indices.last())
             .copied()
         {
-            return self.answer(index);
+            self.mark_answered(index);
+            tool_use_id.push_str(&self.calls[index].0);
+            return;
         }
         tracing::warn!(
             tool_name = %name,
@@ -715,7 +774,7 @@ impl GeminiCallLedger {
              history; it is carried with the function name as its tool_use_id and a foreign \
              backend sees an orphan tool result"
         );
-        name.to_string()
+        tool_use_id.push_str(name);
     }
 }
 
@@ -724,12 +783,7 @@ impl GeminiCallLedger {
 fn read_gemini_media_part<'a, J: crate::codec::wire::Json<'a>>(
     part: J,
 ) -> Option<crate::codec::ir::IrBlock> {
-    let owned_text = |value: Option<J>| {
-        value
-            .and_then(J::text)
-            .map(std::borrow::Cow::into_owned)
-            .unwrap_or_default()
-    };
+    let owned_text = |value: Option<J>| value.and_then(J::string).unwrap_or_default();
     if let Some(inline_data) = part.member(FIELD_INLINE_DATA) {
         let mime_type = owned_text(inline_data.member(FIELD_MIME_TYPE));
         let data = owned_text(inline_data.member(keys::DATA));
@@ -758,57 +812,93 @@ fn read_gemini_media_part<'a, J: crate::codec::wire::Json<'a>>(
     }
     if let Some(file_data) = part.member(FIELD_FILE_DATA) {
         let uri = owned_text(file_data.member(FIELD_FILE_URI));
-        let mime = file_data.member(FIELD_MIME_TYPE).and_then(J::text);
-        let mime = mime.as_deref().unwrap_or("");
+        let mime = owned_text(file_data.member(FIELD_MIME_TYPE));
+        let kind = (!mime.is_empty() && !starts_with_ascii_ci(&mime, keys::IMAGE_))
+            .then(|| crate::codec::ir::IrMediaKind::from_media_type(&mime));
         let source = if mime.is_empty() {
             crate::codec::ir::IrImageSource::Url(uri)
         } else {
             crate::codec::ir::IrImageSource::UrlWithMime {
                 url: uri,
-                media_type: mime.to_string(),
+                media_type: mime,
             }
         };
-        return Some(
-            if mime.is_empty() || starts_with_ascii_ci(mime, keys::IMAGE_) {
-                crate::codec::ir::IrBlock::Image {
-                    source,
-                    cache_control: None,
-                    detail: None,
-                }
-            } else {
-                crate::codec::ir::IrBlock::Media {
-                    kind: crate::codec::ir::IrMediaKind::from_media_type(mime),
-                    source,
-                    name: None,
-                    cache_control: None,
-                    citations: None,
-                    context: None,
-                }
+        return Some(match kind {
+            None => crate::codec::ir::IrBlock::Image {
+                source,
+                cache_control: None,
+                detail: None,
             },
-        );
+            Some(kind) => crate::codec::ir::IrBlock::Media {
+                kind,
+                source,
+                name: None,
+                cache_control: None,
+                citations: None,
+                context: None,
+            },
+        });
     }
     None
 }
 
-/// Write one IR attachment block as its Gemini part (`inlineData` / `fileData`); inverse of
-/// [`read_gemini_media_part`], used for a tool result's attachments (`functionResponse.parts`,
-/// GEM-06).
-fn write_gemini_media_part(block: &crate::codec::ir::IrBlock) -> Option<serde_json::Value> {
-    let (source, url_mime) = gemini_media_source(block)?;
-    match source {
-        crate::codec::ir::IrImageSource::UrlWithMime { url, media_type } => {
-            Some(serde_json::json!({
-                (FIELD_FILE_DATA): { (FIELD_FILE_URI): url, (FIELD_MIME_TYPE): media_type }
-            }))
+/// Whether an attachment block is written as a Gemini part (a vendor-scoped handle is not).
+fn gemini_media_written(block: &crate::codec::ir::IrBlock) -> bool {
+    gemini_media_source(block).is_some_and(|(source, _)| {
+        !matches!(source, crate::codec::ir::IrImageSource::Vendor { .. })
+    })
+}
+
+/// One IR attachment block's `fileData` / `inlineData` member of the Gemini `part` being written;
+/// inverse of [`read_gemini_media_part`]. Nothing for a block [`gemini_media_written`] refuses.
+fn write_gemini_media_members(
+    part: &mut crate::codec::wire::Obj<'_, '_>,
+    block: &crate::codec::ir::IrBlock,
+) {
+    use crate::codec::ir::IrImageSource;
+    let Some((source, url_mime)) = gemini_media_source(block) else {
+        return;
+    };
+    let (field, members): (&str, [(&str, &str); 2]) = match source {
+        IrImageSource::UrlWithMime { url, media_type } => (
+            FIELD_FILE_DATA,
+            [
+                (FIELD_FILE_URI, url.as_str()),
+                (FIELD_MIME_TYPE, media_type.as_str()),
+            ],
+        ),
+        IrImageSource::Url(uri) => (
+            FIELD_FILE_DATA,
+            [(FIELD_FILE_URI, uri.as_str()), (FIELD_MIME_TYPE, url_mime)],
+        ),
+        IrImageSource::Base64 { media_type, data } => (
+            FIELD_INLINE_DATA,
+            [
+                (keys::DATA, data.as_str()),
+                (FIELD_MIME_TYPE, media_type.as_str()),
+            ],
+        ),
+        IrImageSource::Vendor { .. } => return,
+    };
+    if let Some(mut inner) = part.obj(field) {
+        for (key, value) in members {
+            inner.str(key, value);
         }
-        crate::codec::ir::IrImageSource::Url(uri) => Some(serde_json::json!({
-            (FIELD_FILE_DATA): { (FIELD_FILE_URI): uri, (FIELD_MIME_TYPE): url_mime }
-        })),
-        crate::codec::ir::IrImageSource::Base64 { media_type, data } => Some(serde_json::json!({
-            (FIELD_INLINE_DATA): { (FIELD_MIME_TYPE): media_type, (keys::DATA): data }
-        })),
-        crate::codec::ir::IrImageSource::Vendor { .. } => None,
+        inner.close();
     }
+}
+
+/// [`write_gemini_media_members`] as a part's tree, for the tests.
+#[cfg(test)]
+fn write_gemini_media_part(block: &crate::codec::ir::IrBlock) -> Option<serde_json::Value> {
+    if !gemini_media_written(block) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut part = crate::codec::wire::Obj::open(&mut out);
+    write_gemini_media_members(&mut part, block);
+    part.close();
+    crate::codec::json::legacy::parse(&out).ok()
 }
 
 /// An attachment block's source and the `mimeType` a bare URL of it is sent with; `None` for a
@@ -943,21 +1033,22 @@ fn read_gemini_thinking_level(level: &str) -> Option<crate::codec::ir::IrReasoni
 
 /// Read `thinkingConfig.thinkingBudget` as Gemini's API does (proto3 JSON int32: a whole number or a
 /// decimal string): `-1` ("the model decides"), `0` (off) or a positive count.
-fn read_gemini_thinking_budget(v: &serde_json::Value) -> Option<i32> {
-    let n = match v {
-        serde_json::Value::Number(n) => match n.as_i64() {
+fn read_gemini_thinking_budget(v: crate::codec::wire::Raw<'_>) -> Option<i32> {
+    let n = if v.is_number() {
+        match v.as_i64() {
             Some(i) => i,
             None => {
-                let f = n.as_f64()?;
+                let f = v.as_f64()?;
                 if f.fract() != 0.0 || !f.is_finite() {
                     return None;
                 }
 
                 f as i64
             }
-        },
-        serde_json::Value::String(s) => s.trim().parse::<i64>().ok()?,
-        _ => return None,
+        }
+    } else {
+        let text = v.str()?;
+        short_text(text, |s| s.trim().parse::<i64>().ok()).flatten()?
     };
     i32::try_from(n).ok().filter(|n| *n >= -1)
 }
@@ -974,66 +1065,6 @@ fn json_schema_type_name(gemini_type: &str) -> Option<&'static str> {
         "NULL" => Some("null"),
         _ => None,
     }
-}
-
-/// Normalize a Gemini OpenAPI-subset `Schema` (`parameters`, `responseSchema`) into JSON Schema for
-/// the IR (IR audit GEM-11).
-fn gemini_openapi_schema_to_json_schema(schema: &serde_json::Value) -> serde_json::Value {
-    fn walk(v: &serde_json::Value, depth: usize) -> serde_json::Value {
-        let Some(obj) = v.as_object() else {
-            return v.clone();
-        };
-        if depth > GEMINI_SCHEMA_INLINE_MAX_DEPTH {
-            return v.clone();
-        }
-        let mut out = serde_json::Map::new();
-        for (k, val) in obj {
-            let mapped = match k.as_str() {
-                keys::TYPE => match val.as_str().and_then(json_schema_type_name) {
-                    Some(name) => serde_json::json!(name),
-                    None => val.clone(),
-                },
-                keys::PROPERTIES | "$defs" | keys::DEFINITIONS => match val.as_object() {
-                    Some(m) => serde_json::Value::Object(
-                        m.iter()
-                            .map(|(pk, pv)| (pk.clone(), walk(pv, depth + 1)))
-                            .collect(),
-                    ),
-                    None => val.clone(),
-                },
-                "items" | keys::ADDITIONAL_PROPERTIES => walk(val, depth + 1),
-                "anyOf" | "oneOf" | "allOf" | "prefixItems" => match val.as_array() {
-                    Some(a) => {
-                        serde_json::Value::Array(a.iter().map(|s| walk(s, depth + 1)).collect())
-                    }
-                    None => val.clone(),
-                },
-                _ => val.clone(),
-            };
-            out.insert(k.clone(), mapped);
-        }
-
-        if let Some(nullable) = out.get(FIELD_NULLABLE).and_then(|n| n.as_bool()) {
-            match out
-                .get(keys::TYPE)
-                .and_then(|t| t.as_str())
-                .map(str::to_string)
-            {
-                Some(t) => {
-                    out.remove(FIELD_NULLABLE);
-                    if nullable && t != FIELD_NULL {
-                        out.insert(keys::TYPE.to_string(), serde_json::json!([t, FIELD_NULL]));
-                    }
-                }
-                None if !nullable => {
-                    out.remove(FIELD_NULLABLE);
-                }
-                None => {}
-            }
-        }
-        serde_json::Value::Object(out)
-    }
-    walk(schema, 0)
 }
 
 /// Convert Vertex's RFC 3339 `createTime` (`2025-06-01T12:34:56.123456Z`, or with a `±HH:MM` offset)
@@ -1095,81 +1126,115 @@ fn gemini_rfc3339_to_epoch(s: &str) -> Option<u64> {
 }
 
 /// Gemini's `logprobsResult` (parallel arrays `chosenCandidates[i]` and `topCandidates[i].candidates[]`)
-/// zipped into neutral IR entries.
-fn read_gemini_logprobs(v: Option<&serde_json::Value>) -> Vec<crate::codec::ir::IrTokenLogprob> {
-    let chosen = match v
-        .and_then(|lr| lr.get(FIELD_CHOSEN_CANDIDATES))
-        .and_then(|c| c.as_array())
-    {
-        Some(c) => c,
-        None => return Vec::new(),
+/// zipped into neutral IR entries, appended to `read` (the IR's own list).
+fn read_gemini_logprobs<'a, J: crate::codec::wire::Json<'a>>(
+    v: Option<J>,
+    read: &mut Vec<crate::codec::ir::IrTokenLogprob>,
+) {
+    let Some(chosen) = v
+        .and_then(|lr| lr.member(FIELD_CHOSEN_CANDIDATES))
+        .filter(|c| c.kind() == crate::codec::wire::Kind::Array)
+    else {
+        return;
     };
-    let tops = v
-        .and_then(|lr| lr.get(FIELD_TOP_CANDIDATES))
-        .and_then(|c| c.as_array());
-    chosen
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            Some(crate::codec::ir::IrTokenLogprob {
-                token: c.get(keys::TOKEN)?.as_str()?.to_string(),
-                logprob: c.get(FIELD_LOG_PROBABILITY)?.as_f64()?,
-                bytes: None,
-                bytes_null: false,
-                top: tops
-                    .and_then(|t| t.get(i))
-                    .and_then(|t| t.get(FIELD_CANDIDATES))
-                    .and_then(|c| c.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|t| {
-                                Some(crate::codec::ir::IrTopLogprob {
-                                    token: t.get(keys::TOKEN)?.as_str()?.to_string(),
-                                    logprob: t.get(FIELD_LOG_PROBABILITY)?.as_f64()?,
-                                    bytes: None,
-                                    bytes_null: false,
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            })
-        })
-        .collect()
+    let mut tops = v
+        .and_then(|lr| lr.member(FIELD_TOP_CANDIDATES))
+        .filter(|c| c.kind() == crate::codec::wire::Kind::Array)
+        .map(J::elems);
+    for c in chosen.elems() {
+        let top = tops.as_mut().and_then(Iterator::next);
+        if let Some(entry) = read_gemini_logprob(c, top) {
+            read.push(entry);
+        }
+    }
 }
 
-/// Neutral IR logprobs to `logprobsResult` (chosen + top arrays). `topCandidates` is emitted only
-/// when some position has alternatives, as Gemini omits it when the top-count was not requested.
-fn write_gemini_logprobs_result(lps: &[crate::codec::ir::IrTokenLogprob]) -> serde_json::Value {
-    let chosen: Vec<serde_json::Value> = lps
-        .iter()
-        .map(|lp| serde_json::json!({(keys::TOKEN): lp.token, (FIELD_LOG_PROBABILITY): lp.logprob}))
-        .collect();
-    let mut obj = serde_json::json!({ (FIELD_CHOSEN_CANDIDATES): chosen });
-    if lps.iter().any(|lp| !lp.top.is_empty()) {
-        let tops: Vec<serde_json::Value> = lps
-            .iter()
-            .map(|lp| {
-                serde_json::json!({
-                    (FIELD_CANDIDATES): lp
-                        .top
-                        .iter()
-                        .map(|t| serde_json::json!({(keys::TOKEN): t.token, (FIELD_LOG_PROBABILITY): t.logprob}))
-                        .collect::<Vec<serde_json::Value>>()
-                })
-            })
-            .collect();
-        obj[FIELD_TOP_CANDIDATES] = serde_json::json!(tops);
+/// One chosen token and the alternatives at its position, read straight into the IR entry.
+fn read_gemini_logprob<'a, J: crate::codec::wire::Json<'a>>(
+    chosen: J,
+    top: Option<J>,
+) -> Option<crate::codec::ir::IrTokenLogprob> {
+    let token = chosen.member(keys::TOKEN)?.string()?;
+    let logprob = chosen.member(FIELD_LOG_PROBABILITY)?.as_f64()?;
+    let mut entry = crate::codec::ir::IrTokenLogprob {
+        token,
+        logprob,
+        bytes: None,
+        bytes_null: false,
+        top: Vec::new(),
+    };
+    for t in top
+        .and_then(|t| t.member(FIELD_CANDIDATES))
+        .filter(|c| c.kind() == crate::codec::wire::Kind::Array)
+        .into_iter()
+        .flat_map(J::elems)
+    {
+        let (Some(alt), Some(alt_logprob)) = (
+            t.member(keys::TOKEN).and_then(J::string),
+            t.member(FIELD_LOG_PROBABILITY).and_then(J::as_f64),
+        ) else {
+            continue;
+        };
+        entry.top.push(crate::codec::ir::IrTopLogprob {
+            token: alt,
+            logprob: alt_logprob,
+            bytes: None,
+            bytes_null: false,
+        });
     }
-    obj
+    Some(entry)
+}
+
+/// One `{logProbability, token}` entry.
+fn write_gemini_logprob_entry(
+    entries: &mut crate::codec::wire::Arr<'_>,
+    token: &str,
+    logprob: f64,
+) {
+    let mut entry = entries.obj();
+    if let Some(slot) = entry.key(FIELD_LOG_PROBABILITY) {
+        crate::codec::json::legacy::write_into(slot, &logprob);
+    }
+    entry.str(keys::TOKEN, token);
+    entry.close();
+}
+
+/// Neutral IR logprobs as `logprobsResult` (chosen + top arrays) onto `out`. `topCandidates` is
+/// written only when some position has alternatives, as Gemini omits it when the top-count was not
+/// requested.
+fn write_gemini_logprobs_result(lps: &[crate::codec::ir::IrTokenLogprob], out: &mut Vec<u8>) {
+    let mut obj = crate::codec::wire::Obj::open(out);
+    if let Some(mut chosen) = obj.arr(FIELD_CHOSEN_CANDIDATES) {
+        for lp in lps {
+            write_gemini_logprob_entry(&mut chosen, &lp.token, lp.logprob);
+        }
+        chosen.close();
+    }
+    if lps.iter().any(|lp| !lp.top.is_empty()) {
+        if let Some(mut tops) = obj.arr(FIELD_TOP_CANDIDATES) {
+            for lp in lps {
+                let mut position = tops.obj();
+                if let Some(mut candidates) = position.arr(FIELD_CANDIDATES) {
+                    for t in &lp.top {
+                        write_gemini_logprob_entry(&mut candidates, &t.token, t.logprob);
+                    }
+                    candidates.close();
+                }
+                position.close();
+            }
+            tops.close();
+        }
+    }
+    obj.close();
 }
 
 /// Normalize `toolConfig.functionCallingConfig` into the IR `tool_choice`: `AUTO` to `Auto`, `NONE`
 fn read_gemini_tool_choice(
-    tool_config: Option<&serde_json::Value>,
+    tool_config: Option<crate::codec::wire::Raw<'_>>,
 ) -> Option<crate::codec::ir::IrToolChoice> {
-    let fcc = tool_config?.get(FIELD_FUNCTION_CALLING_CONFIG)?;
-    let mode = fcc.get(keys::MODE).and_then(|m| m.as_str())?;
+    use crate::codec::wire::Raw;
+    let fcc = tool_config?.member(FIELD_FUNCTION_CALLING_CONFIG)?;
+    let mode = fcc.member(keys::MODE).and_then(Raw::str)?;
     // ASCII case folding matches what upper-casing did: no non-ASCII character upper-cases into
     // a letter of these three modes.
     if mode.eq_ignore_ascii_case(GEMINI_AUTO) {
@@ -1178,13 +1243,15 @@ fn read_gemini_tool_choice(
         Some(crate::codec::ir::IrToolChoice::None)
     } else if mode.eq_ignore_ascii_case(GEMINI_ANY) {
         let names = fcc
-            .get(FIELD_ALLOWED_FUNCTION_NAMES)
-            .and_then(|a| a.as_array());
+            .member(FIELD_ALLOWED_FUNCTION_NAMES)
+            .filter(|names| names.is_array());
         match names {
-            Some(arr) if arr.len() > 1 => Some(crate::codec::ir::IrToolChoice::Required),
-            _ => match names.and_then(|a| a.first()).and_then(|n| n.as_str()) {
+            Some(arr) if arr.elems().nth(1).is_some() => {
+                Some(crate::codec::ir::IrToolChoice::Required)
+            }
+            _ => match names.and_then(|a| a.elems().next()).and_then(Raw::str) {
                 Some(name) => Some(crate::codec::ir::IrToolChoice::Tool {
-                    name: name.to_string(),
+                    name: name.decode(),
                 }),
                 None => Some(crate::codec::ir::IrToolChoice::Required),
             },
@@ -1194,64 +1261,41 @@ fn read_gemini_tool_choice(
     }
 }
 
-/// Emit the IR `tool_choice` union as a Gemini `functionCallingConfig` object.
-fn write_gemini_tool_choice(tc: &crate::codec::ir::IrToolChoice) -> serde_json::Value {
-    match tc {
-        crate::codec::ir::IrToolChoice::Auto => serde_json::json!({(keys::MODE): GEMINI_AUTO}),
-        crate::codec::ir::IrToolChoice::None => serde_json::json!({(keys::MODE): keys::NONE_UPPER}),
-        crate::codec::ir::IrToolChoice::Required => serde_json::json!({(keys::MODE): GEMINI_ANY}),
-        crate::codec::ir::IrToolChoice::Tool { name } => {
-            serde_json::json!({(keys::MODE): GEMINI_ANY, (FIELD_ALLOWED_FUNCTION_NAMES): [name]})
+/// The IR `tool_choice` union as a Gemini `functionCallingConfig` object onto `out`. `allowed`: the
+/// IR tool subset a `Required` choice is restricted to.
+fn write_gemini_tool_choice(
+    tc: &crate::codec::ir::IrToolChoice,
+    allowed: Option<&[String]>,
+    out: &mut Vec<u8>,
+) {
+    use crate::codec::ir::IrToolChoice;
+    let mut config = crate::codec::wire::Obj::open(out);
+    let names = match (tc, allowed) {
+        (IrToolChoice::Required, Some(names)) => Some(names),
+        (IrToolChoice::Tool { name }, _) => Some(core::slice::from_ref(name)),
+        _ => None,
+    };
+    if let Some(names) = names {
+        if let Some(mut list) = config.arr(FIELD_ALLOWED_FUNCTION_NAMES) {
+            for name in names {
+                list.str(name);
+            }
+            list.close();
         }
     }
+    config.str(
+        keys::MODE,
+        match tc {
+            IrToolChoice::Auto => GEMINI_AUTO,
+            IrToolChoice::None => keys::NONE_UPPER,
+            IrToolChoice::Required | IrToolChoice::Tool { .. } => GEMINI_ANY,
+        },
+    );
+    config.close();
 }
 
-/// Default an absent `functionCall.args` to `{}`, not `null`. A zero-argument call omits `args` or
-/// sends an empty object; `null` leaked `"input": null` onto Anthropic/OpenAI egress, which strict
-/// SDKs reject.
-fn empty_object_if_absent(args: Option<&serde_json::Value>) -> serde_json::Value {
-    match args {
-        Some(v) => v.clone(),
-        None => serde_json::Value::Object(serde_json::Map::new()),
-    }
-}
-
-/// Coerce an `IrBlock::ToolUse.input` into a valid `functionCall.args` (a protobuf Struct, so it
-/// must be a JSON object): a string holding a document is that document.
-fn coerce_tool_args(input: &crate::codec::json::RawJson) -> serde_json::Value {
-    let mut scratch = crate::codec::wire::Scratch::default();
-    let embedded = input
-        .canon()
-        .raw()
-        .str()
-        .and_then(|s| crate::codec::json::RawJson::capture_embedded(s, &mut scratch));
-    let args = embedded.as_ref().unwrap_or(input).canon().raw();
-    wrap_tool_args(crate::codec::json::legacy::tree(args))
-}
-
-/// [`coerce_tool_args`] over arguments this writer already owns (a streamed call's parsed `args`),
-/// so they are moved into the part rather than copied.
-fn coerce_owned_tool_args(input: serde_json::Value) -> serde_json::Value {
-    let parsed = input
-        .as_str()
-        .and_then(|s| crate::codec::json::legacy::parse_str::<serde_json::Value>(s).ok());
-    wrap_tool_args(parsed.unwrap_or(input))
-}
-
-/// An object as is, `null` as `{}`, anything else moved under `args`.
-fn wrap_tool_args(candidate: serde_json::Value) -> serde_json::Value {
-    if candidate.is_object() {
-        candidate
-    } else if candidate.is_null() {
-        serde_json::json!({})
-    } else {
-        let mut wrapped = serde_json::json!({ (FIELD_ARGS): null });
-        wrapped[FIELD_ARGS] = candidate;
-        wrapped
-    }
-}
-
-/// [`coerce_tool_args`] written into `out` by the W0 writer: the arguments are read where they lie,
+/// A tool call's `input` as a valid `functionCall.args` (a protobuf Struct, so a JSON object; a string
+/// holding a document is that document), written into `out` by the W0 writer: the arguments are read where they lie,
 /// never copied into a tree of their own (only a string holding a document is captured, once).
 fn put_tool_args(out: Option<&mut Vec<u8>>, input: &crate::codec::json::RawJson) {
     let Some(out) = out else {
@@ -1271,7 +1315,7 @@ fn put_tool_args(out: Option<&mut Vec<u8>>, input: &crate::codec::json::RawJson)
     );
 }
 
-/// [`wrap_tool_args`] written into `out`: an object as is, `null` as `{}`, anything else under `args`.
+/// Tool arguments written into `out`: an object as is, `null` as `{}`, anything else under `args`.
 fn put_wrapped_tool_args(out: &mut Vec<u8>, candidate: crate::codec::wire::Canon<'_>) {
     let raw = candidate.raw();
     if raw.is_object() {
@@ -1287,18 +1331,23 @@ fn put_wrapped_tool_args(out: &mut Vec<u8>, candidate: crate::codec::wire::Canon
 
 /// True when a response/stream chunk has no usable `candidates` (absent, non-array or empty),
 /// distinguishing a prompt-block / error-only envelope from a candidate-bearing chunk.
-fn candidates_absent(data: &serde_json::Value) -> bool {
-    match data.get(FIELD_CANDIDATES).and_then(|c| c.as_array()) {
-        Some(arr) => arr.is_empty(),
+fn candidates_absent<'a, J: crate::codec::wire::Json<'a>>(data: J) -> bool {
+    match data
+        .member(FIELD_CANDIDATES)
+        .filter(|c| c.kind() == crate::codec::wire::Kind::Array)
+    {
+        Some(arr) => arr.elems().next().is_none(),
         None => true,
     }
 }
 
 /// A top-level `promptFeedback.blockReason` (the prompt-level block signal), e.g.
-fn prompt_block_reason(data: &serde_json::Value) -> Option<&str> {
-    data.get(FIELD_PROMPT_FEEDBACK)
-        .and_then(|pf| pf.get("blockReason"))
-        .and_then(|r| r.as_str())
+fn prompt_block_reason<'a, J: crate::codec::wire::Json<'a>>(
+    data: J,
+) -> Option<std::borrow::Cow<'a, str>> {
+    data.member(FIELD_PROMPT_FEEDBACK)
+        .and_then(|pf| pf.member("blockReason"))
+        .and_then(J::text)
         .filter(|s| !s.is_empty())
 }
 
@@ -1467,6 +1516,9 @@ struct GeminiStream {
     /// ([`crate::codec::proto_codec::ProtocolWriter::set_translate_cap`]); until then
     /// [`crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT`].
     translate_cap: usize,
+    /// One citations delta's `citationSources[]`, written before its frame is (a delta whose
+    /// citations all drop writes no frame); reused for the stream.
+    citation_sources: Vec<u8>,
 }
 
 /// The streamed answer text [`GeminiWriter::stream_text`] accumulates: the concatenated `text` and
@@ -1515,6 +1567,7 @@ impl GeminiWriter {
                     marks: Vec::new(),
                 },
                 translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+                citation_sources: Vec::new(),
             }),
         }
     }
@@ -1527,15 +1580,28 @@ impl Default for GeminiWriter {
 }
 
 impl GeminiWriter {
-    /// Resolve entropy outside the stream lock, then publish the first successful identity.
-    fn carried_response_id(&self, mint: impl FnOnce() -> Option<String>) -> Option<String> {
+    /// Resolve entropy outside the stream lock, then publish the first successful identity: the
+    /// stream start's own `id`, else a minted one, written straight into the stream's slot.
+    fn carried_response_id(
+        &self,
+        id: Option<&str>,
+        host: &dyn crate::codec::cells::CodecHost,
+    ) -> Option<String> {
         if let Some(id) = self.stream.lock().response_id.clone() {
             return Some(id);
         }
-        let minted = mint();
+        let minted = match id {
+            Some(_) => None,
+            None => synth_response_id(host),
+        };
         let mut stream = self.stream.lock();
         if stream.response_id.is_none() {
-            stream.response_id = minted;
+            if let Some(id) = id.or(minted.as_deref()) {
+                stream
+                    .response_id
+                    .get_or_insert_with(String::new)
+                    .push_str(id);
+            }
         }
         stream.response_id.clone()
     }
@@ -1594,41 +1660,47 @@ mod df_map_audit_tests;
 mod thoughts_split_tests;
 
 /// A candidate's and the prompt's `safetyRatings[]` to IR safety verdicts: the category, with
-/// `blocked` as both `flagged` and `blocked`.
-fn read_safety_ratings(
-    body: &serde_json::Value,
-    candidate: &serde_json::Value,
-) -> Vec<crate::codec::ir::IrSafetyVerdict> {
+/// `blocked` as both `flagged` and `blocked`, appended to `verdicts` (the IR's own list).
+fn read_safety_ratings<'a, J: crate::codec::wire::Json<'a>>(
+    body: J,
+    candidate: Option<J>,
+    verdicts: &mut Vec<crate::codec::ir::IrSafetyVerdict>,
+) {
     let prompt = body
-        .get(FIELD_PROMPT_FEEDBACK)
-        .and_then(|p| p.get(FIELD_SAFETY_RATINGS));
-    [candidate.get(FIELD_SAFETY_RATINGS), prompt]
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r.as_array())
-        .flatten()
-        .filter_map(|r| {
+        .member(FIELD_PROMPT_FEEDBACK)
+        .and_then(|p| p.member(FIELD_SAFETY_RATINGS));
+    for ratings in [
+        candidate.and_then(|c| c.member(FIELD_SAFETY_RATINGS)),
+        prompt,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for r in ratings.elems() {
+            let Some(category) = r.member(FIELD_CATEGORY).and_then(J::string) else {
+                continue;
+            };
             let blocked = r
-                .get(FIELD_BLOCKED)
-                .and_then(|b| b.as_bool())
+                .member(FIELD_BLOCKED)
+                .and_then(J::as_bool)
                 .unwrap_or(false);
-            Some(crate::codec::ir::IrSafetyVerdict {
-                category: r.get(FIELD_CATEGORY)?.as_str()?.to_string(),
+            verdicts.push(crate::codec::ir::IrSafetyVerdict {
+                category,
                 flagged: blocked,
                 blocked,
-            })
-        })
-        .collect()
+            });
+        }
+    }
 }
 
-/// The IR safety verdicts as a candidate's `safetyRatings[]` (one per category, with probability left unspecified).
-fn write_safety_ratings(safety: &[crate::codec::ir::IrSafetyVerdict]) -> Option<serde_json::Value> {
-    if safety.is_empty() {
-        return None;
-    }
+/// The IR safety verdicts as a candidate's `safetyRatings[]` onto `out` (one per category, with
+/// probability left unspecified).
+fn write_safety_ratings(safety: &[crate::codec::ir::IrSafetyVerdict], out: &mut Vec<u8>) {
     // A Gemini candidate can report one rating per category. Keep the first-seen order
-    // and preserve a block when multiple foreign categories share a Gemini bucket.
-    let mut ratings: Vec<(&str, bool)> = Vec::new();
+    // and preserve a block when multiple foreign categories share a Gemini bucket. There are
+    // 13 Gemini buckets, so the list lives on the stack.
+    let mut ratings: [(&str, bool); 16] = [("", false); 16];
+    let mut len = 0usize;
     for verdict in safety {
         let category = match verdict.category.as_str() {
             "HATE" => "HARM_CATEGORY_HATE_SPEECH",
@@ -1646,21 +1718,34 @@ fn write_safety_ratings(safety: &[crate::codec::ir::IrSafetyVerdict]) -> Option<
             | "HARM_CATEGORY_JAILBREAK") => category,
             _ => "HARM_CATEGORY_UNSPECIFIED",
         };
-        if let Some((_, blocked)) = ratings.iter_mut().find(|(known, _)| *known == category) {
-            *blocked |= verdict.blocked;
-        } else {
-            ratings.push((category, verdict.blocked));
+        let seen = ratings
+            .get(..len)
+            .unwrap_or_default()
+            .iter()
+            .position(|(known, _)| *known == category);
+        match seen {
+            Some(at) => {
+                if let Some((_, blocked)) = ratings.get_mut(at) {
+                    *blocked |= verdict.blocked;
+                }
+            }
+            None => {
+                if let Some(slot) = ratings.get_mut(len) {
+                    *slot = (category, verdict.blocked);
+                    len += 1;
+                }
+            }
         }
     }
-    Some(serde_json::Value::Array(
-        ratings
-            .into_iter()
-            .map(|(category, blocked)| {
-                serde_json::json!({ (FIELD_CATEGORY): category, (FIELD_BLOCKED): blocked,
-            (FIELD_PROBABILITY): "HARM_PROBABILITY_UNSPECIFIED" })
-            })
-            .collect(),
-    ))
+    let mut list = crate::codec::wire::Arr::open(out);
+    for (category, blocked) in ratings.get(..len).unwrap_or_default() {
+        let mut rating = list.obj();
+        rating.bool(FIELD_BLOCKED, *blocked);
+        rating.str(FIELD_CATEGORY, category);
+        rating.str(FIELD_PROBABILITY, "HARM_PROBABILITY_UNSPECIFIED");
+        rating.close();
+    }
+    list.close();
 }
 
 const FIELD_PROBABILITY: &str = "probability";

@@ -282,7 +282,7 @@ const SHIM: &str = crate::codec::gemini::GEMINI_JSON_ARRAY_SHIM_KEY;
 
 #[test]
 fn strip_router_shim_keys_removes_the_never_native_keys_per_egress() {
-    use super::strip_router_shim_keys;
+    use crate::codec::json::legacy::strip_router_shim_keys;
     use serde_json::json;
     let mut v = json!({"model": "p", "stream": true, (SHIM): true, "messages": []});
     assert!(strip_router_shim_keys(&mut v, "bedrock"));
@@ -316,7 +316,7 @@ fn strip_router_shim_keys_removes_the_never_native_keys_per_egress() {
 
 #[test]
 fn shim_strip_then_rewrite_model_keeps_the_model_cross_protocol() {
-    use super::strip_router_shim_keys;
+    use crate::codec::json::legacy::strip_router_shim_keys;
     use serde_json::json;
     let mut v = json!({"model": "router-placeholder", "stream": true, (SHIM): true});
     strip_router_shim_keys(&mut v, "openai");

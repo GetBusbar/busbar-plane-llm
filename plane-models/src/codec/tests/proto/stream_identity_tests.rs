@@ -20,7 +20,7 @@ fn start(id: &str) -> IrStreamEvent {
 
 /// The id each writer stamps on its opening frame, at that dialect's own JSON pointer.
 fn opening_id(frame: &Value, pointer: &str) -> String {
-    tree::at(&frame, pointer)
+    tree::at(frame, pointer)
         .and_then(|v| v.as_str())
         .unwrap_or_else(|| panic!("no id at {pointer} in {frame}"))
         .to_string()

@@ -127,6 +127,7 @@ fn request_hop(ingress: &str, egress: &str, body: &serde_json::Value) -> Result<
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
@@ -385,8 +386,9 @@ fn stream_cell(ingress: &str, egress: &str, whole: bool, array: bool) -> Result<
             .writer()
             .make_array_stream_framer()
             .ok_or("the ingress dialect has no JSON-array framer")?;
-        let mut arr = framer.feed(&out);
-        arr.extend_from_slice(&framer.finish_for_translate(false));
+        let mut arr = Vec::new();
+        framer.feed(&out, &mut arr);
+        framer.finish_for_translate(false, &mut arr);
         let doc = tree::try_read(&arr).ok_or("the array stream is not one JSON document")?;
         let items = doc.as_array().ok_or("the array stream is not an array")?;
         items.iter().map(|d| (String::new(), d.clone())).collect()

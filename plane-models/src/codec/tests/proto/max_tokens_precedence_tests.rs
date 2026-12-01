@@ -28,6 +28,7 @@ fn per_model_then_global_then_4096() {
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         }
     };
@@ -150,6 +151,7 @@ fn cache_control_breakpoints_clamped_to_four_on_anthropic_egress() {
         reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
         prompt_caching_allowed: true,
         cache_control_cap: Some(4),
+        egress_shape: Default::default(),
         lane_caps: Default::default(),
     };
 

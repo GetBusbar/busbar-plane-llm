@@ -38,6 +38,7 @@ fn read_then_seam_from(ingress: &'static str, body: &Value) -> IrRequest {
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
@@ -61,7 +62,7 @@ fn gw() -> GeminiWriter {
 fn function_tool(name: &str) -> IrTool {
     IrTool {
         name: name.to_string(),
-        input_schema: json!({"type": "object"}),
+        input_schema: json!({"type": "object"}).into(),
         ..Default::default()
     }
 }
@@ -378,7 +379,6 @@ fn ir09_thinking_budget_zero_carries_off() {
 /// An explicit Gemini disable reaches capable foreign writers, while an absent ask remains absent.
 #[test]
 fn ir09_gemini_zero_budget_disables_reasoning_across_dialects() {
-    use crate::codec::cells::EgressWire;
     use crate::codec::egress_prep::{EgressPrep, LaneCaps};
     use crate::codec::translate::{TranslateCodec as _, TranslateReqInput};
 
@@ -394,6 +394,7 @@ fn ir09_gemini_zero_budget_disables_reasoning_across_dialects() {
         prompt_caching_allowed: true,
         cache_control_cap: None,
         thought_signature_fill: false,
+        egress_shape: Default::default(),
         lane_caps: LaneCaps {
             reasoning_none: true,
             ..Default::default()
@@ -411,14 +412,18 @@ fn ir09_gemini_zero_budget_disables_reasoning_across_dialects() {
             }
             let Ok(translated) = handler.translate_request(
                 crate::codec::test_host::HOST,
-                TranslateReqInput::Json(&body),
+                TranslateReqInput::Json(
+                    crate::codec::proto_codec::DocBuf::of_tree(&body)
+                        .doc()
+                        .expect("a JSON document"),
+                ),
                 Some(dialect),
                 &prep,
                 "model",
             ) else {
                 panic!("Gemini request must translate to {dialect}");
             };
-            let EgressWire::Json(wire) = translated.wire else {
+            let Some(wire) = translated.wire.json_tree() else {
                 panic!("{dialect} request must be JSON");
             };
             let wire = crate::codec::json::legacy::from_contract(&wire)

@@ -65,7 +65,7 @@ pub(crate) enum Turns {
 /// The raw-body grammar used when a request cannot be decoded into a full chat IR.
 pub(crate) struct Projection {
     pub turns: Turns,
-    pub block: fn(&Value) -> BlockText<'_>,
+    pub block: fn(BlockNode<'_>) -> BlockText<'_>,
     pub cap: &'static str,
     pub alternate_cap: Option<&'static str>,
     pub nested_cap: Option<&'static str>,
@@ -83,19 +83,32 @@ fn grammar(name: &str) -> &'static Projection {
     crate::codec::decl_of(name).map_or(&MESSAGES, |d| &d.projection)
 }
 
-pub(crate) fn max_tokens_for(v: &Value, dialect: &str) -> Option<u32> {
+/// The caller's output cap, saturated, read off the request (its checked document, or a tree).
+pub(crate) fn max_tokens_for<'a, J: crate::codec::wire::Json<'a>>(
+    v: J,
+    dialect: &str,
+) -> Option<u32> {
     let grammar = grammar(dialect);
-    v.get(grammar.cap)
-        .filter(|value| !value.is_null())
-        .or_else(|| grammar.alternate_cap.and_then(|key| v.get(key)))
-        .and_then(Value::as_u64)
+    v.member(grammar.cap)
+        .filter(|value| value.kind() != crate::codec::wire::Kind::Null)
+        .or_else(|| grammar.alternate_cap.and_then(|key| v.member(key)))
+        .and_then(J::as_u64)
         .or_else(|| {
             grammar
                 .nested_cap
-                .and_then(|p| v.pointer(p))
-                .and_then(Value::as_u64)
+                .and_then(|p| pointer(v, p))
+                .and_then(J::as_u64)
         })
         .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// The member a JSON pointer of plain object member names (`/a/b`) names.
+fn pointer<'a, J: crate::codec::wire::Json<'a>>(v: J, path: &str) -> Option<J> {
+    let mut at = v;
+    for key in path.split('/').skip(1) {
+        at = at.member(key)?;
+    }
+    Some(at)
 }
 
 /// What the raw body shows a hook.
@@ -154,10 +167,76 @@ fn turn_count(v: &Value, dialect: &Projection) -> usize {
 }
 
 /// A block carrying a plain `text` string.
-pub(crate) fn generic_block_text(b: &Value) -> BlockText<'_> {
-    match b.get(keys::TEXT).and_then(Value::as_str) {
-        Some(t) => BlockText::Text(Cow::Borrowed(t)),
+pub(crate) fn generic_block_text(b: BlockNode<'_>) -> BlockText<'_> {
+    use crate::codec::wire::Json;
+    match b.member(keys::TEXT).and_then(Json::text) {
+        Some(t) => BlockText::Text(t),
         None => BlockText::None,
+    }
+}
+
+/// One content block of a raw body as a dialect's [`Projection::block`] reads it: a view read
+/// through [`crate::codec::wire::Json`], so the dialect's reader names no tree type. (Today the
+/// raw view walks the body's serde tree, so the view is over a node of it.)
+#[derive(Clone, Copy)]
+pub(crate) struct BlockNode<'a>(&'a Value);
+
+impl<'a> BlockNode<'a> {
+    /// Bridge for a block reader not yet written over the view: the node itself.
+    pub(crate) fn tree(self) -> &'a Value {
+        self.0
+    }
+}
+
+impl<'a> crate::codec::wire::Json<'a> for BlockNode<'a> {
+    type Elems = std::iter::Map<std::slice::Iter<'a, Value>, fn(&'a Value) -> BlockNode<'a>>;
+
+    fn kind(self) -> crate::codec::wire::Kind {
+        crate::codec::wire::Json::kind(self.0)
+    }
+
+    fn member(self, key: &str) -> Option<Self> {
+        crate::codec::wire::Json::member(self.0, key).map(BlockNode)
+    }
+
+    fn elems(self) -> Self::Elems {
+        crate::codec::wire::Json::elems(self.0).map(BlockNode as fn(&'a Value) -> BlockNode<'a>)
+    }
+
+    fn as_bool(self) -> Option<bool> {
+        crate::codec::wire::Json::as_bool(self.0)
+    }
+
+    fn as_u64(self) -> Option<u64> {
+        crate::codec::wire::Json::as_u64(self.0)
+    }
+
+    fn as_i64(self) -> Option<i64> {
+        crate::codec::wire::Json::as_i64(self.0)
+    }
+
+    fn as_f64(self) -> Option<f64> {
+        crate::codec::wire::Json::as_f64(self.0)
+    }
+
+    fn lexeme<R>(self, read: impl FnOnce(&str) -> R) -> Option<R> {
+        crate::codec::wire::Json::lexeme(self.0, read)
+    }
+
+    fn text_is(self, want: &str) -> bool {
+        crate::codec::wire::Json::text_is(self.0, want)
+    }
+
+    fn text(self) -> Option<Cow<'a, str>> {
+        crate::codec::wire::Json::text(self.0)
+    }
+
+    fn string(self) -> Option<String> {
+        crate::codec::wire::Json::string(self.0)
+    }
+
+    fn members(self, mut each: impl FnMut(Cow<'a, str>, Self)) -> bool {
+        crate::codec::wire::Json::members(self.0, |key, value| each(key, BlockNode(value)))
     }
 }
 
@@ -207,7 +286,9 @@ fn flatten_content(c: Option<&Value>, dialect: &Projection) -> String {
             let mut text = String::new();
             append_pieces(
                 &mut text,
-                blocks.iter().filter_map(|b| (dialect.block)(b).text()),
+                blocks
+                    .iter()
+                    .filter_map(|b| (dialect.block)(BlockNode(b)).text()),
             );
             text
         }
@@ -225,7 +306,10 @@ fn system_text_chars(v: &Value, dialect: &Projection) -> usize {
             .map_or(0, |s| s.chars().count()),
         _ => match v.get(keys::SYSTEM) {
             Some(Value::String(s)) => s.chars().count(),
-            Some(Value::Array(blocks)) => blocks.iter().map(|b| (dialect.block)(b).chars()).sum(),
+            Some(Value::Array(blocks)) => blocks
+                .iter()
+                .map(|b| (dialect.block)(BlockNode(b)).chars())
+                .sum(),
             _ => 0,
         },
     }
@@ -246,7 +330,7 @@ fn total_text_chars(v: &Value, dialect: &Projection, system_chars: usize) -> usi
                 continue;
             }
             if dialect.turns == Turns::Input && is_reasoning_item(m) {
-                total += (dialect.block)(m).chars();
+                total += (dialect.block)(BlockNode(m)).chars();
                 continue;
             }
             match m.get(keys::CONTENT) {
@@ -254,10 +338,12 @@ fn total_text_chars(v: &Value, dialect: &Projection, system_chars: usize) -> usi
                 Some(Value::Array(blocks)) => {
                     total += blocks
                         .iter()
-                        .map(|b| (dialect.block)(b).chars())
+                        .map(|b| (dialect.block)(BlockNode(b)).chars())
                         .sum::<usize>();
                 }
-                _ if dialect.turns == Turns::Input => total += (dialect.block)(m).chars(),
+                _ if dialect.turns == Turns::Input => {
+                    total += (dialect.block)(BlockNode(m)).chars()
+                }
                 _ => {}
             }
         }
@@ -290,7 +376,7 @@ fn turn(m: &Value, dialect: &Projection) -> (String, String) {
     } else if dialect.turns == Turns::Input
         && (is_reasoning_item(m) || m.get(keys::CONTENT).is_none())
     {
-        (dialect.block)(m)
+        (dialect.block)(BlockNode(m))
             .text()
             .map(Cow::into_owned)
             .unwrap_or_default()
@@ -340,4 +426,21 @@ pub(crate) fn raw_view(v: &Value, dialect: &str) -> RawView {
         turns,
         end_user: body_end_user(v),
     }
+}
+
+/// [`raw_view`] of the caller's checked document, over its shared bridge tree (the projection a hook
+/// is shown when the operation's reader refuses the body; `None` or a body that is no object: the
+/// empty view).
+#[cold]
+#[inline(never)]
+pub(crate) fn raw_view_doc(
+    doc: Option<crate::codec::proto_codec::Doc<'_>>,
+    dialect: &str,
+) -> RawView {
+    let null = Value::Null;
+    let v = doc
+        .and_then(crate::codec::proto_codec::Doc::tree)
+        .filter(|v| v.is_object())
+        .unwrap_or(&null);
+    raw_view(v, dialect)
 }

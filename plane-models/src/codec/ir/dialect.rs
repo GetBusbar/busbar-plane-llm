@@ -275,16 +275,6 @@ fn function_call_text(name: &str, input: &crate::codec::json::RawJson) -> Vec<u8
     bytes
 }
 
-/// [`function_call_text`] read back as a shared tree for the writers that still build one. At F4
-/// those writers open the member in their own `Obj` and this goes.
-pub fn function_call_tree(name: &str, input: &crate::codec::json::RawJson) -> serde_json::Value {
-    crate::codec::json::legacy::parse::<serde_json::Value>(&function_call_text(name, input))
-        .unwrap_or_else(|_| {
-            // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
-            serde_json::json!({})
-        })
-}
-
 /// [`function_call_text`] read back as the plane's tree, for the writers that build one (Cohere).
 /// At F4 those writers open the member in their own `Obj` and this goes.
 pub fn function_call_value(
@@ -343,11 +333,14 @@ pub fn parse_sse_frame(frame: &[u8]) -> Option<(&str, std::borrow::Cow<'_, str>)
         .map(|(event_type, data)| (event_type.unwrap_or_default(), data))
 }
 
+/// A parsed SSE frame: its optional `event` field and its joined `data` payload.
+pub(crate) type SseFrame<'a> = (Option<&'a str>, std::borrow::Cow<'a, str>);
+
 /// Distinguish invalid UTF-8 from frames carrying no data, and absent event fields from
 /// explicitly empty ones.
 pub(crate) fn parse_sse_frame_checked(
     frame: &[u8],
-) -> Result<Option<(Option<&str>, std::borrow::Cow<'_, str>)>, std::str::Utf8Error> {
+) -> Result<Option<SseFrame<'_>>, std::str::Utf8Error> {
     let text = std::str::from_utf8(frame)?;
     let mut event_type = None;
     let mut data: Option<std::borrow::Cow<'_, str>> = None;
@@ -374,6 +367,7 @@ pub(crate) fn parse_sse_frame_checked(
 }
 
 /// Append an IR-derived `(event_type, data)` to `out` as ingress SSE bytes: a non-empty `event_type`
+#[cfg(test)]
 pub fn write_sse_frame(out: &mut Vec<u8>, event_type: &str, data: &serde_json::Value) {
     if !event_type.is_empty() {
         out.extend_from_slice(b"event: ");
@@ -382,6 +376,18 @@ pub fn write_sse_frame(out: &mut Vec<u8>, event_type: &str, data: &serde_json::V
     }
     out.extend_from_slice(b"data: ");
     crate::codec::json::legacy::write_into(out, data);
+    out.extend_from_slice(b"\n\n");
+}
+
+/// [`write_sse_frame`] for data already written as bytes: the same frame, byte for byte.
+pub fn write_sse_frame_bytes(out: &mut Vec<u8>, event_type: &str, data: &[u8]) {
+    if !event_type.is_empty() {
+        out.extend_from_slice(b"event: ");
+        out.extend_from_slice(event_type.as_bytes());
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"data: ");
+    out.extend_from_slice(data);
     out.extend_from_slice(b"\n\n");
 }
 
@@ -420,11 +426,11 @@ pub(crate) fn top_level_usage_cut(json: &str) -> Option<(usize, usize)> {
 
 /// Drop the response-side provider metadata an egress dialect carries and no ingress dialect can
 /// express, on the open translate attempt (`codec::drops`), so it does not vanish silently.
-pub fn drop_untranslatable_response_metadata(egress: &str, body: &serde_json::Value) {
-    let present: Vec<&str> = crate::codec::decl_of(egress)
-        .and_then(|d| d.vendor_response_metadata)
-        .map(|report| report(body))
-        .unwrap_or_default();
+pub fn drop_untranslatable_response_metadata(egress: &str, body: crate::codec::wire::Raw<'_>) {
+    let mut present: Vec<&'static str> = Vec::new();
+    if let Some(report) = crate::codec::decl_of(egress).and_then(|d| d.vendor_response_metadata) {
+        report(body, &mut present);
+    }
     for path in present {
         crate::codec::drops::note(crate::codec::drops::Dropped::new(
             path,

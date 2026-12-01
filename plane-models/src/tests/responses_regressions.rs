@@ -17,8 +17,7 @@ fn arrived(dialect: &'static str, request: Value) -> Arrived {
         model: "model".into(),
         content_type: "application/json".into(),
         body: tree::bytes(&request).into(),
-        parsed: Some(tree::shared(&request)),
-        dom: Default::default(),
+        dom: crate::exchange::arrive::LazyDom::held(tree::shared(&request)),
         path: "/v1/responses".into(),
         query: None,
         adhoc_provider: None,
@@ -285,7 +284,7 @@ fn native_file_annotations_survive_synthesis_on_every_finalized_surface() {
         ] {
             let frame = frames.iter().find(|f| f["type"] == kind).expect(kind);
             assert_eq!(
-                tree::at(&frame, pointer),
+                tree::at(frame, pointer),
                 Some(&annotations),
                 "{kind}: {frame}"
             );
@@ -345,12 +344,12 @@ fn url_only_responses_citations_are_audited_on_anthropic_with_text_and_usage_kep
             let frames = frames(&observed.body);
             let text: String = frames
                 .iter()
-                .filter_map(|f| tree::at(&f, "/delta/text").and_then(Value::as_str))
+                .filter_map(|f| tree::at(f, "/delta/text").and_then(Value::as_str))
                 .collect();
             assert_eq!(text, "see file");
             assert!(!frames
                 .iter()
-                .any(|f| tree::at(&f, "/delta/type") == Some(&json!("citations_delta"))));
+                .any(|f| tree::at(f, "/delta/type") == Some(&json!("citations_delta"))));
         } else {
             let response: Value = tree::read(&observed.body);
             assert_eq!(response["content"][0]["text"], "see file");
@@ -397,7 +396,7 @@ fn chat_logprob_batches_keep_order_and_finalize_every_responses_surface() {
             ),
         ] {
             let frame = frames.iter().find(|f| f["type"] == kind).expect(kind);
-            let entries = tree::at(&frame, pointer).unwrap().as_array().unwrap();
+            let entries = tree::at(frame, pointer).unwrap().as_array().unwrap();
             let actual: Vec<_> = entries
                 .iter()
                 .map(|lp| lp["token"].as_str().unwrap())

@@ -22,16 +22,25 @@ impl ProtocolWriter for ResponsesWriter {
         "/v1/responses"
     }
 
+    #[cfg(test)]
     fn probe_request(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {
         let mut probe = crate::codec::ir_encode::ping_request();
         probe.max_tokens = Some(MIN_OUTPUT_TOKENS);
         self.write_request(host, &probe)
     }
 
-    /// Latch the original ingress request body so `write_response_events` can answer the spec's
+    /// The probe asks for the dialect's minimum output tokens.
+    fn probe_body(&self, host: &dyn crate::codec::cells::CodecHost, model: &str) -> Vec<u8> {
+        let mut probe = crate::codec::ir_encode::ping_request();
+        probe.max_tokens = Some(MIN_OUTPUT_TOKENS);
+        crate::codec::proto_codec::probe_body_of(self, host, &probe, model)
+    }
+
+    /// Latch the original ingress request body so the stream write can answer the spec's
     /// request-echo members with the client's values (see `ResponsesWriter::store_request_echo`).
-    fn set_request_echo(&self, ingress_request_body: &serde_json::Value) {
-        if let Some(body) = legacy::to_contract(ingress_request_body) {
+    // Stage B: native (the document's shared tree).
+    fn set_request_echo_doc(&self, ingress_request_body: crate::codec::proto_codec::Doc<'_>) {
+        if let Some(body) = ingress_request_body.tree().and_then(legacy::to_contract) {
             self.store_request_echo(&body);
         }
     }
@@ -95,11 +104,16 @@ impl ProtocolWriter for ResponsesWriter {
         self.store_translate_cap(cap);
     }
 
-    fn dropped_egress_controls(&self, req: &crate::codec::ir::IrRequest) -> Vec<&'static str> {
-        let mut dropped: Vec<&'static str> =
+    fn dropped_egress_controls_for_lane(
+        &self,
+        req: &crate::codec::ir::IrRequest,
+        _caps: &crate::codec::egress_prep::LaneCaps,
+        dropped: &mut Vec<&'static str>,
+    ) {
+        dropped.extend(
             crate::codec::carry::dropped(super::map::REQUEST, super::map::CONTROLS, req)
-                .map(crate::codec::carry::Slot::name)
-                .collect();
+                .map(crate::codec::carry::Slot::name),
+        );
 
         for tool in &req.hosted_tools {
             if matches!(tool, crate::codec::ir::IrHostedTool::WebFetch(_)) {
@@ -110,37 +124,47 @@ impl ProtocolWriter for ResponsesWriter {
         if crate::codec::carry::Slot::OutputModalities.carried(req) {
             dropped.push("modalities");
         }
-        dropped
     }
 
     /// `input` may be a list of items or a bare string (one implicit user turn); either is replaced
     /// by the EasyInputMessage list.
-    fn apply_rewrite_to_ingress_body(
+    // Stage B: native (the body's shared tree, through `proto_codec::rewrite_by_tree`).
+    fn rewrite_ingress_body_into(
         &self,
-        obj: &mut serde_json::Map<String, serde_json::Value>,
-        messages: &[serde_json::Value],
-        tools: &[serde_json::Value],
-    ) -> bool {
-        // Hook tool records need conversion into Responses' flat function definitions.
-        if !tools.is_empty() || obj.get(keys::INPUT).is_none() {
-            return false;
-        }
-        let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {
-            return false;
-        };
-        let framed: Vec<Value> = pairs
-            .into_iter()
-            .map(|(role, text)| json!({ (keys::ROLE): role, (keys::CONTENT): text }))
-            .collect();
-        match legacy::from_contract(&Value::from(framed)) {
-            Some(framed) => {
-                obj.insert(keys::INPUT.to_string(), framed);
-                true
-            }
-            None => false,
-        }
+        body: crate::codec::proto_codec::Doc<'_>,
+        messages: Option<crate::codec::wire::Raw<'_>>,
+        tools: Option<crate::codec::wire::Raw<'_>>,
+        out: &mut Vec<u8>,
+    ) -> crate::codec::proto_codec::RewriteOutcome {
+        crate::codec::proto_codec::rewrite_by_tree(
+            body,
+            messages,
+            tools,
+            out,
+            |obj, messages, tools| {
+                // Hook tool records need conversion into Responses' flat function definitions.
+                if !tools.is_empty() || obj.get(keys::INPUT).is_none() {
+                    return false;
+                }
+                let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {
+                    return false;
+                };
+                let framed: Vec<Value> = pairs
+                    .into_iter()
+                    .map(|(role, text)| json!({ (keys::ROLE): role, (keys::CONTENT): text }))
+                    .collect();
+                match legacy::from_contract(&Value::from(framed)) {
+                    Some(framed) => {
+                        obj.insert(keys::INPUT.to_string(), framed);
+                        true
+                    }
+                    None => false,
+                }
+            },
+        )
     }
 
+    #[cfg(test)]
     fn write_request_for_lane(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -154,6 +178,7 @@ impl ProtocolWriter for ResponsesWriter {
         legacy::from_contract(&tree).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn try_write_request_for_lane(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -165,6 +190,7 @@ impl ProtocolWriter for ResponsesWriter {
             .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
     }
 
+    #[cfg(test)]
     fn try_write_request_contract(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -176,6 +202,7 @@ impl ProtocolWriter for ResponsesWriter {
             .map(crate::codec::json::to_contract)
     }
 
+    #[cfg(test)]
     fn write_response_event(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -184,6 +211,7 @@ impl ProtocolWriter for ResponsesWriter {
         self.write_response_events(host, ev).into_iter().next()
     }
 
+    #[cfg(test)]
     fn write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -193,6 +221,7 @@ impl ProtocolWriter for ResponsesWriter {
             .unwrap_or_else(|_| vec![("error".into(), self.encoding_failure(host))])
     }
 
+    #[cfg(test)]
     fn try_write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -206,6 +235,7 @@ impl ProtocolWriter for ResponsesWriter {
         })
     }
 
+    #[cfg(test)]
     fn write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -217,6 +247,7 @@ impl ProtocolWriter for ResponsesWriter {
         legacy::from_contract(&tree).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn try_write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -226,6 +257,7 @@ impl ProtocolWriter for ResponsesWriter {
             .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
     }
 
+    #[cfg(test)]
     fn try_write_response_contract(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -236,6 +268,7 @@ impl ProtocolWriter for ResponsesWriter {
     }
 
     /// Native Responses error envelope, the OpenAI shape SDKs decode into `APIError`.
+    #[cfg(test)]
     fn write_error(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -246,6 +279,7 @@ impl ProtocolWriter for ResponsesWriter {
         legacy::from_contract(&self.error_tree(host, status, kind, message)).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn encoding_failure(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {
         legacy::from_contract(&self.failure_tree(host)).unwrap_or_default()
     }
@@ -253,6 +287,60 @@ impl ProtocolWriter for ResponsesWriter {
     /// IR-18: `encrypted_content` is read back as an OpenAI-minted blob.
     fn reads_signature_origin_as_own(&self, origin: crate::codec::ir::IrSignatureOrigin) -> bool {
         origin == crate::codec::ir::IrSignatureOrigin::OpenAi
+    }
+
+    fn write_request_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        lane: &EgressLane<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal> {
+        let tree = self
+            .request_tree(host, req, lane.model, lane.caps)
+            .map_err(WriteRefusal::Ir)?;
+        let mut tree = crate::codec::json::to_contract(tree).ok_or(WriteRefusal::Unencodable)?;
+        shape_request_tree(&mut tree, lane);
+        write_document(out, &tree)
+    }
+
+    fn write_response_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+        _metrics: Option<crate::sdk::codec::ResponseMetrics>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal> {
+        let tree = self.response_tree(host, resp).map_err(WriteRefusal::Ir)?;
+        let tree = crate::codec::json::to_contract(tree).ok_or(WriteRefusal::Unencodable)?;
+        write_document(out, &tree)
+    }
+
+    fn write_response_frames(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ev: &IrStreamEvent,
+        out: &mut Frames,
+    ) -> Result<(), IrError> {
+        for (event, tree) in self.frames_tree(host, ev)? {
+            out.push(&event, |buf| crate::codec::json::write_into(buf, &tree));
+        }
+        Ok(())
+    }
+
+    fn write_error_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        status: u16,
+        kind: &str,
+        message: &str,
+        out: &mut Vec<u8>,
+    ) {
+        crate::codec::json::write_into(out, &self.error_tree(host, status, kind, message));
+    }
+
+    fn encoding_failure_into(&self, host: &dyn crate::codec::cells::CodecHost, out: &mut Vec<u8>) {
+        crate::codec::json::write_into(out, &self.failure_tree(host));
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolWriter> {
@@ -529,7 +617,7 @@ impl ResponsesWriter {
         // are tools exactly when that array is non-empty.
         let mut tools_arr: Vec<Value> = Vec::new();
         for tool in &req.tools {
-            if let Some(hosted) = &tool.hosted {
+            if let Some(hosted) = tool.hosted.as_ref().map(crate::codec::ir::IrJson::tree) {
                 tools_arr.extend(legacy::to_contract(hosted));
                 continue;
             }
@@ -542,7 +630,7 @@ impl ResponsesWriter {
             }
 
             let params = if !tool.input_schema.is_null() {
-                legacy::to_contract(&tool.input_schema).unwrap_or_default()
+                tool.input_schema.to_tree()
             } else {
                 json!({})
             };
@@ -1595,6 +1683,7 @@ fn input_image_source_part(source: &crate::codec::ir::IrImageSource) -> Option<V
     match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
             value
+                .tree()
                 .get(keys::FILE_ID)
                 .and_then(|i| i.as_str())
                 .map(|id| json!({ (keys::TYPE): INPUT_IMAGE, (keys::FILE_ID): id }))
@@ -1655,7 +1744,7 @@ fn input_file_part(
         }
 
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            let id = value.get(keys::FILE_ID).and_then(|i| i.as_str())?;
+            let id = value.tree().get(keys::FILE_ID).and_then(|i| i.as_str())?;
             part.insert(keys::FILE_ID, json!(id));
         }
         crate::codec::ir::IrImageSource::Vendor { vendor, .. } => {
@@ -1717,7 +1806,7 @@ fn function_call_output_value(
     let text_of = |b: &crate::codec::ir::IrBlock| -> Option<String> {
         match b {
             crate::codec::ir::IrBlock::Text { text, .. } => Some(text.clone()),
-            crate::codec::ir::IrBlock::Json(v) => Some(v.to_string()),
+            crate::codec::ir::IrBlock::Json(v) => Some(v.tree().to_string()),
             _ => None,
         }
     };
@@ -1812,4 +1901,31 @@ fn merge_member(out: &mut Map, key: &str, value: Value) {
             out.insert(&key, value);
         }
     }
+}
+
+/// The router's shaping of a request tree for its lane, in place: the dialect-foreign shim keys are
+/// never written, and the lane's wire `model` is written where the far end reads it from the body
+/// (this dialect has no `path_base` reshape and its body names no model in the URL).
+fn shape_request_tree(tree: &mut Value, lane: &EgressLane<'_>) {
+    let Some(obj) = tree.as_object_mut() else {
+        return;
+    };
+    for dialect in crate::codec::DIALECTS {
+        if let Some(key) = dialect.decl.array_stream_shim_key {
+            obj.remove(&key);
+        }
+    }
+    if lane.shape.names_model {
+        obj.remove(&keys::MODEL);
+        obj.insert(keys::MODEL, lane.model);
+    }
+}
+
+/// Write a document onto `out`; a document that does not write leaves `out` as it was.
+fn write_document(out: &mut Vec<u8>, tree: &Value) -> Result<(), WriteRefusal> {
+    let mark = out.len();
+    busbar_plugin_sdk::json::to_writer(&mut *out, tree).map_err(|_| {
+        out.truncate(mark);
+        WriteRefusal::Internal
+    })
 }

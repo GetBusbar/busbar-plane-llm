@@ -18,7 +18,6 @@
 //! The scan allocates nothing.
 
 use busbar_plugin_sdk::spans::{self, MAX_JSON_DEPTH};
-use serde_json::{Map, Value};
 
 /// Whether `b` is one JSON document the DOM read accepts.
 #[must_use]
@@ -228,39 +227,24 @@ pub struct Head {
     pub object: bool,
     /// The last `model` member: `Some(Some(name))` a string, `Some(None)` another value.
     pub model: Option<Option<String>>,
-    /// The members the stream intent reads (`stream`, `stream_options`), as an object holding only
-    /// them; `None` when the body is not an object. A handler's `wants_stream` and the usage opt-in
-    /// read the same answers off it as off the whole tree.
-    pub intent: Option<Value>,
 }
 
-/// The members a handler's stream intent reads ([`crate::exchange::attempt::stream_intent`]).
-const INTENT: [&str; 2] = ["stream", "stream_options"];
-
-/// Read the [`Head`] of a body [`valid`] accepted: one pass over its top-level members.
+/// Read the [`Head`] of a body [`valid`] accepted: one pass over its top-level members. The stream
+/// intent is read off the checked document itself ([`crate::exchange::attempt::stream_intent`]).
 #[must_use]
 pub fn head(b: &[u8]) -> Head {
     let mut model = None;
-    let mut intent = Map::new();
     let object = spans::scan(b, 0, |m| {
-        let value = &b[m.value_start..m.value_end];
         if m.is("model") {
+            let value = &b[m.value_start..m.value_end];
             model = Some(if value.first() == Some(&b'"') {
                 // The body is valid, so the string reads; its escapes decode as the tree's did.
                 serde_json::from_slice::<String>(value).ok()
             } else {
                 None
             });
-        } else if let Some(name) = INTENT.iter().find(|n| m.is(n)) {
-            if let Ok(v) = crate::codec::json::legacy::parse::<Value>(value) {
-                intent.insert((*name).to_owned(), v);
-            }
         }
     })
     .is_some();
-    Head {
-        object,
-        model,
-        intent: object.then_some(Value::Object(intent)),
-    }
+    Head { object, model }
 }

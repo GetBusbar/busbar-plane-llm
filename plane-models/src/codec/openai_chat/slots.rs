@@ -26,48 +26,125 @@ use crate::codec::ir::{
 use crate::codec::keys;
 
 /// The `tool_choice.type` of a Chat allowed-tools subset.
-const TOOL_CHOICE_ALLOWED_TOOLS: &str = "allowed_tools";
+pub(super) const TOOL_CHOICE_ALLOWED_TOOLS: &str = "allowed_tools";
 
-/// IR-10: the allowed-tools subset of `tool_choice`, then the `tool_choice` fidelity park.
+/// IR-10: the allowed-tools subset of `tool_choice`, read off the caller's member where it lies;
+/// `true` when the member does not cross as the writer would spell it, so the reader parks it
+/// verbatim (its fidelity park, beside the reader's other parked members). The writer's spelling of
+/// the member is staged in the read's `scratch` text.
 pub(super) fn read_tool_choice_slots(
-    obj: &serde_json::Map<String, serde_json::Value>,
+    tool_choice: Option<crate::codec::wire::Raw<'_>>,
     ir: &mut IrRequest,
-) {
-    if let Some((names, mode)) = obj.get(keys::TOOL_CHOICE).and_then(read_allowed_tools) {
-        ir.allowed_tools = Some(names);
-        ir.tool_choice = Some(mode);
+    scratch: &mut crate::codec::wire::Scratch,
+) -> bool {
+    let Some(raw) = tool_choice else {
+        return false;
+    };
+    read_allowed_tools(raw, ir);
+    // The caller's member crosses as the writer would spell it, or it is parked verbatim.
+    scratch.text.clear();
+    if has_tool_choice(ir) {
+        write_tool_choice_into(ir, &mut scratch.text);
     }
-    if let Some(raw) = obj.get(keys::TOOL_CHOICE) {
-        if write_tool_choice(ir).as_ref() != Some(raw) {
-            ir.extra.insert(keys::TOOL_CHOICE.to_string(), raw.clone());
-        }
-    }
+    !crate::codec::wire::document(&scratch.text).is_ok_and(|written| written.same(raw))
 }
 
 /// OAI-09: a Chat `{"type":"custom","custom":{name, description?, format?}}`
-pub(super) fn read_custom_tool(tool: &serde_json::Value) -> Option<IrHostedTool> {
-    let obj = tool.as_object()?;
-    if obj.get(keys::TYPE).and_then(|t| t.as_str()) != Some(keys::CUSTOM)
-        || obj.keys().any(|k| k != keys::TYPE && k != keys::CUSTOM)
+pub(super) fn read_custom_tool(tool: crate::codec::wire::Raw<'_>) -> Option<IrHostedTool> {
+    if !tool.is_object()
+        || tool
+            .member(keys::TYPE)
+            .is_none_or(|t| !is_text(t, keys::CUSTOM))
     {
         return None;
     }
-    crate::codec::ir::IrCustomTool::read_members(obj.get(keys::CUSTOM)?.as_object()?, &[])
+    let mut foreign = false;
+    let _ = tool.each_member(&mut crate::codec::wire::Scratch::default(), |key, _, _| {
+        foreign |= !key.is(keys::TYPE) && !key.is(keys::CUSTOM);
+        !foreign
+    });
+    if foreign {
+        return None;
+    }
+    crate::codec::ir::IrCustomTool::read_json(tool.member(keys::CUSTOM)?, &[])
         .map(IrHostedTool::Custom)
 }
+/// Whether `v` is the string `want`.
+fn is_text(v: crate::codec::wire::Raw<'_>, want: &str) -> bool {
+    v.str().is_some_and(|s| s.is(want))
+}
 
-/// The `tools[]` entries for the IR's custom tools, in the Chat spelling.
-pub(super) fn write_custom_tools(req: &IrRequest) -> Vec<serde_json::Value> {
+/// Chat `tool_choice:{type:"allowed_tools", allowed_tools:{mode, tools:[{type:"function",
+/// function:{name}}]}}` → the FUNCTION tool names, read straight into `ir.allowed_tools`, and the
+/// directive into `ir.tool_choice`. Neither is touched unless the subset names a function.
+fn read_allowed_tools(v: crate::codec::wire::Raw<'_>, ir: &mut IrRequest) -> Option<()> {
+    if v.member(keys::TYPE)
+        .is_none_or(|t| !is_text(t, TOOL_CHOICE_ALLOWED_TOOLS))
+    {
+        return None;
+    }
+    let at = v.member(TOOL_CHOICE_ALLOWED_TOOLS)?;
+    let mode = at.member(keys::MODE)?;
+    let mode = if is_text(mode, keys::AUTO) {
+        IrToolChoice::Auto
+    } else if is_text(mode, keys::REQUIRED) {
+        IrToolChoice::Required
+    } else {
+        return None;
+    };
+    let tools = at.member(keys::TOOLS).filter(|t| t.is_array())?;
+    let before = ir.allowed_tools.take();
+    let names = ir.allowed_tools.insert(Vec::new());
+    for tool in tools.elems() {
+        if tool
+            .member(keys::TYPE)
+            .is_none_or(|t| !is_text(t, super::TOOL_TYPE_FUNCTION))
+        {
+            continue;
+        }
+        if let Some(name) = tool
+            .member(keys::FUNCTION)
+            .and_then(|f| f.member(keys::NAME))
+            .and_then(|n| n.str())
+        {
+            names.push(name.decode());
+        }
+    }
+    if names.is_empty() {
+        ir.allowed_tools = before;
+        return None;
+    }
+    ir.tool_choice = Some(mode);
+    Some(())
+}
+
+/// Whether the IR carries a custom tool (a Chat `tools[]` entry of its own).
+pub(super) fn has_custom_tools(req: &IrRequest) -> bool {
     req.hosted_tools
         .iter()
-        .filter_map(|t| match t {
-            IrHostedTool::Custom(c) => Some(serde_json::json!({
-                (keys::TYPE): keys::CUSTOM,
-                (keys::CUSTOM): serde_json::Value::Object(c.write_members()),
-            })),
-            _ => None,
-        })
-        .collect()
+        .any(|tool| matches!(tool, IrHostedTool::Custom(_)))
+}
+
+/// The `tools[]` entries for the IR's custom tools, in the Chat spelling, written onto `tools`.
+pub(super) fn write_custom_tools_into(req: &IrRequest, tools: &mut crate::codec::wire::Arr<'_>) {
+    for tool in &req.hosted_tools {
+        let IrHostedTool::Custom(custom) = tool else {
+            continue;
+        };
+        let mut entry = tools.obj();
+        if let Some(mut members) = entry.obj(keys::CUSTOM) {
+            if let Some(description) = &custom.description {
+                members.str(keys::DESCRIPTION, description);
+            }
+            if let Some(format) = &custom.format {
+                members.canon(keys::FORMAT, format.canon());
+            }
+            members.str(keys::NAME, &custom.name);
+            members.close();
+        }
+        entry.str(keys::TYPE, keys::CUSTOM);
+        entry.close();
+    }
 }
 
 /// The hosted-tool kinds the Chat writer cannot express (for `dropped_egress_controls`): each
@@ -89,55 +166,89 @@ pub(super) fn dropped_hosted_kinds(req: &IrRequest) -> impl Iterator<Item = &'st
     kinds.into_iter().flatten().map(|(_, kind)| kind)
 }
 
-/// The Chat `tool_choice` the writer emits for `req` (before its no-tools guard): the allowed-tools
-/// subset when one is set (IR-10), else the plain directive.
-pub(super) fn write_tool_choice(req: &IrRequest) -> Option<serde_json::Value> {
+/// Whether the IR names a Chat `tool_choice` (before the writer's no-tools guard): the allowed-tools
+/// subset (IR-10) or the plain directive.
+pub(super) fn has_tool_choice(req: &IrRequest) -> bool {
+    req.allowed_tools.is_some() || req.tool_choice.is_some()
+}
+
+/// The Chat `tool_choice` the writer emits for `req` (when [`has_tool_choice`]): the allowed-tools
+/// subset when one is set (IR-10), else the plain directive, written onto `out`.
+pub(super) fn write_tool_choice_into(req: &IrRequest, out: &mut Vec<u8>) {
     if let Some(names) = &req.allowed_tools {
         let mode = match req.tool_choice {
             Some(IrToolChoice::Required) => keys::REQUIRED,
             _ => keys::AUTO,
         };
-        let tools: Vec<serde_json::Value> = names
-            .iter()
-            .map(
-                |n| serde_json::json!({(keys::TYPE): super::TOOL_TYPE_FUNCTION, (keys::FUNCTION): {(keys::NAME): n}}),
-            )
-            .collect();
-        return Some(serde_json::json!({
-            (keys::TYPE): TOOL_CHOICE_ALLOWED_TOOLS,
-            TOOL_CHOICE_ALLOWED_TOOLS: {(keys::MODE): mode, (keys::TOOLS): tools},
-        }));
-    }
-    Some(match req.tool_choice.as_ref()? {
-        IrToolChoice::Auto => serde_json::json!(keys::AUTO),
-        IrToolChoice::None => serde_json::json!(keys::NONE_WORD),
-        IrToolChoice::Required => serde_json::json!(keys::REQUIRED),
-        IrToolChoice::Tool { name } => {
-            serde_json::json!({(keys::TYPE): super::TOOL_TYPE_FUNCTION, (keys::FUNCTION): {(keys::NAME): name}})
+        let mut choice = crate::codec::wire::Obj::open(out);
+        if let Some(mut allowed) = choice.obj(TOOL_CHOICE_ALLOWED_TOOLS) {
+            allowed.str(keys::MODE, mode);
+            if let Some(mut tools) = allowed.arr(keys::TOOLS) {
+                for name in names {
+                    write_function_choice(tools.item(), name);
+                }
+                tools.close();
+            }
+            allowed.close();
         }
-    })
+        choice.str(keys::TYPE, TOOL_CHOICE_ALLOWED_TOOLS);
+        choice.close();
+        return;
+    }
+    match req.tool_choice.as_ref() {
+        Some(IrToolChoice::Auto) => crate::codec::wire::put_str(out, keys::AUTO),
+        Some(IrToolChoice::None) => crate::codec::wire::put_str(out, keys::NONE_WORD),
+        Some(IrToolChoice::Required) => crate::codec::wire::put_str(out, keys::REQUIRED),
+        Some(IrToolChoice::Tool { name }) => write_function_choice(out, name),
+        None => {}
+    }
+}
+
+/// `{"function":{"name":..},"type":"function"}` onto `out`.
+fn write_function_choice(out: &mut Vec<u8>, name: &str) {
+    let mut entry = crate::codec::wire::Obj::open(out);
+    if let Some(mut function) = entry.obj(keys::FUNCTION) {
+        function.str(keys::NAME, name);
+        function.close();
+    }
+    entry.str(keys::TYPE, super::TOOL_TYPE_FUNCTION);
+    entry.close();
 }
 
 /// Hook (`modalities`, IR-19): every entry must be a known word, else the slot is left absent.
-pub(crate) fn read_modalities(v: &serde_json::Value, ir: &mut IrRequest) {
-    ir.output_modalities = v.as_array().and_then(|arr| {
-        arr.iter()
-            .map(|m| m.as_str().and_then(IrModality::parse))
-            .collect()
-    });
+pub(crate) fn read_modalities<'a, J: crate::codec::wire::Json<'a>>(v: J, ir: &mut IrRequest) {
+    ir.output_modalities = None;
+    if v.kind() != crate::codec::wire::Kind::Array {
+        return;
+    }
+    // Read straight into the slot; one unknown word leaves it absent.
+    let words = ir.output_modalities.insert(Vec::new());
+    for entry in v.elems() {
+        match entry.text().as_deref().and_then(IrModality::parse) {
+            Some(word) => words.push(word),
+            None => {
+                ir.output_modalities = None;
+                return;
+            }
+        }
+    }
 }
 
 /// Hook (`modalities`, IR-19). Chat accepts `text` and `audio`. `audio` output also REQUIRES the
 /// `audio` request member (the voice and format), which is a vendor catalogue the IR does not carry
 /// — so it is written only when the Chat caller's own `audio` member rides alongside (same
 /// dialect); cross-protocol it is dropped with a warn rather than sent as a request OpenAI rejects.
-pub(crate) fn write_modalities(req: &IrRequest) -> Option<serde_json::Value> {
+pub(crate) fn write_modalities_into(req: &IrRequest, out: &mut Vec<u8>) -> bool {
     let has_audio_member = req.extra.contains_key(super::AUDIO);
-    let mut out: Vec<serde_json::Value> = Vec::new();
-    for m in req.output_modalities.as_deref()? {
+    let Some(modalities) = req.output_modalities.as_deref() else {
+        return false;
+    };
+    let mark = out.len();
+    let mut list = crate::codec::wire::Arr::open(out);
+    for m in modalities {
         match m {
-            IrModality::Text => out.push(serde_json::json!(m.as_str())),
-            IrModality::Audio if has_audio_member => out.push(serde_json::json!(m.as_str())),
+            IrModality::Text => list.str(m.as_str()),
+            IrModality::Audio if has_audio_member => list.str(m.as_str()),
             IrModality::Audio | IrModality::Image => {
                 crate::codec::drops::writer_drop!(
                     crate::codec::drops::OUTPUT_MODALITIES,
@@ -150,25 +261,32 @@ pub(crate) fn write_modalities(req: &IrRequest) -> Option<serde_json::Value> {
             }
         }
     }
-    (!out.is_empty()).then_some(serde_json::Value::Array(out))
+    let empty = list.is_empty();
+    list.close();
+    if empty {
+        out.truncate(mark);
+        return false;
+    }
+    true
 }
 
 /// Hook (`web_search_options`, IR-11): Chat `web_search_options{search_context_size,
 /// user_location:{type:"approximate", approximate:{city, region, country, timezone}}}` → the
 /// neutral web search.
-pub(crate) fn read_web_search(v: &serde_json::Value, ir: &mut IrRequest) {
-    let Some(o) = v.as_object() else {
+pub(crate) fn read_web_search<'a, J: crate::codec::wire::Json<'a>>(v: J, ir: &mut IrRequest) {
+    if v.kind() != crate::codec::wire::Kind::Object {
         return;
-    };
-    let search_context_size = o
-        .get(keys::SEARCH_CONTEXT_SIZE)
-        .and_then(|s| s.as_str())
+    }
+    let search_context_size = v
+        .member(keys::SEARCH_CONTEXT_SIZE)
+        .and_then(J::text)
+        .as_deref()
         .and_then(IrVerbosity::parse);
-    let user_location = o
-        .get(keys::USER_LOCATION)
-        .and_then(|l| l.get(IrUserLocation::TYPE_APPROXIMATE))
-        .and_then(|a| a.as_object())
-        .map(IrUserLocation::read_members);
+    let user_location = v
+        .member(keys::USER_LOCATION)
+        .and_then(|l| l.member(IrUserLocation::TYPE_APPROXIMATE))
+        .filter(|a| a.kind() == crate::codec::wire::Kind::Object)
+        .map(IrUserLocation::read_json);
     ir.hosted_tools.push(IrHostedTool::WebSearch(IrWebSearch {
         search_context_size,
         user_location,
@@ -178,13 +296,14 @@ pub(crate) fn read_web_search(v: &serde_json::Value, ir: &mut IrRequest) {
 
 /// Hook (`web_search_options`, IR-11): the first hosted web search, in Chat's one member. A second
 /// search, and every hosted kind Chat has no built-in for, is dropped with a warn; a custom tool is
-/// a `tools[]` entry (`write_custom_tools`), not this member.
-pub(crate) fn write_web_search(req: &IrRequest) -> Option<serde_json::Value> {
-    let mut written = None;
+/// a `tools[]` entry (`write_custom_tools_into`), not this member.
+pub(crate) fn write_web_search_into(req: &IrRequest, out: &mut Vec<u8>) -> bool {
+    let mut written = false;
     for tool in &req.hosted_tools {
         match tool {
-            IrHostedTool::WebSearch(search) if written.is_none() => {
-                written = Some(web_search_options(search));
+            IrHostedTool::WebSearch(search) if !written => {
+                web_search_options(search, out);
+                written = true;
             }
             IrHostedTool::WebSearch(_) => {
                 crate::codec::drops::writer_drop!(
@@ -211,7 +330,7 @@ pub(crate) fn write_web_search(req: &IrRequest) -> Option<serde_json::Value> {
 }
 
 /// One web search as `web_search_options`. `max_uses` and the domain filters have no Chat member:
-fn web_search_options(search: &IrWebSearch) -> serde_json::Value {
+fn web_search_options(search: &IrWebSearch, out: &mut Vec<u8>) {
     if search.max_uses.is_some()
         || !search.allowed_domains.is_empty()
         || !search.blocked_domains.is_empty()
@@ -224,46 +343,30 @@ fn web_search_options(search: &IrWebSearch) -> serde_json::Value {
              `web_search_options` has no member for them; the search itself is kept"
         );
     }
-    let mut o = serde_json::Map::new();
+    let mut options = crate::codec::wire::Obj::open(out);
     if let Some(size) = search.search_context_size {
-        o.insert(
-            keys::SEARCH_CONTEXT_SIZE.to_string(),
-            serde_json::json!(size.as_str()),
-        );
+        options.str(keys::SEARCH_CONTEXT_SIZE, size.as_str());
     }
     if let Some(loc) = &search.user_location {
-        let approx = IrUserLocation::TYPE_APPROXIMATE;
-        o.insert(
-            keys::USER_LOCATION.to_string(),
-            serde_json::json!({(keys::TYPE): approx, approx: serde_json::Value::Object(loc.write_members())}),
-        );
+        if let Some(mut location) = options.obj(keys::USER_LOCATION) {
+            if let Some(mut approximate) = location.obj(IrUserLocation::TYPE_APPROXIMATE) {
+                // Key order: city, country, region, timezone.
+                for (key, value) in [
+                    ("city", &loc.city),
+                    ("country", &loc.country),
+                    ("region", &loc.region),
+                    ("timezone", &loc.timezone),
+                ] {
+                    if let Some(value) = value {
+                        approximate.str(key, value);
+                    }
+                }
+                approximate.close();
+            }
+            // Members in key order: `approximate`, then `type`.
+            location.str(keys::TYPE, IrUserLocation::TYPE_APPROXIMATE);
+            location.close();
+        }
     }
-    serde_json::Value::Object(o)
-}
-
-/// Chat `tool_choice:{type:"allowed_tools", allowed_tools:{mode, tools:[{type:"function",
-/// function:{name}}]}}` → (the FUNCTION tool names, the directive).
-fn read_allowed_tools(v: &serde_json::Value) -> Option<(Vec<String>, IrToolChoice)> {
-    if v.get(keys::TYPE).and_then(|t| t.as_str()) != Some(TOOL_CHOICE_ALLOWED_TOOLS) {
-        return None;
-    }
-    let at = v.get(TOOL_CHOICE_ALLOWED_TOOLS)?;
-    let mode = match at.get(keys::MODE).and_then(|m| m.as_str())? {
-        keys::AUTO => IrToolChoice::Auto,
-        keys::REQUIRED => IrToolChoice::Required,
-        _ => return None,
-    };
-    let names: Vec<String> = at
-        .get(keys::TOOLS)?
-        .as_array()?
-        .iter()
-        .filter(|t| t.get(keys::TYPE).and_then(|x| x.as_str()) == Some(super::TOOL_TYPE_FUNCTION))
-        .filter_map(|t| {
-            t.get(keys::FUNCTION)
-                .and_then(|f| f.get(keys::NAME))
-                .and_then(|n| n.as_str())
-                .map(String::from)
-        })
-        .collect();
-    (!names.is_empty()).then_some((names, mode))
+    options.close();
 }

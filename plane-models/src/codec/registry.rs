@@ -96,18 +96,19 @@ pub(crate) fn has_terminal_usage_snapshot(name: &str) -> bool {
     name == openai_responses::DECL.name
 }
 
+/// The Responses tool-usage capture over one stream frame (its bridge tree, built only for a
+/// Responses stream).
 pub(crate) fn capture_tool_usage(
     name: &str,
-    event: &str,
-    data: &Value,
+    frame: proto_codec::StreamFrame<'_>,
     accepted_terminal: bool,
     state: &mut super::ir::StreamDecodeState,
     last_usage: &mut Option<super::ir::IrUsage>,
 ) {
     if name == openai_responses::DECL.name {
         openai_responses::tool_usage::capture_tool_usage(
-            event,
-            data,
+            frame.event(),
+            frame.tree(),
             accepted_terminal,
             state,
             last_usage,
@@ -137,9 +138,31 @@ pub(crate) use gemini::{
     StreamField, StreamUsage,
 };
 pub(crate) use openai_chat::{
-    read_native_stream_error as chat_stream_error, read_native_stream_usage as chat_stream_usage,
     read_stream_done as chat_stream_done, StreamTools, MAX_COMPLETION_TOKENS_SENTINEL,
 };
+
+/// An OpenAI Chat stream frame's in-band error (the dialect's tree read, over the frame's bridge
+/// tree).
+pub(crate) fn chat_stream_error(
+    frame: proto_codec::StreamFrame<'_>,
+) -> Option<super::protocol::IrError> {
+    openai_chat::read_native_stream_error(frame.tree())
+}
+
+/// An OpenAI Chat stream frame's reported usage (the dialect's tree read, over the frame's bridge
+/// tree).
+pub(crate) fn chat_stream_usage(frame: proto_codec::StreamFrame<'_>) -> Option<super::ir::IrUsage> {
+    openai_chat::read_native_stream_usage(frame.tree())
+}
+
+/// A native Gemini stream frame observed for its usage and failure (the dialect's tree read, over
+/// the frame's bridge tree).
+pub(crate) fn observe_stream_frame_usage(
+    frame: proto_codec::StreamFrame<'_>,
+    usage: &mut StreamUsage,
+) -> Option<super::protocol::IrError> {
+    observe_native_stream_usage(frame.tree(), usage)
+}
 pub(crate) use openai_responses::stream_event_name as responses_stream_event_name;
 pub(crate) const MIN_RESPONSES_OUTPUT_TOKENS: u32 = openai_responses::MIN_OUTPUT_TOKENS;
 
@@ -283,12 +306,23 @@ impl Hook {
         }
     }
 
-    pub(super) fn write(self, req: &IrRequest) -> Option<Value> {
+    /// The hook's member for `req` written onto `out`; `false` (nothing written) when it writes none.
+    pub(super) fn write_into(self, req: &IrRequest, out: &mut Vec<u8>) -> bool {
         use openai_chat::slots;
         match self {
-            Hook::ChatModalities => slots::write_modalities(req),
-            Hook::ChatWebSearch => slots::write_web_search(req),
+            Hook::ChatModalities => slots::write_modalities_into(req, out),
+            Hook::ChatWebSearch => slots::write_web_search_into(req, out),
         }
+    }
+
+    /// [`Self::write_into`] as the tree a tree sink holds (the carry's map sink and its nested
+    /// paths; the byte sink takes the bytes as they are).
+    pub(super) fn write(self, req: &IrRequest) -> Option<Value> {
+        let mut out = Vec::new();
+        if !self.write_into(req, &mut out) {
+            return None;
+        }
+        crate::codec::json::legacy::parse(&out).ok()
     }
 }
 

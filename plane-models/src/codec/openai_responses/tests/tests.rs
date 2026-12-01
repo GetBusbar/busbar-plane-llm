@@ -841,7 +841,7 @@ fn responses_input_file_degrades_with_warn_not_silent_drop() {
                 kind: crate::codec::ir::IrMediaKind::Document,
                 source: crate::codec::ir::IrImageSource::Vendor { value, .. },
                 ..
-            } if value["file_id"] == "file-x"
+            } if value.tree()["file_id"] == "file-x"
         ),
         "an input_file must be carried, not degraded: {:?}",
         ir.messages[0].content[1]
@@ -945,7 +945,8 @@ fn test_write_request() {
                 "type": "object",
                 "properties": {"city": {"type": "string"}},
                 "required": ["city"]
-            }),
+            })
+            .into(),
             cache_control: None,
             hosted: None,
             strict: None,
@@ -6348,7 +6349,7 @@ fn empty_ir_request() -> crate::codec::ir::IrRequest {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -6630,7 +6631,10 @@ fn test_response_format_text_format_round_trip() {
     assert!(rf.json);
     assert_eq!(rf.name.as_deref(), Some("out"));
     assert_eq!(
-        rf.schema.as_ref().and_then(|s| s.get("type")),
+        rf.schema
+            .as_ref()
+            .map(crate::codec::ir::IrJson::tree)
+            .and_then(|s| s.get("type")),
         Some(&serde_json::json!("object"))
     );
     assert_eq!(rf.strict, Some(true));
@@ -6683,6 +6687,7 @@ fn test_input_image_file_id_round_trip() {
                 source: crate::codec::ir::IrImageSource::Vendor { vendor, value },
                 ..
             } if *vendor == "responses" => value
+                .tree()
                 .get("file_id")
                 .and_then(|i| i.as_str())
                 .map(String::from),
@@ -7033,7 +7038,10 @@ fn text_format_json_schema_flat_round_trips() {
     assert_eq!(rf.name.as_deref(), Some("Answer"));
     assert_eq!(rf.strict, Some(true));
     assert_eq!(rf.description.as_deref(), Some("an answer"));
-    assert_eq!(rf.schema.as_ref(), Some(&schema));
+    assert_eq!(
+        rf.schema.as_ref().map(crate::codec::ir::IrJson::tree),
+        Some(&schema)
+    );
 
     let writer = ResponsesWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
@@ -7173,6 +7181,7 @@ fn test_hosted_tools_dropped_cross_protocol() {
             reasoning_budgets: [0, 0, 0, 0],
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
@@ -7602,7 +7611,7 @@ fn write_response_emits_url_citations_without_inventing_fields() {
                 start: Option<i64>,
                 end: Option<i64>| crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some(kind.to_string()),
+        kind: Some(kind.to_string().into()),
         cited_text: cited_text.map(str::to_string),
         title: title.map(str::to_string),
         url: url.map(str::to_string),
@@ -8186,7 +8195,7 @@ fn writer_accumulators_are_bounded_in_entry_count() {
     let writer = ResponsesWriter;
     let citation = crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some("web_search_result_location".to_string().into()),
         cited_text: None,
         title: None,
         url: Some("https://example.invalid/a".to_string()),
@@ -8342,10 +8351,10 @@ fn writer_logprob_accumulator_is_bounded_in_entries_and_bytes() {
 fn writer_citation_accumulator_keeps_its_held_weight() {
     let raw = serde_json::json!({"type": "url_citation", "url": "https://example.invalid/r"});
     let citation = crate::codec::ir::IrCitation {
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some("web_search_result_location".to_string().into()),
         cited_text: Some("c".repeat(16 * 1024)),
         url: Some("https://example.invalid/a".to_string()),
-        raw: Some(raw.clone()),
+        raw: Some(raw.clone().into()),
         ..Default::default()
     };
     let one = citation_bytes(&citation);
@@ -8410,7 +8419,7 @@ fn responses_url_citation_survives_a_responses_round_trip() {
             cache_control: None,
             citations: vec![crate::codec::ir::IrCitation {
                 domain: None,
-                kind: Some("web_search_result_location".to_string()),
+                kind: Some("web_search_result_location".to_string().into()),
                 cited_text: None,
                 title: Some("Responses Source".to_string()),
                 url: Some("https://example.com/r".to_string()),

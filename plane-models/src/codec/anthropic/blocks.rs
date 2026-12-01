@@ -383,7 +383,7 @@ pub(super) fn read_block_with_origin(
                         crate::codec::ir::IrBlock::Image {
                             source: crate::codec::ir::IrImageSource::Vendor {
                                 vendor: VENDOR_NAME,
-                                value: legacy::from_contract(source).unwrap_or_default(),
+                                value: legacy::from_contract(source).unwrap_or_default().into(),
                             },
                             cache_control,
                             detail: None,
@@ -487,7 +487,7 @@ pub(super) fn read_block_with_origin(
                 },
                 _ => crate::codec::ir::IrImageSource::Vendor {
                     vendor: VENDOR_NAME,
-                    value: legacy::from_contract(source).unwrap_or_default(),
+                    value: legacy::from_contract(source).unwrap_or_default().into(),
                 },
             };
             Ok(crate::codec::ir::IrBlock::Media {
@@ -517,7 +517,9 @@ pub(super) fn read_block_with_origin(
                 source,
                 title,
                 parts,
-                obj.get(keys::CITATIONS).and_then(legacy::from_contract),
+                obj.get(keys::CITATIONS)
+                    .and_then(legacy::from_contract)
+                    .map(crate::codec::ir::IrJson::from_tree),
                 cache_control,
             ))
         }
@@ -574,10 +576,10 @@ pub(super) fn read_tool(tool_val: &Value) -> Result<crate::codec::ir::IrTool, Ir
     let description = obj
         .get(keys::DESCRIPTION)
         .and_then(|v| v.as_str().map(String::from));
-    let input_schema = obj
-        .get(keys::INPUT_SCHEMA)
-        .and_then(legacy::from_contract)
-        .unwrap_or_default();
+    let input_schema = obj.get(keys::INPUT_SCHEMA).map_or_else(
+        crate::codec::json::RawJson::null,
+        crate::codec::json::RawJson::from_tree,
+    );
     let cache_control = read_cache_control(obj.get(super::CACHE_CONTROL))?;
 
     let strict = obj.get(keys::STRICT).and_then(|v| v.as_bool());
@@ -593,7 +595,7 @@ pub(super) fn read_tool(tool_val: &Value) -> Result<crate::codec::ir::IrTool, Ir
         description,
         input_schema,
         cache_control,
-        hosted,
+        hosted: hosted.map(Into::into),
         strict,
     })
 }

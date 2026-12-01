@@ -375,7 +375,7 @@ fn assert_native(dialect: &str, r: &Rendered, status: u16, kind: &str, message: 
 fn message_in(dialect: &str, body: &Value) -> Option<String> {
     let at = match dialect {
         "cohere" | "bedrock" => body.get("message"),
-        _ => tree::at(&body, "/error/message"),
+        _ => tree::at(body, "/error/message"),
     };
     at.and_then(Value::as_str).map(str::to_string)
 }

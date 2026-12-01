@@ -8,7 +8,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use http::StatusCode;
 
-/// A lane's request-shape capabilities, handed to [`ProtocolWriter::write_request_for_lane`].
+/// A lane's request-shape capabilities, handed to [`ProtocolWriter::write_request_into`].
 use crate::codec::egress_prep::LaneCaps;
 use crate::codec::protocol::{ArrayStreamFramer, DialectCodec, IrError};
 
@@ -81,6 +81,101 @@ pub enum ReportedStreamUsage {
     Trailing(crate::codec::ir::IrUsage),
 }
 
+/// The egress lane a request is written for ([`ProtocolWriter::write_request_into`]): its dialect,
+/// its resolved wire `model` (`""` when model-blind), its declared capabilities and the router's
+/// shaping of the body for it.
+#[derive(Debug, Clone, Copy)]
+pub struct EgressLane<'a> {
+    /// The egress dialect's name.
+    pub egress: &'a str,
+    /// The lane's resolved wire model.
+    pub model: &'a str,
+    /// The lane's declared request-shape capabilities.
+    pub caps: &'a LaneCaps,
+    /// What the router applies to the body for this far end.
+    pub shape: crate::sdk::codec::EgressShape,
+}
+
+/// Why a byte write ([`ProtocolWriter::write_request_into`], [`ProtocolWriter::write_response_into`])
+/// wrote no document. Whatever it had begun to write is left in the buffer for the caller to drop.
+#[derive(Debug)]
+pub enum WriteRefusal {
+    /// The dialect cannot carry this payload, and says why.
+    Ir(IrError),
+    /// The document does not cross: it does not serialize, or nests past the contract's bound.
+    Unencodable,
+    /// The bridge could not read back the document it was handed (an internal fault).
+    Internal,
+}
+
+/// The wire frames one IR stream event became ([`ProtocolWriter::write_response_frames`]): each an
+/// event name and its JSON data, written into one buffer a stream keeps and clears per event.
+#[derive(Debug, Default)]
+pub struct Frames {
+    bytes: Vec<u8>,
+    spans: Vec<FrameSpan>,
+}
+
+/// One frame of [`Frames`]: `bytes[start..name_end]` is its event name (UTF-8, copied from a
+/// `&str`), `bytes[name_end..end]` its data.
+#[derive(Debug, Clone, Copy)]
+struct FrameSpan {
+    start: usize,
+    name_end: usize,
+    end: usize,
+}
+
+impl Frames {
+    /// Forget every frame, keeping the buffers.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.spans.clear();
+    }
+
+    /// Append one frame named `event` whose data `write` writes onto the buffer it is handed.
+    pub fn push(&mut self, event: &str, write: impl FnOnce(&mut Vec<u8>)) {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(event.as_bytes());
+        let name_end = self.bytes.len();
+        write(&mut self.bytes);
+        self.spans.push(FrameSpan {
+            start,
+            name_end,
+            end: self.bytes.len(),
+        });
+    }
+
+    /// Append one frame whose data is a shared tree, written as the SSE framer writes it (the tree
+    /// bridge; a writer that writes bytes calls [`Self::push`]).
+    pub fn push_tree(&mut self, event: &str, data: &serde_json::Value) {
+        self.push(event, |out| {
+            crate::codec::json::legacy::write_into(out, data)
+        });
+    }
+
+    /// How many frames there are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// Each frame's event name and data, in order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> + '_ {
+        self.spans.iter().map(|span| {
+            (
+                std::str::from_utf8(&self.bytes[span.start..span.name_end]).unwrap_or_default(),
+                &self.bytes[span.name_end..span.end],
+            )
+        })
+    }
+}
+
 /// Why [`ProtocolReader::read_request_body`] read no request, or
 /// [`ProtocolReader::read_response_body`] no response.
 #[derive(Debug)]
@@ -93,34 +188,53 @@ pub enum BodyRefused {
     Ir(IrError),
 }
 
-impl BodyRefused {
-    /// A refused request body's 400 carries the parser's own words where the parser refuses the
-    /// body (ERROR-TEXT GOLDENS, DES-PLANE-JSON r3 §4.1: the text every request reader gives), the
-    /// reader's refusal otherwise. One place for every reader, the span readers that override
-    /// [`ProtocolReader::read_request_body`] included. Cold: only a refused body is read again,
-    /// for its text. Use the default reader's `Value` parser: `IgnoredAny` skips string bytes
-    /// without checking UTF-8 and does not enforce the same recursion limit.
-    #[cold]
-    #[inline(never)]
-    #[must_use]
-    pub fn with_parser_text(self, body: &[u8]) -> Self {
-        match self {
-            Self::Tree(_) => self,
-            refused => serde_json::from_slice::<serde_json::Value>(body)
-                .map_or_else(Self::Tree, |_| refused),
-        }
-    }
-}
-
 /// The deepest nesting serde_json's default reader reads: its recursion limit refuses the 128th
 /// nested container. [`ProtocolReader::read_response_body`] refuses deeper bodies as that reader
 /// does, though the plane's own bound (`MAX_JSON_DEPTH`) reads one more.
-pub const SERDE_DEFAULT_DEPTH: usize = 127;
+const SERDE_DEFAULT_DEPTH: usize = 127;
+
+/// A request body read with every number keeping the caller's lexeme (`1e2` stays `1e2`, `-0` stays
+/// `-0`): the plane's tree of it, and the serde tree the shared carry helpers still take (read from
+/// the first, so the same document). `None` for a body the default tree read takes: one the serde
+/// reader refuses, or nests past its recursion limit ([`SERDE_DEFAULT_DEPTH`]); the caller then reads
+/// it as [`read_request_tree`], so every refusal keeps the parser's text.
+#[must_use]
+pub fn request_trees(body: &[u8]) -> Option<(crate::codec::json::Value, serde_json::Value)> {
+    if busbar_plugin_sdk::json::exceeds_max_depth(body, SERDE_DEFAULT_DEPTH)
+        || !crate::codec::wire::scan::valid(body)
+    {
+        return None;
+    }
+    let exact = crate::codec::json::parse::<crate::codec::json::Value>(body).ok()?;
+    let wire = crate::codec::json::legacy::from_contract(&exact)?;
+    Some((exact, wire))
+}
+
+/// [`ProtocolReader::read_request_body`]'s default (and a reader's fallback for a body it does not
+/// read in place): the body read by the shared tree's parser, whose refusal it keeps, and its
+/// document handed to [`ProtocolReader::read_request_doc`] with that tree kept as the bridge tree.
+///
+/// # Errors
+/// As [`ProtocolReader::read_request_body`].
+#[cold]
+#[inline(never)]
+pub fn read_request_tree<R: ProtocolReader + ?Sized>(
+    reader: &R,
+    body: &[u8],
+) -> Result<crate::codec::ir::IrRequest, BodyRefused> {
+    let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
+    let raw = crate::codec::wire::document(body).map_err(BodyRefused::Document)?;
+    let cell = std::sync::OnceLock::from(Some(tree));
+    reader
+        .read_request_doc(Doc::new(raw, &cell))
+        .map_err(BodyRefused::Ir)
+}
 
 /// [`ProtocolReader::read_response_answer`]'s default (and [`ProtocolReader::read_response_body`]'s
-/// for a body past serde_json's default depth): the body read into the shared tree and handed to
-/// [`ProtocolReader::read_response`]. A reader that reads the answer in place falls back to it for
-/// a body it does not read so (cold: a body that is not one JSON document).
+/// for a body past serde_json's default depth): the body read by the shared tree's parser, whose
+/// refusal it keeps, and its view handed to [`ProtocolReader::read_response_doc`] with that tree
+/// kept as the bridge tree. A reader that reads the answer in place falls back to it for a body it
+/// does not read so (cold: a body that is not one JSON document).
 ///
 /// # Errors
 /// As [`ProtocolReader::read_response_body`].
@@ -132,7 +246,76 @@ pub fn read_response_tree<R: ProtocolReader + ?Sized>(
     body: &[u8],
 ) -> Result<crate::codec::ir::IrResponse, BodyRefused> {
     let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
-    reader.read_response(host, &tree).map_err(BodyRefused::Ir)
+    let cell = TreeCell::from(tree);
+    let answer = AnswerDoc::read(body, &cell).unwrap_or(AnswerDoc {
+        raw: crate::codec::wire::Raw::new(body),
+        bytes: body,
+        mask: None,
+        tree: &cell,
+    });
+    reader
+        .read_response_doc(host, answer)
+        .map_err(BodyRefused::Ir)
+}
+
+/// The operation bridge (`OperationHandler::read_request_doc`'s default; Stage B: native): the
+/// document's shared tree written as `serde_json` writes it, the bytes the operation's reader was
+/// handed before. `None`: the tree reader refuses the document.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn bridge_doc_bytes(doc: Doc<'_>) -> Option<Vec<u8>> {
+    doc.tree().and_then(|tree| serde_json::to_vec(tree).ok())
+}
+
+/// The most the answer bridge's buffer keeps between answers.
+const BRIDGE_KEEP: usize = 1 << 20;
+
+/// The operation bridge (`OperationHandler::read_response_doc`'s default; Stage B: native): `read`
+/// is handed the answer's bridge tree written as `serde_json` writes it, the bytes the operation's
+/// reader was handed before. The bytes are written into this thread's bridge buffer, reused across
+/// answers and cleared per use, so the bridge grows no fresh buffer per answer.
+///
+/// # Errors
+/// The serializer's refusal text.
+#[cold]
+#[inline(never)]
+pub fn read_bridge_answer<R>(
+    answer: AnswerDoc<'_>,
+    read: impl FnOnce(&[u8]) -> R,
+) -> Result<R, String> {
+    thread_local! {
+        static BRIDGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    // Taken out for the read: a bridge nested inside `read` finds an empty buffer, never a lent one.
+    let mut bytes = BRIDGE.take();
+    bytes.clear();
+    let answered = serde_json::to_writer(&mut bytes, answer.tree())
+        .map(|()| read(&bytes))
+        .map_err(|e| e.to_string());
+    // An outsized answer's buffer is let go rather than held by the thread.
+    if bytes.capacity() <= BRIDGE_KEEP {
+        BRIDGE.set(bytes);
+    }
+    answered
+}
+
+/// Test-only: a test's answer tree as the bytes and kept bridge tree an [`AnswerDoc`] reads.
+#[cfg(test)]
+pub(crate) fn tree_view_answer(body: &serde_json::Value) -> (Vec<u8>, TreeCell) {
+    (
+        crate::codec::json::legacy::to_vec(body).unwrap_or_default(),
+        TreeCell::from(body.clone()),
+    )
+}
+
+/// Test-only: a test's frame tree as the data and kept bridge tree a [`StreamFrame`] reads.
+#[cfg(test)]
+fn tree_view_frame(data: &serde_json::Value) -> (String, TreeCell) {
+    (
+        crate::codec::json::legacy::to_string(data).unwrap_or_default(),
+        TreeCell::from(data.clone()),
+    )
 }
 
 /// SR5 ASK-1: the checked document of an answer, to be read where it lies: `None` unless the shared
@@ -141,7 +324,7 @@ pub fn read_response_tree<R: ProtocolReader + ?Sized>(
 /// reads as its tree read reads it.
 #[must_use]
 pub fn answer_document(body: &[u8]) -> Option<crate::codec::wire::Raw<'_>> {
-    if !crate::exchange::arrive::scan::valid(body) {
+    if !crate::codec::wire::scan::valid(body) {
         return None;
     }
     crate::codec::wire::document(body).ok()
@@ -208,6 +391,612 @@ pub(crate) mod answer_tree_count {
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// A2 RESPONSE READ VIEWS (#13 F4 flip, read side). A view is the checked document where it lies
+// (`raw()`, read through `crate::codec::wire::Json`) plus a shared tree built lazily, at most once,
+// by the SAME parser and preparation as the tree the reader was handed before (`tree()`, the bridge
+// the default reader methods take). Acceptance is decided by a scan with the tree parser's exact
+// refusal set, so a frame or answer the tree read refused is still refused, at the same point; once
+// every consumer reads `raw()`, `tree()` is never called and nothing builds a DOM.
+// ------------------------------------------------------------------------------------------------
+
+/// The cell a view's bridge tree is built into, once. Whoever holds the bytes owns it (one per
+/// frame, one per answer) and lends it to the view.
+pub type TreeCell = std::sync::OnceLock<serde_json::Value>;
+
+/// The value of `bytes` as it lies, outer JSON whitespace removed, when the shared tree's parser
+/// (`legacy::parse::<Value>`) accepts them: `scan::valid` refuses exactly what that parser refuses
+/// and allocates nothing.
+fn checked_value(bytes: &[u8]) -> Option<crate::codec::wire::Raw<'_>> {
+    if !crate::codec::wire::scan::valid(bytes) {
+        return None;
+    }
+    let ws = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let start = bytes.iter().position(|b| !ws(b))?;
+    let end = bytes.iter().rposition(|b| !ws(b))?;
+    bytes.get(start..=end).map(crate::codec::wire::Raw::new)
+}
+
+/// serde_json's arbitrary-precision number marker: an object whose first key decodes to it is read
+/// by `serde_json::from_slice::<Value>` (the event-stream payload parser) as a number.
+const SERDE_NUMBER_TOKEN: &[u8] = b"$serde_json::private::Number";
+
+/// How a [`StreamFrame`]'s bridge tree is built: exactly as the stream built the tree it handed out.
+#[derive(Clone, Copy)]
+enum FrameTree<'a> {
+    /// An SSE frame's data: `legacy::parse_str`, then the egress dialect's `prepare_stream_event`.
+    Sse { egress: &'a str },
+    /// An AWS event-stream payload: `serde_json::from_slice`, its `:event-type` header folded in as
+    /// the object's `type` member.
+    EventStream,
+}
+
+/// One far-end stream frame as the response readers are handed it: its event name, its data as a
+/// checked document ([`Self::raw`]) and the bridge tree ([`Self::tree`]).
+///
+/// The bridge tree is the tree the stream built before the view: for an SSE frame the egress
+/// dialect's `prepare_stream_event` applied (a Responses frame's top-level `type` set to the event
+/// name, its ambiguous usage masked); for an event-stream payload the `:event-type` header folded in
+/// as `type`. [`Self::raw`] is the data as the far end wrote it, with neither: a native reader takes
+/// the event name from [`Self::event`] and applies the same rules itself.
+#[derive(Clone, Copy)]
+pub struct StreamFrame<'a> {
+    raw: crate::codec::wire::Raw<'a>,
+    bytes: &'a [u8],
+    event: &'a str,
+    build: FrameTree<'a>,
+    tree: &'a TreeCell,
+}
+
+impl<'a> StreamFrame<'a> {
+    /// The SSE frame `data` of `egress`'s stream named `event`, when the shared tree's parser
+    /// (`legacy::parse_str::<Value>`) accepts it; `None` exactly where that parse failed.
+    #[must_use]
+    pub fn sse(egress: &'a str, event: &'a str, data: &'a str, tree: &'a TreeCell) -> Option<Self> {
+        Some(Self {
+            raw: checked_value(data.as_bytes())?,
+            bytes: data.as_bytes(),
+            event,
+            build: FrameTree::Sse { egress },
+            tree,
+        })
+    }
+
+    /// The event-stream `payload` named `event`, when `serde_json::from_slice::<Value>` accepts it;
+    /// `None` exactly where that parse failed. Its acceptance differs from the shared tree parser's
+    /// only past serde_json's recursion limit and on its number marker key, so a payload nested that
+    /// deep is refused, and one that may spell the marker (cold: the marker itself, or a `\u` escape
+    /// that may spell any key) is decided by that parser, whose tree is kept as the bridge tree.
+    #[must_use]
+    pub fn eventstream(event: &'a str, payload: &'a [u8], tree: &'a TreeCell) -> Option<Self> {
+        if busbar_plugin_sdk::json::exceeds_max_depth(payload, SERDE_DEFAULT_DEPTH) {
+            return None;
+        }
+        let raw = checked_value(payload)?;
+        let frame = Self {
+            raw,
+            bytes: payload,
+            event,
+            build: FrameTree::EventStream,
+            tree,
+        };
+        if contains(payload, SERDE_NUMBER_TOKEN) || contains(payload, b"\\u") {
+            let built = frame.build_tree()?;
+            let _ = tree.set(built);
+        }
+        Some(frame)
+    }
+
+    /// The frame's event name (the SSE `event:` line, the Responses name read from the data, or the
+    /// event-stream `:event-type` header).
+    #[must_use]
+    pub fn event(self) -> &'a str {
+        self.event
+    }
+
+    /// The frame's data, checked, as it lies.
+    #[must_use]
+    pub fn raw(self) -> crate::codec::wire::Raw<'a> {
+        self.raw
+    }
+
+    /// The bridge tree (see the type's docs), built on first use and shared by every later caller.
+    /// TRANSITIONAL: the tree readers' bridge; Stage C deletes it.
+    #[cold]
+    #[must_use]
+    pub fn tree(self) -> &'a serde_json::Value {
+        self.tree
+            .get_or_init(|| self.build_tree().unwrap_or(serde_json::Value::Null))
+    }
+
+    /// The tree exactly as the stream built it before the view (the parse reads the checked value:
+    /// outer whitespace parses alike). `None` only where the parser refuses, which a constructed
+    /// view has ruled out (the event-stream cold path excepted, which asks it).
+    #[cold]
+    #[inline(never)]
+    fn build_tree(self) -> Option<serde_json::Value> {
+        match self.build {
+            FrameTree::Sse { egress } => {
+                let mut value =
+                    crate::codec::json::legacy::parse::<serde_json::Value>(self.raw().bytes())
+                        .ok()?;
+                crate::codec::registry::prepare_stream_event(
+                    egress, self.bytes, self.event, &mut value,
+                );
+                Some(value)
+            }
+            FrameTree::EventStream => {
+                let mut value =
+                    serde_json::from_slice::<serde_json::Value>(self.raw().bytes()).ok()?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "type".to_string(),
+                        serde_json::Value::String(self.event.to_string()),
+                    );
+                }
+                Some(value)
+            }
+        }
+    }
+}
+
+/// Whether `needle` occurs in `haystack`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A whole far-end answer as the response readers are handed it: the body as a checked document
+/// ([`Self::raw`]) and the bridge tree ([`Self::tree`]): `legacy::parse::<Value>`, then, for a
+/// [`Self::masked`] answer, the egress dialect's `mask_ambiguous_usage`, exactly the tree the
+/// exchange built before the view.
+#[derive(Clone, Copy)]
+pub struct AnswerDoc<'a> {
+    raw: crate::codec::wire::Raw<'a>,
+    bytes: &'a [u8],
+    mask: Option<&'a str>,
+    tree: &'a TreeCell,
+}
+
+impl<'a> AnswerDoc<'a> {
+    /// The answer `bytes`, when the shared tree's parser (`legacy::parse::<Value>`) accepts them;
+    /// `None` exactly where that parse failed.
+    #[must_use]
+    pub fn read(bytes: &'a [u8], tree: &'a TreeCell) -> Option<Self> {
+        Some(Self {
+            raw: checked_value(bytes)?,
+            bytes,
+            mask: None,
+            tree,
+        })
+    }
+
+    /// The same answer, its bridge tree masked as `egress` masks its ambiguous usage.
+    #[must_use]
+    pub fn masked(self, egress: &'a str) -> Self {
+        Self {
+            mask: Some(egress),
+            ..self
+        }
+    }
+
+    /// The answer, checked, as it lies.
+    #[must_use]
+    pub fn raw(self) -> crate::codec::wire::Raw<'a> {
+        self.raw
+    }
+
+    /// The answer's bytes as received.
+    #[must_use]
+    pub fn bytes(self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// The bridge tree, built on first use and shared by every later caller. TRANSITIONAL: the tree
+    /// readers' bridge; Stage C deletes it.
+    #[cold]
+    #[must_use]
+    pub fn tree(self) -> &'a serde_json::Value {
+        self.tree.get_or_init(|| {
+            let mut value =
+                crate::codec::json::legacy::parse::<serde_json::Value>(self.raw().bytes())
+                    .unwrap_or(serde_json::Value::Null);
+            if let Some(egress) = self.mask {
+                crate::codec::registry::mask_ambiguous_usage(egress, self.bytes(), &mut value);
+            }
+            value
+        })
+    }
+}
+
+// ---- A2 request-body read seam: the caller's checked document and the one lazily shared bridge
+// tree beside it. Every reader of the caller's request takes a [`Doc`]; the tree methods it bridges
+// to stay until every reader reads the document natively (#13 F4 Stage C deletes them). ----
+
+/// The caller's request body as a checked document: the bytes as they lie (always the
+/// authoritative document), read natively through [`crate::codec::wire::Json`], and beside them
+/// the one bridge tree a not-yet-native reader asks for, read on first need and kept, so the body
+/// is parsed into a tree at most once however many readers bridge (none, once every reader is
+/// native).
+#[derive(Clone, Copy)]
+pub struct Doc<'a> {
+    raw: crate::codec::wire::Raw<'a>,
+    tree: &'a std::sync::OnceLock<Option<serde_json::Value>>,
+}
+
+impl<'a> Doc<'a> {
+    /// The document `raw` (checked: [`crate::codec::wire::document`], or a body the arrival's scan
+    /// accepted), its bridge tree kept in `tree` once read (a tree already there is the one read).
+    #[must_use]
+    pub const fn new(
+        raw: crate::codec::wire::Raw<'a>,
+        tree: &'a std::sync::OnceLock<Option<serde_json::Value>>,
+    ) -> Self {
+        Self { raw, tree }
+    }
+
+    /// The document where it lies.
+    #[must_use]
+    pub const fn raw(self) -> crate::codec::wire::Raw<'a> {
+        self.raw
+    }
+
+    /// BRIDGE ONLY: the document as the plane's request tree, read by the door's own tree reader
+    /// (`legacy::parse`) on the first ask and kept for every later one. `None` when that reader
+    /// refuses it (a checked document never is).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn tree(self) -> Option<&'a serde_json::Value> {
+        let raw = self.raw;
+        self.tree
+            .get_or_init(|| {
+                counted_dom();
+                crate::codec::json::legacy::parse(raw.bytes()).ok()
+            })
+            .as_ref()
+    }
+}
+
+impl core::fmt::Debug for Doc<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.raw.fmt(f)
+    }
+}
+
+/// An owned request document and its bridge tree: a document the plane writes itself (a
+/// multipart field echoed as JSON), or a test's.
+#[derive(Debug, Default)]
+pub struct DocBuf {
+    bytes: Vec<u8>,
+    tree: std::sync::OnceLock<Option<serde_json::Value>>,
+}
+
+impl DocBuf {
+    /// `bytes` held as a document, its tree read on first need.
+    #[must_use]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            tree: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Test-only: the document of `tree` as the plane writes it, `tree` itself kept as its bridge
+    /// tree (so a bridging reader reads exactly the tree the test built).
+    #[cfg(test)]
+    #[must_use]
+    pub fn of_tree(tree: &serde_json::Value) -> Self {
+        Self {
+            bytes: crate::codec::json::legacy::to_vec(tree).unwrap_or_default(),
+            tree: std::sync::OnceLock::from(Some(tree.clone())),
+        }
+    }
+
+    /// The document; `None` when the bytes are not one JSON document within the plane's bounds.
+    #[must_use]
+    pub fn doc(&self) -> Option<Doc<'_>> {
+        crate::codec::wire::document(&self.bytes)
+            .ok()
+            .map(|raw| Doc::new(raw, &self.tree))
+    }
+}
+
+/// The checked document of `bytes` read with the acceptance of the serde reader a caller read them
+/// with before (`serde_json::from_slice`, its recursion limit [`SERDE_DEFAULT_DEPTH`] included), so a
+/// reader moved onto the document refuses exactly what it refused: `None` for bytes that reader
+/// refuses. Builds no tree.
+#[must_use]
+pub fn serde_document(bytes: &[u8]) -> Option<crate::codec::wire::Raw<'_>> {
+    if busbar_plugin_sdk::json::exceeds_max_depth(bytes, SERDE_DEFAULT_DEPTH)
+        || !crate::codec::wire::scan::valid(bytes)
+    {
+        return None;
+    }
+    crate::codec::wire::Raw::checked(bytes)
+}
+
+/// What a writer's hook rewrite did to the caller's body
+/// ([`ProtocolWriter::rewrite_ingress_body_into`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewriteOutcome {
+    /// The rewrite has nowhere to go in this body; the body is untouched.
+    Refused,
+    /// The rewrite applies and leaves every member as it was; nothing was written.
+    Unchanged,
+    /// The rewritten body was written into the buffer.
+    Written,
+}
+
+/// The tree bridge of a hook rewrite (the default of
+/// [`ProtocolWriter::rewrite_ingress_body_into`]): the body's
+/// shared tree and the reply's `messages`/`tools` read as trees, `apply` edits the body's members
+/// in place, and every member it changed or removed is spliced into the caller's bytes in `out`
+/// (the members it left alone keep their bytes).
+#[cold]
+#[inline(never)]
+pub fn rewrite_by_tree(
+    body: Doc<'_>,
+    messages: Option<crate::codec::wire::Raw<'_>>,
+    tools: Option<crate::codec::wire::Raw<'_>>,
+    out: &mut Vec<u8>,
+    apply: impl FnOnce(
+        &mut serde_json::Map<String, serde_json::Value>,
+        &[serde_json::Value],
+        &[serde_json::Value],
+    ) -> bool,
+) -> RewriteOutcome {
+    use busbar_plugin_sdk::spans;
+    let list = |items: Option<crate::codec::wire::Raw<'_>>| match items {
+        Some(items) if items.is_array() => {
+            serde_json::from_slice::<Vec<serde_json::Value>>(items.bytes()).ok()
+        }
+        _ => Some(Vec::new()),
+    };
+    let (Some(messages), Some(tools)) = (list(messages), list(tools)) else {
+        return RewriteOutcome::Refused;
+    };
+    let Some(before) = body.tree().and_then(serde_json::Value::as_object) else {
+        return RewriteOutcome::Refused;
+    };
+    let mut obj = before.clone();
+    if !apply(&mut obj, &messages, &tools) {
+        return RewriteOutcome::Refused;
+    }
+    let mut set = Vec::new();
+    for (key, value) in &obj {
+        if before.get(key) != Some(value) {
+            match crate::codec::json::legacy::to_vec(value) {
+                Ok(bytes) => set.push((key.as_str(), bytes)),
+                Err(_) => return RewriteOutcome::Refused,
+            }
+        }
+    }
+    let mut edits: Vec<spans::Edit<'_>> = set
+        .into_iter()
+        .map(|(key, bytes)| spans::Edit::Set(key, bytes.into()))
+        .collect();
+    edits.extend(
+        before
+            .keys()
+            .filter(|key| !obj.contains_key(key.as_str()))
+            .map(|key| spans::Edit::Remove(key.as_str())),
+    );
+    if edits.is_empty() {
+        return RewriteOutcome::Unchanged;
+    }
+    match spans::apply_top(body.raw().bytes(), &edits) {
+        Some(written) => {
+            *out = written;
+            RewriteOutcome::Written
+        }
+        None => RewriteOutcome::Refused,
+    }
+}
+
+/// A hook rewrite that gives the body's top-level `key` the JSON value `write` writes (into the
+/// caller's `out`, used first as the value's buffer), every other byte of the body as it lies:
+/// [`RewriteOutcome::Unchanged`] when the member already reads the same,
+/// [`RewriteOutcome::Refused`] when the body is not one object.
+pub fn rewrite_member_into(
+    body: Doc<'_>,
+    key: &str,
+    out: &mut Vec<u8>,
+    write: impl FnOnce(&mut Vec<u8>),
+) -> RewriteOutcome {
+    out.clear();
+    write(out);
+    let value = core::mem::take(out);
+    let value = value.as_slice();
+    let raw = body.raw();
+    if !raw.is_object() {
+        return RewriteOutcome::Refused;
+    }
+    let Ok(new) = crate::codec::wire::document(value) else {
+        return RewriteOutcome::Refused;
+    };
+    if raw.member(key).is_some_and(|old| old.same(new)) {
+        return RewriteOutcome::Unchanged;
+    }
+    match busbar_plugin_sdk::spans::apply_top(
+        raw.bytes(),
+        &[busbar_plugin_sdk::spans::Edit::Set(key, value.into())],
+    ) {
+        Some(written) => {
+            *out = written;
+            RewriteOutcome::Written
+        }
+        None => RewriteOutcome::Refused,
+    }
+}
+
+/// The default hook rewrite over a body's tree ([`ProtocolWriter::rewrite_ingress_body_into`]):
+/// a `messages` array is replaced by the reply's and its `tools` are appended (a `tools` array
+/// created when absent). `false`: the body has no `messages` array; it is left untouched.
+fn rewrite_messages_and_tools(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    messages: &[serde_json::Value],
+    tools: &[serde_json::Value],
+) -> bool {
+    if !obj.get("messages").is_some_and(serde_json::Value::is_array) {
+        return false;
+    }
+    obj.insert(
+        "messages".to_string(),
+        serde_json::Value::Array(messages.to_vec()),
+    );
+    if !tools.is_empty() {
+        match obj
+            .get_mut("tools")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            Some(existing) => existing.extend(tools.iter().cloned()),
+            None => {
+                obj.insert(
+                    "tools".to_string(),
+                    serde_json::Value::Array(tools.to_vec()),
+                );
+            }
+        }
+    }
+    true
+}
+
+// ---- end of the A2 request-body read seam block ----
+
+// ---- Stage C byte-seam helpers: the default error envelope, the bridges a writer still building
+// trees calls from its byte methods (Stage B: native), and the test-only tree views. ----
+
+/// The default native error envelope, `{"error":{"message":..,"type":..}}`, appended to `out`
+/// (the bytes the tree default wrote: members in key order, strings escaped as the tree writer
+/// escapes them).
+fn write_default_error_envelope(kind: &str, message: &str, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"{\"error\":{\"message\":");
+    crate::codec::wire::put_str(out, message);
+    out.extend_from_slice(b",\"type\":");
+    crate::codec::wire::put_str(out, kind);
+    out.extend_from_slice(b"}}");
+}
+
+/// The minimum probe request `ping` for `model` through `writer`'s own request write, the model
+/// named as a lane that names it in the body would (no other router shaping).
+pub fn probe_body_of<W: ProtocolWriter + ?Sized>(
+    writer: &W,
+    host: &dyn crate::codec::cells::CodecHost,
+    ping: &crate::codec::ir::IrRequest,
+    model: &str,
+) -> Vec<u8> {
+    let caps = LaneCaps::default();
+    let lane = EgressLane {
+        egress: "",
+        model,
+        caps: &caps,
+        shape: crate::sdk::codec::EgressShape {
+            names_model: true,
+            path_base: false,
+        },
+    };
+    let mut out = Vec::new();
+    match writer.write_request_into(host, ping, &lane, &mut out) {
+        Ok(()) => out,
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The router's model rewrite on a tree it shapes: a top-level `"model"` string inserted or
+/// overwritten with `model`; whether the body changed.
+fn rewrite_model_in_tree(body: &mut serde_json::Value, model: &str) -> bool {
+    if let Some(obj) = body.as_object_mut() {
+        if obj.get("model").and_then(|m| m.as_str()) == Some(model) {
+            return false;
+        }
+        obj.insert("model".to_string(), serde_json::json!(model));
+        return true;
+    }
+    false
+}
+
+/// A whole answer's `metrics.latencyMs` written into a tree the router holds (Bedrock's
+/// per-response metrics): kept when the far end stated an integer one, else the attempt's elapsed
+/// time (`0` when the host measured none).
+fn inject_latency_metrics(value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
+    const FIELD_METRICS: &str = "metrics";
+    const FIELD_LATENCY_MS: &str = "latencyMs";
+    if value
+        .get(FIELD_METRICS)
+        .and_then(|m| m.get(FIELD_LATENCY_MS))
+        .is_some_and(|ms| ms.is_u64() || ms.is_i64())
+    {
+        return;
+    }
+    if let Some(members) = value.as_object_mut() {
+        let mut metrics = Vec::new();
+        let mut object = crate::codec::wire::Obj::open(&mut metrics);
+        object.u64(FIELD_LATENCY_MS, elapsed_ms.unwrap_or(0));
+        object.close();
+        members.insert(
+            String::from(FIELD_METRICS),
+            crate::codec::json::legacy::parse(&metrics).unwrap_or_default(),
+        );
+    }
+}
+
+/// Test-only: how many request-body JSON trees (DOMs) this thread's arrivals have built, so a test
+/// proves which paths build none (SR5: a same-dialect passthrough builds none).
+#[cfg(test)]
+pub(crate) mod dom_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One request-body DOM was built.
+    pub(crate) fn bump() {
+        BUILDS.with(|b| b.set(b.get() + 1));
+    }
+
+    /// The count since the last [`reset`].
+    pub(crate) fn builds() -> usize {
+        BUILDS.with(Cell::get)
+    }
+
+    /// Start counting from zero.
+    pub(crate) fn reset() {
+        BUILDS.with(|b| b.set(0));
+    }
+}
+
+/// Count one request-body DOM build (test builds only).
+#[inline]
+pub(crate) fn counted_dom() {
+    #[cfg(test)]
+    dom_count::bump();
+}
+/// Each frame of `frames` read back as a tree (the tree views of the byte stream write; a frame
+/// that does not read back is `null`).
+#[cfg(test)]
+fn frames_as_trees(frames: &Frames) -> Vec<(String, serde_json::Value)> {
+    frames
+        .iter()
+        .map(|(event, data)| {
+            (
+                event.to_string(),
+                crate::codec::json::legacy::parse::<serde_json::Value>(data).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// The refusal a test-only tree view answers when the byte write's document does not read back.
+#[cfg(test)]
+fn tree_view_refusal() -> IrError {
+    IrError {
+        class: busbar_plugin_sdk::upstream::StatusClass::ClientError,
+        provider_signal: Some("request encoding failed".into()),
+        retry_after: None,
+    }
+}
+
 /// ProtocolReader extracts signals from wire responses (Stage 1a + 1b): provider-specific
 /// normalizers that feed the breaker's Stage 2 classifier.
 pub trait ProtocolReader: Send + Sync {
@@ -239,22 +1028,38 @@ pub trait ProtocolReader: Send + Sync {
         crate::codec::test_host::classified(&self.extract_error(status, body))
     }
 
-    /// Read an IR request from wire JSON.
+    /// Test-only tree view of [`Self::read_request_doc`]: the test's tree, written as the plane
+    /// writes it and kept as the document's bridge tree.
+    ///
+    /// # Errors
+    /// As [`Self::read_request_doc`].
+    #[cfg(test)]
     fn read_request(
         &self,
         body: &serde_json::Value,
-    ) -> Result<crate::codec::ir::IrRequest, IrError>;
+    ) -> Result<crate::codec::ir::IrRequest, IrError> {
+        let buf = DocBuf::of_tree(body);
+        match buf.doc() {
+            Some(doc) => self.read_request_doc(doc),
+            None => Err(crate::codec::dialect::ir_parse_error()),
+        }
+    }
 
-    /// Read an IR request from the caller's body bytes. The default reads them into the shared tree
-    /// and hands it to [`Self::read_request`]; a reader that reads the checked document where it lies
-    /// (design `DESIGN-plane-llm.md` 1.3, W0) overrides it.
+    /// Read an IR request from the caller's body bytes. The default reads them as
+    /// [`read_request_tree`] does and hands the document to [`Self::read_request_doc`].
     ///
     /// # Errors
     /// [`BodyRefused`]: the body is not one JSON document, or this dialect cannot read it.
     fn read_request_body(&self, body: &[u8]) -> Result<crate::codec::ir::IrRequest, BodyRefused> {
-        let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
-        self.read_request(&tree).map_err(BodyRefused::Ir)
+        read_request_tree(self, body)
     }
+
+    /// Read an IR request from the caller's checked document. A reader still reading trees reads
+    /// the document's shared tree (`doc.tree()`, read once, kept; Stage B: native).
+    ///
+    /// # Errors
+    /// The dialect's refusal.
+    fn read_request_doc(&self, doc: Doc<'_>) -> Result<crate::codec::ir::IrRequest, IrError>;
 
     /// Recover neutral token totals from the original prefix of a non-stream response cut by its
     /// transport.
@@ -273,30 +1078,35 @@ pub trait ProtocolReader: Send + Sync {
     }
 
     /// Map a raw stop-reason token found under [`Self::stop_reason_key`] exactly as
-    /// [`Self::read_response`] maps it.
+    /// [`Self::read_response_doc`] maps it.
     fn stop_reason_of_token(&self, _token: &str) -> Option<crate::codec::ir::IrStopReason> {
         None
     }
 
-    /// Independently read a complete response's reported usage after its content failed decoding.
+    /// Test-only tree view of [`Self::recover_response_usage_doc`].
+    #[cfg(test)]
     fn recover_response_usage(
         &self,
-        _body: &serde_json::Value,
+        body: &serde_json::Value,
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        None
+        let (bytes, cell) = tree_view_answer(body);
+        AnswerDoc::read(&bytes, &cell).and_then(|answer| self.recover_response_usage_doc(answer))
     }
 
-    /// Independently read native reported work when a parsed stream frame produced no
-    /// usage-bearing content IR.
+    /// Test-only tree view of [`Self::recover_frame_usage`].
+    #[cfg(test)]
     fn recover_stream_usage(
         &self,
-        _event_type: &str,
-        _data: &serde_json::Value,
+        event_type: &str,
+        data: &serde_json::Value,
     ) -> Option<ReportedStreamUsage> {
-        None
+        let (text, cell) = tree_view_frame(data);
+        StreamFrame::sse("", event_type, &text, &cell)
+            .and_then(|frame| self.recover_frame_usage(frame))
     }
 
-    /// Read a single response/stream event from already-de-framed SSE data.
+    /// Test-only tree view of one frame's first IR event ([`Self::read_response_events`]).
+    #[cfg(test)]
     fn read_response_event(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -309,16 +1119,22 @@ pub trait ProtocolReader: Send + Sync {
             .next()
     }
 
-    /// Fan-out variant: one wire event/chunk to 0..n IR stream events, threading per-request decode
-    /// state (Anthropic is 1:1 and ignores it; OpenAI's flat stream synthesizes block boundaries
-    /// from it).
+    /// Test-only tree view of [`Self::read_response_frame_events`].
+    #[cfg(test)]
     fn read_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         event_type: &str,
         data: &serde_json::Value,
         state: &mut crate::codec::ir::StreamDecodeState,
-    ) -> Vec<IrStreamEvent>;
+    ) -> Vec<IrStreamEvent> {
+        let (text, cell) = tree_view_frame(data);
+        let mut events = Vec::new();
+        if let Some(frame) = StreamFrame::sse("", event_type, &text, &cell) {
+            self.read_response_frame_events(host, frame, state, &mut events);
+        }
+        events
+    }
 
     /// Whether an event-stream header names a modeled event whose payload must be decoded.
     /// Unknown normal events may carry a future payload format and are skipped before JSON parsing.
@@ -332,12 +1148,22 @@ pub trait ProtocolReader: Send + Sync {
         true
     }
 
-    /// Read a whole (non-streaming) response from wire JSON.
+    /// Test-only tree view of [`Self::read_response_doc`].
+    ///
+    /// # Errors
+    /// As [`Self::read_response_doc`].
+    #[cfg(test)]
     fn read_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         body: &serde_json::Value,
-    ) -> Result<crate::codec::ir::IrResponse, IrError>;
+    ) -> Result<crate::codec::ir::IrResponse, IrError> {
+        let (bytes, cell) = tree_view_answer(body);
+        match AnswerDoc::read(&bytes, &cell) {
+            Some(answer) => self.read_response_doc(host, answer),
+            None => Err(crate::codec::dialect::ir_parse_error()),
+        }
+    }
 
     /// Read a whole (non-streaming) response from the provider's body bytes (the crossing read,
     /// the Gemini array answer). A body nested as deep as serde_json's default recursion limit
@@ -359,9 +1185,10 @@ pub trait ProtocolReader: Send + Sync {
     }
 
     /// Read a whole response from its bytes within the plane's own bound (the END usage tap reads
-    /// with this, as its tree read reads to that bound). The default reads them into the shared tree
-    /// and hands it to [`Self::read_response`]; a reader that reads the answer where it lies (design
-    /// `DESIGN-plane-llm.md` 1.3, W0; SR5 ASK-1) overrides it.
+    /// with this, as its tree read reads to that bound). The default reads them as
+    /// [`read_response_tree`] does and hands the answer to [`Self::read_response_doc`]; a reader
+    /// that reads the answer where it lies (design `DESIGN-plane-llm.md` 1.3, W0; SR5 ASK-1)
+    /// overrides it.
     ///
     /// # Errors
     /// As [`Self::read_response_body`].
@@ -372,6 +1199,50 @@ pub trait ProtocolReader: Send + Sync {
     ) -> Result<crate::codec::ir::IrResponse, BodyRefused> {
         read_response_tree(self, host, body)
     }
+
+    // --------------------------------------------------------------------------------------------
+    // RESPONSE READ SEAM (#13 F4, Stage C): readers are handed the borrowed views ([`StreamFrame`],
+    // [`AnswerDoc`]). A reader still reading trees reads the view's lazily built tree (`tree()`,
+    // parsed at most once per frame or answer; Stage B: native, reading `raw()`).
+    // --------------------------------------------------------------------------------------------
+
+    /// One far-end stream frame read into 0..n IR stream events, threading per-request decode
+    /// state (Anthropic is 1:1 and ignores it; OpenAI's flat stream synthesizes block boundaries
+    /// from it), appended to `out`: the caller's reused per-frame list, emptied before the read.
+    fn read_response_frame_events(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        frame: StreamFrame<'_>,
+        state: &mut crate::codec::ir::StreamDecodeState,
+        out: &mut Vec<IrStreamEvent>,
+    );
+
+    /// Independently read native reported work when a parsed stream frame produced no
+    /// usage-bearing content IR. The default reads none.
+    fn recover_frame_usage(&self, _frame: StreamFrame<'_>) -> Option<ReportedStreamUsage> {
+        None
+    }
+
+    /// Read a whole (non-streaming) response from its view.
+    ///
+    /// # Errors
+    /// The dialect's refusal.
+    fn read_response_doc(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        answer: AnswerDoc<'_>,
+    ) -> Result<crate::codec::ir::IrResponse, IrError>;
+
+    /// Independently read a complete response's reported usage after its content failed
+    /// decoding. The default reads none.
+    fn recover_response_usage_doc(
+        &self,
+        _answer: AnswerDoc<'_>,
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+        None
+    }
+
+    // ---- end of the response read seam ----
 
     /// IR-18: the model family that minted the reasoning signatures this reader emits as
     /// `IrDelta::SignatureDelta` on a stream (a delta has no origin of its own).
@@ -397,15 +1268,6 @@ pub trait ProtocolWriter: Send + Sync {
         false
     }
 
-    /// An encoding error on an already-open stream, when the caller has a native error chunk.
-    fn encoding_error_frame(
-        &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        _error: &IrError,
-    ) -> Option<(String, serde_json::Value)> {
-        None
-    }
-
     /// The client carries opaque signatures on tool calls between turns.
     fn carries_tool_signatures(&self) -> bool {
         false
@@ -414,13 +1276,13 @@ pub trait ProtocolWriter: Send + Sync {
     /// The delta member a plain text delta of stream block `index` is written under, when this
     /// writer's whole answer to that event is the one chunk [`StreamFraming::write_text_chunk`]
     /// frames; `None` (the default) sends every event through
-    /// [`Self::try_write_response_events`].
+    /// [`Self::write_response_frames`].
     fn stream_text_delta_key(&self, _index: usize) -> Option<&'static str> {
         None
     }
 
     /// Frame a plain text delta of stream block `index` straight onto `out` as SSE, byte-identical
-    /// to [`Self::try_write_response_events`] under this writer's own (pass-through) framing and the
+    /// to [`Self::write_response_frames`] under this writer's own (pass-through) framing and the
     /// SSE frame; `false` (the default): nothing written, the general path frames it.
     fn write_text_delta_sse(&self, _index: usize, _text: &str, _out: &mut Vec<u8>) -> bool {
         false
@@ -429,42 +1291,58 @@ pub trait ProtocolWriter: Send + Sync {
     /// The upstream path suffix (e.g. "/v1/messages").
     fn upstream_path(&self) -> &str;
 
-    /// The upstream path for a specific model. Most protocols return a fixed path; Gemini's embeds
-    /// the model (`/v1beta/models/{model}:generateContent`).
-    fn upstream_path_for(&self, _model: &str) -> String {
-        self.upstream_path().to_string()
+    /// THE UPSTREAM PATH for `model`, knowing whether the caller wants a stream, appended to `out`.
+    /// The default is [`Self::upstream_path`]; Gemini embeds the model and the stream mode
+    /// (`:streamGenerateContent?alt=sse` vs `:generateContent`), Bedrock the model.
+    fn write_upstream_path(&self, model: &str, stream: bool, out: &mut String) {
+        let _ = (model, stream);
+        out.push_str(self.upstream_path());
     }
 
-    /// Per-request upstream path that also knows whether the caller wants a stream. Defaults to
-    /// `upstream_path_for`; Gemini uses `:streamGenerateContent?alt=sse` vs `:generateContent`.
-    fn upstream_path_for_stream(&self, model: &str, _stream: bool) -> String {
-        self.upstream_path_for(model)
+    /// [`Self::write_upstream_path`] as a fresh string (test view).
+    #[cfg(test)]
+    fn upstream_path_for_stream(&self, model: &str, stream: bool) -> String {
+        let mut out = String::new();
+        self.write_upstream_path(model, stream, &mut out);
+        out
     }
 
-    /// Rewrites the body's `model`, returning whether the body actually changed. The default
-    /// inserts/overwrites a top-level `"model"` string (Anthropic, Cohere, OpenAI, Gemini,
-    /// Responses); `BedrockWriter` overrides with a no-op `false` because its model is in the URL.
+    /// [`Self::write_upstream_path`] for a single answer, as a fresh string (test view).
+    #[cfg(test)]
+    fn upstream_path_for(&self, model: &str) -> String {
+        self.upstream_path_for_stream(model, false)
+    }
+
+    /// Whether this dialect's request body names the model (the router writes the lane's wire
+    /// model there, [`rewrite_model_in_tree`] on a tree it shapes). `BedrockWriter` answers `false`:
+    /// its model is in the URL.
+    fn body_names_model(&self) -> bool {
+        true
+    }
+
+    /// Test view of the router's model rewrite: [`rewrite_model_in_tree`] when the body names the
+    /// model.
+    #[cfg(test)]
     fn rewrite_model_if_needed(&self, body: &mut serde_json::Value, model: &str) -> bool {
-        if let Some(obj) = body.as_object_mut() {
-            if obj.get("model").and_then(|m| m.as_str()) == Some(model) {
-                return false;
-            }
-            obj.insert("model".to_string(), serde_json::json!(model));
-            return true;
-        }
-        false
+        self.body_names_model() && rewrite_model_in_tree(body, model)
     }
 
-    /// THE REQUEST WRITE: an IR request for a known egress lane, its resolved wire `model` (`""`
+    /// Test-only tree view of the request write: [`Self::try_write_request_for_lane`], a refusal
+    /// read as `null`.
+    #[cfg(test)]
     fn write_request_for_lane(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         req: &crate::codec::ir::IrRequest,
         model: &str,
         caps: &LaneCaps,
-    ) -> serde_json::Value;
+    ) -> serde_json::Value {
+        self.try_write_request_for_lane(host, req, model, caps)
+            .unwrap_or_default()
+    }
 
-    /// The model-blind, default-capabilities write.
+    /// The model-blind, default-capabilities write (test-only tree view).
+    #[cfg(test)]
     fn write_request(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -473,58 +1351,41 @@ pub trait ProtocolWriter: Send + Sync {
         self.write_request_for_lane(host, req, "", &LaneCaps::default())
     }
 
-    /// Apply a hook's `rewrite` reply to an ingress body of this dialect, in place. Returns whether
-    /// the body changed; `false` leaves it untouched (fail-safe, never a corrupted request).
-    fn apply_rewrite_to_ingress_body(
-        &self,
-        obj: &mut serde_json::Map<String, serde_json::Value>,
-        messages: &[serde_json::Value],
-        tools: &[serde_json::Value],
-    ) -> bool {
-        if !obj.get("messages").is_some_and(serde_json::Value::is_array) {
-            return false;
-        }
-        obj.insert(
-            "messages".to_string(),
-            serde_json::Value::Array(messages.to_vec()),
-        );
-        if !tools.is_empty() {
-            match obj
-                .get_mut("tools")
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                Some(existing) => existing.extend(tools.iter().cloned()),
-                None => {
-                    obj.insert(
-                        "tools".to_string(),
-                        serde_json::Value::Array(tools.to_vec()),
-                    );
-                }
-            }
-        }
-        true
-    }
-
     /// Whether this dialect's request carries an input image's fidelity (IR-08, `image_url.detail`).
     fn carries_image_detail(&self) -> bool {
         true
     }
 
-    /// Caller controls this writer drops for `req` on cross-protocol egress (no native
-    /// representation).
-    fn dropped_egress_controls(&self, _req: &crate::codec::ir::IrRequest) -> Vec<&'static str> {
-        Vec::new()
-    }
-
-    /// [`Self::dropped_egress_controls`] for a lane with the declared [`LaneCaps`], the set
-    /// [`Self::write_request_for_lane`] drops.
+    /// The caller controls this writer drops for `req` on cross-protocol egress to a lane with the
+    /// declared [`LaneCaps`] (no native representation), appended to `out`: the set
+    /// [`Self::write_request_into`] drops. The default drops none.
     fn dropped_egress_controls_for_lane(
         &self,
         req: &crate::codec::ir::IrRequest,
         caps: &LaneCaps,
+        out: &mut Vec<&'static str>,
+    ) {
+        let _ = (req, caps, out);
+    }
+
+    /// [`Self::dropped_egress_controls_for_lane`] for `caps`, as a fresh list (test view).
+    #[cfg(test)]
+    fn dropped_egress_controls_with(
+        &self,
+        req: &crate::codec::ir::IrRequest,
+        caps: &LaneCaps,
     ) -> Vec<&'static str> {
-        let _ = caps;
-        self.dropped_egress_controls(req)
+        let mut out = Vec::new();
+        self.dropped_egress_controls_for_lane(req, caps, &mut out);
+        out
+    }
+
+    /// [`Self::dropped_egress_controls_for_lane`] for the default lane, as a fresh list (test view).
+    #[cfg(test)]
+    fn dropped_egress_controls(&self, req: &crate::codec::ir::IrRequest) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        self.dropped_egress_controls_for_lane(req, &LaneCaps::default(), &mut out);
+        out
     }
 
     /// Perform the dialect’s `path_base` body reshape,
@@ -539,33 +1400,49 @@ pub trait ProtocolWriter: Send + Sync {
         true
     }
 
-    /// Write a response/stream event to wire (event_type, data).
+    /// Test-only tree view of one event's first frame ([`Self::write_response_events`]).
+    #[cfg(test)]
     fn write_response_event(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
-    ) -> Option<(String, serde_json::Value)>;
+    ) -> Option<(String, serde_json::Value)> {
+        self.write_response_events(host, ev).into_iter().next()
+    }
 
-    /// Write one IR stream event as an ordered sequence of frames, so a dialect can emit more than
-    /// one wire frame per event.
+    /// Test-only tree view of one event's frames ([`Self::try_write_response_events`], a refusal
+    /// read as no frames).
+    #[cfg(test)]
     fn write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
     ) -> Vec<(String, serde_json::Value)> {
-        self.write_response_event(host, ev).into_iter().collect()
+        self.try_write_response_events(host, ev).unwrap_or_default()
     }
 
-    /// Fallible encoding for writers that must synthesize an identity. An error contributes no
-    /// successful frames; the stream seam records the failure and continues metering upstream.
+    /// Test-only tree view of one IR stream event's frames: those [`Self::write_response_frames`]
+    /// wrote, read back.
+    ///
+    /// # Errors
+    /// As [`Self::write_response_frames`].
+    #[cfg(test)]
     fn try_write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
     ) -> Result<Vec<(String, serde_json::Value)>, IrError> {
-        Ok(self.write_response_events(host, ev))
+        let mut frames = Frames::default();
+        self.write_response_frames(host, ev, &mut frames)?;
+        Ok(frames_as_trees(&frames))
     }
 
+    /// Test-only tree view of the request write: [`Self::write_request_into`] for a lane with no
+    /// router shaping, read back.
+    ///
+    /// # Errors
+    /// The dialect's refusal; an unencodable document as [`tree_view_refusal`].
+    #[cfg(test)]
     fn try_write_request_for_lane(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -573,24 +1450,46 @@ pub trait ProtocolWriter: Send + Sync {
         model: &str,
         caps: &LaneCaps,
     ) -> Result<serde_json::Value, IrError> {
-        Ok(self.write_request_for_lane(host, req, model, caps))
+        let lane = EgressLane {
+            egress: "",
+            model,
+            caps,
+            shape: crate::sdk::codec::EgressShape::default(),
+        };
+        let mut out = Vec::new();
+        match self.write_request_into(host, req, &lane, &mut out) {
+            Ok(()) => crate::codec::json::legacy::parse::<serde_json::Value>(&out)
+                .map_err(|_| tree_view_refusal()),
+            Err(WriteRefusal::Ir(error)) => Err(error),
+            Err(_) => Err(tree_view_refusal()),
+        }
     }
 
+    /// Test-only tree view of the whole-answer write: [`Self::write_response_into`] with no
+    /// metrics, read back.
+    ///
+    /// # Errors
+    /// The dialect's refusal; an unencodable document as [`tree_view_refusal`].
+    #[cfg(test)]
     fn try_write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
     ) -> Result<serde_json::Value, IrError> {
-        Ok(self.write_response(host, resp))
+        let mut out = Vec::new();
+        match self.write_response_into(host, resp, None, &mut out) {
+            Ok(()) => crate::codec::json::legacy::parse::<serde_json::Value>(&out)
+                .map_err(|_| tree_view_refusal()),
+            Err(WriteRefusal::Ir(error)) => Err(error),
+            Err(_) => Err(tree_view_refusal()),
+        }
     }
 
-    /// [`Self::try_write_request_for_lane`] as the contract's tree, the form that crosses to core
-    /// (`EgressWire::Json`). A writer that builds the facade's tree hands it over as built
-    /// (`json::to_contract`); the rest cross through the serde bridge. `Ok(None)`: the document does
-    /// not cross (it does not serialize, or nests past the contract's bound).
+    /// Test-only: [`Self::try_write_request_for_lane`] as the contract's tree.
     ///
     /// # Errors
     /// As [`Self::try_write_request_for_lane`].
+    #[cfg(test)]
     fn try_write_request_contract(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -602,11 +1501,11 @@ pub trait ProtocolWriter: Send + Sync {
             .map(|tree| crate::codec::json::legacy::to_contract(&tree))
     }
 
-    /// [`Self::try_write_response`] as the contract's tree (`TranslatedResponse::Json`), as
-    /// [`Self::try_write_request_contract`] is for the request.
+    /// Test-only: [`Self::try_write_response`] as the contract's tree.
     ///
     /// # Errors
     /// As [`Self::try_write_response`].
+    #[cfg(test)]
     fn try_write_response_contract(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -616,10 +1515,156 @@ pub trait ProtocolWriter: Send + Sync {
             .map(|tree| crate::codec::json::legacy::to_contract(&tree))
     }
 
-    /// Render a local encoding refusal independently of stream identity. A dialect's optional
-    /// error correlation id may be absent when its entropy is unavailable.
+    /// THE REQUEST WRITE, as bytes: the final egress body for `lane` written onto `out`, the
+    /// router's shaping applied in place (the shim keys never written, the lane's `model` and the
+    /// `path_base` members written where the tree writer's key order puts them).
+    ///
+    /// # Errors
+    /// [`WriteRefusal`]: the dialect refused the request, or the document does not cross.
+    fn write_request_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        lane: &EgressLane<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal>;
+
+    /// THE WHOLE-ANSWER WRITE, as bytes: the caller's answer written onto `out`, with `metrics`
+    /// (when the caller asked for them) in place.
+    ///
+    /// # Errors
+    /// [`WriteRefusal`]: the dialect refused the answer, or the document does not cross.
+    fn write_response_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+        metrics: Option<crate::sdk::codec::ResponseMetrics>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal>;
+
+    /// THE STREAM WRITE, as bytes: one IR stream event's wire frames appended to `out`, each
+    /// frame's data written as the SSE framer writes it.
+    ///
+    /// # Errors
+    /// The dialect's refusal: an error contributes no frames.
+    fn write_response_frames(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ev: &IrStreamEvent,
+        out: &mut Frames,
+    ) -> Result<(), IrError>;
+
+    /// An encoding error on an already-open stream as this dialect's native error frame, appended
+    /// to `out`; `false` (the default): the dialect has none.
+    fn encoding_error_frame_into(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _error: &IrError,
+        _out: &mut Frames,
+    ) -> bool {
+        false
+    }
+
+    /// Render a router/forward/auth-layer error as this protocol's native error envelope, appended
+    /// to `out`, so a client on the vendor's SDK gets the typed exception it expects. The default
+    /// writes `{"error":{"message":..,"type":..}}`.
+    fn write_error_into(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _status: u16,
+        kind: &str,
+        message: &str,
+        out: &mut Vec<u8>,
+    ) {
+        write_default_error_envelope(kind, message, out);
+    }
+
+    /// A local encoding refusal, independent of stream identity, appended to `out`. A dialect's
+    /// optional error correlation id may be absent when its entropy is unavailable. The default is
+    /// [`Self::write_error_into`] for a 500 `server_error`.
+    fn encoding_failure_into(&self, host: &dyn crate::codec::cells::CodecHost, out: &mut Vec<u8>) {
+        self.write_error_into(
+            host,
+            500,
+            "server_error",
+            "identifier entropy unavailable",
+            out,
+        );
+    }
+
+    /// A mid-stream terminal `IrError` framed as this protocol's native in-band stream-error
+    /// event, appended to `out`; `false` when the dialect frames none. The default is the first
+    /// frame [`Self::write_response_frames`] writes for the error event, or, when that refuses, an
+    /// `error` frame carrying [`Self::write_error_into`]'s 500 envelope.
+    fn write_error_frame_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        err: &IrError,
+        out: &mut Frames,
+    ) -> bool {
+        let mut frames = Frames::default();
+        match self.write_response_frames(host, &IrStreamEvent::Error(err.clone()), &mut frames) {
+            Ok(()) => match frames.iter().next() {
+                Some((event, data)) => {
+                    out.push(event, |buf| buf.extend_from_slice(data));
+                    true
+                }
+                None => false,
+            },
+            Err(_) => {
+                let message = err
+                    .provider_signal
+                    .as_deref()
+                    .unwrap_or("upstream stream error");
+                out.push("error", |buf| {
+                    self.write_error_into(host, 500, "server_error", message, buf);
+                });
+                true
+            }
+        }
+    }
+
+    /// A refusal's whole native answer as bytes: the [`Self::write_error_into`] envelope appended
+    /// to `out` and its [`Self::attach_error_response_headers`] head fields added to `headers`.
+    /// `false`: no envelope was written (the caller answers its agnostic envelope).
+    fn write_error_response(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        status: u16,
+        kind: &str,
+        message: &str,
+        headers: &mut http::HeaderMap,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let mark = out.len();
+        self.write_error_into(host, status, kind, message, out);
+        if out.len() == mark {
+            return false;
+        }
+        self.attach_error_response_headers(host, headers, kind, &out[mark..]);
+        true
+    }
+
+    /// Test-only tree view of [`Self::encoding_error_frame_into`].
+    #[cfg(test)]
+    fn encoding_error_frame(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        error: &IrError,
+    ) -> Option<(String, serde_json::Value)> {
+        let mut frames = Frames::default();
+        if !self.encoding_error_frame_into(host, error, &mut frames) {
+            return None;
+        }
+        frames_as_trees(&frames).into_iter().next()
+    }
+
+    /// Test-only tree view of [`Self::encoding_failure_into`].
+    #[cfg(test)]
     fn encoding_failure(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {
-        self.write_error(host, 500, "server_error", "identifier entropy unavailable")
+        let mut out = Vec::new();
+        self.encoding_failure_into(host, &mut out);
+        crate::codec::json::legacy::parse::<serde_json::Value>(&out).unwrap_or_default()
     }
 
     /// Map a mid-stream `IrError` to a modeled-exception pair `(exception_name, message)` for
@@ -632,55 +1677,48 @@ pub trait ProtocolWriter: Send + Sync {
         None
     }
 
-    /// Frame a mid-stream terminal `IrError` as this protocol's native in-band SSE stream-error
-    /// event, the streaming sibling of [`Self::write_error`].
+    /// Test-only tree view of [`Self::write_error_frame_into`].
+    #[cfg(test)]
     fn write_error_frame(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         err: &IrError,
     ) -> Option<(String, serde_json::Value)> {
-        match self.try_write_response_events(host, &IrStreamEvent::Error(err.clone())) {
-            Ok(frames) => frames.into_iter().next(),
-            Err(_) => Some((
-                "error".into(),
-                self.write_error(
-                    host,
-                    500,
-                    "server_error",
-                    err.provider_signal
-                        .as_deref()
-                        .unwrap_or("upstream stream error"),
-                ),
-            )),
+        let mut frames = Frames::default();
+        if !self.write_error_frame_into(host, err, &mut frames) {
+            return None;
         }
+        frames_as_trees(&frames).into_iter().next()
     }
 
-    /// Write a whole (non-streaming) response to wire JSON.
+    /// Test-only tree view of the whole-answer write ([`Self::try_write_response`], a refusal read
+    /// as `null`).
+    #[cfg(test)]
     fn write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
-    ) -> serde_json::Value;
+    ) -> serde_json::Value {
+        self.try_write_response(host, resp).unwrap_or_default()
+    }
 
-    /// Render a router/forward/auth-layer error as this protocol's native error envelope, so a
-    /// client on the vendor's SDK gets the typed exception it expects.
+    /// Test-only tree view of [`Self::write_error_into`].
+    #[cfg(test)]
     fn write_error(
         &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        _status: u16,
+        host: &dyn crate::codec::cells::CodecHost,
+        status: u16,
         kind: &str,
         message: &str,
     ) -> serde_json::Value {
-        serde_json::json!({
-            "error": {
-                "message": message,
-                "type": kind,
-            }
-        })
+        let mut out = Vec::new();
+        self.write_error_into(host, status, kind, message, &mut out);
+        crate::codec::json::legacy::parse::<serde_json::Value>(&out).unwrap_or_default()
     }
 
-    /// [`Self::write_error`] with the entropy for any minted identifier handed in by the caller
-    /// ([`crate::codec::write_error_envelope`]), for a caller that may not read a random source.
+    /// Test-only: [`Self::write_error`] with the entropy for any minted identifier handed in by the
+    /// caller.
+    #[cfg(test)]
     fn write_error_from_entropy(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -693,31 +1731,57 @@ pub trait ProtocolWriter: Send + Sync {
     }
 
     /// Attach protocol-specific response headers a native endpoint always carries on an error
-    /// response, given the built `envelope` and canonical `kind`.
+    /// response, given the written `envelope` (one JSON document) and canonical `kind`.
     fn attach_error_response_headers(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         _headers: &mut http::HeaderMap,
         _kind: &str,
-        _envelope: &serde_json::Value,
+        _envelope: &[u8],
     ) {
     }
 
     /// When a Bedrock-ingress client asked for a stream but the upstream answered with a buffered
     /// (non-SSE) 2xx, the translated `IrResponse` must be re-emitted as native binary eventstream
-    /// frames: a `ConverseStream` decoder cannot parse a bare JSON body.
-    fn wrap_buffered_as_stream(
+    /// frames: a `ConverseStream` decoder cannot parse a bare JSON body. The frames are written onto
+    /// `out` (the caller's buffer); `false` (nothing written) when the dialect has no such form.
+    fn write_buffered_as_stream(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         _ir: &crate::codec::ir::IrResponse,
         _elapsed_ms: Option<u64>,
-    ) -> Option<Vec<u8>> {
-        None
+        _out: &mut Vec<u8>,
+    ) -> bool {
+        false
     }
 
-    /// Inject protocol-required per-response metrics into a translated buffered body (the
-    /// `serde_json::Value` from `write_response`) when timing is available.
-    fn inject_response_metrics(&self, _value: &mut serde_json::Value, _elapsed_ms: Option<u64>) {}
+    /// [`Self::write_buffered_as_stream`] as bytes of their own (`None`: no stream form).
+    #[cfg(test)]
+    fn wrap_buffered_as_stream(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ir: &crate::codec::ir::IrResponse,
+        elapsed_ms: Option<u64>,
+    ) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        self.write_buffered_as_stream(host, ir, elapsed_ms, &mut out)
+            .then_some(out)
+    }
+
+    /// Whether this dialect's whole answer carries a per-response `metrics.latencyMs` (Bedrock):
+    /// the router writes it into a translated tree it holds ([`inject_latency_metrics`]).
+    fn carries_response_metrics(&self) -> bool {
+        false
+    }
+
+    /// Test view of the metrics injection into a tree: [`inject_latency_metrics`] when the dialect
+    /// carries them.
+    #[cfg(test)]
+    fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
+        if self.carries_response_metrics() {
+            inject_latency_metrics(value, elapsed_ms);
+        }
+    }
 
     /// The request-id response header (name, value) to attach to a 2xx/relay response on this
     /// protocol's ingress path, or `None`.
@@ -729,17 +1793,17 @@ pub trait ProtocolWriter: Send + Sync {
         None
     }
 
-    /// The one-token "ping" probe request (`ir_encode::ping_request`) through this dialect's own
-    /// `write_request`, so the probe matches a real request.
+    /// Test-only tree view of the one-token "ping" probe request (`ir_encode::ping_request`)
+    /// through this dialect's own request write.
+    #[cfg(test)]
     fn probe_request(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {
         self.write_request(host, &crate::codec::ir_encode::ping_request())
     }
 
-    /// Serialize the dialect’s minimum probe request for the selected model.
+    /// The dialect's minimum probe request for the selected model, written as a real request is
+    /// ([`probe_body_of`] over `ir_encode::ping_request`).
     fn probe_body(&self, host: &dyn crate::codec::cells::CodecHost, model: &str) -> Vec<u8> {
-        let mut body = self.probe_request(host);
-        let _ = self.rewrite_model_if_needed(&mut body, model);
-        crate::codec::json::legacy::to_vec(&body).unwrap_or_default()
+        probe_body_of(self, host, &crate::codec::ir_encode::ping_request(), model)
     }
 
     /// Build the per-stream framing state for this protocol as an ingress (client-facing) writer.
@@ -753,22 +1817,36 @@ pub trait ProtocolWriter: Send + Sync {
         None
     }
 
-    /// True when this ingress writer's client wants its streamed response reframed as a JSON array
-    /// for request `body`.
-    fn wants_array_stream(&self, _body: &serde_json::Value) -> bool {
-        false
+    /// Capture the caller's checked request document so this writer can mirror client-set values
+    /// the spec requires on the response (OpenAI Responses: `temperature`, `top_p`,
+    /// `instructions`, `metadata`, `tool_choice`, `parallel_tool_calls`, `tools`). The default
+    /// keeps nothing.
+    fn set_request_echo_doc(&self, _ingress_request_body: Doc<'_>) {}
+
+    /// Test-only: [`Self::set_request_echo_doc`] over a test's tree.
+    #[cfg(test)]
+    fn set_request_echo(&self, ingress_request_body: &serde_json::Value) {
+        let buf = DocBuf::of_tree(ingress_request_body);
+        if let Some(doc) = buf.doc() {
+            self.set_request_echo_doc(doc);
+        }
     }
 
-    /// The number of response candidates this ingress request asks for, when the caller set it above
-    /// one.
-    fn requested_candidate_count(&self, _body: &serde_json::Value) -> Option<u64> {
-        None
+    /// Apply a hook's rewrite reply (its `messages` and `tools`, each an array or absent) to the
+    /// caller's body of this dialect, the rewritten body written into `out`. The default replaces
+    /// a `messages` array and appends `tools` ([`rewrite_messages_and_tools`], over the body's
+    /// shared tree through [`rewrite_by_tree`]).
+    fn rewrite_ingress_body_into(
+        &self,
+        body: Doc<'_>,
+        messages: Option<crate::codec::wire::Raw<'_>>,
+        tools: Option<crate::codec::wire::Raw<'_>>,
+        out: &mut Vec<u8>,
+    ) -> RewriteOutcome {
+        rewrite_by_tree(body, messages, tools, out, rewrite_messages_and_tools)
     }
 
-    /// Capture the original ingress request body so this writer can mirror client-set values the
-    /// spec requires on the response (OpenAI Responses: `temperature`, `top_p`, `instructions`,
-    /// `metadata`, `tool_choice`, `parallel_tool_calls`, `tools`).
-    fn set_request_echo(&self, _ingress_request_body: &serde_json::Value) {}
+    // ---- end of the A2 request-body readers ----
 
     /// Hand this writer the model a cross-protocol stream reports when the far end names none (the
     /// name the caller sent), for a writer that names the model on frames written before any
@@ -803,20 +1881,44 @@ pub trait ProtocolWriter: Send + Sync {
 /// behind this trait in the owning protocol's module.
 pub trait StreamFraming: Send {
     /// Text-delta seam: frame one plain text delta (`key` its delta member, `text` its text) onto
-    /// `out` exactly as the writer's chunk, [`Self::on_egress_chunk`] and the SSE frame together
+    /// `out` exactly as the writer's chunk, [`Self::edit_frame_bytes`] and the SSE frame together
     /// would, without building the chunk. `false`: this framing has no such path, nothing written.
     fn write_text_chunk(&mut self, _key: &'static str, _text: &str, _out: &mut Vec<u8>) -> bool {
         false
     }
 
-    /// Egress-chunk seam (OpenAI ingress), called for every reframed `chat.completion.chunk` just
-    /// before framing. (a) Replays the latched stream identity (`id`/`created`/`model`) onto `chunk`
-    /// in place (the opening chunk latches it; later chunks lack it), so the stream shares one id as
-    /// a genuine OpenAI stream does. (b) For a usage-bearing finish chunk, removes the folded `usage`
-    /// from `chunk` and returns it as a separate trailing usage-only chunk (the include_usage
-    /// un-fold), framed after `chunk`.
+    /// The frame edit, called for each frame [`ProtocolWriter::write_response_frames`] wrote: write
+    /// the frame's final data into `out` and answer `true`, or answer `false` to send the writer's
+    /// data unchanged (the default). A trailing frame under the same event name (the include_usage
+    /// un-fold) goes into `trailing`. `elapsed_ms` is the event's latency on an event-stream
+    /// ingress, else `None`.
+    fn edit_frame_bytes(
+        &mut self,
+        _event_type: &str,
+        _data: &[u8],
+        _elapsed_ms: Option<u64>,
+        _out: &mut Vec<u8>,
+        _trailing: &mut Vec<u8>,
+    ) -> bool {
+        false
+    }
+
+    /// Test-only tree form of the OpenAI chunk edit (identity replay, include_usage un-fold) the
+    /// stream now applies as bytes in [`Self::edit_frame_bytes`]; tests compare the two.
+    #[cfg(test)]
     fn on_egress_chunk(&mut self, _chunk: &mut serde_json::Value) -> Option<serde_json::Value> {
         None
+    }
+
+    /// Test-only tree form of the Bedrock metadata-metrics edit the stream now applies as bytes
+    /// in [`Self::edit_frame_bytes`].
+    #[cfg(test)]
+    fn inject_streaming_metrics(
+        &self,
+        _event_type: &str,
+        _data: &mut serde_json::Value,
+        _elapsed_ms: Option<u64>,
+    ) {
     }
 
     /// Whether to write a message delta after folding its usage into the stream totals.
@@ -830,17 +1932,6 @@ pub trait StreamFraming: Send {
         _usage: Option<&crate::codec::ir::IrUsage>,
     ) -> Option<crate::codec::ir::IrStreamEvent> {
         None
-    }
-
-    /// Metadata-metrics seam (Bedrock ingress), called in the eventstream branch for each frame with
-    /// its event-type, built data object, and the milliseconds since the stream's first byte on the
-    /// translator's clock (`None`: timing unavailable).
-    fn inject_streaming_metrics(
-        &self,
-        _event_type: &str,
-        _data: &mut serde_json::Value,
-        _elapsed_ms: Option<u64>,
-    ) {
     }
 
     /// Stream-abort seam (eventstream ingress): the error type name this ingress emits as the
@@ -860,7 +1951,7 @@ pub trait StreamFraming: Send {
     fn set_client_include_usage(&mut self, _include: bool) {}
 
     /// Same-protocol edit seam (OpenAI ingress). The same-protocol path re-emits each upstream frame
-    /// byte for byte and never routes it through [`on_egress_chunk`].
+    /// byte for byte and never routes it through [`Self::edit_frame_bytes`].
     fn same_proto_edit(&self, _payload: &[u8]) -> SameProtoEdit {
         SameProtoEdit::Keep
     }
@@ -1118,17 +2209,6 @@ impl DialectCodec for DialectRef {
     fn probe_body(&self, host: &dyn crate::codec::cells::CodecHost, model: &str) -> Vec<u8> {
         with_writer(self.0, |w| w.probe_body(host, model)).unwrap_or_default()
     }
-    fn apply_rewrite_to_ingress_body(
-        &self,
-        obj: &mut serde_json::Map<String, serde_json::Value>,
-        messages: &[serde_json::Value],
-        tools: &[serde_json::Value],
-    ) -> bool {
-        with_writer(self.0, |w| {
-            w.apply_rewrite_to_ingress_body(obj, messages, tools)
-        })
-        .unwrap_or(false)
-    }
     fn recover_truncated_usage(
         &self,
         tail: &[u8],
@@ -1145,6 +2225,7 @@ impl DialectCodec for DialectRef {
         })
         .flatten()
     }
+    #[cfg(test)]
     fn write_error(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -1154,9 +2235,6 @@ impl DialectCodec for DialectRef {
     ) -> serde_json::Value {
         with_writer(self.0, |w| w.write_error(host, status, kind, message)).unwrap_or_default()
     }
-    fn requested_candidate_count(&self, body: &serde_json::Value) -> Option<u64> {
-        with_writer(self.0, |w| w.requested_candidate_count(body)).flatten()
-    }
     fn write_response_exception(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -1164,16 +2242,45 @@ impl DialectCodec for DialectRef {
     ) -> Option<(String, String)> {
         with_writer(self.0, |w| w.write_response_exception(host, err)).flatten()
     }
-    fn write_error_frame(
+    fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
+        if with_writer(self.0, |w| w.carries_response_metrics()).unwrap_or(false) {
+            inject_latency_metrics(value, elapsed_ms);
+        }
+    }
+    fn write_error_response(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        status: u16,
+        kind: &str,
+        message: &str,
+        fields: &mut Vec<(String, Vec<u8>)>,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let mut headers = http::HeaderMap::new();
+        let written = with_writer(self.0, |w| {
+            w.write_error_response(host, status, kind, message, &mut headers, out)
+        });
+        fields.extend(
+            headers
+                .iter()
+                .map(|(n, v)| (n.as_str().to_string(), v.as_bytes().to_vec())),
+        );
+        // No writer by this name: the envelope is the empty tree, written as `null` (as the tree
+        // path wrote it).
+        written.unwrap_or_else(|| {
+            out.extend_from_slice(b"null");
+            true
+        })
+    }
+    fn write_error_frame_into(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         err: &IrError,
-    ) -> Option<(String, serde_json::Value)> {
-        with_writer(self.0, |w| w.write_error_frame(host, err)).flatten()
+        out: &mut Frames,
+    ) -> bool {
+        with_writer(self.0, |w| w.write_error_frame_into(host, err, out)).unwrap_or(false)
     }
-    fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
-        with_writer(self.0, |w| w.inject_response_metrics(value, elapsed_ms));
-    }
+    #[cfg(test)]
     fn error_response_fields(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -1181,8 +2288,9 @@ impl DialectCodec for DialectRef {
         envelope: &serde_json::Value,
     ) -> Vec<(String, Vec<u8>)> {
         let mut headers = http::HeaderMap::new();
+        let envelope = crate::codec::json::legacy::to_vec(envelope).unwrap_or_default();
         with_writer(self.0, |w| {
-            w.attach_error_response_headers(host, &mut headers, kind, envelope)
+            w.attach_error_response_headers(host, &mut headers, kind, &envelope)
         });
         headers
             .iter()
@@ -1192,14 +2300,28 @@ impl DialectCodec for DialectRef {
     fn make_array_stream_framer(&self) -> Option<Box<dyn ArrayStreamFramer>> {
         with_writer(self.0, |w| w.make_array_stream_framer()).flatten()
     }
-    fn upstream_path_for_stream(&self, model: &str, stream: bool) -> String {
-        with_writer(self.0, |w| w.upstream_path_for_stream(model, stream)).unwrap_or_default()
+    fn write_upstream_path(&self, model: &str, stream: bool, out: &mut String) {
+        with_writer(self.0, |w| w.write_upstream_path(model, stream, out));
     }
     fn rewrite_model_if_needed(&self, body: &mut serde_json::Value, model: &str) -> bool {
-        with_writer(self.0, |w| w.rewrite_model_if_needed(body, model)).unwrap_or(false)
+        with_writer(self.0, |w| w.body_names_model()).unwrap_or(false)
+            && rewrite_model_in_tree(body, model)
     }
     fn reshape_for_path_base(&self, body: &mut serde_json::Value) -> bool {
         with_writer(self.0, |w| w.reshape_for_path_base(body)).unwrap_or(false)
+    }
+    // A2 request-body read seam forwarder.
+    fn rewrite_ingress_body_into(
+        &self,
+        body: Doc<'_>,
+        messages: Option<crate::codec::wire::Raw<'_>>,
+        tools: Option<crate::codec::wire::Raw<'_>>,
+        out: &mut Vec<u8>,
+    ) -> RewriteOutcome {
+        with_writer(self.0, |w| {
+            w.rewrite_ingress_body_into(body, messages, tools, out)
+        })
+        .unwrap_or(RewriteOutcome::Refused)
     }
 }
 

@@ -33,10 +33,9 @@ impl ProtocolReader for AnthropicReader {
         &self,
         tail: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let v = legacy::to_contract(&super::super::usage_tail::isolate_tail_usage_object(
-            tail,
-            b"\"usage\"",
-        )?)?;
+        let v = legacy::to_contract(&legacy::tree(
+            super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?,
+        ))?;
 
         Some(usage::read_anthropic_usage(Some(&v)).ok()?.to_token_usage())
     }
@@ -110,229 +109,48 @@ impl ProtocolReader for AnthropicReader {
         Some(crate::codec::ir::IrSignatureOrigin::Anthropic)
     }
 
-    fn read_request(
+    // Stage B: native (the document's shared tree, read once and kept, as the default bridge read it).
+    fn read_request_doc(
         &self,
-        wire: &serde_json::Value,
+        doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
+        let wire = doc.tree().ok_or_else(ir_parse_error)?;
         // The caller's document read through the plane's tree; `wire` itself goes to the shared
         // carry helpers that still take the serde tree (a bridge at that boundary, #13 F4 deletes it).
         let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
-        let obj = &body;
-        let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
-        if !obj.is_object() {
-            return Err(ir_parse_error());
-        }
-
-        if obj.get(ANTHROPIC_UNMODELED_BLOCKS_SENTINEL).is_some() {
-            return Err(ir_parse_error());
-        }
-
-        let mut extra = crate::codec::ir::IrRequest::default().extra;
-        let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
-        let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
-
-        let mut system_turns_folded: usize = 0;
-
-        let mut system_folds: Vec<crate::codec::ir::IrSystemFold> = Vec::new();
-
-        if let Some(system_val) = obj.get(keys::SYSTEM) {
-            if system_val.is_str() {
-                let text = system_val.as_str().unwrap_or("").to_string();
-                system_blocks.push(crate::codec::ir::IrBlock::Text {
-                    text,
-                    cache_control: None,
-                    citations: Vec::new(),
-                    refusal: false,
-                });
-                block_origins.system.push(string_origin(OriginSite::System));
-            } else if let Some(arr) = system_val.as_array() {
-                let (blocks, origins) = read_blocks_with_origins(arr, OriginSite::System)?;
-                system_blocks.extend(blocks);
-                block_origins.system.extend(origins);
-            } else {
-                return Err(ir_parse_error());
-            }
-        }
-
-        let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
-
-        let mut unmodeled_blocks: Vec<Value> = Vec::new();
-        if let Some(messages_val) = obj.get(keys::MESSAGES) {
-            let messages_arr = messages_val.as_array().ok_or_else(ir_parse_error)?;
-            for msg_val in messages_arr {
-                let (msg, origins) = read_message_with_origins(msg_val)?;
-                if msg.role == crate::codec::ir::IrRole::System {
-                    system_turns_folded += 1;
-                    let blocks_before = system_blocks.len();
-                    system_blocks.extend(msg.content);
-                    block_origins.system.extend(origins);
-                    crate::codec::ir::IrSystemFold::record(
-                        &mut system_folds,
-                        messages.len(),
-                        crate::codec::ir::IrSystemRole::System,
-                        blocks_before,
-                        system_blocks.len(),
-                    );
-                } else {
-                    stash_unmodeled_blocks(msg_val, messages.len(), &mut unmodeled_blocks);
-                    messages.push(msg);
-                    block_origins.messages.push(origins);
-                }
-            }
-        }
-        if !unmodeled_blocks.is_empty() {
-            extra.insert(
-                ANTHROPIC_UNMODELED_BLOCKS_SENTINEL.to_string(),
-                legacy::from_contract(&Value::from(unmodeled_blocks)).unwrap_or_default(),
-            );
-        }
-
-        let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
-
-        let mut hosted_tools: Vec<crate::codec::ir::IrHostedTool> = Vec::new();
-        if let Some(tools_val) = obj.get(keys::TOOLS) {
-            let tools_arr = tools_val.as_array().ok_or_else(ir_parse_error)?;
-            for tool_val in tools_arr {
-                super::slots::validate_hosted_tool(tool_val)?;
-                match read_hosted_tool(tool_val) {
-                    Some(hosted) => hosted_tools.push(hosted),
-                    None => tools.push(read_tool(tool_val)?),
-                }
-            }
-        }
-
-        // An explicit zero prewarms the prompt cache without generating a response.
-        let max_tokens = obj
-            .get(keys::MAX_TOKENS)
-            .filter(|value| !value.is_null())
-            .map(|value| {
-                value
-                    .as_u64()
-                    .and_then(|value| u32::try_from(value).ok())
-                    .ok_or_else(ir_parse_error)
-            })
-            .transpose()?;
-
-        let tool_choice = read_anthropic_tool_choice(obj.get(keys::TOOL_CHOICE));
-        if obj
-            .get(keys::TOOL_CHOICE)
-            .is_some_and(|value| !value.is_null())
-            && tool_choice.is_none()
-        {
-            return Err(ir_parse_error());
-        }
-
-        let parallel_tool_calls = obj
-            .get(keys::TOOL_CHOICE)
-            .and_then(|tc| tc.get(super::DISABLE_PARALLEL_TOOL_USE))
-            .and_then(|v| v.as_bool())
-            .map(|disabled| !disabled);
-        if obj
-            .get(keys::TOOL_CHOICE)
-            .and_then(|tc| tc.get(super::DISABLE_PARALLEL_TOOL_USE))
-            .is_some_and(|value| !value.is_null() && !value.is_boolean())
-        {
-            return Err(ir_parse_error());
-        }
-
-        let user = obj
-            .get(keys::METADATA)
-            .and_then(|m| m.get(super::USER_ID))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        let thinking_type = obj
-            .get(keys::THINKING)
-            .and_then(|t| t.get(keys::TYPE))
-            .and_then(|v| v.as_str());
-        let effort = obj
-            .get(keys::OUTPUT_CONFIG)
-            .and_then(|c| c.get(keys::EFFORT))
-            .and_then(|v| v.as_str())
-            .and_then(read_anthropic_effort_word);
-        let reasoning = match thinking_type {
-            Some(keys::ENABLED) => obj
-                .get(keys::THINKING)
-                .and_then(|t| t.get(keys::BUDGET_TOKENS))
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u32::try_from(v).ok())
-                .map(crate::codec::ir::IrReasoningAsk::Budget),
-            Some(THINKING_TYPE_ADAPTIVE) => Some(
-                effort
-                    .map(crate::codec::ir::IrReasoningAsk::Effort)
-                    .unwrap_or(crate::codec::ir::IrReasoningAsk::Dynamic),
-            ),
-            Some(THINKING_TYPE_DISABLED) => Some(crate::codec::ir::IrReasoningAsk::Off),
-            None => effort.map(crate::codec::ir::IrReasoningAsk::Effort),
-            Some(_) => None,
-        };
-        let reasoning_is_budget =
-            matches!(reasoning, Some(crate::codec::ir::IrReasoningAsk::Budget(_)));
-
-        let output_format_legacy = obj.get(keys::OUTPUT_FORMAT);
-        let response_format = obj
-            .get(keys::OUTPUT_CONFIG)
-            .and_then(|c| c.get(keys::FORMAT))
-            .or(output_format_legacy)
-            .and_then(read_anthropic_output_format);
-        let stream = obj
-            .get(keys::STREAM)
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if obj
-            .get(keys::STREAM)
-            .is_some_and(|value| !value.is_null() && !value.is_boolean())
-        {
-            return Err(ir_parse_error());
-        }
-
-        crate::codec::carry::keep_unmodelled(super::map::REQUEST, wire_obj, &mut extra);
-
-        if reasoning_is_budget {
-            extra.remove(keys::THINKING);
-        }
-
-        if response_format.is_some() && output_format_legacy.is_some() {
-            extra.remove(keys::OUTPUT_FORMAT);
-        }
-
-        let mut ir = crate::codec::ir::IrRequest {
-            reasoning,
-            user,
-            parallel_tool_calls,
-            system: system_blocks,
-            system_turns_folded,
-            system_folds,
-            messages,
-            block_origins,
-            tools,
-            max_tokens,
-            tool_choice,
-            stream,
-            response_format,
-            extra,
-            hosted_tools,
-            ..Default::default()
-        };
-        crate::codec::carry::read_fields(super::map::REQUEST, wire_obj, &mut ir);
-        Ok(ir)
+        self.request_from(&body, wire)
     }
 
-    fn recover_response_usage(
+    fn read_request_body(
         &self,
-        body: &serde_json::Value,
+        body: &[u8],
+    ) -> Result<crate::codec::ir::IrRequest, crate::codec::proto_codec::BodyRefused> {
+        use crate::codec::proto_codec::{read_request_tree, request_trees, BodyRefused};
+        // Every number keeps the caller's lexeme: the plane's tree is read from the bytes, not from
+        // the serde tree (whose scanner rewrites `1e2` as `1e+2` and `-0` as `0`).
+        let Some((exact, wire)) = request_trees(body) else {
+            return read_request_tree(self, body);
+        };
+        self.request_from(&exact, &wire).map_err(BodyRefused::Ir)
+    }
+
+    // Stage B: native (the answer's bridge tree).
+    fn recover_response_usage_doc(
+        &self,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let body = legacy::to_contract(body)?;
+        let body = legacy::to_contract(answer.tree())?;
         let usage = body.get(keys::USAGE)?;
         Some(read_anthropic_usage(Some(usage)).ok()?.to_token_usage())
     }
 
-    fn recover_stream_usage(
+    // Stage B: native (the frame's bridge tree).
+    fn recover_frame_usage(
         &self,
-        event_type: &str,
-        data: &serde_json::Value,
+        frame: crate::codec::proto_codec::StreamFrame<'_>,
     ) -> Option<ReportedStreamUsage> {
-        let data = legacy::to_contract(data)?;
+        let event_type = frame.event();
+        let data = legacy::to_contract(frame.tree())?;
         let (usage, at_start) = match event_type {
             EVT_MESSAGE_START => (data.get(keys::MESSAGE)?.get(keys::USAGE)?, true),
             EVT_MESSAGE_DELTA => (data.get(keys::USAGE)?, false),
@@ -349,35 +167,29 @@ impl ProtocolReader for AnthropicReader {
         })
     }
 
-    fn read_response_event(
+    // Stage B: native (the frame's bridge tree).
+    fn read_response_frame_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
-        event_type: &str,
-        data: &serde_json::Value,
-    ) -> Option<IrStreamEvent> {
-        self.read_event(host, event_type, &legacy::to_contract(data)?)
-    }
-
-    fn read_response_events(
-        &self,
-        host: &dyn crate::codec::cells::CodecHost,
-        event_type: &str,
-        data: &serde_json::Value,
+        frame: crate::codec::proto_codec::StreamFrame<'_>,
         state: &mut crate::codec::ir::StreamDecodeState,
-    ) -> Vec<IrStreamEvent> {
-        match legacy::to_contract(data) {
-            Some(data) => self.read_events(host, event_type, &data, state),
-            None => Vec::new(),
+        out: &mut Vec<IrStreamEvent>,
+    ) {
+        // A tree reader: its events are handed over into the caller's list.
+        if let Some(data) = legacy::to_contract(frame.tree()) {
+            out.extend(self.read_events(host, frame.event(), &data, state));
         }
     }
 
-    fn read_response(
+    // Stage B: native (the answer's bridge tree, masked as the caller asked).
+    fn read_response_doc(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        body: &serde_json::Value,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
         self.read_answer(
-            &crate::codec::proto_codec::whole_answer_tree(body).ok_or_else(ir_parse_error)?,
+            &crate::codec::proto_codec::whole_answer_tree(answer.tree())
+                .ok_or_else(ir_parse_error)?,
         )
     }
 
@@ -817,3 +629,213 @@ mod unreadable_count_refusal_tests;
 #[cfg(test)]
 #[path = "tests/reader_block_origin_tests.rs"]
 mod block_origin_tests;
+
+impl AnthropicReader {
+    /// The request read from the plane's tree of the caller's document (`body`) and the serde tree of the
+    /// same document (`wire`) the shared carry helpers still take.
+    fn request_from(
+        &self,
+        body: &Value,
+        wire: &serde_json::Value,
+    ) -> Result<crate::codec::ir::IrRequest, IrError> {
+        let obj = body;
+        let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
+        if !obj.is_object() {
+            return Err(ir_parse_error());
+        }
+
+        if obj.get(ANTHROPIC_UNMODELED_BLOCKS_SENTINEL).is_some() {
+            return Err(ir_parse_error());
+        }
+
+        let mut extra = crate::codec::ir::IrRequest::default().extra;
+        let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
+        let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
+
+        let mut system_turns_folded: usize = 0;
+
+        let mut system_folds: Vec<crate::codec::ir::IrSystemFold> = Vec::new();
+
+        if let Some(system_val) = obj.get(keys::SYSTEM) {
+            if system_val.is_str() {
+                let text = system_val.as_str().unwrap_or("").to_string();
+                system_blocks.push(crate::codec::ir::IrBlock::Text {
+                    text,
+                    cache_control: None,
+                    citations: Vec::new(),
+                    refusal: false,
+                });
+                block_origins.system.push(string_origin(OriginSite::System));
+            } else if let Some(arr) = system_val.as_array() {
+                let (blocks, origins) = read_blocks_with_origins(arr, OriginSite::System)?;
+                system_blocks.extend(blocks);
+                block_origins.system.extend(origins);
+            } else {
+                return Err(ir_parse_error());
+            }
+        }
+
+        let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
+
+        let mut unmodeled_blocks: Vec<Value> = Vec::new();
+        if let Some(messages_val) = obj.get(keys::MESSAGES) {
+            let messages_arr = messages_val.as_array().ok_or_else(ir_parse_error)?;
+            for msg_val in messages_arr {
+                let (msg, origins) = read_message_with_origins(msg_val)?;
+                if msg.role == crate::codec::ir::IrRole::System {
+                    system_turns_folded += 1;
+                    let blocks_before = system_blocks.len();
+                    system_blocks.extend(msg.content);
+                    block_origins.system.extend(origins);
+                    crate::codec::ir::IrSystemFold::record(
+                        &mut system_folds,
+                        messages.len(),
+                        crate::codec::ir::IrSystemRole::System,
+                        blocks_before,
+                        system_blocks.len(),
+                    );
+                } else {
+                    stash_unmodeled_blocks(msg_val, messages.len(), &mut unmodeled_blocks);
+                    messages.push(msg);
+                    block_origins.messages.push(origins);
+                }
+            }
+        }
+        if !unmodeled_blocks.is_empty() {
+            extra.insert(
+                ANTHROPIC_UNMODELED_BLOCKS_SENTINEL.to_string(),
+                legacy::from_contract(&Value::from(unmodeled_blocks)).unwrap_or_default(),
+            );
+        }
+
+        let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
+
+        let mut hosted_tools: Vec<crate::codec::ir::IrHostedTool> = Vec::new();
+        if let Some(tools_val) = obj.get(keys::TOOLS) {
+            let tools_arr = tools_val.as_array().ok_or_else(ir_parse_error)?;
+            for tool_val in tools_arr {
+                super::slots::validate_hosted_tool(tool_val)?;
+                match read_hosted_tool(tool_val) {
+                    Some(hosted) => hosted_tools.push(hosted),
+                    None => tools.push(read_tool(tool_val)?),
+                }
+            }
+        }
+
+        // An explicit zero prewarms the prompt cache without generating a response.
+        let max_tokens = obj
+            .get(keys::MAX_TOKENS)
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(ir_parse_error)
+            })
+            .transpose()?;
+
+        let tool_choice = read_anthropic_tool_choice(obj.get(keys::TOOL_CHOICE));
+        if obj
+            .get(keys::TOOL_CHOICE)
+            .is_some_and(|value| !value.is_null())
+            && tool_choice.is_none()
+        {
+            return Err(ir_parse_error());
+        }
+
+        let parallel_tool_calls = obj
+            .get(keys::TOOL_CHOICE)
+            .and_then(|tc| tc.get(super::DISABLE_PARALLEL_TOOL_USE))
+            .and_then(|v| v.as_bool())
+            .map(|disabled| !disabled);
+        if obj
+            .get(keys::TOOL_CHOICE)
+            .and_then(|tc| tc.get(super::DISABLE_PARALLEL_TOOL_USE))
+            .is_some_and(|value| !value.is_null() && !value.is_boolean())
+        {
+            return Err(ir_parse_error());
+        }
+
+        let user = obj
+            .get(keys::METADATA)
+            .and_then(|m| m.get(super::USER_ID))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let thinking_type = obj
+            .get(keys::THINKING)
+            .and_then(|t| t.get(keys::TYPE))
+            .and_then(|v| v.as_str());
+        let effort = obj
+            .get(keys::OUTPUT_CONFIG)
+            .and_then(|c| c.get(keys::EFFORT))
+            .and_then(|v| v.as_str())
+            .and_then(read_anthropic_effort_word);
+        let reasoning = match thinking_type {
+            Some(keys::ENABLED) => obj
+                .get(keys::THINKING)
+                .and_then(|t| t.get(keys::BUDGET_TOKENS))
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .map(crate::codec::ir::IrReasoningAsk::Budget),
+            Some(THINKING_TYPE_ADAPTIVE) => Some(
+                effort
+                    .map(crate::codec::ir::IrReasoningAsk::Effort)
+                    .unwrap_or(crate::codec::ir::IrReasoningAsk::Dynamic),
+            ),
+            Some(THINKING_TYPE_DISABLED) => Some(crate::codec::ir::IrReasoningAsk::Off),
+            None => effort.map(crate::codec::ir::IrReasoningAsk::Effort),
+            Some(_) => None,
+        };
+        let reasoning_is_budget =
+            matches!(reasoning, Some(crate::codec::ir::IrReasoningAsk::Budget(_)));
+
+        let output_format_legacy = obj.get(keys::OUTPUT_FORMAT);
+        let response_format = obj
+            .get(keys::OUTPUT_CONFIG)
+            .and_then(|c| c.get(keys::FORMAT))
+            .or(output_format_legacy)
+            .and_then(read_anthropic_output_format);
+        let stream = obj
+            .get(keys::STREAM)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if obj
+            .get(keys::STREAM)
+            .is_some_and(|value| !value.is_null() && !value.is_boolean())
+        {
+            return Err(ir_parse_error());
+        }
+
+        crate::codec::carry::keep_unmodelled(super::map::REQUEST, wire_obj, &mut extra);
+
+        if reasoning_is_budget {
+            extra.remove(keys::THINKING);
+        }
+
+        if response_format.is_some() && output_format_legacy.is_some() {
+            extra.remove(keys::OUTPUT_FORMAT);
+        }
+
+        let mut ir = crate::codec::ir::IrRequest {
+            reasoning,
+            user,
+            parallel_tool_calls,
+            system: system_blocks,
+            system_turns_folded,
+            system_folds,
+            messages,
+            block_origins,
+            tools,
+            max_tokens,
+            tool_choice,
+            stream,
+            response_format,
+            extra,
+            hosted_tools,
+            ..Default::default()
+        };
+        crate::codec::carry::read_fields(super::map::REQUEST, wire_obj, &mut ir);
+        Ok(ir)
+    }
+}

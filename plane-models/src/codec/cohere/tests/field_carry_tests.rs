@@ -512,7 +512,7 @@ fn cohere_stream_citation_end_pairs_with_start() {
 
     let citation = IrCitation {
         domain: None,
-        kind: Some("char_location".to_string()),
+        kind: Some("char_location".to_string().into()),
         cited_text: Some("grounded".to_string()),
         title: None,
         url: None,

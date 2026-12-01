@@ -137,15 +137,16 @@ fn within_bound(value: &Value) -> bool {
 /// Pass-through JSON as the IR owns it: canonical text (members in name order, the last of a
 /// repeated name, strings re-escaped, every number's lexeme verbatim), built once when it is read.
 /// A writer copies it; a writer that merges it with its own members reads them in order for free.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RawJson(Box<[u8]>);
+/// The constants (`null`, `{}`) are static text, never an allocation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RawJson(std::borrow::Cow<'static, [u8]>);
 
 impl RawJson {
     /// `value` respelled into the allocation the IR keeps; `None` when it could not be read.
     #[must_use]
     pub fn capture(value: Raw<'_>, scratch: &mut Scratch) -> Option<RawJson> {
         let mut out = Vec::with_capacity(value.bytes().len());
-        wire::respell(value, &mut out, scratch).then(|| Self(out.into_boxed_slice()))
+        wire::respell(value, &mut out, scratch).then_some(Self(std::borrow::Cow::Owned(out)))
     }
 
     /// JSON carried inside a JSON string (OpenAI `arguments`): the string is decoded into
@@ -167,7 +168,7 @@ impl RawJson {
     pub fn written(write: impl FnOnce(&mut Vec<u8>)) -> RawJson {
         let mut out = Vec::new();
         write(&mut out);
-        Self(out.into_boxed_slice())
+        Self(std::borrow::Cow::Owned(out))
     }
 
     /// JSON text a reader already holds decoded (a tree's string member): checked by
@@ -176,7 +177,7 @@ impl RawJson {
     pub fn capture_text(text: &[u8], scratch: &mut Scratch) -> Option<RawJson> {
         wire::document(text).ok().and_then(|document| {
             let mut out = Vec::with_capacity(text.len());
-            wire::respell(document, &mut out, scratch).then(|| Self(out.into_boxed_slice()))
+            wire::respell(document, &mut out, scratch).then_some(Self(std::borrow::Cow::Owned(out)))
         })
     }
 
@@ -185,7 +186,7 @@ impl RawJson {
     pub fn string(text: &str) -> RawJson {
         let mut out = Vec::with_capacity(text.len() + 2);
         wire::put_str(&mut out, text);
-        Self(out.into_boxed_slice())
+        Self(std::borrow::Cow::Owned(out))
     }
 
     /// The text, as a value a writer copies.
@@ -194,16 +195,28 @@ impl RawJson {
         Canon::from_canonical(&self.0)
     }
 
-    /// The text `null`.
+    /// The text as a `String`, taking over the allocation the IR kept (a static constant is copied);
+    /// empty when it is not UTF-8, which canonical text always is.
     #[must_use]
-    pub fn null() -> RawJson {
-        Self(Box::from(b"null".as_slice()))
+    pub fn into_text(self) -> String {
+        match self.0 {
+            std::borrow::Cow::Owned(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+            std::borrow::Cow::Borrowed(text) => {
+                core::str::from_utf8(text).unwrap_or_default().to_owned()
+            }
+        }
     }
 
-    /// The text `{}`.
+    /// The text `null` (a static constant: no allocation).
+    #[must_use]
+    pub fn null() -> RawJson {
+        Self(std::borrow::Cow::Borrowed(b"null".as_slice()))
+    }
+
+    /// The text `{}` (a static constant: no allocation).
     #[must_use]
     pub fn empty_object() -> RawJson {
-        Self(Box::from(b"{}".as_slice()))
+        Self(std::borrow::Cow::Borrowed(b"{}".as_slice()))
     }
 
     /// For unmarked dialects that still hold a tree: `value` in the plane's spelling.
@@ -222,6 +235,33 @@ impl RawJson {
     pub fn to_tree(&self) -> Value {
         parse::<Value>(&self.0).unwrap_or_default()
     }
+
+    /// Whether the text is `null`.
+    #[must_use]
+    pub fn is_null(&self) -> bool {
+        &*self.0 == b"null"
+    }
+
+    /// For dialects that still hold a serde tree (Gemini's schema projection, tests): the value read
+    /// by the serde seam. Its numbers are spelled as that seam spells them, so no lexeme survives it.
+    #[must_use]
+    pub fn to_serde(&self) -> serde_json::Value {
+        legacy::parse::<serde_json::Value>(&self.0).unwrap_or_default()
+    }
+}
+
+/// A kept value is known by its canonical text: a registry keyed by the value looks it up by the
+/// bytes (the order and equality are the bytes', as derived).
+impl std::borrow::Borrow<[u8]> for RawJson {
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Default for RawJson {
+    fn default() -> Self {
+        Self::null()
+    }
 }
 
 /// Tests only: a tree compares with its text by meaning.
@@ -238,7 +278,11 @@ impl From<Value> for RawJson {
 }
 
 /// The IR's unknown top-level members: an ordered map, so a writer reads them in wire order.
-pub type Extra = std::collections::BTreeMap<std::borrow::Cow<'static, str>, RawJson>;
+pub type Extra = ExtraOf<'static>;
+
+/// Unknown members keyed by names that may borrow from what the writer reads (`'k`): a writer
+/// staging a request's members keys each by the request's own text, never a copy of it.
+pub type ExtraOf<'k> = std::collections::BTreeMap<std::borrow::Cow<'k, str>, RawJson>;
 
 /// [`wire::Json`] over the plane's own tree.
 mod tree_reads {
@@ -301,6 +345,10 @@ mod tree_reads {
 
         fn text(self) -> Option<std::borrow::Cow<'a, str>> {
             JsonValueTrait::as_str(self).map(std::borrow::Cow::Borrowed)
+        }
+
+        fn string(self) -> Option<String> {
+            JsonValueTrait::as_str(self).map(String::from)
         }
 
         fn members(self, mut each: impl FnMut(std::borrow::Cow<'a, str>, Self)) -> bool {

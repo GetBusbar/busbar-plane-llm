@@ -188,7 +188,9 @@ fn anthropic_cache_prewarming_requires_an_anthropic_egress() {
             DEFAULT_MAX_TOKENS,
             DEFAULT_REASONING_BUDGETS,
             false,
-            body,
+            body.map(crate::codec::proto_codec::DocBuf::of_tree)
+                .as_ref()
+                .and_then(crate::codec::proto_codec::DocBuf::doc),
             "application/json",
             raw,
         )
@@ -1150,7 +1152,7 @@ fn whole_ctx<'a>(a: &'a Arrived, egress: &'a str, model: &'a str) -> WholeCtx<'a
         model,
         wants_stream: false,
         json_array: false,
-        request: a.json(),
+        request: a.doc(),
         now_s: 1_752_000_000,
         elapsed_ms: Some(12),
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
@@ -1648,7 +1650,7 @@ fn released_path(
             "image" => "/v1/images/generations",
             "transcription" => "/v1/audio/transcriptions",
             "speech" => "/v1/audio/speech",
-            _ => "/v1/rerank",
+            _ => "/v1/chat/completions",
         }
         .to_string(),
         "anthropic" => match base {
@@ -2015,7 +2017,7 @@ fn a_huge_body_is_written_like_a_small_one() {
             let carried = tree::at(&v, "/messages/0/content")
                 .map(|content_value| match content_value {
                     _ if content_value.is_str() => content_value.as_str().map_or(0, str::len),
-                    other => tree::at(&other, "/0/text")
+                    other => tree::at(other, "/0/text")
                         .and_then(Value::as_str)
                         .map_or(0, str::len),
                 })

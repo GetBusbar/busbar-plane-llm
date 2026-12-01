@@ -348,7 +348,7 @@ fn a_structured_tool_result_member_is_projected_as_data() {
             IrRole::Tool,
             vec![IrBlock::ToolResult {
                 tool_use_id: "c1".to_string(),
-                content: vec![IrBlock::Json(json!({"rows": ["UNTRUSTED"]}))],
+                content: vec![IrBlock::Json(json!({"rows": ["UNTRUSTED"]}).into())],
                 is_error: false,
                 cache_control: None,
             }],

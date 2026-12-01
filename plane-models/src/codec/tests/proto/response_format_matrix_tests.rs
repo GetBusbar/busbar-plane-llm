@@ -23,7 +23,7 @@ fn every_writer_emits_its_native_shape() {
     let schema = json!({"type":"object","properties":{"x":{"type":"string"}}});
     let req = req_with_format(IrResponseFormat {
         json: true,
-        schema: Some(tree::shared(&schema)),
+        schema: Some(tree::shared(&schema).into()),
         name: Some("out".to_string()),
         strict: None,
         description: None,
@@ -396,6 +396,7 @@ fn rehome_xreq(ingress: &'static str, egress: &str, body: &Value) -> Value {
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );

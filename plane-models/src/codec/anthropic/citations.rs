@@ -13,7 +13,7 @@ pub(super) fn read_citation(val: &Value) -> crate::codec::ir::IrCitation {
     let kind = val
         .get(keys::TYPE)
         .and_then(|v| v.as_str())
-        .map(str::to_string);
+        .map(|kind| std::borrow::Cow::Owned(kind.to_string()));
     let cited_text = val
         .get(super::CITED_TEXT)
         .and_then(|v| v.as_str())
@@ -61,7 +61,7 @@ pub(super) fn read_citation(val: &Value) -> crate::codec::ir::IrCitation {
         end_index,
         encrypted_index,
 
-        raw: legacy::from_contract(val),
+        raw: legacy::from_contract(val).map(crate::codec::ir::IrJson::from_tree),
         ..Default::default()
     }
 }
@@ -103,7 +103,11 @@ fn write_citation_in_context(c: &crate::codec::ir::IrCitation, response: bool) -
 pub(super) fn write_response_citation(c: &crate::codec::ir::IrCitation) -> Option<Value> {
     let mut written = write_citation_in_context(c, true)?;
 
-    if !c.raw.as_ref().is_some_and(is_anthropic_citation_shape)
+    if !c
+        .raw
+        .as_ref()
+        .map(crate::codec::ir::IrJson::tree)
+        .is_some_and(is_anthropic_citation_shape)
         && matches!(
             written.get(keys::TYPE).and_then(|v| v.as_str()),
             Some(CITATION_TYPE_CHAR | CITATION_TYPE_PAGE | CITATION_TYPE_CONTENT_BLOCK)
@@ -118,7 +122,7 @@ pub(super) fn write_response_citation(c: &crate::codec::ir::IrCitation) -> Optio
 }
 
 fn representable_citation(c: &crate::codec::ir::IrCitation, response: bool) -> Option<Value> {
-    if let Some(raw) = &c.raw {
+    if let Some(raw) = c.raw.as_ref().map(crate::codec::ir::IrJson::tree) {
         if is_anthropic_citation_shape(raw) {
             return legacy::to_contract(raw);
         }

@@ -405,7 +405,8 @@ fn test_openai_tool_schema_translates_to_anthropic() {
         "tool name (nested under function)"
     );
     assert_eq!(
-        ir.tools[0].input_schema["properties"]["city"]["type"], "string",
+        ir.tools[0].input_schema.to_serde()["properties"]["city"]["type"],
+        "string",
         "parameters schema must be read into IrTool.input_schema"
     );
 
@@ -569,6 +570,7 @@ fn cache_breakpoints_gated_by_lane_capability_on_bedrock() {
         reasoning_budgets: [1024, 4096, 8192, 16384],
         prompt_caching_allowed: allowed,
         cache_control_cap: None,
+        egress_shape: Default::default(),
         lane_caps: Default::default(),
     };
     let contains_cache_point = |wire: &Value| tree::text(wire).contains("cachePoint");
@@ -655,6 +657,7 @@ fn bedrock_breakpoint_lifetimes_reach_anthropic_after_the_native_stash_is_cleare
             reasoning_budgets: [1024, 4096, 8192, 16384],
             prompt_caching_allowed: true,
             cache_control_cap: Some(4),
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );

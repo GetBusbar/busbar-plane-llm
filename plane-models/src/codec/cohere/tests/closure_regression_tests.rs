@@ -345,7 +345,7 @@ fn mixed_tool_result_parts_keep_their_original_positions() {
         content,
         &vec![
             IrBlock::text("A"),
-            IrBlock::Json(json!({"text":"B"})),
+            IrBlock::Json(json!({"text":"B"}).into()),
             IrBlock::text("C"),
             IrBlock::text("D"),
             IrBlock::text("E")

@@ -39,8 +39,6 @@ pub(crate) const PATH_AUDIO_TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
 /// preserves this intent for cross-dialect calls, and the OpenAI path uses it on generated paths.
 pub(crate) const PATH_AUDIO_TRANSLATIONS: &str = "/v1/audio/translations";
 const PATH_AUDIO_SPEECH: &str = "/v1/audio/speech";
-/// Egress-only (OpenAI ships no rerank surface; the arm is unreachable in practice).
-const PATH_RERANK: &str = "/v1/rerank";
 
 pub struct OpenAiRequestHandler;
 /// This protocol's OWN chat instance — delete this line (and the registry arm) and this
@@ -80,10 +78,10 @@ static PATHS: &[(OpVerb, &str)] = &[
 
 impl RequestHandler for OpenAiRequestHandler {
     dialect_identity!(super::VENDOR_NAME);
-    fn upstream_path(&self, ctx: &EgressCtx) -> String {
-        crate::codec::framework::path_of(PATHS, ctx.operation)
-            .unwrap_or(PATH_RERANK)
-            .into()
+    fn write_upstream_path(&self, ctx: &EgressCtx, out: &mut String) {
+        out.push_str(
+            crate::codec::framework::path_of(PATHS, ctx.operation).unwrap_or(PATH_CHAT_COMPLETIONS),
+        );
     }
     fn resolve_operation(&self, path: &str, _body: &[u8]) -> Option<OpVerb> {
         if path.ends_with(PATH_CHAT_COMPLETIONS) {
@@ -1114,19 +1112,26 @@ pub fn read_transcription_request(
     let complete = crate::codec::multipart::visit_transcription_fields(
         content_type,
         body,
-        |name, content_type, value| match name {
-            keys::MODEL => req.model = String::from_utf8_lossy(value).trim().to_string(),
-            super::LANGUAGE => {
+        |name, content_type, value| match name.known(&[
+            keys::MODEL,
+            super::LANGUAGE,
+            keys::PROMPT,
+            keys::RESPONSE_FORMAT,
+            keys::TEMPERATURE,
+            super::FILE,
+        ]) {
+            Some(keys::MODEL) => req.model = String::from_utf8_lossy(value).trim().to_string(),
+            Some(super::LANGUAGE) => {
                 req.source_language = Some(String::from_utf8_lossy(value).trim().to_string())
             }
-            keys::PROMPT => req.prompt = Some(String::from_utf8_lossy(value).into_owned()),
-            keys::RESPONSE_FORMAT => {
+            Some(keys::PROMPT) => req.prompt = Some(String::from_utf8_lossy(value).into_owned()),
+            Some(keys::RESPONSE_FORMAT) => {
                 req.response_format = Some(String::from_utf8_lossy(value).trim().to_string())
             }
-            keys::TEMPERATURE => {
+            Some(keys::TEMPERATURE) => {
                 req.temperature = String::from_utf8_lossy(value).trim().parse().ok()
             }
-            super::FILE => {
+            Some(super::FILE) => {
                 req.audio = Some(MediaBlob {
                     payload: MediaPayload::Bytes(SlabBytes::from(value)),
                     mime_type: content_type
@@ -1255,7 +1260,7 @@ pub fn read_speech_request(
         response_format: wire
             .get(keys::RESPONSE_FORMAT)
             .and_then(Value::as_str)
-            .map(str::to_string),
+            .map(|format| std::borrow::Cow::Owned(format.to_string())),
         instructions: wire
             .get(keys::INSTRUCTIONS)
             .and_then(Value::as_str)
@@ -1427,7 +1432,9 @@ pub fn read_embeddings_response(
 pub(crate) fn truncated_embeddings_usage(
     prefix: &[u8],
 ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-    let usage = crate::codec::usage_tail::isolate_tail_usage_object(prefix, b"\"usage\"")?;
+    let usage = crate::codec::json::legacy::tree(
+        crate::codec::usage_tail::isolate_tail_usage_object(prefix, b"\"usage\"")?,
+    );
     read_embeddings_usage(Some(&usage)).map(|u| u.to_token_usage())
 }
 

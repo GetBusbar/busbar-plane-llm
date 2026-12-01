@@ -6,7 +6,14 @@ pub(super) fn read_gemini_grounding_citations(
     candidate: &serde_json::Value,
     anchor_text: Option<&str>,
 ) -> Vec<crate::codec::ir::IrCitation> {
+    let text = candidate.to_string();
     let mut out = Vec::new();
-    extend_grounding_citations_at(candidate, &Anchor::text(anchor_text), &mut out, &mut 0);
+    extend_grounding_citations_at(
+        crate::codec::wire::doc(&text),
+        &Anchor::text(anchor_text),
+        &mut out,
+        &mut 0,
+        &mut Scratch::default(),
+    );
     out
 }

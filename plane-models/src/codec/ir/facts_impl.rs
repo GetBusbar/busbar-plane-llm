@@ -278,7 +278,7 @@ fn walk(
             IrBlock::Image { .. } | IrBlock::Media { .. } => {}
 
             IrBlock::HostedToolRecord { .. } => {}
-            IrBlock::Json(v) => out.push(data(author, slot, LABEL_JSON, v)),
+            IrBlock::Json(v) => out.push(data(author, slot, LABEL_JSON, v.tree())),
         }
     }
 }

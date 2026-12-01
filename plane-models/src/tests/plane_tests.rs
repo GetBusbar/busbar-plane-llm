@@ -7,8 +7,9 @@
 //! `tests/flows.rs`.
 
 use super::*;
-use crate::common::tree::{self, json};
-use busbar_plugin_sdk::records::Reply;
+use busbar_plugin_sdk::plane::{tag, RefusalRec};
+use busbar_plugin_sdk::records::{tag as rtag, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::typed::plane::Staged;
 use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
 
 use crate::exchange::reply::{Fault, Units};
@@ -369,17 +370,18 @@ fn chat_declares_its_capabilities() {
     assert!(chat.streaming(), "chat streams");
     assert!(chat.taps_usage(), "chat bills tokens from the body");
     assert!(
-        chat.wants_stream(&tree::shared(&json!({"stream": true}))),
+        chat.wants_stream(crate::codec::wire::doc(r#"{"stream": true}"#)),
         "chat reads the stream boolean"
     );
-    assert!(!chat.wants_stream(&tree::shared(&json!({}))));
-    assert!(!chat.wants_stream(&tree::shared(&json!({"stream": false}))));
+    assert!(!chat.wants_stream(crate::codec::wire::doc("{}")));
+    assert!(!chat.wants_stream(crate::codec::wire::doc(r#"{"stream": false}"#)));
     assert_eq!(
-        chat.body_affinity_key(&tree::shared(&json!({"system": "you are helpful"}))),
+        chat.body_affinity_key(crate::codec::wire::doc(r#"{"system": "you are helpful"}"#))
+            .as_deref(),
         Some("you are helpful")
     );
     assert_eq!(
-        chat.body_affinity_key(&tree::shared(&json!({"system": ""}))),
+        chat.body_affinity_key(crate::codec::wire::doc(r#"{"system": ""}"#)),
         None
     );
 }
@@ -468,23 +470,7 @@ fn the_context_length_verdict_is_the_one_that_raises_the_need() {
 /// holding the signed class's bits and every other caller class are refused (the one 401).
 #[test]
 fn the_webhook_receiver_serves_exactly_caller_signed() {
-    use busbar_plugin_sdk::types::{Bytes as AbiBytes, Slice, Str};
-    let request = |auth: u32| PlaneReq {
-        route: 0,
-        flags: 0,
-        auth,
-        _r: 0,
-        method: Str::new("POST"),
-        path: Str::new("/v1/llm/webhooks/openai"),
-        query: Str::new(""),
-        headers: Slice::new(&[]),
-        identity: AbiBytes::new(&[]),
-        request_id: 0,
-        carrier: 0,
-        work: Str::new(""),
-        ticket_record: AbiBytes::new(&[]),
-    };
-    assert!(webhook_sender_admitted(&request(plane::CALLER_SIGNED)));
+    assert!(webhook_sender_admitted(plane::CALLER_SIGNED));
     for auth in [
         0,
         4,
@@ -500,7 +486,7 @@ fn the_webhook_receiver_serves_exactly_caller_signed() {
         u32::MAX,
     ] {
         assert!(
-            !webhook_sender_admitted(&request(auth)),
+            !webhook_sender_admitted(auth),
             "auth {auth} is no signed sender and is refused 401"
         );
     }
@@ -508,7 +494,7 @@ fn the_webhook_receiver_serves_exactly_caller_signed() {
 
 /// The LEDGER rows of a writer, as (thing, total_micros): the row is the total (u64) and
 /// the thing as tail.
-fn ledger_rows(out: &Reply) -> Vec<(String, u64)> {
+fn ledger_rows(out: &Staged) -> Vec<(String, u64)> {
     use busbar_plugin_sdk::records::Records;
     Records::new(out.as_bytes())
         .map(|r| r.expect("framed"))
@@ -530,7 +516,7 @@ fn a_refund_states_a_lower_total_and_the_fee_stays_whole() {
         tokens_out: 2,
         ..Units::default()
     };
-    let mut out = Reply::new();
+    let mut out = Staged::new();
     let (rows, _) = reconcile_usage_rows(&mut keys, Some(&units), UsageUpdate::Retain);
     put_usage_rows(&mut out, &rows, true).unwrap();
     let (rows, decreases) = reconcile_usage_rows(&mut keys, None, UsageUpdate::Refund);
@@ -553,7 +539,7 @@ fn a_total_stated_twice_is_the_same_row() {
         tokens_out: 3,
         ..Units::default()
     };
-    let (mut once, mut twice) = (Reply::new(), Reply::new());
+    let (mut once, mut twice) = (Staged::new(), Staged::new());
     put_usage(&mut once, Some(&units), true).unwrap();
     put_usage(&mut twice, Some(&units), true).unwrap();
     put_usage(&mut twice, Some(&units), true).unwrap();

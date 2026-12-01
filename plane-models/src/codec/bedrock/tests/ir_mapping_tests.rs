@@ -25,13 +25,14 @@ fn xreq(ingress: &'static str, egress: &str, body: &Value) -> Value {
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
     let mut out = egress_p
         .writer()
         .write_request(crate::codec::test_host::HOST, &req);
-    crate::codec::wire_shim::strip_router_shim_keys(&mut out, egress);
+    crate::codec::json::legacy::strip_router_shim_keys(&mut out, egress);
     out
 }
 
@@ -521,7 +522,7 @@ fn bed14_web_citation_url_rides_the_web_location() {
         raw: None,
         ..Default::default()
     };
-    let c = write_bedrock_citation(&cit).expect("citation");
+    let c = write_bedrock_citation(&cit, &mut Vec::new()).expect("citation");
     assert_eq!(c["title"], "Why the sky is blue", "{c}");
     assert_eq!(
         c["location"]["web"]["url"], "https://example.com/sky",

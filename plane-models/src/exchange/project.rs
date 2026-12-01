@@ -18,16 +18,16 @@
     )
 )]
 
+use crate::codec::proto_codec::RewriteOutcome;
 use crate::codec::registry::{MAX_COMPLETION_TOKENS_SENTINEL, PROTO_BEDROCK, PROTO_OPENAI};
+use crate::codec::wire::Raw;
 use crate::sdk::ir::facts::{ContentItem, IrFacts, Shape, Slot};
 use crate::sdk::operation::OpVerb;
-use serde_json::Value;
 
 use super::arrive::Arrived;
 use super::attempt::stream_intent;
 use super::{decl, handler_of};
 use crate::codec::translate::TranslateCodec;
-use busbar_plugin_sdk::spans;
 
 use crate::codec::ir::projection as raw;
 pub(crate) use raw::max_tokens_for;
@@ -66,19 +66,21 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
     let Some(handler) = handler_of(arrived) else {
         return Ok(None);
     };
+    let doc = arrived.doc().filter(|doc| doc.raw().is_object());
     // The neutral facts walk intentionally omits media. Determine completeness on the concrete
     // normalized chat IR before taking that projection, using the same protocol reader once.
     if arrived.operation == OpVerb::CHAT {
-        if let Some(value) = arrived.json().filter(|v| v.is_object()) {
+        if let Some(doc) = doc {
+            let value = doc.raw();
             if let Some(read) = crate::codec::proto_codec::with_reader(arrived.dialect, |reader| {
-                reader.read_request(value).map(|request| {
+                reader.read_request_doc(doc).map(|request| {
                     use crate::codec::ir::{IrBlock, IrRole};
                     let complete = request.tools.is_empty()
                         && request.hosted_tools.is_empty()
                         && request.extra.keys().all(|key| {
                             arrived.dialect == PROTO_OPENAI
                                 && key == MAX_COMPLETION_TOKENS_SENTINEL
-                                && value.get(key).is_none()
+                                && value.member(key).is_none()
                         })
                         && request
                             .system
@@ -103,11 +105,11 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
             }
         }
     }
-    let read = match arrived.json() {
-        Some(v) if v.is_object() => handler.read_facts_value(v),
-        _ if arrived.body.is_empty() => return Ok(None),
+    let read = match doc {
+        Some(doc) => handler.read_facts_doc(doc),
+        None if arrived.body.is_empty() => return Ok(None),
 
-        _ => handler.read_facts(&arrived.body, &arrived.content_type),
+        None => handler.read_facts(&arrived.body, &arrived.content_type),
     };
     read.map(|facts| Some((facts, false)))
         .map_err(|_| Unreadable)
@@ -124,10 +126,14 @@ fn append_piece(out: &mut Option<String>, piece: &str) {
     }
 }
 
-/// The prompt view of `ir`: the system slot's text, and one `(role, text)` entry per turn.
-fn prompt(ir: &dyn IrFacts, has_tools: bool) -> (Option<String>, Vec<(String, String)>, bool) {
+/// The prompt view of `ir`: the system slot's text, and one `(role, text)` entry per turn written
+/// onto `turns` (the view's own list, empty on entry).
+fn prompt(
+    ir: &dyn IrFacts,
+    has_tools: bool,
+    turns: &mut Vec<(String, String)>,
+) -> (Option<String>, bool) {
     let mut system = None;
-    let mut turns: Vec<(String, String)> = Vec::new();
     let mut complete = !has_tools;
     for item in ir.content() {
         complete &= matches!(
@@ -144,7 +150,11 @@ fn prompt(ir: &dyn IrFacts, has_tools: bool) -> (Option<String>, Vec<(String, St
             slot => {
                 let i = slot.turn_index().unwrap_or(0);
                 while turns.len() <= i {
-                    turns.push((item.author().to_string(), String::new()));
+                    // The role is written straight into the turn's own slot.
+                    turns.push((String::new(), String::new()));
+                    if let Some((role, _)) = turns.last_mut() {
+                        role.push_str(item.author());
+                    }
                 }
                 // Terminate each piece while building the final turn text. Even an empty
                 // piece contributes its separator; unvisited gaps remain empty.
@@ -154,55 +164,45 @@ fn prompt(ir: &dyn IrFacts, has_tools: bool) -> (Option<String>, Vec<(String, St
             }
         }
     }
-    for (_, text) in &mut turns {
+    for (_, text) in turns.iter_mut() {
         // Only the final terminator is extra. Earlier ones separate the pieces,
         // including empty pieces and pieces that already end in a newline.
         let _ = text.pop();
     }
-    (system.filter(|s| !s.is_empty()), turns, complete)
+    (system.filter(|s| !s.is_empty()), complete)
 }
 
-fn declared_tool_count(body: &Value, dialect: &str) -> usize {
+fn declared_tool_count(body: Raw<'_>, dialect: &str) -> usize {
+    use crate::codec::keys::{TOOLS, TOOL_CONFIG};
     if dialect == PROTO_BEDROCK {
-        return body
-            .get(crate::codec::keys::TOOL_CONFIG)
-            .and_then(|config| config.get(crate::codec::keys::TOOLS))
-            .and_then(Value::as_array)
-            .map_or(0, |entries| {
-                entries
-                    .iter()
-                    .filter(|entry| {
-                        ["toolSpec", "systemTool"]
-                            .iter()
-                            .any(|key| entry.get(*key).is_some_and(Value::is_object))
-                    })
-                    .count()
-            });
+        return body.at(&[TOOL_CONFIG, TOOLS]).map_or(0, |entries| {
+            entries
+                .elems()
+                .filter(|entry| {
+                    ["toolSpec", "systemTool"]
+                        .iter()
+                        .any(|key| entry.member(key).is_some_and(Raw::is_object))
+                })
+                .count()
+        });
     }
-    body.get(crate::codec::keys::TOOLS)
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len)
+    body.member(TOOLS).map_or(0, |tools| tools.elems().count())
 }
 
 /// Project one arrival for the hooks. Never fails.
 #[must_use]
 pub fn project(arrived: &Arrived) -> HookView {
+    let body = arrived.intent_view();
     let stream = handler_of(arrived)
-        .map(|h| stream_intent(h, arrived.intent_view()).wants_stream)
+        .map(|h| stream_intent(h, body).wants_stream)
         .unwrap_or(false);
-    let max_tokens = arrived
-        .json()
-        .and_then(|v| max_tokens_for(v, arrived.dialect));
-    let declared = arrived
-        .json()
-        .map_or(0, |body| declared_tool_count(body, arrived.dialect));
+    let max_tokens = body.and_then(|v| max_tokens_for(v, arrived.dialect));
+    let declared = body.map_or(0, |body| declared_tool_count(body, arrived.dialect));
     let read = match facts(arrived) {
         Ok(read) => read,
 
         Err(Unreadable) => {
-            let null = Value::Null;
-            let v = arrived.json().filter(|v| v.is_object()).unwrap_or(&null);
-            let raw = raw::raw_view(v, arrived.dialect);
+            let raw = raw::raw_view_doc(arrived.doc(), arrived.dialect);
             return HookView {
                 text_complete: false,
                 turn_count: raw.turn_count,
@@ -237,37 +237,18 @@ pub fn project(arrived: &Arrived) -> HookView {
 /// Project a normalized request using the same conversation and shape for every hook.
 pub(crate) fn from_ir(ir: &dyn IrFacts, normalized_complete: bool, stream: bool) -> HookView {
     let shape = ir.shape();
-    let (system, turns, complete) = prompt(ir, shape.has_tools);
-    HookView {
-        text_complete: normalized_complete && complete && turns.len() == shape.turn_count,
-        turn_count: shape.turn_count,
-        text_chars: shape.text_chars,
-        tool_count: shape.tool_count.max(usize::from(shape.has_tools)),
-        max_tokens: shape.max_tokens,
-        stream,
-        system,
-        turns,
-        end_user: ir.end_user().map(str::to_string),
-    }
-}
-
-/// A request-stage rewrite as it crosses (the plane's own content document: `{messages, tools}`).
-struct Rewrite {
-    messages: Vec<Value>,
-    tools: Vec<Value>,
-}
-
-/// A rewrite as it crosses: the hook's `{messages, tools}`.
-fn read_rewrite(rewrite: &[u8]) -> Option<Rewrite> {
-    let mut v: Value = serde_json::from_slice(rewrite).ok()?;
-    let mut list = |k: &str| match v.get_mut(k).map(Value::take) {
-        Some(Value::Array(items)) => items,
-        _ => Vec::new(),
-    };
-    Some(Rewrite {
-        messages: list(crate::describe::REWRITE_MESSAGES),
-        tools: list(crate::describe::REWRITE_TOOLS),
-    })
+    // The turns are written straight into the view that carries them.
+    let mut view = HookView::default();
+    let (system, complete) = prompt(ir, shape.has_tools, &mut view.turns);
+    view.text_complete = normalized_complete && complete && view.turns.len() == shape.turn_count;
+    view.turn_count = shape.turn_count;
+    view.text_chars = shape.text_chars;
+    view.tool_count = shape.tool_count.max(usize::from(shape.has_tools));
+    view.max_tokens = shape.max_tokens;
+    view.stream = stream;
+    view.system = system;
+    view.end_user = ir.end_user().map(String::from);
+    view
 }
 
 /// Apply a request-stage hook's rewrite to `arrived` in its own dialect: the dialect frames the
@@ -277,48 +258,38 @@ pub fn apply_rewrite(arrived: &mut Arrived, rewrite: &[u8]) -> Option<bytes::Byt
     apply_rewrite_keeping(arrived, rewrite).map(|(bytes, _)| bytes)
 }
 
-/// [`apply_rewrite`], handing back the parsed body it replaced (so a caller that may undo the
-/// rewrite keeps the prior request without copying it). `None` leaves `arrived` as it was.
+/// [`apply_rewrite`], handing back the body it replaced (so a caller that may undo the rewrite keeps
+/// the prior request without copying it). The hook's reply `{messages, tools}` is read where it
+/// lies; the rewritten body is written as bytes and becomes the arrival's body, its tree (if a
+/// reader still bridges) read from them on first need. `None` leaves `arrived` as it was.
 pub fn apply_rewrite_keeping(
     arrived: &mut Arrived,
     rewrite: &[u8],
-) -> Option<(bytes::Bytes, Option<Value>)> {
-    let reply = read_rewrite(rewrite)?;
-    if reply.messages.is_empty() {
+) -> Option<(bytes::Bytes, bytes::Bytes)> {
+    let reply = crate::codec::proto_codec::serde_document(rewrite)?;
+    let [messages, tools] = reply.pick([
+        crate::describe::REWRITE_MESSAGES,
+        crate::describe::REWRITE_TOOLS,
+    ]);
+    if !messages.is_some_and(|items| items.is_array() && items.elems().next().is_some()) {
         return None;
     }
     let dialect = decl(arrived.dialect).and_then(|d| d.dialect())?;
-    // A scanned body's tree is read now: the rewrite edits it and keeps it ([`Arrived::materialize`]).
-    arrived.materialize();
-    let before = arrived.parsed.as_ref()?.as_object()?;
-    let mut v = arrived.parsed.clone()?;
-    let obj = v.as_object_mut()?;
-    if !dialect.apply_rewrite_to_ingress_body(obj, &reply.messages, &reply.tools) {
-        return None;
-    }
-
-    let mut edits = Vec::new();
-    for (key, value) in obj.iter() {
-        if before.get(key) != Some(value) {
-            edits.push(spans::Edit::Set(
-                key.as_str(),
-                crate::codec::json::legacy::to_vec(value).ok()?.into(),
-            ));
+    let doc = arrived.doc()?;
+    // The rewritten body is written on the thread's stage, then copied once into the bytes the
+    // arrival keeps. `None`: refused; `Some(None)`: unchanged.
+    let written = crate::codec::wire::stage::with_stage(|out| {
+        match dialect.rewrite_ingress_body_into(doc, messages, tools, out) {
+            RewriteOutcome::Refused => None,
+            RewriteOutcome::Unchanged => Some(None),
+            RewriteOutcome::Written => Some(Some(bytes::Bytes::copy_from_slice(out))),
+        }
+    })?;
+    match written {
+        None => Some((arrived.body.clone(), arrived.body.clone())),
+        Some(bytes) => {
+            let prior = arrived.replace_body(bytes.clone());
+            Some((bytes, prior))
         }
     }
-    edits.extend(
-        before
-            .keys()
-            .filter(|key| !obj.contains_key(key.as_str()))
-            .map(|key| spans::Edit::Remove(key.as_str())),
-    );
-
-    let bytes: bytes::Bytes = if edits.is_empty() {
-        arrived.body.clone()
-    } else {
-        spans::apply_top(&arrived.body, &edits)?.into()
-    };
-    arrived.body = bytes.clone();
-    let prior = arrived.parsed.replace(v);
-    Some((bytes, prior))
 }

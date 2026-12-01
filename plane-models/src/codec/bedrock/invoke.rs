@@ -46,20 +46,18 @@ const CHUNK: &str = "chunk";
 /// The head field a refusal names its exception in.
 const ERROR_TYPE_FIELD: &str = "x-amzn-errortype";
 
-/// The far end's target for `model`, as written before encoding.
-#[must_use]
-pub fn path(model: &str, stream: bool) -> String {
+/// The far end's target for `model`, as written before encoding, onto the end of `target`.
+pub fn write_path(model: &str, stream: bool, target: &mut String) {
     let op = if stream {
         "invoke-with-response-stream"
     } else {
         "invoke"
     };
-    let mut target = String::with_capacity("/model//".len() + model.len() + op.len());
+    target.reserve("/model//".len() + model.len() + op.len());
     target.push_str("/model/");
     target.push_str(model);
     target.push('/');
     target.push_str(op);
-    target
 }
 
 /// One head field: its name and its value bytes.
@@ -70,19 +68,20 @@ pub type HeadField = (String, Vec<u8>);
 /// answer is asked for in the event-stream framing.
 #[must_use]
 pub fn fields(mut fields: Vec<HeadField>, stream: bool) -> Vec<HeadField> {
-    fields.retain_mut(|(name, value)| {
-        if name.eq_ignore_ascii_case(VERSION_FIELD) {
-            return false;
-        }
-        if name.eq_ignore_ascii_case(BETA_FIELD) {
-            return false;
+    let mut kept = 0;
+    for at in 0..fields.len() {
+        let (name, value) = &mut fields[at];
+        if name.eq_ignore_ascii_case(VERSION_FIELD) || name.eq_ignore_ascii_case(BETA_FIELD) {
+            continue;
         }
         if stream && name.eq_ignore_ascii_case("accept") {
             value.clear();
             value.extend_from_slice(EVENTSTREAM.as_bytes());
         }
-        true
-    });
+        fields.swap(kept, at);
+        kept += 1;
+    }
+    fields.truncate(kept);
     fields
 }
 
@@ -253,6 +252,8 @@ pub struct Transcoder {
     pending: Vec<u8>,
     /// The server-sent events of the piece being re-framed, cleared per piece.
     framed: Vec<u8>,
+    /// A multi-line chunk event written on one line, cleared per event.
+    compacted: Vec<u8>,
     ended: bool,
     truncated_at_eof: bool,
 }
@@ -325,7 +326,7 @@ impl Transcoder {
                 return;
             }
             if event_type == CHUNK {
-                let Some(event) = chunk_event(&payload) else {
+                let Some(event) = chunk_event(&payload, &mut self.compacted) else {
                     sse_error(
                         &mut self.framed,
                         "api_error",
@@ -446,27 +447,34 @@ fn raw_str(raw: &serde_json::value::RawValue) -> Option<Cow<'_, str>> {
 }
 
 /// One `chunk` frame's event: its `bytes` member, base64-decoded. An event that spans lines is
-/// written on one, since a server-sent event's data is one line here.
-fn chunk_event(payload: &[u8]) -> Option<busbar_plugin_sdk::bounded::SlabBytes> {
+/// written on one (staged in `compacted`, the re-framing's reused buffer), since a server-sent
+/// event's data is one line here.
+fn chunk_event(
+    payload: &[u8],
+    compacted: &mut Vec<u8>,
+) -> Option<busbar_plugin_sdk::bounded::SlabBytes> {
     let encoded = last_str(payload, "bytes")?;
     let event = busbar_plugin_sdk::media::base64_decode(&encoded)?;
     let bytes = event.as_slice();
     busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(bytes).ok()?;
     if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
-        return Some(busbar_plugin_sdk::bounded::SlabBytes::from(compact(bytes)));
+        compact(bytes, compacted);
+        return Some(busbar_plugin_sdk::bounded::SlabBytes::from(
+            compacted.as_slice(),
+        ));
     }
     Some(event)
 }
 
-/// A multi-line event written on one line: the event's own bytes without its line breaks. The event
-/// is valid JSON already, where a raw line break can only be space between tokens (inside a string
-/// it is escaped), so dropping them leaves the same value and every other byte as it came.
-fn compact(event: &[u8]) -> Vec<u8> {
-    let mut flat = Vec::with_capacity(event.len());
+/// A multi-line event written on one line into `flat` (cleared first): the event's own bytes without
+/// its line breaks. The event is valid JSON already, where a raw line break can only be space
+/// between tokens (inside a string it is escaped), so dropping them leaves the same value and every
+/// other byte as it came.
+fn compact(event: &[u8], flat: &mut Vec<u8>) {
+    flat.clear();
     for run in event.split(|b| matches!(b, b'\n' | b'\r')) {
         flat.extend_from_slice(run);
     }
-    flat
 }
 
 /// One server-sent event, the data written as it came.
@@ -496,9 +504,9 @@ mod utf8_validity_tests {
     #[test]
     fn a_chunk_event_with_invalid_utf8_inside_a_string_is_refused() {
         // `{"a":"\xff"}`, base64: DEP-3, the validity check reads every byte, skipped strings included.
-        assert!(chunk_event(br#"{"bytes":"eyJhIjoi/yJ9"}"#).is_none());
+        assert!(chunk_event(br#"{"bytes":"eyJhIjoi/yJ9"}"#, &mut Vec::new()).is_none());
         // The same event with a valid string is accepted.
-        assert!(chunk_event(br#"{"bytes":"eyJhIjoieCJ9"}"#).is_some());
+        assert!(chunk_event(br#"{"bytes":"eyJhIjoieCJ9"}"#, &mut Vec::new()).is_some());
     }
 }
 
@@ -544,9 +552,10 @@ mod depth_golden_tests {
             )
         };
         for depth in [127, 128] {
-            let event = chunk_event(chunk(&nested(depth)).as_bytes()).expect("valid event");
+            let event = chunk_event(chunk(&nested(depth)).as_bytes(), &mut Vec::new())
+                .expect("valid event");
             assert_eq!(event.as_slice(), nested(depth).as_bytes(), "{depth}");
         }
-        assert!(chunk_event(chunk(&nested(129)).as_bytes()).is_none());
+        assert!(chunk_event(chunk(&nested(129)).as_bytes(), &mut Vec::new()).is_none());
     }
 }

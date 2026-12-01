@@ -54,7 +54,7 @@ fn test_write_request() {
         tools: vec![crate::codec::ir::IrTool {
             name: "f".to_string(),
             description: Some("..".to_string()),
-            input_schema: serde_json::json!({}),
+            input_schema: serde_json::json!({}).into(),
             cache_control: None,
             hosted: None,
             strict: None,
@@ -2034,7 +2034,7 @@ fn test_write_response_event_citation_start_is_single_object() {
         index: 0,
         delta: crate::codec::ir::IrDelta::CitationsDelta(vec![crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("web_search_result_location".to_string()),
+            kind: Some("web_search_result_location".to_string().into()),
             cited_text: Some("quoted".to_string()),
             title: Some("T".to_string()),
             url: Some("https://x".to_string()),
@@ -4050,7 +4050,7 @@ fn ir_with_tool_choice(tc: Option<crate::codec::ir::IrToolChoice>) -> crate::cod
         tools: vec![crate::codec::ir::IrTool {
             name: "get_weather".to_string(),
             description: None,
-            input_schema: serde_json::json!({}),
+            input_schema: serde_json::json!({}).into(),
             cache_control: None,
 
             hosted: None,
@@ -4359,7 +4359,7 @@ fn response_format_json_schema_round_trips_cohere_shape() {
         .expect("response_format canonicalizes into the typed IR");
     assert!(rf.json, "json_object must set json=true");
     assert_eq!(
-        rf.schema.as_ref(),
+        rf.schema.as_ref().map(crate::codec::ir::IrJson::tree),
         Some(&schema),
         "the schema sits directly under json_schema in Cohere's shape"
     );
@@ -4825,7 +4825,7 @@ fn test_stream_generic_error_finish_pushes_ir_error_event() {
 fn cohere_writer_emits_every_citation_in_a_multi_citation_delta() {
     let cit = |url: &str| crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some("web_search_result_location".to_string().into()),
         cited_text: Some("quoted".to_string()),
         title: Some("t".to_string()),
         url: Some(url.to_string()),

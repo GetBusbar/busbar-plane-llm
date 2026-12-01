@@ -264,7 +264,7 @@ fn assert_carriage(upstream: &str, stream: &[u8], body: &Value) {
     let answer: String = text
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))
-        .filter_map(|data| tree::try_read(data))
+        .filter_map(tree::try_read)
         .filter_map(|frame| frame["delta"]["text"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(answer, TEXT, "{text}");
