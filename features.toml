@@ -1,0 +1,214 @@
+# What this plane supports, as claimed (busbar.plane.features/1; busbar-release docs/CONFORMANCE-FEATURES.md).
+# busbar-conformance runs third-party conformance cases for exactly these features. A case judging an unclaimed
+# feature does not count and is published as unclaimed.
+# Ids and claims follow the claimed-surface proposal of 30 Nov (W9X-C) and the owner's rulings that day. A claimed
+# feature no third-party suite exists for stays claimed: busbar-release records it as no_third_party_suite (an absent
+# row stands for it), outside conformance, and our own Rust tests cover it. Features not claimed are listed at the end.
+schema = "busbar.plane.features/1"
+plane = "llm"
+
+[[feature]]
+id = "llm.openai.chat_completions"
+description = "POST /v1/chat/completions, buffered"
+claimed_in = ["docs/protocols.md:93", "docs/protocols.md:169-200", "marketing:website/src/pages/planes/llm.astro"]
+
+[[feature]]
+id = "llm.openai.chat_completions.stream"
+description = "POST /v1/chat/completions streamed as SSE ending in [DONE]"
+claimed_in = ["docs/protocols.md:203"]
+
+[[feature]]
+id = "llm.openai.chat_completions.stream_usage"
+description = "stream_options.include_usage is honored"
+claimed_in = ["docs/protocols.md:629"]
+
+[[feature]]
+id = "llm.openai.chat_completions.tools"
+description = "Chat Completions tool definitions, calls and results, buffered and streamed"
+claimed_in = ["docs/protocols.md:590-591", "docs/protocols.md:608"]
+
+[[feature]]
+id = "llm.openai.chat_completions.structured_output"
+description = "Chat Completions response_format with json_schema"
+claimed_in = ["docs/protocols.md:595"]
+
+[[feature]]
+id = "llm.openai.chat_completions.vision"
+description = "Chat Completions image blocks"
+claimed_in = ["docs/protocols.md:592"]
+
+[[feature]]
+id = "llm.openai.chat_completions.reasoning"
+description = "Chat Completions reasoning effort and budgets on a lane declaring reasoning: true"
+claimed_in = ["docs/protocols.md:633", "docs/protocols.md:646"]
+
+[[feature]]
+id = "llm.openai.chat_completions.logprobs"
+description = "Chat Completions logprobs and top_logprobs"
+claimed_in = ["docs/protocols.md:626"]
+
+[[feature]]
+id = "llm.openai.chat_completions.audio_input"
+description = "Chat Completions input_audio attachments"
+claimed_in = ["docs/protocols.md:566", "docs/protocols.md:593"]
+
+[[feature]]
+id = "llm.openai.embeddings"
+description = "POST /v1/embeddings"
+claimed_in = ["docs/protocols.md:424", "docs/protocols.md:438", "marketing:website/src/pages/planes/llm.astro"]
+
+[[feature]]
+id = "llm.openai.moderations"
+description = "POST /v1/moderations"
+claimed_in = ["docs/protocols.md:425", "docs/protocols.md:438"]
+
+[[feature]]
+id = "llm.openai.images.generations"
+description = "POST /v1/images/generations"
+claimed_in = ["docs/protocols.md:426", "docs/protocols.md:438", "docs/protocols.md:449"]
+
+[[feature]]
+id = "llm.openai.audio.transcriptions"
+description = "POST /v1/audio/transcriptions"
+claimed_in = ["docs/protocols.md:427", "docs/protocols.md:438"]
+
+[[feature]]
+id = "llm.openai.audio.translations"
+description = "POST /v1/audio/translations"
+claimed_in = ["docs/protocols.md:413", "docs/protocols.md:438"]
+
+[[feature]]
+id = "llm.openai.audio.speech"
+description = "POST /v1/audio/speech"
+claimed_in = ["docs/protocols.md:427", "docs/protocols.md:438"]
+
+[[feature]]
+id = "llm.openai.models.list"
+description = "GET /v1/models"
+claimed_in = ["marketing:website/src/content/docs/docs/coding-agents.md:30", "marketing:website/src/content/docs/docs/coding-agents.md:103"]
+
+[[feature]]
+id = "llm.openai.errors"
+description = "Native error envelope; an operation the backend lacks returns a clean 404 in the caller's dialect"
+claimed_in = ["docs/protocols.md:443-445", "docs/protocols.md:366-411"]
+
+[[feature]]
+id = "llm.openai.models.codex_catalog"
+description = "GET /v1/models?catalog=codex"
+claimed_in = ["docs/codex-catalog.md:4"]
+
+[[feature]]
+id = "llm.responses.create"
+description = "POST /v1/responses"
+claimed_in = ["docs/protocols.md:98", "docs/protocols.md:207-221", "marketing:website/src/pages/planes/llm.astro"]
+
+[[feature]]
+id = "llm.responses.stream"
+description = "Responses streaming: the full lifecycle event set with contiguous sequence_number"
+claimed_in = ["docs/protocols.md:227"]
+
+[[feature]]
+id = "llm.responses.tools"
+description = "Responses function tools, buffered and streamed"
+claimed_in = ["docs/protocols.md:590", "docs/protocols.md:650", "README.md"]
+
+[[feature]]
+id = "llm.responses.structured_output"
+description = "Responses structured output"
+claimed_in = ["docs/protocols.md:595"]
+
+[[feature]]
+id = "llm.responses.vision"
+description = "Responses image input"
+claimed_in = ["docs/protocols.md:592"]
+
+[[feature]]
+id = "llm.responses.reasoning"
+description = "Responses reasoning.effort"
+claimed_in = ["docs/protocols.md:646"]
+
+[[feature]]
+id = "llm.anthropic.messages"
+description = "POST /{name}/v1/messages"
+claimed_in = ["docs/protocols.md:94", "docs/protocols.md:125-165", "marketing:website/src/pages/planes/llm.astro"]
+
+[[feature]]
+id = "llm.anthropic.messages.stream"
+description = "Anthropic Messages streamed as SSE, including ping"
+claimed_in = ["docs/protocols.md:165", "docs/protocols.md:396-405"]
+
+[[feature]]
+id = "llm.anthropic.messages.count_tokens"
+description = "POST /v1/messages/count_tokens, relayed only to an Anthropic member"
+claimed_in = ["docs/protocols.md:142"]
+
+[[feature]]
+id = "llm.anthropic.models.list"
+description = "Anthropic-shaped GET /v1/models?limit= for Claude Code"
+claimed_in = ["marketing:website/src/content/docs/docs/coding-agents.md:103"]
+
+[[feature]]
+id = "llm.gemini.generate_content"
+description = "Gemini :generateContent on /v1 and /v1beta"
+claimed_in = ["docs/protocols.md:95", "docs/protocols.md:265-304", "marketing:website/src/pages/planes/llm.astro"]
+
+[[feature]]
+id = "llm.gemini.stream_generate_content"
+description = "Gemini :streamGenerateContent, SSE and JSON-array framing"
+claimed_in = ["docs/protocols.md:291-294"]
+
+[[feature]]
+id = "llm.gemini.operations"
+description = "Gemini :embedContent, :batchEmbedContents, :predict (images) and audio on :generateContent"
+claimed_in = ["docs/protocols.md:439"]
+
+[[feature]]
+id = "llm.gemini.interactions"
+description = "Gemini Interactions create, get, cancel, delete and streaming (opt-in)"
+claimed_in = ["README.md:168-172"]
+
+[[feature]]
+id = "llm.bedrock.converse"
+description = "Bedrock /model/{id}/converse and converse-stream, binary eventstream"
+claimed_in = ["docs/protocols.md:96", "docs/protocols.md:306-348", "marketing:website/src/pages/planes/llm.astro"]
+
+[[feature]]
+id = "llm.bedrock.invoke_operations"
+description = "Bedrock /model/{id}/invoke for image, embeddings and rerank"
+claimed_in = ["docs/protocols.md:440"]
+
+[[feature]]
+id = "llm.bedrock.sigv4_ingress"
+description = "Inbound SigV4 through busbar-auth-sigv4"
+claimed_in = ["docs/protocols.md:318-321"]
+
+[[feature]]
+id = "llm.cohere.chat_v2"
+description = "Cohere POST /v2/chat, buffered and streamed"
+claimed_in = ["docs/protocols.md:97", "docs/protocols.md:229-263", "marketing:website/src/pages/planes/llm.astro"]
+
+[[feature]]
+id = "llm.cohere.embed_rerank"
+description = "Cohere POST /v2/embed and /v2/rerank"
+claimed_in = ["docs/protocols.md:424", "docs/protocols.md:428", "docs/protocols.md:441"]
+
+[[feature]]
+id = "llm.agui.run"
+description = "AG-UI 1.0: POST /v1/ag-ui/{pool}"
+claimed_in = ["docs/protocols.md:99", "docs/protocols.md:350-364", "marketing:website/src/data/planes.ts:38"]
+
+[[feature]]
+id = "llm.ui_message_stream"
+description = "Vercel UI Message Stream v1: POST /v1/ui-message-stream/{pool}"
+claimed_in = ["docs/protocols.md:100", "docs/protocols.md:362"]
+
+# Not claimed (decision D7):
+# [[feature]] id = "llm.responses.previous_response_id"    # previous_response_id on native Responses lanes (protocols.md:644)
+# [[feature]] id = "llm.responses.prompt_cache_options"    # prompt_cache_options / prewarm (README)
+# [[feature]] id = "llm.cross_protocol.translation"        # any caller protocol to any provider protocol (protocols.md:885-894)
+# [[feature]] id = "llm.openai.images.generations.stream"  # streamed image generation (not stated)
+# [[feature]] id = "llm.openai.audio.speech.stream"        # streamed speech (not stated)
+# [[feature]] id = "llm.openai.audio.transcriptions.stream" # streamed transcription (not stated)
+# [[feature]] id = "llm.openai.chat_completions.audio_output" # chat audio output (not stated)
+# [[feature]] id = "llm.responses.web_search"              # hosted web search (citations claimed only)
+# Not claimed: llm.openai.models.retrieve (decision D2; the llm-openai-sdk conformance row is dropped, Q2).
