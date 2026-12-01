@@ -273,7 +273,7 @@ pub enum Op {
     Render(Request, u32, Vec<u8>),
 }
 
-fn pairs(fields: &[(&'static str, Vec<u8>)]) -> Vec<Pair<'_>> {
+fn pairs<'a>(fields: &'a [(&'static str, Vec<u8>)]) -> Vec<Pair<'a>> {
     fields
         .iter()
         .map(|(n, v)| Pair {
