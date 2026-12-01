@@ -95,7 +95,7 @@ fn an_sdk_report_carries_pytests_own_counts_and_both_controls() {
         r["suite"]["commit"],
         "bf5a883fbb7b31eedeed348c9056a61e8574ff90"
     );
-    // the first pytest run of the judge's script only: the trailing MCP run (39 passed) is not the count
+    // the judge's scripts/test stops at its first red session (set -e), so the subject leg printed one session
     assert_eq!(r["passed"], 5);
     assert_eq!(r["failed"], 105);
     assert_eq!(r["skipped"], 0);

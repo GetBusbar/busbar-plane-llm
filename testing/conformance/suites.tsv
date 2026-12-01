@@ -1,8 +1,8 @@
-llm-anthropic-sdk	bash testing/conformance/third-party-anthropic.sh
-llm-cohere-sdk	bash testing/conformance/third-party-cohere.sh
-voice-openai-realtime-secrets	bash testing/conformance/third-party-realtime.sh
+llm-anthropic-sdk	CONFORMANCE_SELECTION=select=tests/api_resources/test_messages.py,tests/api_resources/test_models.py::TestModels::test_method_list,tests/api_resources/test_models.py::TestModels::test_method_list_with_all_params,tests/api_resources/test_models.py::TestModels::test_raw_response_list,tests/api_resources/test_models.py::TestModels::test_streaming_response_list,tests/api_resources/test_models.py::TestAsyncModels::test_method_list,tests/api_resources/test_models.py::TestAsyncModels::test_method_list_with_all_params,tests/api_resources/test_models.py::TestAsyncModels::test_raw_response_list,tests/api_resources/test_models.py::TestAsyncModels::test_streaming_response_list bash testing/conformance/third-party-anthropic.sh
+llm-cohere-sdk	CONFORMANCE_SELECTION=select=tests/test_client_v2.py::TestClientV2::test_chat,tests/test_client_v2.py::TestClientV2::test_chat_stream bash testing/conformance/third-party-cohere.sh
+voice-openai-realtime-secrets	CONFORMANCE_SELECTION=preset=full bash testing/conformance/third-party-realtime.sh
 llm-openai-sdk	bash testing/conformance/third-party-openai-sdk.sh
-llm-open-responses	bash testing/conformance/third-party-open-responses.sh
+llm-open-responses	CONFORMANCE_SELECTION=select=basic-response,assistant-phase,response-output-phase-schema,system-prompt,multi-turn,streaming-response,tool-calling,image-input bash testing/conformance/third-party-open-responses.sh
 llm-comply	bash testing/conformance/third-party-llm-comply.sh
-llm-openai-compat	bash testing/conformance/external-openai.sh
+llm-openai-compat	CONFORMANCE_SELECTION=preset=full bash testing/conformance/external-openai.sh
 models-browser-streams	bash testing/conformance/browser-streams.sh

@@ -212,16 +212,37 @@ tp_report() { # tp_report <suite name> <version> <commit> <passed> <failed> <ski
     "$1" "$2" "$3" "$4" "$7" "$5" "$6" "$8" "$9" > "$CONFORMANCE_OUT/report.json"
 }
 
-tp_pytest_count() { # tp_pytest_count <log>: "<passed> <failed+errors> <skipped> <total>" of the first pytest summary line (deselected ids did not run: not in the total)
-  local line p f s e x
-  line=$(sed 's/\x1b\[[0-9;]*m//g' "$1" | grep -E '^=+ .* in [0-9.]+s' | head -1 || true)
-  p=$(printf '%s' "$line" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' || true)
-  f=$(printf '%s' "$line" | grep -oE '[0-9]+ failed' | grep -oE '[0-9]+' || true)
-  e=$(printf '%s' "$line" | grep -oE '[0-9]+ errors?' | grep -oE '[0-9]+' || true)
-  s=$(printf '%s' "$line" | grep -oE '[0-9]+ skipped' | grep -oE '[0-9]+' || true)
-  x=$(printf '%s' "$line" | grep -oE '[0-9]+ (xfailed|xpassed)' | grep -oE '[0-9]+' | paste -sd+ - || true)
-  p=${p:-0}; f=$(( ${f:-0} + ${e:-0} )); s=${s:-0}
-  echo "$p $f $s $(( p + f + s + ${x:-0} ))"
+tp_pytest_count() { # tp_pytest_count <log>: "<passed> <failed+errors> <skipped> <total> <sessions>", summed over EVERY pytest
+  # session the judge's script printed (a vendor scripts/test runs several: Pydantic v2 and v1, one per Python, its own
+  # extra MCP run); each session's final `=== ... in 9.1s ===` line is read. Deselected ids did not run: not in the total.
+  local line p=0 f=0 s=0 x=0 n=0 c
+  while IFS= read -r line; do
+    n=$((n + 1))
+    for c in $(printf '%s' "$line" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' || true); do p=$((p + c)); done
+    for c in $(printf '%s' "$line" | grep -oE '[0-9]+ (failed|errors?)' | grep -oE '[0-9]+' || true); do f=$((f + c)); done
+    for c in $(printf '%s' "$line" | grep -oE '[0-9]+ skipped' | grep -oE '[0-9]+' || true); do s=$((s + c)); done
+    for c in $(printf '%s' "$line" | grep -oE '[0-9]+ (xfailed|xpassed)' | grep -oE '[0-9]+' || true); do x=$((x + c)); done
+  done < <(sed 's/\x1b\[[0-9;]*m//g' "$1" | grep -E '^=+ .* in [0-9.]+s' || true)
+  echo "$p $f $s $(( p + f + s + x )) $n"
+}
+
+tp_selection() { # tp_selection <pytest|open-responses|tester>: the pin row's selection cell (CONFORMANCE_SELECTION: the
+  # product driver passes busbar-release product-suites.tsv `selection` verbatim; a gate row states it in suites.tsv) as
+  # the judge's OWN selection arguments, in the array TP_SEL. `-` or empty: everything the judge runs. A cell the judge
+  # has no argument for is refused: the launcher never substitutes a list of its own.
+  local cell="${CONFORMANCE_SELECTION:-}" ids
+  TP_SEL=()
+  case "$1:$cell" in
+    pytest:select=?* | pytest:deselect=?* | open-responses:select=?* | tester:select=?* | tester:preset=?*) ids=${cell#*=} ;;
+    pytest: | pytest:- | open-responses: | open-responses:-) return 0 ;;
+    *) tp_die "selection \`$cell\` is not one the $1 judge takes" ;;
+  esac
+  case "$1:$cell" in
+    pytest:select=*) IFS=, read -r -a TP_SEL <<< "$ids" ;;
+    pytest:deselect=*) local i; IFS=, read -r -a i <<< "$ids"; for ids in "${i[@]}"; do TP_SEL+=(--deselect "$ids"); done ;;
+    open-responses:*) TP_SEL=(--filter "$ids") ;;
+    tester:*) TP_SEL=(--suites "$ids") ;;
+  esac
 }
 
 # beranekio/openai-compatibility-tester at the pin of plane-models testing/external-compatibility/judges.json, built

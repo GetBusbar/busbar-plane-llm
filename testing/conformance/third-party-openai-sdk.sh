@@ -84,7 +84,7 @@ done
 
 leg() { # leg <name> <base url>: the judge's own command, one run
   ( cd "$SDK" && TEST_API_BASE_URL="$2" ./scripts/test "${SELECT[@]}" -rA ) > "$CONFORMANCE_OUT/$1.log" 2>&1 || true
-  read -r P F S T <<< "$(tp_pytest_count "$CONFORMANCE_OUT/$1.log")"
+  read -r P F S T N <<< "$(tp_pytest_count "$CONFORMANCE_OUT/$1.log")"
   tp_result "$1" "$P" "$F" "$T" "$CONFORMANCE_OUT/$1.log"
   eval "$1_P=$P $1_F=$F $1_S=$S $1_T=$T"
 }
