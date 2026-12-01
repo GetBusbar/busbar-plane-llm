@@ -187,3 +187,143 @@ fn the_openai_compatibility_row_does_not_exec_a_tool_by_bare_name() {
         "the gate provides no BUSBAR_LABEL"
     );
 }
+
+// ------------------------------------------------------------------------------------------------
+// Pristine runs (conformance-integrity audit P2, M6, M7): the judge runs as its authors define it, with the pin
+// row's selection passed verbatim as its own selection argument, and every session its script prints is read.
+// ------------------------------------------------------------------------------------------------
+
+/// The launchers whose judge takes the row's selection (busbar-release product-suites.tsv `selection`, which the
+/// product driver passes as CONFORMANCE_SELECTION; a gate row states it in suites.tsv).
+const SELECTING: [&str; 5] = [
+    "third-party-anthropic.sh",
+    "third-party-cohere.sh",
+    "third-party-open-responses.sh",
+    "external-openai.sh",
+    "third-party-realtime.sh",
+];
+
+/// A launcher's lines that are not comments.
+fn code(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect()
+}
+
+#[test]
+fn launchers_pass_the_rows_selection_verbatim_with_no_case_list_of_their_own() {
+    for file in SELECTING {
+        let text = launcher(file);
+        let lines = code(&text);
+        assert!(
+            lines.iter().any(|l| l.contains("tp_selection ")),
+            "{file}: the judge's selection must come from CONFORMANCE_SELECTION (tp_selection), not the launcher"
+        );
+        for own in [
+            "--deselect",
+            "UV_PYTHON=",
+            "UV_PYTHON='",
+            "ROSTER=",
+            "SUITES=",
+            "HTTP_IDS=",
+            "WS_IDS=",
+            "IDS=(",
+            "WANT=",
+            "--filter \"$FILTER\"",
+        ] {
+            if let Some(l) = lines.iter().find(|l| l.contains(own)) {
+                panic!("{file}: a case list or run variant of the launcher's own (`{own}`): {l}");
+            }
+        }
+    }
+}
+
+/// `tp_selection <kind>` with CONFORMANCE_SELECTION=`cell`: the judge's arguments, one per line, or None when refused.
+fn selection_of(kind: &str, cell: &str) -> Option<String> {
+    let run = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "set -euo pipefail\nunset TP_HOME\n. \"$LIB/third-party-lib.sh\"\ntp_selection {kind}\nprintf '%s\\n' \"${{TP_SEL[@]+${{TP_SEL[@]}}}}\"\n"
+        ))
+        .env("LIB", conformance())
+        .env("CONFORMANCE_SELECTION", cell)
+        .output()
+        .expect("bash runs");
+    run.status
+        .success()
+        .then(|| String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
+#[test]
+fn the_rows_selection_cell_becomes_the_judges_own_selection_argument() {
+    assert_eq!(
+        selection_of("pytest", "select=tests/a.py,tests/b.py::T::t").as_deref(),
+        Some("tests/a.py\ntests/b.py::T::t\n")
+    );
+    assert_eq!(
+        selection_of("pytest", "deselect=tests/a.py::x").as_deref(),
+        Some("--deselect\ntests/a.py::x\n")
+    );
+    assert_eq!(selection_of("pytest", "-").as_deref(), Some("\n"));
+    assert_eq!(selection_of("pytest", "").as_deref(), Some("\n"));
+    assert_eq!(
+        selection_of("open-responses", "select=basic-response,multi-turn").as_deref(),
+        Some("--filter\nbasic-response,multi-turn\n")
+    );
+    assert_eq!(selection_of("open-responses", "-").as_deref(), Some("\n"));
+    assert_eq!(
+        selection_of("tester", "preset=full").as_deref(),
+        Some("--suites\nfull\n")
+    );
+    assert_eq!(
+        selection_of("tester", "select=models,responses").as_deref(),
+        Some("--suites\nmodels,responses\n")
+    );
+    // a cell the judge has no argument for is refused, never run as something else
+    assert_eq!(selection_of("tester", "-"), None);
+    assert_eq!(selection_of("pytest", "preset=full"), None);
+    assert_eq!(selection_of("open-responses", "deselect=x"), None);
+    assert_eq!(selection_of("pytest", "revision=2025-11-25"), None);
+}
+
+#[test]
+fn every_gate_row_with_a_selecting_judge_states_its_selection() {
+    let table = launcher("suites.tsv");
+    for file in SELECTING {
+        let row = table
+            .lines()
+            .find(|l| !l.starts_with('#') && l.ends_with(file))
+            .unwrap_or_else(|| panic!("suites.tsv has a row for {file}"));
+        let cmd = row.split_once('\t').expect("id TAB command").1;
+        assert!(
+            cmd.starts_with("CONFORMANCE_SELECTION="),
+            "{file}: the gate row runs the judge with no stated selection: {cmd}"
+        );
+    }
+    // the beranekio rows run the tester's own full preset, as the product row llm-openai does
+    for file in ["external-openai.sh", "third-party-realtime.sh"] {
+        assert!(
+            table
+                .lines()
+                .any(|l| l.ends_with(file)
+                    && l.contains("\tCONFORMANCE_SELECTION=preset=full bash ")),
+            "{file}: the gate row runs the tester's own `full` preset"
+        );
+    }
+}
+
+#[test]
+fn every_session_the_judges_script_prints_is_counted() {
+    // the control capture holds two sessions of the judge's scripts/test: 110 passed, then its MCP run, 39 passed
+    let r = report_of(
+        "sessions",
+        r#"
+read -r p f s t n <<< "$(tp_pytest_count "$F/pytest-control.log")"
+[ "$n" = 2 ] || { echo "sessions read: $n" >&2; exit 1; }
+tp_report x v c "$p" "$f" "$s" "$t" pass not-run
+"#,
+    );
+    assert_eq!(r["passed"], 149);
+    assert_eq!(r["failed"], 0);
+    assert_eq!(r["total"], 149);
+}
