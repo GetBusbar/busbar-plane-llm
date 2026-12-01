@@ -512,7 +512,7 @@ impl ProtocolReader for OpenAiReader {
             };
             let usage = chunk_usage.unwrap_or_else(|| empty_stream_usage(data));
             if let Err(detail) = finish_chat_stream(state, reason, usage, out) {
-                return refuse_tool_stream(state, detail, out);
+                refuse_tool_stream(state, detail, out);
             }
         } else if let Some(usage) = chunk_usage {
             out.push(usage_delta(None, usage));
