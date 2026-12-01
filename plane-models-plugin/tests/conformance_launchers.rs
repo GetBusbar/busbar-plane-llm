@@ -85,14 +85,15 @@ fn the_open_responses_caller_key_is_never_a_command_line_argument() {
     );
 }
 
-/// `tp_selection` of third-party-lib.sh with CONFORMANCE_SELECTION set to `selection` (None: unset): the selected ids,
-/// one per line, or the launcher's refusal.
-fn selection(selection: Option<&str>) -> Result<Vec<String>, String> {
+/// `tp_selection <kind>` of third-party-lib.sh with CONFORMANCE_SELECTION set to `selection` (None: unset): the
+/// judge's own selection arguments, one per line, or the launcher's refusal.
+fn selection(kind: &str, selection: Option<&str>) -> Result<Vec<String>, String> {
     let mut cmd = std::process::Command::new("bash");
     cmd.arg("-c")
-        .arg(r#". "$1/third-party-lib.sh" && tp_selection && for id in ${TP_SELECTED[@]+"${TP_SELECTED[@]}"}; do printf '%s\n' "$id"; done"#)
+        .arg(r#". "$1/third-party-lib.sh" && tp_selection "$2" && for a in ${TP_SEL[@]+"${TP_SEL[@]}"}; do printf '%s\n' "$a"; done"#)
         .arg("selection")
         .arg(conformance())
+        .arg(kind)
         .env_remove("CONFORMANCE_SELECTION");
     if let Some(s) = selection {
         cmd.env("CONFORMANCE_SELECTION", s);
@@ -111,28 +112,41 @@ fn selection(selection: Option<&str>) -> Result<Vec<String>, String> {
 #[test]
 fn a_launcher_runs_the_rows_selection_and_nothing_of_its_own() {
     // OWNER RULING D1: a third-party row may select the claimed ids (`select=a,b,...`); the product driver hands the
-    // row's selection cell to the launcher verbatim as CONFORMANCE_SELECTION (`-` arrives empty), and the launcher runs
-    // exactly that. Empty or unset: the launcher's own selection (today's --filter / --deselect) still applies.
-    assert_eq!(selection(None), Ok(vec![]));
-    assert_eq!(selection(Some("")), Ok(vec![]));
-    assert_eq!(selection(Some("-")), Ok(vec![]));
+    // row's selection cell to the launcher verbatim as CONFORMANCE_SELECTION (`-` arrives empty), and the launcher
+    // passes exactly that as the judge's own selection argument. Empty or unset: everything the judge runs; the
+    // launcher has no selection of its own (conformance-integrity P2).
+    assert_eq!(selection("pytest", None), Ok(vec![]));
+    assert_eq!(selection("pytest", Some("")), Ok(vec![]));
+    assert_eq!(selection("open-responses", Some("-")), Ok(vec![]));
     assert_eq!(
-        selection(Some("select=basic-response,multi-turn")),
-        Ok(vec!["basic-response".to_owned(), "multi-turn".to_owned()])
+        selection("open-responses", Some("select=basic-response,multi-turn")),
+        Ok(vec![
+            "--filter".to_owned(),
+            "basic-response,multi-turn".to_owned()
+        ])
     );
     assert_eq!(
-        selection(Some(
-            "select=tests/api_resources/test_messages.py,tests/api_resources/test_models.py::TestModels::test_method_list"
-        )),
+        selection(
+            "pytest",
+            Some(
+                "select=tests/api_resources/test_messages.py,tests/api_resources/test_models.py::TestModels::test_method_list"
+            )
+        ),
         Ok(vec![
             "tests/api_resources/test_messages.py".to_owned(),
             "tests/api_resources/test_models.py::TestModels::test_method_list".to_owned()
         ])
     );
-    for bad in ["deselect=a", "select=", "select=a,,b", "a,b"] {
+    for (kind, bad) in [
+        ("open-responses", "deselect=a"),
+        ("pytest", "select="),
+        ("pytest", "select=a,,b"),
+        ("pytest", "a,b"),
+        ("tester", "-"),
+    ] {
         assert!(
-            selection(Some(bad)).is_err(),
-            "{bad:?} is not a selection a launcher can run"
+            selection(kind, Some(bad)).is_err(),
+            "{bad:?} is not a selection the {kind} judge can run"
         );
     }
     for name in ["third-party-open-responses.sh", "third-party-anthropic.sh"] {

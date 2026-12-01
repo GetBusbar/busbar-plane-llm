@@ -19,7 +19,3 @@ with snapshots will continue to run, but snapshot(x) will only return x and
 inline-snapshot will not be able to fix snapshots or generate reports.
 =========================== short test summary info ============================
 ======================== 105 failed, 5 passed in 7.68s ========================
-==> Running MCP tests with mcp v2
-============================= test session starts ==============================
-platform linux -- Python 3.14.10, pytest-9.0.3, pluggy-1.6.0
-============================== 39 passed in 8.23s ==============================

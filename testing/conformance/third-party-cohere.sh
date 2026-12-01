@@ -4,9 +4,9 @@
 # build machine (the conformance-product job). Third-party suites are exempt from the no-Python rule only there.
 #
 # Judge: cohere-ai/cohere-python 7.3.3 (9e042ec65c7b9620b6b0566e55d129649d165b8a, MIT; Fern), its own
-#   CO_API_URL=<address> CO_API_KEY=<key> poetry run pytest -rA \
-#     tests/test_client_v2.py::TestClientV2::test_chat tests/test_client_v2.py::TestClientV2::test_chat_stream
-# (node ids, so the upstream-skipped tests are not counted as skips). A weak judge, stated as such: test_chat checks
+#   CO_API_URL=<address> CO_API_KEY=<key> poetry run pytest -rA <the row's node ids>
+# (busbar-release product-suites.tsv llm-cohere: tests/test_client_v2.py::TestClientV2::test_chat and test_chat_stream;
+# node ids, so the upstream-skipped tests are not counted as skips). A weak judge, stated as such: test_chat checks
 # only that the response deserializes; test_chat_stream asserts the five v2 stream events. The pool is
 # `command-a-03-2025`; its provider is the beranekio mockserver (OpenAI Chat) at the pin of judges.json.
 # Legs: NEGATIVE CONTROL (a peer that answers 404 to every call, which must grade red) and SUBJECT. There is NO
@@ -29,11 +29,12 @@ command -v poetry > /dev/null || uv tool install poetry==2.5.2 --exclude-newer 2
 ( cd "$SDK" && poetry install --no-interaction > "$CONFORMANCE_OUT/poetry-deps.log" 2>&1 )
 
 DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); UP=$((TP_PORT_BASE + 2)); PEER=$((TP_PORT_BASE + 3))
-IDS=(tests/test_client_v2.py::TestClientV2::test_chat tests/test_client_v2.py::TestClientV2::test_chat_stream)
+# the node ids are the pin row's selection (CONFORMANCE_SELECTION; the gate row states it in suites.tsv), passed verbatim
+tp_selection pytest
 
 leg() { # leg <name> <base url> <key>: the judge's own command, one run
-  ( cd "$SDK" && CO_API_URL="$2" CO_API_KEY="$3" poetry run pytest -rA "${IDS[@]}" ) > "$CONFORMANCE_OUT/$1.log" 2>&1 || true
-  read -r P F S T <<< "$(tp_pytest_count "$CONFORMANCE_OUT/$1.log")"
+  ( cd "$SDK" && CO_API_URL="$2" CO_API_KEY="$3" poetry run pytest -rA "${TP_SEL[@]+${TP_SEL[@]}}" ) > "$CONFORMANCE_OUT/$1.log" 2>&1 || true
+  read -r P F S T N <<< "$(tp_pytest_count "$CONFORMANCE_OUT/$1.log")"
   tp_result "$1" "$P" "$F" "$T" "$CONFORMANCE_OUT/$1.log"
   eval "$1_P=$P $1_F=$F $1_S=$S $1_T=$T"
 }

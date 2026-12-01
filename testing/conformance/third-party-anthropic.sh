@@ -5,8 +5,12 @@
 # rule only there; this launcher is never run on a developer's Mac.
 #
 # Judge: anthropics/anthropic-sdk-python v2.11.0 (bf5a883fbb7b31eedeed348c9056a61e8574ff90, MIT; Stainless), its own
-#   UV_PYTHON='>=3.14.0' ./scripts/test tests/api_resources/test_messages.py tests/api_resources/test_models.py
-# with TEST_API_BASE_URL pointed at the address under test (loose and strict response validation, sync and async).
+#   ./scripts/test <the row's selection> -rA
+# exactly as upstream defines it, with TEST_API_BASE_URL pointed at the address under test (loose and strict response
+# validation, sync and async). UV_PYTHON is NOT set, so the script runs every session it defines: for Python >=3.10.0
+# Pydantic v2 and Pydantic v1, for Python >=3.14.0 Pydantic v2 and its mcp v2 run. Every session it prints is counted.
+# The selection is the pin row's (CONFORMANCE_SELECTION, busbar-release product-suites.tsv; the gate row states the
+# same in suites.tsv), passed verbatim as pytest node ids: the launcher keeps no case list and deselects nothing.
 # Its upstream is the SDK's own mock server (Steady @stdy/cli 0.22.2 from scripts/mock-lock.json, serving
 # scripts/mock-spec.json.gz, started with the arguments of scripts/mock), so Steady also validates the engine's egress
 # request against the spec. The SDK sends a fixed `x-api-key` (tests/conftest.py) and clears ANTHROPIC_* from the
@@ -14,8 +18,8 @@
 # caller key minted at run time, granted exactly the pools of the models the tests send (claude-opus-5-5,
 # model_id from test_models.py, and the SDK's DEPRECATED_MODELS, which test_deprecated_model_warning sends).
 # Three legs, as every suite: CONTROL (the judge against its own mock), NEGATIVE CONTROL (a peer that answers 404 to
-# every call, which must grade red), SUBJECT (the judge through the proxy to the engine). Counts are the first pytest
-# run of the judge's script (the selected files); the script's own extra mcp run is not part of the count.
+# every call, which must grade red), SUBJECT (the judge through the proxy to the engine). Counts are every pytest
+# session the judge's script prints, summed (its mcp v2 run too); the script stops at its first red session (set -e).
 # The mock is started here with the script's own steps, not by scripts/mock, because that script ends with a recursive
 # forced delete of its temporary directory.
 set -euo pipefail
@@ -26,9 +30,9 @@ tp_setup "${CONFORMANCE_SUITE:-llm-anthropic-sdk}"
 SDK="$TP_HOME/src/anthropic-sdk"
 SDK=$(tp_source anthropic-sdk "$SDK" https://github.com/anthropics/anthropic-sdk-python bf5a883fbb7b31eedeed348c9056a61e8574ff90)
 tp_uv anthropic-sdk
-# the judge asks for an interpreter >= 3.14.0; with none installed uv fetches the newest, on which the SDK's pinned wheels do not build
-# 3.15 has no wheels for the pinned dependencies, so only 3.14 is installed in this uv home and no download is allowed
-uv python install 3.14 > "$CONFORMANCE_OUT/interpreter-install.log" 2>&1
+# the judge's script asks uv for Python >=3.10.0 and >=3.14.0 (PY_VERSION_MIN and PY_VERSION_MAX); both are installed in this
+# uv home and nothing else is fetched. 3.15 has no wheels for the pinned dependencies, so it is removed if present.
+uv python install 3.10 3.14 > "$CONFORMANCE_OUT/interpreter-install.log" 2>&1
 uv python uninstall 3.15 >> "$CONFORMANCE_OUT/interpreter-install.log" 2>&1 || true
 export UV_PYTHON_DOWNLOADS=never
 MOCK=$((TP_PORT_BASE + 12)); PROXY=$((TP_PORT_BASE + 10)); DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); PEER=$((TP_PORT_BASE + 11))
@@ -55,27 +59,15 @@ TP_PIDS="$TP_PIDS $!"
 tp_wait_http "http://127.0.0.1:$MOCK/_x-steady/health" 60 || tp_die "the SDK's mock server did not come up (log $CONFORMANCE_OUT/steady.log)"
 
 
-# The 5 parametrizations of test_path_params_retrieve (sync loose/strict, async loose/strict/aiohttp) raise in the
-# client before any request (an empty model_id), so they pass against the 404 peer and judge no server: without a
-# row selection they are deselected by node id on all three legs (a selection argument, not an edit of the judge; card
-# CF-ANTH-RERUN). When the row selects (CONFORMANCE_SELECTION, OWNER RULING D1: the claimed node ids), the judge runs
-# exactly those and nothing is deselected here.
 # `-rA` only asks pytest to name every case in its summary (busbar-conformance reads the legs case by case).
-tp_selection
-if [ "${#TP_SELECTED[@]}" -gt 0 ]; then
-  SELECT=("${TP_SELECTED[@]}")
-else
-  SELECT=(tests/api_resources/test_messages.py tests/api_resources/test_models.py
-    --deselect tests/api_resources/test_models.py::TestModels::test_path_params_retrieve
-    --deselect tests/api_resources/test_models.py::TestAsyncModels::test_path_params_retrieve)
-fi
+tp_selection pytest
 
 leg() { # leg <name> <base url>: the judge's own command, one run
-  ( cd "$SDK" && TEST_API_BASE_URL="$2" UV_PYTHON='>=3.14.0' ./scripts/test "${SELECT[@]}" -rA ) \
+  ( cd "$SDK" && TEST_API_BASE_URL="$2" ./scripts/test "${TP_SEL[@]+${TP_SEL[@]}}" -rA ) \
     > "$CONFORMANCE_OUT/$1.log" 2>&1 || true
-  read -r P F S T <<< "$(tp_pytest_count "$CONFORMANCE_OUT/$1.log")"
+  read -r P F S T N <<< "$(tp_pytest_count "$CONFORMANCE_OUT/$1.log")"
   tp_result "$1" "$P" "$F" "$T" "$CONFORMANCE_OUT/$1.log"
-  eval "$1_P=$P $1_F=$F $1_S=$S $1_T=$T"
+  eval "$1_P=$P $1_F=$F $1_S=$S $1_T=$T $1_N=$N"
 }
 
 leg control "http://127.0.0.1:$MOCK"
