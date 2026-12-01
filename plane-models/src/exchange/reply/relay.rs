@@ -395,7 +395,12 @@ impl Relay {
                 scan.feed(chunk);
             }
             let cap = self.translate_cap;
-            let available = cap.saturating_sub(self.nonstream_buf.len());
+            // A held buffer released at its cap is moved out, so a truncated tap holds no more.
+            let available = if self.nonstream_buf_truncated {
+                0
+            } else {
+                cap.saturating_sub(self.nonstream_buf.len())
+            };
             self.nonstream_buf
                 .extend_from_slice(&chunk[..chunk.len().min(available)]);
             if chunk.len() > available && !self.nonstream_buf_truncated {
@@ -407,7 +412,8 @@ impl Relay {
                     return (Fed::Nothing, false);
                 }
                 self.defer_nonstream = false;
-                let mut released = self.nonstream_buf.clone();
+                // What the tap held up to its cap goes out as it is: the buffer is moved, not copied.
+                let mut released = std::mem::take(&mut self.nonstream_buf);
                 released.extend_from_slice(&chunk[available..]);
                 return (Fed::Bytes(Cow::Owned(released)), truncated_now);
             }
@@ -1201,3 +1207,7 @@ mod cut_short_depth_golden_tests {
         assert!(!cut_short("[".repeat(129).as_bytes()));
     }
 }
+
+#[cfg(test)]
+#[path = "relay_hotpath_tests.rs"]
+mod hotpath_tests;

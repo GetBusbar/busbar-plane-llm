@@ -173,9 +173,27 @@ fn relays_json(ingress: &str, content_type: &str) -> bool {
         || super::arrive::json_or_unspecified(crate::codec::ir::media_type_essence(content_type))
 }
 
+/// A far end's reshape members, built once: they are fixed by its dialect, so a request reads them.
+///
+/// A dialect is told apart by name, in the order of [`DECLS`].
+fn path_base_members(far: &ProtocolDecl) -> &'static [(String, Option<Vec<u8>>)] {
+    static RESHAPES: std::sync::OnceLock<Vec<std::sync::OnceLock<Vec<(String, Option<Vec<u8>>)>>>> =
+        std::sync::OnceLock::new();
+    let slots = RESHAPES.get_or_init(|| DECLS.iter().map(|_| std::sync::OnceLock::new()).collect());
+    DECLS
+        .iter()
+        .position(|d| d.name == far.name)
+        .and_then(|i| slots.get(i))
+        .map_or(&[][..], |slot| {
+            slot.get_or_init(|| build_path_base_members(far)).as_slice()
+        })
+}
+
 /// The members a far end at a `path_base` needs reshaped, read off its own writer: each member the
 /// reshape removes and each it sets (Claude-on-Vertex: no `model`, an `anthropic_version`).
-fn path_base_members(far: &ProtocolDecl) -> Vec<(String, Option<Vec<u8>>)> {
+fn build_path_base_members(far: &ProtocolDecl) -> Vec<(String, Option<Vec<u8>>)> {
+    #[cfg(test)]
+    super::work::bump(&super::work::RESHAPE_BUILDS);
     let mut probe = serde_json::json!({ "model": "" });
     let reshaped = far
         .dialect()
@@ -443,6 +461,8 @@ fn relay_gemini_batch_models(
     if cuts.is_empty() {
         return Ok(());
     }
+    #[cfg(test)]
+    super::work::bump(&super::work::MODEL_ENCODES);
     let replacement =
         serde_json::to_vec(&format!("models/{wire_model}")).map_err(|_| internal(PROTO_GEMINI))?;
     // All bytes outside the cuts, including the trailing bytes, stay on the wire.
@@ -466,6 +486,25 @@ fn relay_gemini_batch_models(
     translated.bytes = Cow::Owned(out);
     translated.pristine = false;
     Ok(())
+}
+
+/// The room for a wire model's JSON spelling on the stack.
+const INLINE_MODEL: usize = 96;
+
+/// The JSON spelling of `model` (as serde_json writes the string) in `buf`, for a model of plain
+/// printable ASCII that needs no escape and fits; `None` for any other, which is encoded.
+fn spell_inline<'b>(model: &str, buf: &'b mut [u8; INLINE_MODEL]) -> Option<&'b [u8]> {
+    let bytes = model.as_bytes();
+    let plain = bytes
+        .iter()
+        .all(|b| (0x20..0x7f).contains(b) && *b != b'"' && *b != b'\\');
+    if !plain || bytes.len() + 2 > buf.len() {
+        return None;
+    }
+    buf[0] = b'"';
+    buf[1..=bytes.len()].copy_from_slice(bytes);
+    buf[bytes.len() + 1] = b'"';
+    Some(&buf[..bytes.len() + 2])
 }
 
 /// The relay of one same-dialect body: the caller's bytes with the governed splices only, each a
@@ -526,7 +565,15 @@ pub fn relay_request<'a>(
     if !far.has_model_in_url && lane.path_base.is_none() && scan.needs_no_splice() {
         return Ok(unchanged);
     }
-    let model = serde_json::to_vec(lane.wire_model).unwrap_or_default();
+    let mut inline = [0u8; INLINE_MODEL];
+    let model: Cow<'_, [u8]> = match spell_inline(lane.wire_model, &mut inline) {
+        Some(spelled) => Cow::Borrowed(spelled),
+        None => {
+            #[cfg(test)]
+            super::work::bump(&super::work::MODEL_ENCODES);
+            Cow::Owned(serde_json::to_vec(lane.wire_model).unwrap_or_default())
+        }
+    };
     if !far.has_model_in_url && lane.path_base.is_none() {
         if let Some(spliced) = splice_model_only(hop_bytes, &model) {
             return Ok(match spliced {
@@ -538,10 +585,10 @@ pub fn relay_request<'a>(
             });
         }
     }
-    let reshape = if lane.path_base.is_some() {
+    let reshape: &[(String, Option<Vec<u8>>)] = if lane.path_base.is_some() {
         path_base_members(far)
     } else {
-        Vec::new()
+        &[]
     };
     let mut edits: Vec<Edit<'_>> = DECLS
         .iter()
@@ -552,9 +599,9 @@ pub fn relay_request<'a>(
         edits.push(Edit::Remove("stream"));
         edits.push(Edit::Remove("model"));
     } else {
-        edits.push(Edit::Set("model", Cow::Borrowed(&model)));
+        edits.push(Edit::Set("model", Cow::Borrowed(&*model)));
     }
-    for (k, v) in &reshape {
+    for (k, v) in reshape {
         edits.push(match v {
             Some(v) => Edit::Set(k, Cow::Borrowed(v)),
             None => Edit::Remove(k),

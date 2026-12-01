@@ -243,3 +243,7 @@ mod regression_refusal_statuses;
 #[cfg(test)]
 #[path = "tests/wire_cells.rs"]
 mod wire_cells;
+
+#[cfg(test)]
+#[path = "tests/hotpath_request.rs"]
+mod regression_hotpath_request;
