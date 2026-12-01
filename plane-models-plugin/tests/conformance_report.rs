@@ -187,3 +187,22 @@ fn the_openai_compatibility_row_does_not_exec_a_tool_by_bare_name() {
         "the gate provides no BUSBAR_LABEL"
     );
 }
+
+/// P9: the launchers' docker images are named by digest, never by a moving tag, and the cohere judge's build tool is
+/// installed at an exact version inside a time fence, not as whatever resolves today.
+#[test]
+fn launcher_images_are_pinned_by_digest_and_the_cohere_tool_by_version() {
+    let lib = launcher("third-party-lib.sh");
+    for needle in [
+        "TP_ENGINE_IMAGE:-ubuntu:24.04@sha256:",
+        "TP_NGINX_IMAGE:-nginx:stable@sha256:",
+        "TP_GO_IMAGE:-golang:1.26@sha256:",
+    ] {
+        assert!(lib.contains(needle), "{needle} (a moving image tag)");
+    }
+    let cohere = launcher("third-party-cohere.sh");
+    assert!(
+        cohere.contains("poetry==") && cohere.contains("--exclude-newer"),
+        "the cohere build tool must be installed at an exact version"
+    );
+}
