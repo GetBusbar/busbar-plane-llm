@@ -445,7 +445,12 @@ impl ProtocolReader for CohereReader {
             ET_TOOL_CALL_START => {
                 let frame_idx = match cohere_frame_index(data) {
                     Ok(index) => index,
-                    Err(error) => return vec![IrStreamEvent::Error(error)],
+                    Err(error) => {
+                        // The refusal alone: the frame's events read before it are discarded.
+                        out.clear();
+                        out.push(IrStreamEvent::Error(error));
+                        return;
+                    }
                 };
                 cohere_close_thinking_block(state, out);
                 cohere_close_text_slot(state, out);
@@ -494,7 +499,7 @@ impl ProtocolReader for CohereReader {
             ET_TOOL_CALL_DELTA => {
                 let frame_idx = match cohere_frame_index(data) {
                     Ok(index) => index,
-                    Err(error) => return vec![IrStreamEvent::Error(error)],
+                    Err(error) => return cohere_refuse_frame(out, error),
                 };
 
                 if let Some(ir_idx) = state.tool_ir_index.get(&frame_idx).copied() {
@@ -517,7 +522,7 @@ impl ProtocolReader for CohereReader {
             ET_TOOL_CALL_END => {
                 let frame_idx = match cohere_frame_index(data) {
                     Ok(index) => index,
-                    Err(error) => return vec![IrStreamEvent::Error(error)],
+                    Err(error) => return cohere_refuse_frame(out, error),
                 };
 
                 if let Some(ir_idx) = state.tool_ir_index.get(&frame_idx).copied() {
@@ -585,7 +590,7 @@ impl ProtocolReader for CohereReader {
                         if let Err(error) =
                             charge_cohere_citation(&mut state.cohere_citations.budget, &citation, 1)
                         {
-                            return vec![IrStreamEvent::Error(error)];
+                            return cohere_refuse_frame(out, error);
                         }
                         push_cohere_citation(&mut citations, citation);
                     }
@@ -1512,4 +1517,11 @@ impl CohereReader {
         crate::codec::carry::read_fields(super::map::REQUEST, wire_obj, &mut ir);
         Ok(ir)
     }
+}
+
+/// A frame refused: the refusal alone goes onto `out` (the frame's events read before it are
+/// discarded).
+fn cohere_refuse_frame(out: &mut Vec<IrStreamEvent>, error: IrError) {
+    out.clear();
+    out.push(IrStreamEvent::Error(error));
 }

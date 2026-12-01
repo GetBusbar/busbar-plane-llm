@@ -495,7 +495,12 @@ impl ProtocolReader for OpenAiReader {
 
         let chunk_usage = match read_stream_usage(data) {
             Ok(usage) => usage,
-            Err(refusal) => return vec![IrStreamEvent::Error(refusal)],
+            Err(refusal) => {
+                // The refusal alone: the frame's events read before it are discarded.
+                out.clear();
+                out.push(IrStreamEvent::Error(refusal));
+                return;
+            }
         };
         if let Some(reason) = choice0
             .and_then(|choice| choice.get(keys::FINISH_REASON))
