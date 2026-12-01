@@ -5,14 +5,15 @@
 #
 # Judge: github.com/openresponses/openresponses (Apache-2.0) at commit dce9ddb91921427c2ba06901c7dfaf0cc7056799 (the
 # repository has no release tag; commit and archive digest are pinned in judges.json), its own
-#   bun run test:compliance --base-url <address>/v1 --api-key <key> --filter <ids>
+#   OPENRESPONSES_API_KEY=<key> bun run test:compliance --base-url <address>/v1 --filter <ids>
 # on bun 1.4.2 (the repository's .tool-versions; the release zip for `uname -m`, x64 or aarch64, is verified against its
 # published sha256, pinned in judges.json). Its dependencies install from its own bun.lock (`bun install --frozen-lockfile
 # --ignore-scripts`: the lifecycle scripts are husky and site tooling, not the runner). Both bun steps run in the pinned ubuntu image on the
 # host network. The runner holds POST /v1/responses (plain and streamed) and POST /v1/responses/compact to the Open
 # Responses schema. It is the open specification derived from the Responses API, not OpenAI's own document: a pass is
 # published as `Open Responses compliance`.
-# SELECTION (an argument, never an edit): the runner's ten HTTP ids (basic-response, assistant-phase,
+# SELECTION (an argument, never an edit): the row's select= ids when the product driver passes one
+# (CONFORMANCE_SELECTION, OWNER RULING D1), each of which the runner must name; otherwise the runner's ten HTTP ids (basic-response, assistant-phase,
 # response-output-phase-schema, streaming-response, system-prompt, tool-calling, image-input, multi-turn,
 # compact-response, compact-missing-model). Not selected, NAMED `not served`: its seven WebSocket ids
 # (websocket-response, websocket-sequential-responses, websocket-continuation,
@@ -65,7 +66,8 @@ if [ ! -x "$O/bun/$BUN_DIR/bun" ]; then
 fi
 mkdir -p "$O/home"
 bun() { # bun <args>: the staged bun in the pinned ubuntu image, in the runner's checkout, on the host network
-  docker run --rm --network host -u "$(id -u):$(id -g)" -v "$O:/or" -w /or/src -e HOME=/or/home -e BUN_INSTALL_CACHE_DIR=/or/cache \
+  # OPENRESPONSES_API_KEY goes in by name only (its value never on a command line): the runner reads its key from it
+  docker run --rm --network host -u "$(id -u):$(id -g)" -v "$O:/or" -w /or/src -e HOME=/or/home -e BUN_INSTALL_CACHE_DIR=/or/cache -e OPENRESPONSES_API_KEY \
     "$TP_ENGINE_IMAGE" "/or/bun/$BUN_DIR/bun" "$@"
 }
 bun install --frozen-lockfile --ignore-scripts > "$CONFORMANCE_OUT/bun-install.log" 2>&1 || tp_die "the runner's dependencies did not install (log $CONFORMANCE_OUT/bun-install.log)"
@@ -78,13 +80,24 @@ WANT=$(printf '%s\n' "${HTTP_IDS[@]}" "${WS_IDS[@]}" | sort)
 awk '/^    id: "/ { gsub(/.*id: "|",?$/, ""); id = $0 } /^    name: "/ { n = $0; gsub(/.*name: "|",?$/, "", n); print id "\t" n }' \
   "$SRC/src/lib/compliance-tests.ts" > "$CONFORMANCE_OUT/ids.tsv"
 for w in "${WS_IDS[@]}"; do printf '%s\tnot served (plane-models declares Responses over HTTP only: describe.rs)\n' "$w"; done > "$CONFORMANCE_OUT/not-served.tsv"
-FILTER=$(IFS=,; echo "${HTTP_IDS[*]}")
+# the row's selection when it has one (OWNER RULING D1: the claimed ids), each one the runner names; else the HTTP ids
+tp_selection
+if [ "${#TP_SELECTED[@]}" -gt 0 ]; then
+  for id in "${TP_SELECTED[@]}"; do
+    printf '%s\n' "$ALL" | grep -qxF -- "$id" || tp_die "the row selects $id, which the runner does not name"
+  done
+  FILTER=$(IFS=,; echo "${TP_SELECTED[*]}")
+else
+  FILTER=$(IFS=,; echo "${HTTP_IDS[*]}")
+fi
 
 DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); UP=$((TP_PORT_BASE + 2)); PEER=$((TP_PORT_BASE + 3))
 DATA2=$((TP_PORT_BASE + 4)); ADMIN2=$((TP_PORT_BASE + 5))
 
 leg() { # leg <name> <base url> <key>: the runner's own command, one run
-  bun run test:compliance --base-url "$2" --api-key "$3" --filter "$FILTER" > "$CONFORMANCE_OUT/$1.raw" 2>&1 || true
+  # the key through the runner's own OPENRESPONSES_API_KEY, never as a command-line flag: `bun run` echoes the script line and its
+  # arguments into the log, which put the caller key into same.log (record f6ba87c7: "the caller key appears in a log")
+  OPENRESPONSES_API_KEY="$3" bun run test:compliance --base-url "$2" --filter "$FILTER" > "$CONFORMANCE_OUT/$1.raw" 2>&1 || true
   sed 's/\x1b\[[0-9;]*m//g' "$CONFORMANCE_OUT/$1.raw" > "$CONFORMANCE_OUT/$1.log"; rm -f "$CONFORMANCE_OUT/$1.raw"
   local line P F S T
   line=$(grep -E '^Results: ' "$CONFORMANCE_OUT/$1.log" | tail -1 || true)
