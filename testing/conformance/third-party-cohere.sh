@@ -24,7 +24,8 @@ tp_uv cohere-python
 export PATH="$TP_HOME/tools/bin:$PATH"
 export UV_TOOL_DIR="$TP_HOME/tools/uv" UV_TOOL_BIN_DIR="$TP_HOME/tools/bin"
 export POETRY_CACHE_DIR="$TP_HOME/tools/poetry-cache" POETRY_VIRTUALENVS_PATH="$TP_HOME/tools/poetry-venvs"
-command -v poetry > /dev/null || uv tool install poetry > "$CONFORMANCE_OUT/poetry-install.log" 2>&1
+# poetry at an exact version, its dependency closure fenced at the day the pin was made (a hashed lock needs a resolver run: open).
+command -v poetry > /dev/null || uv tool install poetry==2.5.2 --exclude-newer 2026-11-30T00:00:00Z >"$CONFORMANCE_OUT/poetry-install.log" 2>&1
 ( cd "$SDK" && poetry install --no-interaction > "$CONFORMANCE_OUT/poetry-deps.log" 2>&1 )
 
 DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); UP=$((TP_PORT_BASE + 2)); PEER=$((TP_PORT_BASE + 3))
