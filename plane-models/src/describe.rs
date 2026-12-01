@@ -13,7 +13,6 @@
 use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::plane_words::metric_labels;
 use busbar_plugin_sdk::plugin::Describe;
-use busbar_plugin_sdk::records::{FormatsRec, FMT_CHECK_SETTLES, FMT_NARRATES};
 use busbar_plugin_sdk::typed::plane::Items as _;
 
 use crate::codec::ir::open_class::OPEN_CLASSES;
@@ -456,22 +455,35 @@ pub(crate) const METRIC_LABELS: &[(&str, &str)] = &[
 const SESSION_CEILING_S: u64 = 300;
 
 /// D_FORMATS: the bag format this plane writes (`settings::FORMAT`), the oldest it converts (0, the 1.5.5
-/// block), no data of its own, `FMT_CHECK_SETTLES` (MG-5: `check` emits its settlement records) and
-/// `FMT_NARRATES` (D295: it answers the `narrate` call with its boot lines). One item: core refuses a second.
-pub(crate) const FORMATS: FormatsRec = FormatsRec {
-    settings: crate::settings::FORMAT as u32,
-    settings_oldest: 0,
-    data: 0,
-    data_oldest: 0,
-    flags: FMT_CHECK_SETTLES | FMT_NARRATES,
-    _r: 0,
+/// block), no data of its own, `check_settles` (MG-5: `check` emits its settlement records) and
+/// `narrates` (D295: it answers the `narrate` call with its boot lines). One item: core refuses a second.
+pub(crate) const FORMATS: Formats = Formats {
+    settings: [crate::settings::FORMAT as u32, 0],
+    data: [0, 0],
+    check_settles: true,
+    narrates: true,
 };
+
+/// What D_FORMATS states, in the SDK's typed `Items::stated_formats` terms: each format pair is
+/// `[current, oldest]`, and the two flags say whether `check` settles and whether the plane narrates.
+#[derive(Clone, Copy)]
+pub(crate) struct Formats {
+    pub(crate) settings: [u32; 2],
+    pub(crate) data: [u32; 2],
+    pub(crate) check_settles: bool,
+    pub(crate) narrates: bool,
+}
 
 /// Write everything the plane declares after its schema (the SDK writes `INSTANCE_SCHEMA` first). A row that
 /// does not fit makes the whole answer FAILED F_LIMIT (the SDK's rule), never a short one.
 pub(crate) fn describe(d: &mut Describe<'_>) {
     d.methods(METHODS).facts(plane::FB_PROBES).errors(ERRORS);
-    d.formats(FORMATS);
+    d.stated_formats(
+        FORMATS.settings,
+        FORMATS.data,
+        FORMATS.check_settles,
+        FORMATS.narrates,
+    );
     d.root_term(crate::pools::ROOT_TERM);
     for &(from, into) in ADOPTED_ROOTS {
         // A row that does not fit sets the Describe's own full flag; nothing to do here.

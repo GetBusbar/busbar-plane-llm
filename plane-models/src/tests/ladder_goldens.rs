@@ -193,32 +193,17 @@ fn the_adopted_roots_land_in_the_first_rung_and_are_frozen() {
 }
 
 /// D_FORMATS states the bag format this plane writes, the oldest it converts (0, the bag with no
-/// marker), no data of its own, `FMT_CHECK_SETTLES` and `FMT_NARRATES`. The rungs are exactly the
-/// formats from the oldest up to the current one, except 1, which never shipped and is refused.
+/// marker), no data of its own, that `check` settles and that the plane narrates. The rungs are exactly
+/// the formats from the oldest up to the current one, except 1, which never shipped and is refused.
 #[test]
 fn declared_formats_match_the_rungs() {
-    use busbar_plugin_sdk::records::{FMT_CHECK_SETTLES, FMT_NARRATES};
-
     let f = crate::describe::FORMATS;
     assert_eq!(
-        (
-            f.settings,
-            f.settings_oldest,
-            f.data,
-            f.data_oldest,
-            f.flags,
-            f._r
-        ),
-        (
-            u32::try_from(FORMAT).unwrap(),
-            0,
-            0,
-            0,
-            FMT_CHECK_SETTLES | FMT_NARRATES,
-            0
-        )
+        (f.settings, f.data, f.check_settles, f.narrates),
+        ([u32::try_from(FORMAT).unwrap(), 0], [0, 0], true, true)
     );
-    let declared: Vec<u64> = (u64::from(f.settings_oldest)..u64::from(f.settings))
+    let [current, oldest] = f.settings;
+    let declared: Vec<u64> = (u64::from(oldest)..u64::from(current))
         .filter(|format| *format != 1)
         .collect();
     assert_eq!(RUNGS.iter().map(|r| r.format).collect::<Vec<_>>(), declared);
