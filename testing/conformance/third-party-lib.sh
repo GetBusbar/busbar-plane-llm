@@ -20,8 +20,8 @@ set -euo pipefail
 # sets no TP_HOME; the product driver sets TP_HOME and TP_INSTRUMENTS to that same staged directory.
 TP_HOME="${TP_HOME:-${TP_INSTRUMENTS:-/opt/busbar-conformance}}"
 TP_PORT_BASE="${TP_PORT_BASE:-18480}"
-TP_ENGINE_IMAGE="${TP_ENGINE_IMAGE:-ubuntu:24.04}"
-TP_NGINX_IMAGE="${TP_NGINX_IMAGE:-nginx:stable}"
+TP_ENGINE_IMAGE="${TP_ENGINE_IMAGE:-ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b}"
+TP_NGINX_IMAGE="${TP_NGINX_IMAGE:-nginx:stable@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9}"
 
 tp_die() { echo "third-party: $*" >&2; exit 1; }
 
@@ -269,7 +269,7 @@ tp_beranekio_build() {
   echo "$TP_BERANEKIO_SHA256  $a" | sha256sum -c - > /dev/null || tp_die "the beranekio archive does not match its pinned digest"
   tar -xzf "$a" -C "$d/src" --strip-components 1
   docker run --rm -u "$(id -u):$(id -g)" -v "$d:/b" -w /b/src -e GOCACHE=/b/go-cache -e GOMODCACHE=/b/go-mod -e GOPATH=/b/go-path \
-    -e GOFLAGS=-mod=readonly -e CGO_ENABLED=0 "${TP_GO_IMAGE:-golang:1.26}" \
+    -e GOFLAGS=-mod=readonly -e CGO_ENABLED=0 "${TP_GO_IMAGE:-golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62}" \
     sh -c 'go build -modcacherw -o /b/tester ./cmd/openai-compatibility-tester && go build -modcacherw -o /b/mock ./cmd/mockserver' \
     || tp_die "the tester did not build"
   echo "$TP_BERANEKIO_REF" > "$d/revision"
