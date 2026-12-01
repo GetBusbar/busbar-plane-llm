@@ -45,7 +45,11 @@ fn rows() -> Vec<(String, String)> {
             (id.to_string(), file)
         })
         .collect();
-    assert_eq!(rows.len(), 8, "the plane's suites.tsv has eight rows");
+    assert_eq!(
+        rows.len(),
+        7,
+        "the plane's suites.tsv has seven rows (llm-openai-sdk is an integration suite, owner Q2)"
+    );
     rows
 }
 
