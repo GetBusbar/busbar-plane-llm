@@ -97,7 +97,8 @@ pub struct IrRequest {
     /// `generationConfig.responseModalities`. `None` == absent (text).
     pub output_modalities: Option<Vec<IrModality>>,
     pub stream: bool,
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    /// The members the reader parks (same-dialect fidelity): captured text, or a bridge map.
+    pub extra: crate::codec::ir::IrMembers,
 }
 
 /// Normalized cross-protocol `tool_choice`, so forced/targeted tool use round-trips instead of
@@ -628,7 +629,7 @@ pub enum IrBlock {
     },
     /// Structured JSON content, a Bedrock `{"json": <value>}` tool-result content block. Bedrock
     /// re-emits it; protocols whose tool-result content is text/image-only drop it with a warn.
-    Json(Value),
+    Json(crate::codec::ir::IrJson),
     /// A record of a tool the provider ran (Anthropic `web_search_tool_result`, Responses
     /// `web_search_call`, Gemini grounding). Citations stay on the text blocks ([`IrCitation`]).
     HostedToolRecord {
@@ -648,7 +649,7 @@ pub struct IrSearchResultParts<'a> {
     /// The original text parts in citation index order, borrowed from the flattened IR text.
     pub parts: Vec<&'a str>,
     /// The block's `citations` switch (`{"enabled": bool}`) verbatim, when the caller sent one.
-    pub citations_config: Option<&'a Value>,
+    pub citations_config: Option<&'a crate::codec::ir::IrJson>,
 }
 
 impl IrBlock {
@@ -685,7 +686,7 @@ impl IrBlock {
         source: &str,
         title: &str,
         parts: impl IntoIterator<Item = T>,
-        citations_config: Option<Value>,
+        citations_config: Option<crate::codec::ir::IrJson>,
         cache_control: Option<CacheControl>,
     ) -> IrBlock {
         let header = search_result_header(source, title);
@@ -713,7 +714,9 @@ impl IrBlock {
         }
 
         let citations = vec![IrCitation {
-            kind: Some(crate::codec::keys::SEARCH_RESULT_LOCATION.to_string()),
+            kind: Some(std::borrow::Cow::Borrowed(
+                crate::codec::keys::SEARCH_RESULT_LOCATION,
+            )),
             title: (!title.is_empty()).then(|| title.to_string()),
             url: (!source.is_empty()).then(|| source.to_string()),
             raw: citations_config,
@@ -905,7 +908,10 @@ pub enum IrImageSource {
     UrlWithMime { url: String, media_type: String },
     /// Opaque vendor-scoped reference with no neutral form. `vendor` is the producing protocol; only
     /// its writer re-emits `value`, others drop it.
-    Vendor { vendor: &'static str, value: Value },
+    Vendor {
+        vendor: &'static str,
+        value: crate::codec::ir::IrJson,
+    },
 }
 
 /// Protocol-neutral structured-output directive. Each protocol module owns its own reader (native
@@ -916,7 +922,7 @@ pub struct IrResponseFormat {
     /// `false` is plain text, `true` means the model must emit JSON.
     pub json: bool,
     /// The JSON Schema to conform to, if any (`None` is free-form JSON).
-    pub schema: Option<Value>,
+    pub schema: Option<crate::codec::ir::IrJson>,
     /// Schema name (OpenAI/Responses `json_schema.name`).
     pub name: Option<String>,
     /// Strict-schema flag (OpenAI/Responses `strict`).
@@ -928,6 +934,12 @@ pub struct IrResponseFormat {
 impl IrResponseFormat {
     /// A directive with no `name`/`strict`/`description`.
     pub fn bare(json: bool, schema: Option<Value>) -> Self {
+        Self::with_schema(json, schema.map(crate::codec::ir::IrJson::from_tree))
+    }
+
+    /// A directive with no `name`/`strict`/`description`, its schema already the IR's (captured
+    /// text, the native form).
+    pub fn with_schema(json: bool, schema: Option<crate::codec::ir::IrJson>) -> Self {
         Self {
             json,
             schema,
@@ -946,7 +958,10 @@ impl IrResponseFormat {
         };
         Self {
             json: true,
-            schema: js.and_then(|j| j.get(crate::codec::keys::SCHEMA)).cloned(),
+            schema: js
+                .and_then(|j| j.get(crate::codec::keys::SCHEMA))
+                .cloned()
+                .map(crate::codec::ir::IrJson::from_tree),
             name: text(crate::codec::keys::NAME),
             strict: js
                 .and_then(|j| j.get(crate::codec::keys::STRICT))
@@ -974,6 +989,24 @@ impl IrResponseFormat {
                 keys::DESCRIPTION.to_string(),
                 serde_json::Value::from(d.as_str()),
             );
+        }
+    }
+
+    /// [`Self::write_json_schema_members`] as bytes, in key order, onto `out` (the schema as the IR
+    /// holds it, lexemes kept).
+    pub fn write_json_schema_members_into(
+        &self,
+        schema: &crate::codec::ir::IrJson,
+        out: &mut crate::codec::wire::Obj<'_, '_>,
+    ) {
+        use crate::codec::keys;
+        if let Some(d) = &self.description {
+            out.str(keys::DESCRIPTION, d);
+        }
+        out.str(keys::NAME, self.name.as_deref().unwrap_or(keys::RESPONSE));
+        schema.put(out.key(keys::SCHEMA));
+        if let Some(s) = self.strict {
+            out.bool(keys::STRICT, s);
         }
     }
 }
@@ -1022,8 +1055,8 @@ impl CacheTtl {
 pub struct IrCitation {
     /// Citation type tag. For Anthropic the `type` verbatim (`char_location`, `page_location`,
     /// `content_block_location`, `web_search_result_location`); for a Gemini `citationSources[]`
-    /// entry `web_search_result_location`.
-    pub kind: Option<String>,
+    /// entry `web_search_result_location`. A reader that names a constant tag borrows it.
+    pub kind: Option<std::borrow::Cow<'static, str>>,
     /// Quoted source span (Anthropic `cited_text`). `None` for Gemini.
     pub cited_text: Option<String>,
     /// Title of the cited document or web result (Anthropic `document_title` / `title`).
@@ -1041,7 +1074,7 @@ pub struct IrCitation {
     pub encrypted_index: Option<String>,
     /// Verbatim source citation object for byte-exact same-protocol re-emission (Anthropic, and the
     /// Gemini `citationSources[]` entry). `None` for a citation synthesized from neutral fields.
-    pub raw: Option<Value>,
+    pub raw: Option<crate::codec::ir::IrJson>,
     /// Character offset of the Gemini text block in the answer, used by flat streaming writers.
     pub gemini_answer_start: usize,
     /// Reassembly of one native, candidate-wide citation split across multiple IR text blocks.
@@ -1069,13 +1102,13 @@ pub enum IrGeminiCitationSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrCohereCitation {
     /// The first projection owns the wire group. Its additional sources have no native payload.
-    pub(crate) group: Option<Value>,
+    pub(crate) group: Option<crate::codec::ir::IrJson>,
     /// Visible character count before this text block, used by the flat Chat streaming schema.
     pub(crate) answer_start: usize,
 }
 
 impl IrCitation {
-    pub(crate) fn cohere_group(&self) -> Option<&Value> {
+    pub(crate) fn cohere_group(&self) -> Option<&crate::codec::ir::IrJson> {
         self.cohere.as_ref()?.group.as_ref()
     }
 
@@ -1098,7 +1131,8 @@ pub struct IrFileLocation {
 pub struct IrTool {
     pub name: String,
     pub description: Option<String>,
-    pub input_schema: Value,
+    /// The tool's schema as pass-through text: the caller's number lexemes are kept.
+    pub input_schema: crate::codec::json::RawJson,
     /// Anthropic `cache_control` on a tool definition. Only the Anthropic reader and writer touch it.
     pub cache_control: Option<CacheControl>,
     /// Hosted (built-in) tool passthrough: the raw Responses `tools[]` object for `web_search`,
@@ -1106,7 +1140,7 @@ pub struct IrTool {
     /// projecting it as a function tool would emit `{"type":"function","name":""}`, which 400s.
     /// Only the Responses reader sets it and only its writer re-emits it. `IrReq::prepare_for_egress`
     /// drops every hosted tool on the cross-protocol seam with a warn.
-    pub hosted: Option<Value>,
+    pub hosted: Option<crate::codec::ir::IrJson>,
     /// Strict function calling (OpenAI Chat `function.strict`, Responses `strict`). A behavioural
     /// contract: the caller may parse arguments unvalidated, so dropping it silently breaks that.
     /// Carried by OpenAI Chat/Responses, Anthropic (ANT-04/05), Bedrock `toolSpec.strict`
@@ -1216,7 +1250,7 @@ pub enum StatedTokenTotal {
     #[default]
     Absent,
     Known {
-        count: busbar_contract::Count,
+        count: busbar_plugin_sdk::count::Count,
         identity: &'static str,
         reconcile: bool,
     },
@@ -1226,12 +1260,20 @@ pub enum StatedTokenTotal {
 impl StatedTokenTotal {
     pub(crate) fn wire_total(
         self,
-        tokens: &busbar_contract::billing::TokenUsage,
+        tokens: &busbar_plugin_sdk::billing::TokenUsage,
     ) -> serde_json::Value {
+        num_value(self.wire_total_out(tokens))
+    }
+
+    /// [`StatedTokenTotal::wire_total`] as the number a writer writes (no tree).
+    pub(crate) fn wire_total_out(
+        self,
+        tokens: &busbar_plugin_sdk::billing::TokenUsage,
+    ) -> crate::codec::wire::NumOut {
         match self {
-            Self::Known { count, .. } => serde_json::json!(count),
-            Self::Refused => serde_json::Value::Null,
-            Self::Absent => crate::codec::usage_count::wire_token_total(tokens),
+            Self::Known { count, .. } => crate::codec::wire::NumOut::Count(count),
+            Self::Refused => crate::codec::wire::NumOut::Null,
+            Self::Absent => crate::codec::usage_count::wire_token_total_out(tokens),
         }
     }
 
@@ -1250,7 +1292,7 @@ pub enum OpenAiPromptReport {
     #[default]
     Unrelated,
     Sparse,
-    Inclusive(Option<busbar_contract::Count>),
+    Inclusive(Option<busbar_plugin_sdk::count::Count>),
 }
 
 impl OpenAiPromptReport {
@@ -1264,7 +1306,7 @@ impl OpenAiPromptReport {
 pub(crate) enum OpenAiCacheRead {
     #[default]
     Omitted,
-    Known(busbar_contract::Count),
+    Known(busbar_plugin_sdk::count::Count),
     Refused,
 }
 
@@ -1273,11 +1315,11 @@ pub(crate) enum OpenAiCacheRead {
 pub(crate) enum OpenAiCacheWrites {
     #[default]
     Omitted,
-    Aggregate(busbar_contract::Count),
+    Aggregate(busbar_plugin_sdk::count::Count),
     Ttl {
-        aggregate: busbar_contract::Count,
-        ttl_30m: busbar_contract::Count,
-        ttl_12h: busbar_contract::Count,
+        aggregate: busbar_plugin_sdk::count::Count,
+        ttl_30m: busbar_plugin_sdk::count::Count,
+        ttl_12h: busbar_plugin_sdk::count::Count,
     },
     RefusedAggregate,
     RefusedPartition,
@@ -1322,10 +1364,10 @@ pub struct IrUsageDetail {
     pub(crate) openai_total_refusal: Option<String>,
     /// Exact additive tool prompt term (also the exact `tool_use_prompt_tokens` class), re-emitted
     /// beside the prompt on Gemini egress.
-    pub exact_tool_use_prompt_tokens: Option<busbar_contract::Count>,
+    pub exact_tool_use_prompt_tokens: Option<busbar_plugin_sdk::count::Count>,
     /// Authoritative exact billed counts. None is a legacy whole-count producer.
     /// A missing key in Some is unreported or refused; it must not use the integer fallback.
-    pub exact_counts: Option<std::collections::BTreeMap<String, busbar_contract::Count>>,
+    pub exact_counts: Option<std::collections::BTreeMap<String, busbar_plugin_sdk::count::Count>>,
     /// Reasoning tokens, a sub-bucket of `output_tokens` (never added to it). OpenAI
     /// `completion_tokens_details.reasoning_tokens`, Responses `output_tokens_details.reasoning_tokens`,
     /// Gemini `usageMetadata.thoughtsTokenCount`.
@@ -1394,10 +1436,10 @@ pub struct IrUsageDetail {
     /// travels beside the buckets. `billable_tokens` ignores it.
     pub usage_identity_note: Option<UsageIdentityNote>,
     /// Counts under an open class the reader names (Bedrock guardrail policy units), keyed by class
-    /// ([`crate::codec::ir::open_class`]). Billed via [`busbar_contract::billing::TokenUsage::open_units`].
+    /// ([`crate::codec::ir::open_class`]). Billed via [`busbar_plugin_sdk::billing::TokenUsage::open_units`].
     pub open_units: std::collections::BTreeMap<String, u64>,
     /// Counts no billing class records, keyed by the provider's count name. Never billed
-    /// ([`busbar_contract::billing::TokenUsage::residual_units`]). No reader uses it today.
+    /// ([`busbar_plugin_sdk::billing::TokenUsage::residual_units`]). No reader uses it today.
     pub residual_units: std::collections::BTreeMap<String, u64>,
     /// Tokens by modality (OpenAI `*_tokens_details`, Gemini `*TokensDetails[]`). Presentation only:
     /// no meter class, no ledger, no billed figure.
@@ -1439,8 +1481,9 @@ pub struct UsageIdentityNote {
     pub identity: &'static str,
 }
 
-/// A decided number as the tree spells it.
-fn num_value(n: crate::codec::wire::NumOut) -> serde_json::Value {
+/// A decided number as the tree spells it (the bridge for a tree writer; a byte writer writes the
+/// [`crate::codec::wire::NumOut`] itself).
+pub fn num_value(n: crate::codec::wire::NumOut) -> serde_json::Value {
     use crate::codec::wire::NumOut;
     match n {
         NumOut::U64(n) => serde_json::Value::from(n),
@@ -1522,11 +1565,12 @@ impl IrUsage {
         num_value(self.wire_known_total_out(classes, whole))
     }
 
-    fn wire_known_total_out(&self, classes: &[&str], whole: u64) -> crate::codec::wire::NumOut {
+    /// [`IrUsage::wire_known_total`] as the number a writer writes (no tree).
+    pub fn wire_known_total_out(&self, classes: &[&str], whole: u64) -> crate::codec::wire::NumOut {
         use crate::codec::wire::NumOut;
         match &self.detail.exact_counts {
             Some(exact) => {
-                let total = busbar_contract::Count::total(
+                let total = busbar_plugin_sdk::count::Count::total(
                     classes
                         .iter()
                         .filter_map(|c| crate::codec::usage_count::exact_class(exact, c)),
@@ -1552,10 +1596,10 @@ impl IrUsage {
             .saturating_add(self.output_tokens)
     }
 
-    /// Project the four normalized totals into the core [`busbar_contract::billing::TokenUsage`],
+    /// Project the four normalized totals into the core [`busbar_plugin_sdk::billing::TokenUsage`],
     /// so billing and metering need not name this IR type.
-    pub fn to_token_usage(&self) -> busbar_contract::billing::TokenUsage {
-        busbar_contract::billing::TokenUsage {
+    pub fn to_token_usage(&self) -> busbar_plugin_sdk::billing::TokenUsage {
+        busbar_plugin_sdk::billing::TokenUsage {
             exact_counts: self.detail.exact_counts.clone(),
             refused_counts: self.detail.refused_counts.clone(),
             input: self.input_tokens,
@@ -1753,6 +1797,9 @@ pub struct StreamDecodeState {
     pub(crate) gemini_usage: crate::codec::registry::StreamUsage,
     /// Serving model observed before Gemini sends its first content or terminal frame.
     pub(crate) gemini_pending_model: Option<String>,
+    /// A Gemini frame's token logprobs, read here first: an empty read keeps the room for the next
+    /// frame, a non-empty one is handed to its delta as it stands. Gemini reader only.
+    pub(crate) gemini_frame_logprobs: Vec<IrTokenLogprob>,
     /// Answer text streamed so far (GEM-16). Gemini states streamed citation offsets as UTF-8 byte
     /// offsets into the whole response while [`IrCitation::start_index`] is a character offset, so
     /// converting needs this text. Gemini reader only.
@@ -1777,7 +1824,7 @@ impl StreamDecodeState {
         let idx = self.next_ir_index.max(usize::from(self.reasoning_seen));
         if idx >= MAX_STREAM_BLOCKS {
             return Err(crate::codec::protocol::IrError {
-                class: busbar_contract::upstream::StatusClass::ServerError,
+                class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
                 retry_after: None,
                 provider_signal: Some("Stream lifetime block limit exceeded".into()),
             });
@@ -2027,6 +2074,43 @@ impl IrCustomTool {
         })
     }
 
+    /// [`Self::read_members`] over the caller's member where it lies (or any JSON view of it).
+    pub fn read_json<'a, J: crate::codec::ir::JsonBridge<'a>>(
+        obj: J,
+        extra_ok: &[&str],
+    ) -> Option<Self> {
+        use crate::codec::wire::Kind;
+        if obj.kind() != Kind::Object {
+            return None;
+        }
+        let mut foreign = false;
+        let _ = obj.members(|key, _| {
+            foreign |= !["name", "description", "format"].contains(&key.as_ref())
+                && !extra_ok.contains(&key.as_ref());
+        });
+        if foreign {
+            return None;
+        }
+        let name = obj.member("name")?.string().filter(|n| !n.is_empty())?;
+        let description = match obj.member("description") {
+            None => None,
+            Some(d) if d.kind() == Kind::Null => None,
+            Some(d) => Some(d.string()?),
+        };
+        let format = obj
+            .member("format")
+            .filter(|f| f.kind() != Kind::Null)
+            .map(|f| {
+                f.capture_json(&mut crate::codec::wire::Scratch::default())
+                    .unwrap_or_else(crate::codec::json::RawJson::null)
+            });
+        Some(IrCustomTool {
+            name,
+            description,
+            format,
+        })
+    }
+
     /// The members as a JSON object (`name`, then `description` / `format` when set).
     pub fn write_members(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut out = serde_json::Map::new();
@@ -2121,6 +2205,22 @@ impl IrUserLocation {
         ];
         for (name, slot) in Self::MEMBERS.iter().zip(slots) {
             *slot = obj.get(*name).and_then(|v| v.as_str()).map(String::from);
+        }
+        loc
+    }
+
+    /// [`Self::read_members`] over any JSON view of the object (a span of the caller's document, or
+    /// a tree node).
+    pub fn read_json<'a, J: crate::codec::wire::Json<'a>>(obj: J) -> Self {
+        let mut loc = Self::default();
+        let slots = [
+            &mut loc.city,
+            &mut loc.region,
+            &mut loc.country,
+            &mut loc.timezone,
+        ];
+        for (name, slot) in Self::MEMBERS.iter().zip(slots) {
+            *slot = obj.member(name).and_then(J::string);
         }
         loc
     }

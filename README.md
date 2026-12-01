@@ -13,6 +13,10 @@ First-party signed kind:plane plugin cdylib: the llm plane, packaged as a droppa
 
 `busbar-plane-models` is a `kind: plane` busbar plugin.
 
+It serves eight caller protocols: six provider protocols (Anthropic Messages, OpenAI Chat, Google Gemini,
+Amazon Bedrock Converse, OpenAI Responses, Cohere v2), each of which can also back a pool, plus two
+caller-only protocols (AG-UI and the Vercel AI SDK UI Message Stream). See [docs/protocols.md](docs/protocols.md).
+
 ## Config
 
 Configured under the `llm` module name.

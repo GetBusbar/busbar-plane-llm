@@ -12,7 +12,7 @@ use crate::sdk::ir::facts::{
     ContentItem, DataRef, IrFacts, Shape, Slot, LABEL_JSON, LABEL_REASONING, OPAQUE_CONTENT_MARKER,
 };
 use crate::sdk::secret_json::SecretJson;
-use busbar_contract::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 use std::borrow::Cow;
 
 // Own only the projection. Opaque media and provider carry never enter a facts snapshot.
@@ -278,7 +278,7 @@ fn walk(
             IrBlock::Image { .. } | IrBlock::Media { .. } => {}
 
             IrBlock::HostedToolRecord { .. } => {}
-            IrBlock::Json(v) => out.push(data(author, slot, LABEL_JSON, v)),
+            IrBlock::Json(v) => out.push(data(author, slot, LABEL_JSON, v.tree())),
         }
     }
 }

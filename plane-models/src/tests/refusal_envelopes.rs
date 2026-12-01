@@ -44,7 +44,7 @@ const SEVENS: &dyn crate::codec::cells::CodecHost = &SevensHost;
 #[test]
 fn configured_spend_caps_have_native_status_and_body_without_invented_retry() {
     use crate::exchange::refuse::core_refusal;
-    use busbar_plugin_abi::fail::refused;
+    use busbar_plugin_sdk::fail::refused;
 
     for (dialect, status) in [
         ("anthropic", 400),

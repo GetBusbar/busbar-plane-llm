@@ -27,7 +27,7 @@ fn with_reply(cap: usize, check: impl FnOnce(&mut Reply, &ReplyCtx<'_>)) {
         model: "model".into(),
         content_type: "application/json".into(),
         body: tree::bytes(&request).into(),
-        parsed: Some(tree::shared(&request)),
+        dom: crate::exchange::arrive::LazyDom::held(tree::shared(&request)),
         path: "/v1/chat/completions".into(),
         query: None,
         adhoc_provider: None,
@@ -108,7 +108,7 @@ fn oversized_valid_response_keeps_every_original_byte() {
             assert!(end.units.refused_counts.is_empty());
             assert_eq!(
                 end.units.exact_counts.as_ref().unwrap()["input"],
-                busbar_contract::Count::parse("27.5").unwrap()
+                busbar_plugin_sdk::count::Count::parse("27.5").unwrap()
             );
         });
     }
@@ -166,7 +166,7 @@ fn exact_numeric_ingress_whole_reply_preserves_microcounts_and_bytes() {
                 assert!(end.units.refused_counts.is_empty());
                 assert_eq!(
                     end.units.exact_counts.as_ref().unwrap()["input"],
-                    busbar_contract::Count::parse(raw).unwrap()
+                    busbar_plugin_sdk::count::Count::parse(raw).unwrap()
                 );
             });
         }

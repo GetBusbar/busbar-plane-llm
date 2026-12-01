@@ -1,0 +1,150 @@
+# Conformance cases for the models (llm) plane: data for busbar-plugin-conformance (format
+# busbar.conformance.cases/1), run in CI against the built dropped-in image. The plane suite, the migration
+# of the plane's own `format` marker and the describe facts that are not money are stated here; the money
+# facts (ledger things, sums) and the flows that drive core's plane port moved out with the C1 list (see the
+# conversion inventory: busbar-plane-llm-MR.md).
+format = "busbar.conformance.cases/1"
+kind = "plane"
+
+# R131: no unsafe or raw back door in any test-reachable file of this repository.
+[source]
+dir = "../.."
+
+[image]
+former_names = ["models", "llm", "busbar-plane-llm"]
+
+[describe]
+name = "busbar-plane-models"
+
+# D_UPSTREAM_PATH: every model of the `pools:` block is a registration member.
+[[describe.items]]
+tag = 0x4002
+body = "/models/*"
+# D_GROUP_PATH: every pool is a member group.
+[[describe.items]]
+tag = 0x4003
+body = "/*"
+# D_CHECKED_KIND: the scope kind of a group limit or grant.
+[[describe.items]]
+tag = 0x019D
+body = "pool"
+# D_ROOT_TERM: the section key is `pools`, never an alias the plane answers to.
+[[describe.items]]
+tag = 0x019E
+body = "pools"
+# D_WANT_KEY: the one capacity a request may need of a member.
+[[describe.items]]
+tag = 0x01A3
+body = "context_max"
+# D_PROJECT_KEY: the names the plane's projection states.
+[[describe.items]]
+tag = 0x01A6
+body = "max_tokens"
+[[describe.items]]
+tag = 0x01A6
+body = "tool_count"
+# D_REQUIRES_SECTION: a document must carry `providers`.
+[[describe.items]]
+tag = 0x01B2
+body = "providers"
+# D_OUTPUT_CONTENT_TYPE: the name of the output document an output gate screens.
+[[describe.items]]
+tag = 0x01B5
+body = "llm.output+json"
+# D_FORMATS: the plane writes bag format 5, converts from 0 (no marker), has no data of its own, and states
+# FMT_CHECK_SETTLES | FMT_NARRATES.
+[[describe.items]]
+tag = 0x004E
+body = { hex = "05000000 00000000 00000000 00000000 06000000 00000000" }
+
+# D_REWRITE_KEY: exactly the top-level keys the rewrite applies (was tests/rewrite_key.rs; presence here).
+[[describe.items]]
+tag = 0x01CF
+body = "messages"
+[[describe.items]]
+tag = 0x01CF
+body = "tools"
+
+# D_HEAD_READ: the client head fields the plane reads (was tests/head_read.rs; presence here).
+[[describe.items]]
+tag = 0x01CA
+body = "content-type"
+[[describe.items]]
+tag = 0x01CA
+body = "user-agent"
+[[describe.items]]
+tag = 0x01CA
+body = "x-client-name"
+[[describe.items]]
+tag = 0x01CA
+body = "anthropic-*"
+[[describe.items]]
+tag = 0x01CA
+body = "openai-*"
+[[describe.items]]
+tag = 0x01CA
+body = "x-stainless-*"
+[[describe.items]]
+tag = 0x01CA
+body = "x-goog-*"
+
+[[open]]
+name = "a format 3 bag with a discovery profile opens as it is"
+settings = { format = 3, discovery = { codex = { version = 1, profiles = [{ alias = "gemini", context_window = 65536 }] } } }
+expect = "ok"
+
+[[plane]]
+name = "the plane suite over the anthropic dialect"
+settings = { format = 5 }
+
+# A Messages request served by a Messages member.
+[[plane.cases]]
+route = 1
+auth = 1
+method = "POST"
+path = "/v1/messages"
+headers = [["content-type", "application/json"], ["anthropic-version", "2023-06-01"]]
+body = '{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}'
+upstream = [["HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 193\r\n\r\n", '{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":1}}']]
+status = 200
+
+# A body that does not read: answered by the plane, never forwarded.
+[[plane.cases]]
+route = 1
+auth = 1
+method = "POST"
+path = "/v1/messages"
+headers = [["content-type", "application/json"], ["anthropic-version", "2023-06-01"]]
+body = "{not json"
+status = 400
+
+# A listing is core's (ROUTE_CATALOG, render): a request on it is refused not-found.
+[[plane.cases]]
+route = 8
+auth = 1
+method = "GET"
+path = "/v1/models"
+headers = [["content-type", "application/json"], ["anthropic-version", "2023-06-01"]]
+status = 404
+
+[[migrate]]
+name = "the canonical bag opens with nothing to write back"
+bag = { format = 5 }
+expect = { settled = {} }
+
+[[migrate]]
+name = "the canonical bag with every member written is a fixed point"
+bag = { format = 5, fast = { members = ["haiku"] }, models = { haiku = { provider = "anthropic" } }, limits = { default_max_tokens = 2048, reasoning_effort_budgets = { minimal = 1024, low = 2048, medium = 8192, high = 16384 } }, webhooks = { openai_responses = true }, interactions = { models = {} }, discovery = { codex = { version = 1, profiles = [] } } }
+expect = { settled = {} }
+
+# What an operator wrote in 1.5.5, as core hands it (no `format`): converted to the canonical block, with no
+# CORE_CFG, no destination and no credential need.
+[[migrate]]
+name = "a 1.5.5 bag converts and hands core nothing of its own"
+bag = { fast = { members = ["haiku"] }, models = { haiku = { provider = "anthropic" } }, limits = { default_max_tokens = 2048, reasoning_effort_budgets = { low = 2048 } }, webhooks = { openai_responses = true } }
+expect = { settled = { config = { format = 5, fast = { members = ["haiku"] }, models = { haiku = { provider = "anthropic" } }, limits = { default_max_tokens = 2048, reasoning_effort_budgets = { minimal = 1024, low = 2048, medium = 8192, high = 16384 } }, webhooks = { openai_responses = true }, interactions = { models = {} }, discovery = { codex = { version = 1, profiles = [] } } } } }
+
+[[migrate]]
+name = "settings newer than the plugin are refused"
+bag = { format = 6 }
+expect = { refused = "R_VERSION" }

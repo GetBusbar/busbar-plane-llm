@@ -17,8 +17,8 @@ use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
 use crate::codec::protocol::IrError;
 use crate::sdk::operation::OpVerb;
-use busbar_contract::json::json;
-use busbar_contract::SlabBytes;
+use busbar_plugin_sdk::bounded::SlabBytes;
+use busbar_plugin_sdk::json::json;
 use bytes::Bytes;
 
 /// Endpoint paths, on both the egress side (`upstream_path`) and the ingress match
@@ -52,10 +52,8 @@ static PATHS: &[(OpVerb, &str)] = &[
 
 impl RequestHandler for CohereRequestHandler {
     dialect_identity!(VENDOR_NAME);
-    fn upstream_path(&self, ctx: &EgressCtx) -> String {
-        crate::codec::framework::path_of(PATHS, ctx.operation)
-            .unwrap_or(PATH_EMBED)
-            .into()
+    fn write_upstream_path(&self, ctx: &EgressCtx, out: &mut String) {
+        out.push_str(crate::codec::framework::path_of(PATHS, ctx.operation).unwrap_or(PATH_EMBED));
     }
     fn resolve_operation(&self, path: &str, _body: &[u8]) -> Option<OpVerb> {
         if path.ends_with(PATH_CHAT) {
@@ -119,7 +117,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         _ingress: &str,
         body: &[u8],
-    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
         let value: serde_json::Value = crate::codec::json::legacy::parse(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
@@ -129,9 +127,9 @@ leaf_op! {
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
-    ) -> Option<busbar_contract::billing::Billing> {
+    ) -> Option<busbar_plugin_sdk::billing::Billing> {
         let value: serde_json::Value = crate::codec::json::legacy::parse(body).ok()?;
-        read_embeddings_usage(&value).map(busbar_contract::billing::Billing::Tokens)
+        read_embeddings_usage(&value).map(busbar_plugin_sdk::billing::Billing::Tokens)
     }
 
 }
@@ -261,7 +259,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         _ingress: &str,
         body: &[u8],
-    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
         crate::codec::rerank_wire::extract_usage(body, super::VENDOR_NAME)
     }
@@ -269,7 +267,7 @@ leaf_op! {
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
-    ) -> Option<busbar_contract::billing::Billing> {
+    ) -> Option<busbar_plugin_sdk::billing::Billing> {
         let value: serde_json::Value = crate::codec::json::legacy::parse(body).ok()?;
         crate::codec::ir::rerank::RerankResp {
             search_units: crate::codec::rerank_wire::read_search_units(&value, super::VENDOR_NAME),
@@ -409,7 +407,7 @@ pub fn read_embeddings_request(
 
 fn read_embeddings_usage(
     value: &serde_json::Value,
-) -> Option<busbar_contract::billing::TokenUsage> {
+) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     crate::codec::usage_count::token_usage(
         super::VENDOR_NAME,
         value
@@ -514,7 +512,8 @@ pub fn read_rerank_request(
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let documents = crate::codec::rerank_wire::read_documents(wire.get(keys::DOCUMENTS))
+    let mut documents = Vec::new();
+    crate::codec::rerank_wire::read_documents(wire.get(keys::DOCUMENTS), &mut documents)
         .map_err(|message| IngressReject::BadRequest(message.into()))?;
     if query.is_empty() || documents.is_empty() {
         return Err(IngressReject::BadRequest(
@@ -550,13 +549,15 @@ pub fn read_rerank_response(
 ) -> Result<crate::codec::ir::rerank::RerankResp, CodecError> {
     let v: serde_json::Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+    let mut results = Vec::new();
+    crate::codec::rerank_wire::read_results(v.get(keys::RESULTS), &mut results)
+        .map_err(|message| CodecError::Malformed(message.into()))?;
     Ok(crate::codec::ir::rerank::RerankResp {
         id: v
             .get(keys::ID)
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
-        results: crate::codec::rerank_wire::read_results(v.get(keys::RESULTS))
-            .map_err(|message| CodecError::Malformed(message.into()))?,
+        results,
 
         search_units: crate::codec::rerank_wire::read_search_units(&v, super::VENDOR_NAME),
         exact_usage: crate::codec::rerank_wire::exact_usage(&v, super::VENDOR_NAME),

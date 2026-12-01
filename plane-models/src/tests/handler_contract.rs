@@ -30,10 +30,9 @@ impl RequestHandler for WidgetLike {
             _ => None,
         }
     }
-    fn upstream_path(&self, ctx: &EgressCtx) -> String {
-        match ctx.operation {
-            OpVerb::MODERATION => "/v1/moderations".into(),
-            _ => String::new(),
+    fn write_upstream_path(&self, ctx: &EgressCtx, out: &mut String) {
+        if ctx.operation == OpVerb::MODERATION {
+            out.push_str("/v1/moderations");
         }
     }
     fn resolve_operation(&self, path: &str, _body: &[u8]) -> Option<OpVerb> {

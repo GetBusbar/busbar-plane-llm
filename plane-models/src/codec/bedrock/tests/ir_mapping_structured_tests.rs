@@ -72,7 +72,10 @@ fn bed08_output_config_and_tool_strict_map_both_ways() {
     let ir = BedrockReader.read_request(&body).expect("read");
     let rf = ir.response_format.clone().expect("response_format");
     assert!(rf.json);
-    assert_eq!(rf.schema, Some(json!({"type": "object"})));
+    assert_eq!(
+        rf.schema.as_ref().map(crate::codec::ir::IrJson::tree),
+        Some(&json!({"type": "object"}))
+    );
     assert_eq!(rf.name.as_deref(), Some("extract"));
     assert_eq!(rf.description.as_deref(), Some("d"));
     assert_eq!(ir.tools[0].strict, Some(true));
@@ -105,7 +108,7 @@ fn bed08_output_config_and_tool_strict_map_both_ways() {
         "{out}"
     );
     assert!(writer()
-        .dropped_egress_controls_for_lane(&cross, &native)
+        .dropped_egress_controls_with(&cross, &native)
         .is_empty());
 
     let out = writer().write_request(crate::codec::test_host::HOST, &cross);

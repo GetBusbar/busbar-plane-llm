@@ -8,7 +8,7 @@ use crate::common;
 use crate::common::tree::{self, json};
 use crate::exchange::reply::whole::{translate, WholeCtx, WholeEnd};
 use crate::sdk::operation::OpVerb;
-use busbar_contract::billing::Billing;
+use busbar_plugin_sdk::billing::Billing;
 use common::SevensHost;
 
 fn context(egress: &str, wants_stream: bool) -> WholeCtx<'_> {

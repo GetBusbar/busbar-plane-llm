@@ -207,19 +207,7 @@ fn no_dialect_reads_a_count_with_the_bare_defaulting_idiom() {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        let mut flat: String = code.split_whitespace().collect::<Vec<_>>().join(" ");
-        if f.ends_with("codec/gemini/schema.rs") {
-            // These two reads merge integer JSON-Schema min/max constraints after both
-            // operands pass as_u64().is_some(). They are not usage counts. Exempt only
-            // these exact statements; any other defaulting count read remains covered.
-            for constraint_read in [
-                "let a = previous.as_u64().unwrap_or_default();",
-                "let b = value.as_u64().unwrap_or_default();",
-            ] {
-                assert_eq!(flat.matches(constraint_read).count(), 1);
-                flat = flat.replace(constraint_read, "");
-            }
-        }
+        let flat: String = code.split_whitespace().collect::<Vec<_>>().join(" ");
         for bad in [
             "as_u64() . unwrap_or(0)",
             "as_u64() . unwrap_or_default()",
@@ -747,8 +735,8 @@ fn no_dialect_defaults_a_lenient_count_read() {
     );
 
     let was_live_map = squash(
-        "let usage = v.get(\"usageMetadata\").and_then(|u| u.get(\"promptTokenCount\")).and_then(crate::codec::usage_count::read_count_u64).map(|n| busbar_contract::billing::TokenUsage { input: n, ..Default::default() });\n\
-         let usage = v.get(\"inputTextTokenCount\").and_then(crate::codec::usage_count::read_count_u64).map(|n| busbar_contract::billing::TokenUsage { input: n, ..Default::default() });\n",
+        "let usage = v.get(\"usageMetadata\").and_then(|u| u.get(\"promptTokenCount\")).and_then(crate::codec::usage_count::read_count_u64).map(|n| busbar_plugin_sdk::billing::TokenUsage { input: n, ..Default::default() });\n\
+         let usage = v.get(\"inputTextTokenCount\").and_then(crate::codec::usage_count::read_count_u64).map(|n| busbar_plugin_sdk::billing::TokenUsage { input: n, ..Default::default() });\n",
     );
     assert_eq!(
         lenient_struct_maps(&was_live_map).len(),
@@ -758,7 +746,7 @@ fn no_dialect_defaults_a_lenient_count_read() {
     );
 
     let is_fine_map = squash(
-        "let usage = crate::codec::usage_count::billed_count_opt(v.get(\"usageMetadata\"), \"promptTokenCount\").map_err(|e| CodecError::Malformed(e.to_string()))?.map(|n| busbar_contract::billing::TokenUsage { input: n, ..Default::default() });\n\
+        "let usage = crate::codec::usage_count::billed_count_opt(v.get(\"usageMetadata\"), \"promptTokenCount\").map_err(|e| CodecError::Malformed(e.to_string()))?.map(|n| busbar_plugin_sdk::billing::TokenUsage { input: n, ..Default::default() });\n\
          z: count_of(&v).map(|n| n * 2).unwrap_or(0),\n\
          search_units: billed_u64(\"search_units\"),\n",
     );
@@ -892,7 +880,7 @@ fn a_count_reads_the_same_in_the_span_reader_and_both_trees() {
     }
     assert_eq!(read_count_u64(&json!(27)), Some(27), "a built plane tree");
     assert_eq!(read_count_u64(&json!(27.0)), Some(27), "a built plane tree");
-    let half = busbar_contract::Count::parse("0.5").ok();
+    let half = busbar_plugin_sdk::count::Count::parse("0.5").ok();
     assert!(half.is_some());
     assert_eq!(
         super::read_count(&tree::read_exact_str("0.5")),

@@ -9,9 +9,10 @@
 //! checks core used to run over its own `models:`/`pools:` sections are refused here, with the same
 //! diagnostic numbers.
 
-use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{tag, MemberSetAns, MemberSetRec};
-use busbar_plugin_abi::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::fail::refused;
+use busbar_plugin_sdk::plane::{tag, MemberSetAns, MemberSetRec};
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::typed::plane::Staged;
 use serde_json::{json, Value};
 
 use crate::migrate::settle;
@@ -57,7 +58,7 @@ fn current(mut block: Value) -> Value {
     block
 }
 
-fn refusal_of(block: Value) -> busbar_plugin_abi::fail::Fail {
+fn refusal_of(block: Value) -> busbar_plugin_sdk::fail::Fail {
     settle(&bag(&current(block))).expect_err("the plane refuses the block")
 }
 
@@ -417,7 +418,7 @@ fn the_pools_view_states_pool_health_and_renders_what_core_answered() {
     let settled = settle(&bag(&current(two))).expect("a block with two pools reads");
     let pools = &settled.settings.pools;
 
-    let mut stated = Reply::new();
+    let mut stated = Staged::new();
     assert_eq!(
         pools
             .state_pool_health(&mut stated)

@@ -3,7 +3,9 @@
 
 use std::borrow::Cow;
 
+use crate::codec::proto_codec::Doc;
 use crate::codec::protocol::{HeadFields, KIND_INVALID_REQUEST, KIND_NOT_FOUND};
+use crate::codec::wire::Raw;
 use crate::sdk::operation::OpVerb;
 use serde_json::Value;
 
@@ -11,6 +13,8 @@ use super::decl;
 pub use crate::codec::ir::arrival::{percent_decode, PathModel};
 use crate::codec::ir::arrival::{ModelSource, PathError};
 use crate::codec::DECLS;
+
+pub use crate::codec::wire::scan;
 
 /// Why an arrival was refused. The values are stable and never zero; none is renumbered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,8 +82,11 @@ pub struct Arrived {
     /// Shared: an attempt that relays it untouched (and a hook's retry copy) hands it on without
     /// copying it.
     pub body: bytes::Bytes,
-    /// The body as JSON, when it is JSON.
-    pub parsed: Option<Value>,
+    /// Whether the body is JSON, and its bridge tree once read ([`Self::doc`]). The body bytes are
+    /// always the authoritative document; no tree is held beside them unless a reader that is not
+    /// yet native asked for one (or the door already read one: a path-model arrival's, a body the
+    /// dialect's own model source read).
+    pub dom: LazyDom,
     /// The request path (a same-dialect relay keeps it where the dialect serves one operation on two
     /// paths: [`super::attempt::caller_operation_path`]).
     pub path: String,
@@ -87,6 +94,75 @@ pub struct Arrived {
     pub query: Option<String>,
     /// Set when the URL names the model.
     pub path_model: Option<PathModel>,
+}
+
+/// A JSON arrival's body without a tree (SR5): validated by [`scan::valid`] (the DOM read's refusal
+/// set), or read into a tree at the door; its tree built only when a reader that bridges asks for
+/// it ([`crate::codec::proto_codec::Doc::tree`]), then kept.
+#[derive(Clone, Debug, Default)]
+pub struct LazyDom {
+    /// The body is one JSON document (scanned, or read into a tree at the door).
+    validated: bool,
+    /// The tree, once read.
+    tree: std::sync::OnceLock<Option<Value>>,
+}
+
+impl LazyDom {
+    /// A scanned body's lazy tree.
+    fn scanned() -> Self {
+        Self {
+            validated: true,
+            tree: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// A body the door already read into `tree`: kept as its bridge tree.
+    pub(crate) fn held(tree: Value) -> Self {
+        Self {
+            validated: true,
+            tree: std::sync::OnceLock::from(Some(tree)),
+        }
+    }
+}
+
+impl Arrived {
+    /// Whether the body is JSON (the scan validated it, or the door read it).
+    #[must_use]
+    pub fn is_json(&self) -> bool {
+        self.dom.validated
+    }
+
+    /// The body as the caller's checked document, its bridge tree shared by every reader that
+    /// bridges. `None`: the body is not JSON.
+    #[must_use]
+    pub fn doc(&self) -> Option<Doc<'_>> {
+        if !self.dom.validated {
+            return None;
+        }
+        Raw::checked(&self.body).map(|raw| Doc::new(raw, &self.dom.tree))
+    }
+
+    /// The checked document itself, what a handler reads the stream intent off
+    /// ([`super::attempt::stream_intent`]). Builds no tree.
+    #[must_use]
+    pub fn intent_view(&self) -> Option<Raw<'_>> {
+        self.doc().map(Doc::raw)
+    }
+
+    /// Test-only: the body as a JSON tree, read now and kept ([`Doc::tree`]). `None`: the body is not
+    /// JSON.
+    #[cfg(test)]
+    #[must_use]
+    pub fn json(&self) -> Option<&Value> {
+        self.doc().and_then(Doc::tree)
+    }
+
+    /// Replace the body with `body` (a hook's rewrite, written as bytes): the old tree is dropped and
+    /// the new body's is read on first need. Hands back the body it replaced.
+    pub fn replace_body(&mut self, body: bytes::Bytes) -> bytes::Bytes {
+        self.dom = LazyDom::scanned();
+        std::mem::replace(&mut self.body, body)
+    }
 }
 
 /// What the plane knows of the configured catalogue at the door: the operator's default model. Which
@@ -219,6 +295,46 @@ pub fn arrive(
     body: &[u8],
     catalogue: &dyn Catalogue,
 ) -> Result<Arrived, Declined> {
+    arrive_with(false, method, target, fields, body, catalogue)
+}
+
+/// [`arrive`] over a body core lent past the call (SR5c: `plane::hold_body`): the arrival keeps `kept`
+/// itself as its body, so the door makes no copy.
+pub fn arrive_kept(
+    method: &str,
+    target: &str,
+    fields: HeadFields<'_>,
+    kept: bytes::Bytes,
+    catalogue: &dyn Catalogue,
+) -> Result<Arrived, Declined> {
+    let body = kept.clone();
+    arrive_in(false, method, target, fields, &body, Some(kept), catalogue)
+}
+
+/// [`arrive`], reading a body-model JSON body by the span scan (`dom` false: the production door) or
+/// as a tree (`dom` true: the read the scan replaced, the oracle of the differential fuzz, SR5).
+pub fn arrive_with(
+    dom: bool,
+    method: &str,
+    target: &str,
+    fields: HeadFields<'_>,
+    body: &[u8],
+    catalogue: &dyn Catalogue,
+) -> Result<Arrived, Declined> {
+    arrive_in(dom, method, target, fields, body, None, catalogue)
+}
+
+/// The one arrival: `kept`, when core lent the body past the call, is what the arrival keeps as its body
+/// (`body` is its bytes); None: the door copies `body`.
+fn arrive_in(
+    dom: bool,
+    method: &str,
+    target: &str,
+    fields: HeadFields<'_>,
+    body: &[u8],
+    kept: Option<bytes::Bytes>,
+    catalogue: &dyn Catalogue,
+) -> Result<Arrived, Declined> {
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (target, None),
@@ -235,12 +351,20 @@ pub fn arrive(
             Convenience::Named(name) => (name, None),
             Convenience::Adhoc { provider, model } => (model, Some(provider)),
         };
-        return body_arrival(proto, path, query, fields, body, BodyModel::Hint(hint)).map(
-            |mut arrived| {
-                arrived.adhoc_provider = adhoc_provider;
-                arrived
-            },
-        );
+        return body_arrival(
+            dom,
+            proto,
+            path,
+            query,
+            fields,
+            body,
+            kept,
+            BodyModel::Hint(hint),
+        )
+        .map(|mut arrived| {
+            arrived.adhoc_provider = adhoc_provider;
+            arrived
+        });
     }
     let Some(proto) = detect(path, fields) else {
         return Err(no_resource(path));
@@ -251,11 +375,13 @@ pub fn arrive(
     let d = decl(proto).ok_or_else(|| no_resource(path))?;
     match crate::codec::registry::model_source(d, path, query, body) {
         Ok(ModelSource::Body) => body_arrival(
+            dom,
             proto,
             path,
             query,
             fields,
             body,
+            kept,
             BodyModel::Default(catalogue.default_model()),
         ),
         Ok(ModelSource::ParsedBody {
@@ -263,15 +389,17 @@ pub fn arrive(
             operation,
             parsed,
         }) => body_arrival(
+            dom,
             proto,
             path,
             query,
             fields,
             body,
+            kept,
             BodyModel::Parsed {
                 model,
                 operation,
-                parsed,
+                parsed: parsed.into_tree(),
             },
         ),
         Ok(ModelSource::Path {
@@ -322,12 +450,15 @@ enum BodyModel<'a> {
 /// A body-model arrival: the operation off the path and body, then the arrival step (the body
 /// read), then the decode step (the handler, then the model ladder). `default_model` is read only for
 /// a JSON object with no `model` member: a `model` written empty, null or not a string stays refused.
+#[allow(clippy::too_many_arguments)]
 fn body_arrival(
+    dom: bool,
     proto: &'static str,
     path: &str,
     query: Option<&str>,
     fields: HeadFields<'_>,
     body: &[u8],
+    kept: Option<bytes::Bytes>,
     source: BodyModel<'_>,
 ) -> Result<Arrived, Declined> {
     let rh = decl(proto).and_then(|d| d.handler);
@@ -365,13 +496,27 @@ fn body_arrival(
     };
     let ct = content_type(fields);
     let media_type = crate::codec::ir::media_type_essence(&ct);
+    // The body read: a tree (the DOM path, or a body the dialect's model source already read), or
+    // the validating span scan, which refuses exactly the bodies the tree read refuses (SR5).
+    let mut scanned = None;
     let parsed = if handled.is_ok() && json_or_unspecified(media_type) {
-        Some(match parsed_body {
-            Some(parsed) => parsed,
-            None => {
-                crate::codec::json::legacy::parse(body).map_err(|_| body_parse_declined(proto))?
+        match (parsed_body, dom) {
+            (Some(parsed), _) => Some(parsed),
+            (None, true) => {
+                counted_dom();
+                Some(
+                    crate::codec::json::legacy::parse(body)
+                        .map_err(|_| body_parse_declined(proto))?,
+                )
             }
-        })
+            (None, false) => {
+                if !scan::valid(body) {
+                    return Err(body_parse_declined(proto));
+                }
+                scanned = Some(scan::head(body));
+                None
+            }
+        }
     } else {
         None
     };
@@ -382,14 +527,22 @@ fn body_arrival(
             .split_once('/')
             .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("multipart")) =>
         {
-            super::multipart::multipart_model(&ct, body)
+            super::multipart::multipart_model(&ct, body).map(std::borrow::Cow::into_owned)
         }
-        None => match parsed.as_ref().and_then(|v| v.get("model")) {
-            Some(named) => named.as_str().map(str::to_string),
-            None if parsed.as_ref().is_some_and(Value::is_object) => {
-                default_model.map(str::to_string)
-            }
-            None => None,
+        None => match scanned.as_mut() {
+            // The scanned body: its last `model` member, read where it lies.
+            Some(head) => match head.model.take() {
+                Some(named) => named,
+                None if head.object => default_model.map(str::to_string),
+                None => None,
+            },
+            None => match parsed.as_ref().and_then(|v| v.get("model")) {
+                Some(named) => named.as_str().map(str::to_string),
+                None if parsed.as_ref().is_some_and(Value::is_object) => {
+                    default_model.map(str::to_string)
+                }
+                None => None,
+            },
         },
     };
     let model = match model {
@@ -409,13 +562,54 @@ fn body_arrival(
         operation,
         model,
         content_type: ct,
-        body: bytes::Bytes::copy_from_slice(body),
-        parsed,
+        body: kept.unwrap_or_else(|| copied(body)),
+        dom: match (parsed, scanned) {
+            (Some(tree), _) => LazyDom::held(tree),
+            (None, Some(_)) => LazyDom::scanned(),
+            (None, None) => LazyDom::default(),
+        },
         path: path.to_string(),
         query: query.map(str::to_string),
         adhoc_provider: None,
         path_model: None,
     })
+}
+
+pub(crate) use crate::codec::proto_codec::counted_dom;
+#[cfg(test)]
+pub(crate) use crate::codec::proto_codec::dom_count;
+
+/// Test-only (SR5c): how many times this thread's arrivals copied the caller's body at the door, so a
+/// test proves a body core lent past the call is kept, not copied.
+#[cfg(test)]
+pub(crate) mod copy_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COPIES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One door copy of the body.
+    pub(crate) fn bump() {
+        COPIES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last [`reset`].
+    pub(crate) fn copies() -> usize {
+        COPIES.with(Cell::get)
+    }
+
+    /// Start counting from zero.
+    pub(crate) fn reset() {
+        COPIES.with(|c| c.set(0));
+    }
+}
+
+/// The door's copy of a borrowed body (counted in test builds).
+pub(crate) fn copied(body: &[u8]) -> bytes::Bytes {
+    #[cfg(test)]
+    copy_count::bump();
+    bytes::Bytes::copy_from_slice(body)
 }
 
 pub(super) fn json_or_unspecified(essence: &str) -> bool {
@@ -454,7 +648,7 @@ pub fn splice_path_facts(
     stream: bool,
     shim_key: Option<&str>,
 ) -> Option<Vec<u8>> {
-    use busbar_contract::spans::{self, Edit};
+    use busbar_plugin_sdk::spans::{self, Edit};
     use std::borrow::Cow;
     let obj = spans::members(body, 0)?;
     let model = serde_json::to_vec(model).ok()?;
@@ -496,6 +690,7 @@ fn path_model_arrival(
     }
     let refuse =
         |why, message: &'static str| Err(declined(why, 400, proto, KIND_INVALID_REQUEST, message));
+    counted_dom();
     let mut v: Value = match crate::codec::json::legacy::parse(body) {
         Ok(v) => v,
         Err(_) => {
@@ -533,7 +728,7 @@ fn path_model_arrival(
         model,
         content_type: content_type(fields),
         body: spliced.into(),
-        parsed: Some(v),
+        dom: LazyDom::held(v),
         path: path.to_string(),
         query: query.map(str::to_string),
         adhoc_provider: None,

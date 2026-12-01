@@ -888,6 +888,7 @@ fn gemini_vertex_grounding_chunk_domain_survives() {
     let carried_domain = citations[0]
         .raw
         .as_ref()
+        .map(crate::codec::ir::IrJson::tree)
         .and_then(|r| r.get("web"))
         .and_then(|w| w.get("domain"))
         .and_then(|d| d.as_str());
@@ -931,6 +932,7 @@ fn gemini_vertex_grounding_chunk_domain_survives() {
         citations[0]
             .raw
             .as_ref()
+            .map(crate::codec::ir::IrJson::tree)
             .and_then(|r| r.get("domain"))
             .is_none(),
         "a plain citationSources entry must not fabricate a domain"

@@ -4,7 +4,8 @@ pub(crate) enum ModelSource {
     ParsedBody {
         model: String,
         operation: crate::sdk::operation::OpVerb,
-        parsed: serde_json::Value,
+        /// The body as the dialect's model source already read it (read once; the arrival takes it).
+        parsed: crate::codec::ir::IrJson,
     },
     Path {
         model: String,

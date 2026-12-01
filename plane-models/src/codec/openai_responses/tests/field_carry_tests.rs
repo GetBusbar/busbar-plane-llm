@@ -1192,7 +1192,7 @@ fn responses_reset_clears_citation_and_logprob_accumulators() {
         0,
         &[crate::codec::ir::IrCitation {
             domain: None,
-            kind: Some("web_search_result_location".to_string()),
+            kind: Some("web_search_result_location".to_string().into()),
             cited_text: None,
             title: Some("stale".to_string()),
             url: Some("https://stale".to_string()),
@@ -1294,7 +1294,7 @@ fn responses_stream_failed_event_emitted() {
     let names = event_names(
         &w,
         crate::codec::ir::IrStreamEvent::Error(crate::codec::protocol::IrError {
-            class: busbar_contract::upstream::StatusClass::ServerError,
+            class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
             provider_signal: Some("boom".to_string()),
             retry_after: None,
         }),

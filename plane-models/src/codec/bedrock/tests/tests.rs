@@ -74,7 +74,7 @@ fn test_write_request() {
         tools: vec![crate::codec::ir::IrTool {
             name: "get_weather".to_string(),
             description: Some("Get weather for a city".to_string()),
-            input_schema: serde_json::json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}),
+            input_schema: serde_json::json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}).into(),
             cache_control: None,
 
             hosted: None,
@@ -1332,7 +1332,7 @@ fn test_write_request_tool_config_cross_protocol_and_empty() {
         tools: vec![crate::codec::ir::IrTool {
             name: "f".to_string(),
             description: None,
-            input_schema: serde_json::json!({"type": "object"}),
+            input_schema: serde_json::json!({"type": "object"}).into(),
             cache_control: None,
 
             hosted: None,
@@ -1723,7 +1723,7 @@ fn eventstream_every_content_block_start_has_exactly_one_stop() {
                 is_error: false,
                 cache_control: None,
             },
-            crate::codec::ir::IrBlock::Json(serde_json::json!({"k": "v"})),
+            crate::codec::ir::IrBlock::Json(serde_json::json!({"k": "v"}).into()),
         ],
         stop_reason: Some(crate::codec::ir::IrStopReason::EndTurn),
         usage: IrUsage {
@@ -2058,7 +2058,7 @@ fn test_top_k_camel_spelling_round_trips_and_cross_protocol_stays_snake() {
 
     let ir_cross = crate::codec::ir::IrRequest {
         top_k: Some(40),
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         ..ir.clone()
     };
     let out_cross = writer.write_request(crate::codec::test_host::HOST, &ir_cross);
@@ -2108,7 +2108,7 @@ fn test_inference_config_typed_fields_override_raw_and_cross_protocol() {
             content: vec![crate::codec::ir::IrBlock::text("hi".to_string())],
         }],
         max_tokens: Some(999),
-        extra,
+        extra: extra.into(),
         ..Default::default()
     };
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
@@ -2586,17 +2586,21 @@ fn test_read_request_image_s3_location_captured() {
                 "S3-source image is a bedrock vendor reference"
             );
             assert_eq!(
-                value.pointer("/s3Location/uri").and_then(|v| v.as_str()),
+                value
+                    .tree()
+                    .pointer("/s3Location/uri")
+                    .and_then(|v| v.as_str()),
                 Some("s3://my-bucket/img.jpg")
             );
             assert_eq!(
                 value
+                    .tree()
                     .pointer("/s3Location/bucketOwner")
                     .and_then(|v| v.as_str()),
                 Some("123456789012")
             );
             assert_eq!(
-                value.pointer("/format").and_then(|v| v.as_str()),
+                value.tree().pointer("/format").and_then(|v| v.as_str()),
                 Some("jpeg")
             );
         }
@@ -2754,7 +2758,8 @@ fn test_bedrock_image_block_s3_vendor() {
         value: serde_json::json!({
             "format": "png",
             "s3Location": { "uri": "s3://bk/i.png", "bucketOwner": "111122223333" }
-        }),
+        })
+        .into(),
     };
     let block = bedrock_image_block(&source).expect("bedrock vendor ref must emit a block");
     assert_eq!(
@@ -2776,7 +2781,7 @@ fn test_bedrock_image_block_s3_vendor() {
 
     let foreign = crate::codec::ir::IrImageSource::Vendor {
         vendor: "responses",
-        value: serde_json::json!({ "file_id": "x" }),
+        value: serde_json::json!({ "file_id": "x" }).into(),
     };
     assert!(
         bedrock_image_block(&foreign).is_none(),
@@ -3146,19 +3151,22 @@ fn test_no_cache_point_no_sentinel() {
 /// past it.
 #[test]
 fn test_splice_cache_points_out_of_range_does_not_panic() {
-    let mut arr = vec![busbar_contract::json::json!({"text": "only block"})];
+    let mut arr: busbar_plugin_sdk::json::Array =
+        [busbar_plugin_sdk::json::json!({"text": "only block"})]
+            .into_iter()
+            .collect();
     let entries = vec![
-        busbar_contract::json::json!({"i": 999, "block": {"cachePoint": {"type": "default"}}}),
+        busbar_plugin_sdk::json::json!({"i": 999, "block": {"cachePoint": {"type": "default"}}}),
         // Missing fields are skipped, not panicked on.
-        busbar_contract::json::json!({"block": {"cachePoint": {"type": "default"}}}),
-        busbar_contract::json::json!({"i": 0}),
+        busbar_plugin_sdk::json::json!({"block": {"cachePoint": {"type": "default"}}}),
+        busbar_plugin_sdk::json::json!({"i": 0}),
     ];
     splice_cache_points(&mut arr, &entries);
 
     assert_eq!(arr.len(), 2);
     assert_eq!(
         arr[1].get("cachePoint"),
-        Some(&busbar_contract::json::json!({"type": "default"}))
+        Some(&busbar_plugin_sdk::json::json!({"type": "default"}))
     );
 }
 
@@ -4263,7 +4271,7 @@ fn tool_choice_req(tc: Option<crate::codec::ir::IrToolChoice>) -> crate::codec::
         tools: vec![crate::codec::ir::IrTool {
             name: "get_weather".to_string(),
             description: None,
-            input_schema: serde_json::json!({"type": "object"}),
+            input_schema: serde_json::json!({"type": "object"}).into(),
             cache_control: None,
 
             hosted: None,
@@ -4585,7 +4593,7 @@ fn test_cache_control_on_tool_emits_cache_point() {
         vec![crate::codec::ir::IrTool {
             name: "get_weather".to_string(),
             description: None,
-            input_schema: serde_json::json!({"type": "object"}),
+            input_schema: serde_json::json!({"type": "object"}).into(),
             cache_control: ephemeral(),
 
             hosted: None,
@@ -4794,7 +4802,7 @@ fn test_write_request_response_format_projects_output_config() {
         }],
         response_format: Some(crate::codec::ir::IrResponseFormat {
             json: true,
-            schema: Some(serde_json::json!({"type": "object"})),
+            schema: Some(serde_json::json!({"type": "object"}).into()),
             name: Some("s".to_string()),
             strict: None,
             description: None,
@@ -5300,25 +5308,53 @@ fn a_same_dialect_buffered_answer_gets_no_translator_in_any_dialect() {
 
 #[test]
 fn streaming_metadata_metrics_is_always_present_and_never_overwrites_upstream() {
-    let framing = BedrockStreamFraming::default();
+    use crate::codec::proto_codec::StreamFraming as _;
+    let mut framing = BedrockStreamFraming::default();
+    // The frame as the stream sends it: the framing's rewrite when it makes one, else the
+    // writer's own data.
+    let mut sent = |event_type: &str, data: serde_json::Value, elapsed_ms: Option<u64>| {
+        let written = serde_json::to_vec(&data).unwrap();
+        let (mut out, mut trailing) = (Vec::new(), Vec::new());
+        let bytes = if framing.edit_frame_bytes(
+            event_type,
+            &written,
+            elapsed_ms,
+            &mut out,
+            &mut trailing,
+        ) {
+            out
+        } else {
+            written
+        };
+        assert!(trailing.is_empty(), "no trailing frame on a Bedrock stream");
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
 
-    let mut data =
-        serde_json::json!({"usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}});
-    framing.inject_streaming_metrics(ET_METADATA, &mut data, None);
+    let data = sent(
+        ET_METADATA,
+        serde_json::json!({"usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}}),
+        None,
+    );
     assert_eq!(
         data.pointer("/metrics/latencyMs").and_then(|v| v.as_u64()),
         Some(0)
     );
 
-    let mut data = serde_json::json!({"usage": {}, "metrics": {"latencyMs": 31}});
-    framing.inject_streaming_metrics(ET_METADATA, &mut data, Some(0));
+    let data = sent(
+        ET_METADATA,
+        serde_json::json!({"usage": {}, "metrics": {"latencyMs": 31}}),
+        Some(0),
+    );
     assert_eq!(
         data.pointer("/metrics/latencyMs").and_then(|v| v.as_u64()),
         Some(31)
     );
 
-    let mut other = serde_json::json!({"stopReason": "end_turn"});
-    framing.inject_streaming_metrics(ET_MESSAGE_STOP, &mut other, Some(0));
+    let other = sent(
+        ET_MESSAGE_STOP,
+        serde_json::json!({"stopReason": "end_turn"}),
+        Some(0),
+    );
     assert!(other.get("metrics").is_none());
 }
 
@@ -5356,7 +5392,7 @@ fn buffered_to_eventstream_metadata_carries_metrics_even_without_timing() {
 fn bedrock_writer_emits_every_citation_in_a_multi_citation_delta() {
     let cit = |title: &str| crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some("web_search_result_location".to_string().into()),
         cited_text: Some("quoted".to_string()),
         title: Some(title.to_string()),
         url: Some("https://example.invalid/a".to_string()),
@@ -5472,13 +5508,14 @@ fn rehome_xreq(
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
     let mut out = egress_p
         .writer()
         .write_request(crate::codec::test_host::HOST, &req);
-    crate::codec::wire_shim::strip_router_shim_keys(&mut out, egress);
+    crate::codec::json::legacy::strip_router_shim_keys(&mut out, egress);
     (req, out)
 }
 

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::codec::ir::{IrBlock, IrImageSource, IrMessage, IrRole};
-use crate::common::tree::{self, json, JsonValueTrait};
+use crate::common::tree::{self, json};
 
 fn req_with_image(source: IrImageSource) -> crate::codec::ir::IrRequest {
     crate::codec::ir::IrRequest {
@@ -26,7 +26,7 @@ fn req_with_image(source: IrImageSource) -> crate::codec::ir::IrRequest {
 fn foreign_vendor_image_ref_never_corrupts_any_writer() {
     let foreign = IrImageSource::Vendor {
         vendor: "responses",
-        value: tree::shared(&json!({ "file_id": "file-x" })),
+        value: tree::shared(&json!({ "file_id": "file-x" })).into(),
     };
     let req = req_with_image(foreign);
     let cohere = CohereWriter;

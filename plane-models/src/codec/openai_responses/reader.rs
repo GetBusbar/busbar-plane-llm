@@ -152,11 +152,12 @@ static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
 };
 
 impl ProtocolReader for ResponsesReader {
-    fn recover_response_usage(
+    // Stage B: native (the answer's bridge tree).
+    fn recover_response_usage_doc(
         &self,
-        body: &serde_json::Value,
-    ) -> Option<busbar_contract::billing::TokenUsage> {
-        let body = &legacy::to_contract(body)?;
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+        let body = &legacy::to_contract(answer.tree())?;
         let usage = body.get(keys::USAGE);
         if usage.is_none() && body.get("tool_usage").is_none() && body.get("output").is_none() {
             return None;
@@ -173,11 +174,13 @@ impl ProtocolReader for ResponsesReader {
         .then(|| measured.to_token_usage())
     }
 
-    fn recover_truncated_usage(&self, tail: &[u8]) -> Option<busbar_contract::billing::TokenUsage> {
-        let v = legacy::to_contract(&super::super::usage_tail::isolate_tail_usage_object(
-            tail,
-            b"\"usage\"",
-        )?)?;
+    fn recover_truncated_usage(
+        &self,
+        tail: &[u8],
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+        let v = legacy::to_contract(&legacy::tree(
+            super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?,
+        ))?;
 
         Some(read_usage_tree(Some(&v), None).ok()?.to_token_usage())
     }
@@ -224,10 +227,12 @@ impl ProtocolReader for ResponsesReader {
     fn classify(&self, status: StatusCode, body: &[u8]) -> CanonicalSignal {
         crate::codec::dialect_classify::bearer(status.as_u16(), body)
     }
-    fn read_request(
+    // Stage B: native (the document's shared tree, read once and kept).
+    fn read_request_doc(
         &self,
-        wire: &serde_json::Value,
+        doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
+        let wire = doc.tree().ok_or_else(ir_parse_error)?;
         // The caller's document read through the plane's tree; `wire` itself goes to the shared carry
         // table that still takes the serde tree (a bridge at that boundary, #13 F4 deletes it).
         let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
@@ -235,39 +240,65 @@ impl ProtocolReader for ResponsesReader {
         self.request_from(&body, wire_obj)
     }
 
-    fn read_response_events(
+    fn read_request_body(
+        &self,
+        body: &[u8],
+    ) -> Result<crate::codec::ir::IrRequest, crate::codec::proto_codec::BodyRefused> {
+        use crate::codec::proto_codec::{read_request_tree, request_trees, BodyRefused};
+        // Every number keeps the caller's lexeme: the plane's tree is read from the bytes, not from
+        // the serde tree (whose scanner rewrites `1e2` as `1e+2` and `-0` as `0`).
+        let Some((exact, wire)) = request_trees(body) else {
+            return read_request_tree(self, body);
+        };
+        let wire_obj = wire
+            .as_object()
+            .ok_or_else(|| BodyRefused::Ir(ir_parse_error()))?;
+        self.request_from(&exact, wire_obj).map_err(BodyRefused::Ir)
+    }
+
+    // Stage B: native (the frame's bridge tree).
+    fn read_response_frame_events(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        event_type: &str,
-        data: &serde_json::Value,
+        frame: crate::codec::proto_codec::StreamFrame<'_>,
         state: &mut crate::codec::ir::StreamDecodeState,
-    ) -> Vec<IrStreamEvent> {
-        match legacy::to_contract(data) {
-            Some(data) => self.events_from(event_type, &data, state),
-            None => Vec::new(),
+        out: &mut Vec<IrStreamEvent>,
+    ) {
+        // A tree reader: its events are handed over into the caller's list.
+        if let Some(data) = legacy::to_contract(frame.tree()) {
+            out.extend(self.events_from(frame.event(), &data, state));
         }
     }
 
-    fn read_response(
+    // Stage B: native (the answer's bridge tree, masked as the caller asked).
+    fn read_response_doc(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        body: &serde_json::Value,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        self.answer_from(&legacy::to_contract(body).ok_or_else(ir_parse_error)?)
+        self.answer_from(
+            &crate::codec::proto_codec::whole_answer_tree(answer.tree())
+                .ok_or_else(ir_parse_error)?,
+        )
     }
 
-    /// The shared tree with its ambiguous tool-usage members masked (`tool_usage::mask_ambiguous`:
-    /// the accounting view only, the relayed bytes stay as they are), read as [`Self::read_response`].
-    fn read_response_body(
+    /// The answer with its ambiguous tool-usage members masked (`tool_usage::mask_ambiguous`: the
+    /// accounting view only, the relayed bytes stay as they are), read as [`Self::read_response_doc`].
+    ///
+    /// SR5 ASK-1: read where it lies (`proto_codec::answer_document`, then
+    /// [`Self::answer_in_place`]: the masked members read as `false`), with no tree of the whole
+    /// answer and no copy of it. A body the shared tree's reader refuses is read through the shared
+    /// tree (cold).
+    fn read_response_answer(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
         use crate::codec::proto_codec::BodyRefused;
-        let mut tree: serde_json::Value =
-            serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
-        super::tool_usage::mask_ambiguous(body, &mut tree);
-        self.read_response(host, &tree).map_err(BodyRefused::Ir)
+        if let Some(doc) = crate::codec::proto_codec::answer_document(body) {
+            return self.answer_in_place(body, doc).map_err(BodyRefused::Ir);
+        }
+        self.read_response_shared(host, body)
     }
 
     /// IR-18: a reasoning item's `encrypted_content` on the Responses wire is OpenAI-minted.
@@ -699,9 +730,10 @@ impl ResponsesReader {
                     tools.push(crate::codec::ir::IrTool {
                         name: String::new(),
                         description: None,
-                        input_schema: Default::default(),
+                        input_schema: crate::codec::json::RawJson::null(),
                         cache_control: None,
-                        hosted: legacy::from_contract(tool_val),
+                        hosted: legacy::from_contract(tool_val)
+                            .map(crate::codec::ir::IrJson::from_tree),
                         strict: None,
                     });
                     continue;
@@ -718,8 +750,10 @@ impl ResponsesReader {
                 let input_schema = tool_val
                     .get(keys::PARAMETERS)
                     .or_else(|| tool_val.get("input_schema"))
-                    .and_then(legacy::from_contract)
-                    .unwrap_or_default();
+                    .map_or_else(
+                        crate::codec::json::RawJson::null,
+                        crate::codec::json::RawJson::from_tree,
+                    );
 
                 tools.push(crate::codec::ir::IrTool {
                     name,
@@ -1410,30 +1444,132 @@ impl ResponsesReader {
         out
     }
 
-    /// A whole answer read from its document (the trait's `read_response`).
+    /// The answer read through the shared tree, masked: `read_response_body` before SR5 ASK-1, now
+    /// only for a body that is not one document (cold).
+    #[cold]
+    #[inline(never)]
+    fn read_response_shared(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        body: &[u8],
+    ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
+        use crate::codec::proto_codec::{BodyRefused, ProtocolReader as _};
+        let mut tree: serde_json::Value =
+            serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
+        super::tool_usage::mask_ambiguous(body, &mut tree);
+        // The masked tree kept as the answer's bridge tree (Stage B: native).
+        let cell = crate::codec::proto_codec::TreeCell::from(tree);
+        match crate::codec::proto_codec::AnswerDoc::read(body, &cell) {
+            Some(answer) => self
+                .read_response_doc(host, answer)
+                .map_err(BodyRefused::Ir),
+            None => Err(BodyRefused::Ir(ir_parse_error())),
+        }
+    }
+
+    /// A whole answer read from its document (the trait's `read_response`): the plane's tree, its
+    /// ambiguous tool-usage members already masked.
     fn answer_from(&self, body: &Value) -> Result<crate::codec::ir::IrResponse, IrError> {
-        if !body.is_object() {
+        let mut ir = Self::answer_parts(body, |key| body.get(key))?;
+        ir.usage = read_usage_tree(body.get(keys::USAGE), Some(body))?;
+        Ok(ir)
+    }
+
+    /// SR5 ASK-1: [`Self::answer_from`] over the checked document where it lies (`body` its bytes):
+    /// no tree of the whole answer and no copy of it. The members `tool_usage::mask_ambiguous` masks
+    /// in the tree read are read as `false` here, so every read below sees what the tree read sees.
+    fn answer_in_place(
+        &self,
+        body: &[u8],
+        doc: Raw<'_>,
+    ) -> Result<crate::codec::ir::IrResponse, IrError> {
+        let masked = super::tool_usage::ambiguous_members(body);
+        let top = |key: &str| match super::tool_usage::RESPONSE_KEYS
+            .iter()
+            .position(|masks| *masks == key)
+        {
+            Some(slot) if masked[slot] => Some(Raw::new(b"false")),
+            _ => doc.member(key),
+        };
+        let mut ir = Self::answer_parts(doc, top)?;
+        ir.usage = Self::usage_in_place(top)?;
+        Ok(ir)
+    }
+
+    /// [`read_usage_tree`] of an answer read in place. The tree read hands the usage and the whole
+    /// answer to the shared (serde) usage readers; here the usage is its own subtree and the answer
+    /// is the members those readers read (`tool_usage`, `service_tier`, `output`), each its own
+    /// subtree, except that an output item which is no tool call is only its `type` and `id` (all
+    /// `tool_usage` reads of such an item). Each is the tree read's value of that member.
+    fn usage_in_place<'a>(
+        top: impl Fn(&str) -> Option<Raw<'a>>,
+    ) -> Result<crate::codec::ir::IrUsage, IrError> {
+        use crate::codec::proto_codec::AnswerValue as _;
+        use crate::codec::wire::{Json, Kind};
+        let shared = |value: Raw<'a>| legacy::from_contract(&value.tree());
+        let usage = top(keys::USAGE).and_then(shared);
+        let mut response = serde_json::Map::new();
+        for key in [super::tool_usage::RESPONSE_KEYS[1], keys::SERVICE_TIER] {
+            if let Some(value) = top(key).and_then(shared) {
+                response.insert(key.into(), value);
+            }
+        }
+        if let Some(output) = top(keys::OUTPUT) {
+            let mut items = Vec::new();
+            for item in output.elems() {
+                let call = item
+                    .member(keys::TYPE)
+                    .and_then(Json::text)
+                    .is_some_and(|kind| super::tool_usage::CALL_ITEM_TYPES.contains(&&*kind));
+                if call || item.kind() != Kind::Object {
+                    items.push(shared(item).unwrap_or_default());
+                    continue;
+                }
+                let mut stub = serde_json::Map::new();
+                for key in [keys::TYPE, keys::ID] {
+                    if let Some(value) = item.member(key).and_then(shared) {
+                        stub.insert(key.into(), value);
+                    }
+                }
+                items.push(serde_json::Value::Object(stub));
+            }
+            response.insert(keys::OUTPUT.into(), serde_json::Value::Array(items));
+        }
+        read_responses_usage(usage.as_ref(), Some(&serde_json::Value::Object(response)))
+    }
+
+    /// Everything of a whole answer but its usage, over the plane's tree or over spans (SR5 ASK-1),
+    /// one reading for both. `top` reads a top-level member as the tree read sees it (masked). The
+    /// pieces still read by shared tree readers (annotations, logprobs, a call's arguments, a
+    /// reasoning or web search item, the moderation) are handed to them as their own subtrees.
+    fn answer_parts<'a, J: crate::codec::proto_codec::AnswerValue<'a>>(
+        body: J,
+        top: impl Fn(&str) -> Option<J>,
+    ) -> Result<crate::codec::ir::IrResponse, IrError> {
+        use crate::codec::wire::{Json, Kind};
+        use std::borrow::Cow;
+        if body.kind() != Kind::Object {
             return Err(ir_parse_error());
         }
         let obj = body;
 
-        let status = obj.get(keys::STATUS).and_then(|s| s.as_str()).unwrap_or("");
+        let status_word = obj.member(keys::STATUS).and_then(Json::text);
+        let status = status_word.as_deref().unwrap_or("");
 
         if status == STATUS_FAILED {
-            let signal = obj
-                .get(keys::ERROR_WORD)
-                .and_then(|e| e.get(keys::CODE))
-                .and_then(|c| c.as_str())
+            let error = obj.member(keys::ERROR_WORD);
+            let signal = error
+                .and_then(|e| e.member(keys::CODE))
+                .and_then(Json::text)
                 .or_else(|| {
-                    obj.get(keys::ERROR_WORD)
-                        .and_then(|e| e.get(keys::TYPE))
-                        .and_then(|t| t.as_str())
+                    error
+                        .and_then(|e| e.member(keys::TYPE))
+                        .and_then(Json::text)
                 })
-                .unwrap_or(SIGNAL_RESPONSE_FAILED);
+                .unwrap_or(Cow::Borrowed(SIGNAL_RESPONSE_FAILED));
 
-            let class = class_for_response_failed(signal);
-            // TODO(cold): IrError owns its signal as a String.
-            let provider_signal = Some(signal.to_string());
+            let class = class_for_response_failed(&signal);
+            let provider_signal = Some(signal.into_owned());
             return Err(IrError {
                 class,
                 provider_signal,
@@ -1444,9 +1580,10 @@ impl ResponsesReader {
         let mut stop_reason: Option<crate::codec::ir::IrStopReason> = match status {
             STATUS_COMPLETED => Some(crate::codec::ir::IrStopReason::EndTurn),
             STATUS_INCOMPLETE => obj
-                .get(INCOMPLETE_DETAILS)
-                .and_then(|d| d.get(keys::REASON))
-                .and_then(|r| r.as_str())
+                .member(INCOMPLETE_DETAILS)
+                .and_then(|d| d.member(keys::REASON))
+                .and_then(Json::text)
+                .as_deref()
                 .map(read_responses_incomplete_reason),
             _ => None,
         };
@@ -1456,154 +1593,157 @@ impl ResponsesReader {
 
         let mut saw_refusal = false;
         let mut logprobs: Vec<crate::codec::ir::IrTokenLogprob> = Vec::new();
-        if let Some(output_arr) = obj.get(keys::OUTPUT).and_then(|o| o.as_array()) {
-            for (item_ordinal, item) in output_arr.iter().enumerate() {
-                let item_type = item.get(keys::TYPE).and_then(|t| t.as_str()).unwrap_or("");
+        let Some(output_arr) = top(keys::OUTPUT).filter(|o| o.kind() == Kind::Array) else {
+            return Err(ir_parse_error());
+        };
+        for (item_ordinal, item) in output_arr.elems().enumerate() {
+            let item_type = item.member(keys::TYPE).and_then(Json::text);
 
-                match item_type {
-                    ITEM_TYPE_MESSAGE => {
-                        if let Some(content_arr) =
-                            item.get(keys::CONTENT).and_then(|c| c.as_array())
-                        {
-                            for block_item in content_arr {
-                                let block_type = block_item
-                                    .get(keys::TYPE)
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or("");
+            match item_type.as_deref().unwrap_or("") {
+                ITEM_TYPE_MESSAGE => {
+                    if let Some(content_arr) = item
+                        .member(keys::CONTENT)
+                        .filter(|c| c.kind() == Kind::Array)
+                    {
+                        for block_item in content_arr.elems() {
+                            let block_type = block_item.member(keys::TYPE).and_then(Json::text);
+                            let block_type = block_type.as_deref().unwrap_or("");
 
-                                if block_type == CONTENT_TYPE_OUTPUT_TEXT {
-                                    if let Some(text) =
-                                        block_item.get(keys::TEXT).and_then(|t| t.as_str())
-                                    {
-                                        let mut citations = block_item
-                                            .get(keys::ANNOTATIONS)
-                                            .map(super::url_annotations)
-                                            .unwrap_or_default();
-                                        citations.extend(super::read_file_annotations(
-                                            block_item.get(keys::ANNOTATIONS),
-                                        ));
+                            if block_type == CONTENT_TYPE_OUTPUT_TEXT {
+                                if let Some(text) =
+                                    block_item.member(keys::TEXT).and_then(Json::text)
+                                {
+                                    let annotations =
+                                        block_item.member(keys::ANNOTATIONS).map(|a| a.tree());
+                                    let mut citations = annotations
+                                        .as_deref()
+                                        .map(super::url_annotations)
+                                        .unwrap_or_default();
+                                    citations.extend(super::read_file_annotations(
+                                        annotations.as_deref(),
+                                    ));
 
-                                        logprobs.extend(read_responses_logprobs(
-                                            block_item.get(keys::LOGPROBS),
-                                        ));
-                                        content.push(crate::codec::ir::IrBlock::Text {
-                                            text: text.to_string(),
-                                            cache_control: None,
-                                            citations,
-                                            refusal: false,
-                                        });
-                                        block_origins.response.push(
-                                            crate::codec::ir::IrBlockOrigin::at(
-                                                &origin::RESPONSE_TEXT,
-                                            ),
-                                        );
-                                    }
-                                } else if block_type == keys::REFUSAL {
-                                    if let Some(text) =
-                                        block_item.get(keys::REFUSAL).and_then(|t| t.as_str())
-                                    {
-                                        saw_refusal = true;
+                                    let item_logprobs =
+                                        block_item.member(keys::LOGPROBS).map(|l| l.tree());
+                                    logprobs
+                                        .extend(read_responses_logprobs(item_logprobs.as_deref()));
+                                    content.push(crate::codec::ir::IrBlock::Text {
+                                        text: text.into_owned(),
+                                        cache_control: None,
+                                        citations,
+                                        refusal: false,
+                                    });
+                                    block_origins.response.push(
+                                        crate::codec::ir::IrBlockOrigin::at(&origin::RESPONSE_TEXT),
+                                    );
+                                }
+                            } else if block_type == keys::REFUSAL {
+                                if let Some(text) =
+                                    block_item.member(keys::REFUSAL).and_then(Json::text)
+                                {
+                                    saw_refusal = true;
 
-                                        content.push(crate::codec::ir::IrBlock::Text {
-                                            text: text.to_string(),
-                                            cache_control: None,
-                                            citations: Vec::new(),
-                                            refusal: true,
-                                        });
-                                        block_origins.response.push(
-                                            crate::codec::ir::IrBlockOrigin::at(
-                                                &origin::RESPONSE_REFUSAL,
-                                            ),
-                                        );
-                                    }
+                                    content.push(crate::codec::ir::IrBlock::Text {
+                                        text: text.into_owned(),
+                                        cache_control: None,
+                                        citations: Vec::new(),
+                                        refusal: true,
+                                    });
+                                    block_origins.response.push(
+                                        crate::codec::ir::IrBlockOrigin::at(
+                                            &origin::RESPONSE_REFUSAL,
+                                        ),
+                                    );
                                 }
                             }
                         }
                     }
+                }
 
-                    ITEM_TYPE_FUNCTION_CALL => {
-                        let name = item
-                            .get(keys::NAME)
-                            .and_then(|n| n.as_str())
-                            .unwrap_or("")
-                            .to_string();
+                ITEM_TYPE_FUNCTION_CALL => {
+                    let name = item
+                        .member(keys::NAME)
+                        .and_then(Json::text)
+                        .unwrap_or_default()
+                        .into_owned();
 
-                        let raw_call_id = item.get(CALL_ID).and_then(|c| c.as_str()).unwrap_or("");
-                        let call_id = if raw_call_id.is_empty() {
-                            synth_response_tool_call_id(item_ordinal, &name)
-                        } else {
-                            raw_call_id.to_string()
-                        };
+                    let raw_call_id = item.member(CALL_ID).and_then(Json::text);
+                    let raw_call_id = raw_call_id.as_deref().unwrap_or("");
+                    let call_id = if raw_call_id.is_empty() {
+                        synth_response_tool_call_id(item_ordinal, &name)
+                    } else {
+                        raw_call_id.to_string()
+                    };
 
-                        let input = tool_input_from_arguments(
-                            item.get(keys::ARGUMENTS)
-                                .and_then(legacy::from_contract)
-                                .as_ref(),
-                        );
+                    let arguments = item.member(keys::ARGUMENTS).map(|a| a.tree());
+                    let input = tool_input_from_arguments(
+                        arguments
+                            .as_deref()
+                            .and_then(legacy::from_contract)
+                            .as_ref(),
+                    );
 
-                        content.push(crate::codec::ir::IrBlock::ToolUse {
-                            id: call_id,
-                            name,
-                            input,
+                    content.push(crate::codec::ir::IrBlock::ToolUse {
+                        id: call_id,
+                        name,
+                        input,
+                        cache_control: None,
+                        thought_signature: None,
+                    });
+                    block_origins
+                        .response
+                        .push(crate::codec::ir::IrBlockOrigin::at(
+                            &origin::RESPONSE_FUNCTION,
+                        ));
+                }
+
+                ITEM_TYPE_REASONING => {
+                    let item = item.tree();
+                    let text = reasoning_text(&item);
+                    let signature = reasoning_encrypted_content(&item).map(String::from);
+
+                    if !text.is_empty() || signature.is_some() {
+                        let (signature, signature_origin) =
+                            crate::codec::ir::sig_envelope::read_carried_opt(
+                                signature,
+                                Some(crate::codec::ir::IrSignatureOrigin::OpenAi),
+                            );
+                        content.push(crate::codec::ir::IrBlock::Thinking {
+                            text: text.into_owned(),
+                            signature,
+                            redacted: false,
                             cache_control: None,
-                            thought_signature: None,
+                            kind: super::reasoning_kind_tree(&item),
+                            signature_origin,
                         });
                         block_origins
                             .response
                             .push(crate::codec::ir::IrBlockOrigin::at(
-                                &origin::RESPONSE_FUNCTION,
+                                &origin::RESPONSE_REASONING,
                             ));
-                    }
-
-                    ITEM_TYPE_REASONING => {
-                        let text = reasoning_text(item);
-                        let signature = reasoning_encrypted_content(item).map(String::from);
-
-                        if !text.is_empty() || signature.is_some() {
-                            let (signature, signature_origin) =
-                                crate::codec::ir::sig_envelope::read_carried_opt(
-                                    signature,
-                                    Some(crate::codec::ir::IrSignatureOrigin::OpenAi),
-                                );
-                            content.push(crate::codec::ir::IrBlock::Thinking {
-                                text: text.into_owned(),
-                                signature,
-                                redacted: false,
-                                cache_control: None,
-                                kind: super::reasoning_kind_tree(item),
-                                signature_origin,
-                            });
-                            block_origins
-                                .response
-                                .push(crate::codec::ir::IrBlockOrigin::at(
-                                    &origin::RESPONSE_REASONING,
-                                ));
-                        }
-                    }
-
-                    super::ITEM_TYPE_WEB_SEARCH_CALL => {
-                        content.push(super::read_web_search_call(item));
-                        block_origins
-                            .response
-                            .push(crate::codec::ir::IrBlockOrigin::at(
-                                &origin::RESPONSE_WEB_SEARCH,
-                            ));
-                    }
-
-                    other => {
-                        crate::codec::drops::note(crate::codec::drops::Dropped::new(
-                            format!("output[].type={other}"),
-                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                            "dropping an unmodeled Responses output item on the cross-protocol \
-                             seam: a hosted-tool invocation record (e.g. web_search_call) has no \
-                             neutral IR form and no cross-protocol analog; the assistant \
-                             message/function_call/reasoning output is unaffected",
-                        ));
                     }
                 }
+
+                super::ITEM_TYPE_WEB_SEARCH_CALL => {
+                    content.push(super::read_web_search_call(&item.tree()));
+                    block_origins
+                        .response
+                        .push(crate::codec::ir::IrBlockOrigin::at(
+                            &origin::RESPONSE_WEB_SEARCH,
+                        ));
+                }
+
+                other => {
+                    crate::codec::drops::note(crate::codec::drops::Dropped::new(
+                        format!("output[].type={other}"),
+                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                        "dropping an unmodeled Responses output item on the cross-protocol \
+                         seam: a hosted-tool invocation record (e.g. web_search_call) has no \
+                         neutral IR form and no cross-protocol analog; the assistant \
+                         message/function_call/reasoning output is unaffected",
+                    ));
+                }
             }
-        } else {
-            return Err(ir_parse_error());
         }
 
         if stop_reason == Some(crate::codec::ir::IrStopReason::EndTurn)
@@ -1618,22 +1758,22 @@ impl ResponsesReader {
             stop_reason = Some(crate::codec::ir::IrStopReason::Refusal);
         }
 
-        let usage_val = obj.get(keys::USAGE);
-
-        let usage = read_usage_tree(usage_val, Some(body))?;
-
         let model = obj
-            .get(keys::MODEL)
-            .and_then(|m| m.as_str())
-            .map(String::from);
+            .member(keys::MODEL)
+            .and_then(Json::text)
+            .map(Cow::into_owned);
 
-        let id = obj.get(keys::ID).and_then(|i| i.as_str()).map(String::from);
-        let created = obj.get(keys::CREATED_AT).and_then(|c| c.as_u64());
+        let id = obj
+            .member(keys::ID)
+            .and_then(Json::text)
+            .map(Cow::into_owned);
+        let created = obj
+            .member(keys::CREATED_AT)
+            .and_then(|c| busbar_plugin_sdk::json::JsonValueTrait::as_u64(&*c.tree()));
 
-        if obj
-            .get(keys::INSTRUCTIONS)
-            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-        {
+        // An echo that is present, not null and not the empty string.
+        let echoed = |value: J| value.kind() != Kind::Null && !value.text_is("");
+        if obj.member(keys::INSTRUCTIONS).is_some_and(echoed) {
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::wire(keys::INSTRUCTIONS),
                 &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -1643,9 +1783,13 @@ impl ResponsesReader {
             );
         }
         if obj
-            .get(keys::METADATA)
-            .and_then(|m| m.as_object())
-            .is_some_and(|m| !m.is_empty())
+            .member(keys::METADATA)
+            .filter(|m| m.kind() == Kind::Object)
+            .is_some_and(|m| {
+                let mut any = false;
+                m.members(|_, _| any = true);
+                any
+            })
         {
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::wire(keys::METADATA),
@@ -1656,10 +1800,7 @@ impl ResponsesReader {
             );
         }
 
-        if obj
-            .get(PREVIOUS_RESPONSE_ID)
-            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-        {
+        if obj.member(PREVIOUS_RESPONSE_ID).is_some_and(echoed) {
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::wire(PREVIOUS_RESPONSE_ID),
                 &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -1669,7 +1810,10 @@ impl ResponsesReader {
                  and the request-side `previous_response_id` is carried on the request hop"
             );
         }
-        if obj.get(FIELD_STORE).is_some_and(|v| !v.is_null()) {
+        if obj
+            .member(FIELD_STORE)
+            .is_some_and(|v| v.kind() != Kind::Null)
+        {
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::wire(FIELD_STORE),
                 &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -1679,13 +1823,14 @@ impl ResponsesReader {
             );
         }
 
+        let moderation = obj.member(super::MODERATION).map(|m| m.tree());
         Ok(crate::codec::ir::IrResponse {
             block_origins,
             logprobs,
             role: crate::codec::ir::IrRole::Assistant,
             content,
             stop_reason,
-            usage,
+            usage: crate::codec::ir::IrUsage::default(),
             model,
             id,
             created,
@@ -1694,7 +1839,7 @@ impl ResponsesReader {
 
             request_echo: None,
             stop_detail: None,
-            safety: super::read_moderation(body),
+            safety: super::read_moderation_of(moderation.as_deref()),
             ..Default::default()
         })
     }

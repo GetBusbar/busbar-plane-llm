@@ -6,7 +6,7 @@
 use crate::codec::framework::MediaBlob;
 use crate::codec::ir::StatedTokenTotal;
 use crate::sdk::ir::SourceScopedExtra;
-use busbar_contract::billing::{Billing, TokenUsage};
+use busbar_plugin_sdk::billing::{Billing, TokenUsage};
 
 /// A word with start/end offsets (seconds).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -158,7 +158,8 @@ pub struct SpeechReq {
     pub model: String,
     /// The provider's speaker id: OpenAI's `voice` member, Gemini's `prebuiltVoiceConfig.voiceName`.
     pub timbre: String,
-    pub response_format: Option<String>,
+    /// The audio format asked for: a constant a reader names (Gemini's `pcm`) is borrowed, never copied.
+    pub response_format: Option<std::borrow::Cow<'static, str>>,
     pub speed: Option<f32>,
     pub instructions: Option<String>,
     pub speakers: Vec<(String, String)>,

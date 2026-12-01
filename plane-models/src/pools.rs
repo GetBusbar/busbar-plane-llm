@@ -27,14 +27,23 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::member_set::MEMBER_NAME_KEY;
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::plane::{tag, MemberSetAns, MemberSetRec};
-use busbar_plugin_abi::records::{Full, Records, Writer};
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::plane_words::MEMBER_NAME_KEY;
+use busbar_plugin_sdk::typed::plane::{Answer, Answers, Sink};
+use busbar_plugin_sdk::typed::Full;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::settings::{Budgets, Limits, DEFAULT_REASONING_BUDGETS};
+
+/// Core's answer for one pool (MEMBER_SET_HEALTH_ANS).
+struct PoolHealth {
+    check: u32,
+    status: u32,
+    usable: u32,
+    inflight: u64,
+    trip_count: u64,
+}
 
 /// The root config term this plane declares (D_ROOT_TERM).
 pub const ROOT_TERM: &str = "pools";
@@ -254,7 +263,7 @@ impl Block {
     /// One MEMBER_SET_HEALTH per pool of the block (ROUTE_ADMIN `GET /pools`), `check` = the pool's position in
     /// view order, so core's MEMBER_SET_HEALTH_ANS (P_SET, in intent order) reads back in step with the view. A
     /// name the record cannot carry is not asked. Returns how many were stated.
-    pub(crate) fn state_pool_health(&self, out: &mut impl Writer) -> Result<usize, Full> {
+    pub(crate) fn state_pool_health(&self, out: &mut impl Sink) -> Result<usize, Full> {
         let mut stated = 0;
         for (at, (name, _)) in self.pools().enumerate() {
             let Ok(check) = u32::try_from(at) else {
@@ -263,11 +272,7 @@ impl Block {
             if name.is_empty() || name.len() > POOL_HEALTH_NAME_MAX {
                 continue;
             }
-            out.put_pod_tail(
-                tag::MEMBER_SET_HEALTH,
-                &MemberSetRec { check, _r: 0 },
-                name.as_bytes(),
-            )?;
+            out.member_set_health(check, name)?;
             stated += 1;
         }
         Ok(stated)
@@ -284,10 +289,24 @@ impl Block {
     /// `usable` (any member can take a call now), `inflight` (calls running on its members) and
     /// `trip_count` (its members' breaker trips); a pool core refused or was not asked about shows none.
     pub(crate) fn pools_view_answered(&self, answers: &[u8]) -> Value {
-        let mut answers = Records::new(answers)
+        let mut answers = Answers::new(answers)
             .map_while(Result::ok)
-            .filter(|rec| rec.tag == tag::MEMBER_SET_HEALTH_ANS)
-            .filter_map(|rec| rec.pod::<MemberSetAns>().ok())
+            .filter_map(|answer| match answer {
+                Answer::MemberSetHealth {
+                    check,
+                    status,
+                    usable,
+                    inflight,
+                    trip_count,
+                } => Some(PoolHealth {
+                    check,
+                    status,
+                    usable,
+                    inflight,
+                    trip_count,
+                }),
+                _ => None,
+            })
             .peekable();
         let mut pools = Map::new();
         for (at, (name, entry)) in self.pools().enumerate() {

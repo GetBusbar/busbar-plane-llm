@@ -5,7 +5,7 @@
 
 use super::merge_trailing_usage;
 use crate::codec::ir::IrUsage;
-use crate::common::tree::{self, JsonValueTrait};
+use crate::common::tree;
 
 fn usage(i: u64, o: u64, cc: Option<u64>, cr: Option<u64>) -> IrUsage {
     IrUsage {
@@ -168,13 +168,13 @@ fn exact_trailing_usage_replaces_reported_zero_and_preserves_absent_input() {
     merge_trailing_usage(&mut acc, &trailing);
     let exact = acc.to_token_usage().exact_counts.unwrap();
     assert_eq!(exact["input"].to_decimal_string(), "27.5");
-    assert_eq!(exact["output"], busbar_contract::Count::ZERO);
+    assert_eq!(exact["output"], busbar_plugin_sdk::count::Count::ZERO);
 }
 
 #[test]
 fn split_cache_writes_replace_reporting_aggregate_during_terminal_fold() {
     use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
-    let count = |n| busbar_contract::Count::from_integer(n).unwrap();
+    let count = |n| busbar_plugin_sdk::count::Count::from_integer(n).unwrap();
     let mut acc = usage(100, 0, Some(0), Some(0));
     acc.detail.exact_counts = Some(std::collections::BTreeMap::from([(
         "cache_write".into(),
@@ -203,7 +203,7 @@ fn split_cache_writes_replace_reporting_aggregate_during_terminal_fold() {
 #[test]
 fn refused_cache_write_clears_the_aggregate_and_ttl_projections() {
     use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
-    use busbar_contract::Count;
+    use busbar_plugin_sdk::count::Count;
 
     let mut start = usage(0, 0, Some(5), None);
     start.detail.cache_creation_30m_input_tokens = Some(2);

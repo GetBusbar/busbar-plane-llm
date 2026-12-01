@@ -12,9 +12,9 @@
 //! render calls cannot prove properties of metadata that the native ABI no longer states.
 
 use crate::host_seat::{encode_refusal, PlaneIn, PlaneOut, PlanePort};
-use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
-use busbar_plugin_abi::records::Reply;
+use busbar_plugin_sdk::fail::refused;
+use busbar_plugin_sdk::plane::{self as p, CALLER_HOLDER};
+use busbar_plugin_sdk::records::Reply;
 
 use super::native::{port, CANONICAL};
 

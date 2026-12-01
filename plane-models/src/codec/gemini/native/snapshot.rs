@@ -27,7 +27,7 @@ pub fn final_text_profile(body: &[u8]) -> Result<(), &'static str> {
     ) {
         return Err("native snapshot is not terminal");
     }
-    if snapshot.usage.total_tool_use_tokens != busbar_contract::Count::ZERO
+    if snapshot.usage.total_tool_use_tokens != busbar_plugin_sdk::count::Count::ZERO
         || snapshot
             .usage
             .grounding_tool_count
@@ -79,18 +79,18 @@ struct TextSnapshot {
 #[serde(deny_unknown_fields)]
 struct TextUsage {
     #[serde(rename = "total_input_tokens")]
-    _total_input_tokens: busbar_contract::Count,
+    _total_input_tokens: busbar_plugin_sdk::count::Count,
     #[serde(rename = "total_cached_tokens")]
-    _total_cached_tokens: busbar_contract::Count,
+    _total_cached_tokens: busbar_plugin_sdk::count::Count,
     #[serde(rename = "total_output_tokens")]
-    _total_output_tokens: busbar_contract::Count,
+    _total_output_tokens: busbar_plugin_sdk::count::Count,
     #[serde(rename = "total_thought_tokens")]
-    _total_thought_tokens: busbar_contract::Count,
-    total_tool_use_tokens: busbar_contract::Count,
+    _total_thought_tokens: busbar_plugin_sdk::count::Count,
+    total_tool_use_tokens: busbar_plugin_sdk::count::Count,
     #[serde(rename = "total_tokens")]
-    _total_tokens: Option<busbar_contract::Count>,
+    _total_tokens: Option<busbar_plugin_sdk::count::Count>,
     #[serde(rename = "initial_input_tokens")]
-    _initial_input_tokens: Option<busbar_contract::Count>,
+    _initial_input_tokens: Option<busbar_plugin_sdk::count::Count>,
     // The authoritative usage adapter validates these partitions and rejects any
     // nonzero non-text component. This shape check does not replace normalization.
     #[serde(rename = "input_tokens_by_modality")]

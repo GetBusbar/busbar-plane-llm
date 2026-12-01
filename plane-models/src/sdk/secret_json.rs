@@ -22,8 +22,9 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use zeroize::Zeroize as _;
 
-use busbar_contract::json;
-use busbar_contract::secure::{SecureString, SecureVec};
+use busbar_plugin_sdk::json;
+use busbar_plugin_sdk::secure::SecureString;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// One JSON document as canonical compact text in custody: object keys in byte order, the last of
 /// duplicate keys kept, numbers verbatim, the JSON writer's escapes (the text `serde_json` wrote for

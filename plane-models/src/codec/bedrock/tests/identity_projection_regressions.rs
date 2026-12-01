@@ -19,7 +19,7 @@ fn search_source_without_coordinates_never_invents_web_or_index() {
         };
         let (cap, cap_subscriber) = warnings();
         let out = tracing::dispatcher::with_default(&cap_subscriber, || {
-            write_bedrock_citation(&citation)
+            write_bedrock_citation(&citation, &mut Vec::new())
         })
         .unwrap();
         assert_eq!(ser(&out), json!({"source":"opaque:source#7"}));
@@ -36,7 +36,10 @@ fn web_and_document_location_controls_preserve_existing_semantics() {
     ] {
         let ir =
             read_bedrock_citation(&crate::codec::json::legacy::to_contract(&citation).unwrap());
-        assert_eq!(write_bedrock_citation(&ir).map(|w| ser(&w)), Some(citation));
+        assert_eq!(
+            write_bedrock_citation(&ir, &mut Vec::new()).map(|w| ser(&w)),
+            Some(citation)
+        );
     }
 }
 #[test]

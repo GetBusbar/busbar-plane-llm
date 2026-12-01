@@ -7,7 +7,7 @@
 
 use super::{duration_seconds_to_wire, head_field, ImageOutput};
 use crate::common::tree::{self, json};
-use busbar_contract::Count;
+use busbar_plugin_sdk::count::Count;
 
 /// A 64-bit xorshift, so the sweep draws from integers and the proof of exactness does not itself
 /// rest on a double.

@@ -14,7 +14,7 @@ pub mod neutral_handles;
 #[cfg(test)]
 pub mod subscribe;
 
-use busbar_contract::json::Map;
+use busbar_plugin_sdk::json::Map;
 use std::collections::BTreeMap;
 
 /// Request/response extras NAMESPACED BY SOURCE PROTOCOL. Outer key = source protocol name, inner

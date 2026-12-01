@@ -40,17 +40,18 @@ fn split_cache_writes_are_disjoint_in_the_live_door_and_wire_totals() {
     ));
     // The token classes come first, then each open class the far end counted, by name.
     use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
+    use crate::ledger::MICROS;
     assert_eq!(
         counts
             .iter()
-            .map(|u| (u.class, u.amount))
+            .map(|u| (u.class, u.total_micros))
             .collect::<Vec<_>>(),
         vec![
-            ("input", 1000),
-            ("output", 10),
-            ("cache_read", 4000),
-            (CACHE_WRITE_30M_CLASS, 3000),
-            (CACHE_WRITE_12H_CLASS, 4000)
+            ("input", 1000 * MICROS),
+            ("output", 10 * MICROS),
+            ("cache_read", 4000 * MICROS),
+            (CACHE_WRITE_30M_CLASS, 3000 * MICROS),
+            (CACHE_WRITE_12H_CLASS, 4000 * MICROS)
         ]
     );
     let restored = ser(&build_responses_usage(&usage));

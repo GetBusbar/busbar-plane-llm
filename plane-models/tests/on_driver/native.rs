@@ -8,9 +8,9 @@ use std::sync::Arc;
 use crate::host_seat::{
     FactRef, FakeNeeds, Harness, PlaneIn, PlaneOut, PlanePort, PlaneSession, PortError, TargetIn,
 };
-use busbar_plugin_abi::fail::fact;
-use busbar_plugin_abi::plane::CALLER_HOLDER;
-use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_sdk::fail::fact;
+use busbar_plugin_sdk::plane::CALLER_HOLDER;
+use busbar_plugin_sdk::types::{Bytes, Pair, Str};
 use serde_json::Value;
 
 /// `describe::id`: the routes `PlaneReq.route` carries.
@@ -48,8 +48,8 @@ impl Told {
             PlaneOut::Fact(code, FactRef::U(n)) if code == fact::PJ_TOTAL_CHARS => {
                 self.total_chars = usize::try_from(n).expect("projection count fits usize")
             }
-            PlaneOut::Fact(code, FactRef::U(n)) if code == fact::PJ_MESSAGE_COUNT => {
-                self.message_count = usize::try_from(n).expect("projection count fits usize")
+            PlaneOut::ProjectField("message_count", n) => {
+                self.message_count = n.parse().expect("projected turn count is a decimal usize")
             }
             PlaneOut::Fact(code, FactRef::Text(user)) if code == fact::PJ_END_USER => {
                 self.end_user = Some(user.to_owned())

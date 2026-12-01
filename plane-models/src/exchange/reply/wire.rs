@@ -10,8 +10,8 @@ use crate::codec::protocol::{
     KIND_OVERLOADED, KIND_PERMISSION, KIND_RATE_LIMIT,
 };
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_contract::billing::{Billing, TokenUsage};
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::billing::{Billing, TokenUsage};
+use busbar_plugin_sdk::upstream::StatusClass;
 
 use crate::codec::DECLS;
 use crate::exchange::decl;
@@ -213,27 +213,29 @@ pub fn mid_stream_error_bytes(
             return crate::codec::eventstream::encode_exception_frame(&exc_name, &msg);
         }
     }
-    let frame = translate
-        .and_then(|t| t.terminal_error_frame(host, &err))
-        .or_else(|| dialect.write_error_frame(host, &err));
-    match frame {
+    let mut frames = crate::codec::proto_codec::Frames::default();
+    let framed = translate.is_some_and(|t| t.terminal_error_frame_into(host, &err, &mut frames))
+        || dialect.write_error_frame_into(host, &err, &mut frames);
+    let frame = frames.iter().next().filter(|_| framed);
+    let bytes = match frame {
         Some((event_type, data)) => {
-            let data = crate::codec::json::legacy::to_string(&data).unwrap_or_else(|_| {
-                crate::codec::json::legacy::to_string(&super::super::refuse::agnostic_envelope(
-                    KIND_API_ERROR,
-                    message,
-                ))
-                .unwrap_or_default()
-            });
-            // TODO(cold): the cut stream's one error frame; build it in the central cold module.
-            if event_type.is_empty() {
-                format!("data: {data}\n\n").into_bytes()
+            let mut out = Vec::new();
+            // A frame whose data did not serialize carries the agnostic envelope instead.
+            if data.is_empty() {
+                crate::codec::json::legacy::write_into(
+                    &mut out,
+                    &super::super::refuse::agnostic_envelope(KIND_API_ERROR, message),
+                );
+                let envelope = core::mem::take(&mut out);
+                crate::codec::dialect::write_sse_frame_bytes(&mut out, event_type, &envelope);
             } else {
-                format!("event: {event_type}\ndata: {data}\n\n").into_bytes()
+                crate::codec::dialect::write_sse_frame_bytes(&mut out, event_type, data);
             }
+            out
         }
         None => agnostic_stream_error_frame(message),
-    }
+    };
+    bytes
 }
 
 /// The dialect-free terminal stream error frame: a bare `data:` frame over the agnostic envelope.

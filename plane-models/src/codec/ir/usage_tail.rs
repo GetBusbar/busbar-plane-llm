@@ -79,8 +79,13 @@ fn complete_value_end(buf: &[u8], start: usize) -> Option<usize> {
 
 /// Recover a complete object-valued root `key` from the original response prefix. Every earlier
 /// root value is structurally located and validated before advancing, so nested tool objects,
-/// strings and a headless tail cannot impersonate usage.
-pub fn isolate_tail_usage_object(tail: &[u8], key: &[u8]) -> Option<serde_json::Value> {
+/// strings and a headless tail cannot impersonate usage. The member is returned as it lies in
+/// `tail`: an object the shared tree's parser accepts (`scan::valid`, that parser's exact
+/// acceptance), so a caller still reading a tree reads the one it read before (`legacy::tree`).
+pub fn isolate_tail_usage_object<'t>(
+    tail: &'t [u8],
+    key: &[u8],
+) -> Option<crate::codec::wire::Raw<'t>> {
     let expected: String = serde_json::from_slice(key).ok()?;
     let mut at = whitespace(tail, 0);
     if tail.get(at) != Some(&b'{') {
@@ -108,7 +113,8 @@ pub fn isolate_tail_usage_object(tail: &[u8], key: &[u8]) -> Option<serde_json::
         let Some(end) = complete_value_end(tail, at) else {
             return if name == expected { None } else { found };
         };
-        if busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(&tail[at..end]).is_err() {
+        if busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(&tail[at..end]).is_err()
+        {
             return if name == expected { None } else { found };
         }
         if name == expected {
@@ -116,9 +122,11 @@ pub fn isolate_tail_usage_object(tail: &[u8], key: &[u8]) -> Option<serde_json::
                 return None;
             }
             seen = true;
-            found = crate::codec::json::legacy::parse::<serde_json::Value>(&tail[at..end])
-                .ok()
-                .filter(serde_json::Value::is_object);
+            found = tail
+                .get(at..end)
+                .filter(|member| member.first() == Some(&b'{'))
+                .filter(|member| crate::codec::wire::scan::valid(member))
+                .map(crate::codec::wire::Raw::new);
         }
         at = whitespace(tail, end);
         if tail.get(at) != Some(&b',') {

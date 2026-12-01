@@ -288,7 +288,7 @@ fn streamed_writer_media_drops_reach_the_existing_audit_paths() {
                 .unwrap()
                 .lines()
                 .filter_map(|line| line.strip_prefix("data: "))
-                .map(|payload| tree::read_str(payload))
+                .map(tree::read_str)
                 .collect()
         };
         let after = frames
@@ -368,7 +368,7 @@ fn bedrock_exception_ends_stream_index_lifetime() {
     });
     assert_eq!(mapped_stream_index(&frames[0]), Some(0));
     let error = crate::codec::protocol::IrError {
-        class: busbar_contract::upstream::StatusClass::ServerError,
+        class: busbar_plugin_sdk::upstream::StatusClass::ServerError,
         provider_signal: Some("upstream failed".into()),
         retry_after: None,
     };
@@ -478,7 +478,7 @@ fn shr01_responses_citation_keeps_its_span_for_a_chat_client() {
 #[test]
 fn shr01_document_offsets_are_never_written_as_an_answer_span() {
     let c = crate::codec::ir::IrCitation {
-        kind: Some("char_location".to_string()),
+        kind: Some("char_location".to_string().into()),
         url: Some("https://doc.example".to_string()),
         start_index: Some(0),
         end_index: Some(5),
@@ -496,7 +496,7 @@ fn shr01_document_offsets_are_never_written_as_an_answer_span() {
     );
 
     let web = crate::codec::ir::IrCitation {
-        kind: Some("web_search_result_location".to_string()),
+        kind: Some("web_search_result_location".to_string().into()),
         ..c
     };
     let chat = crate::codec::url_citation_wire::chat_url_annotations("hello world", 0, &[web]);
@@ -564,7 +564,7 @@ fn shr03_openai_file_id_is_read_from_either_openai_dialects_reference() {
     for vendor in crate::codec::url_citation_wire::FILES_API_VENDOR_TAGS {
         let src = IrImageSource::Vendor {
             vendor,
-            value: tree::shared(&json!({"file_id": "file-abc"})),
+            value: tree::shared(&json!({"file_id": "file-abc"})).into(),
         };
         assert_eq!(
             crate::codec::url_citation_wire::files_api_id(&src),
@@ -574,12 +574,12 @@ fn shr03_openai_file_id_is_read_from_either_openai_dialects_reference() {
     }
     let s3 = IrImageSource::Vendor {
         vendor: "bedrock",
-        value: tree::shared(&json!({"file_id": "file-abc"})),
+        value: tree::shared(&json!({"file_id": "file-abc"})).into(),
     };
     assert_eq!(crate::codec::url_citation_wire::files_api_id(&s3), None);
     let empty = IrImageSource::Vendor {
         vendor: "openai",
-        value: tree::shared(&json!({"file_id": ""})),
+        value: tree::shared(&json!({"file_id": ""})).into(),
     };
     assert_eq!(crate::codec::url_citation_wire::files_api_id(&empty), None);
 }
@@ -663,7 +663,7 @@ fn overlapping_quotes_do_not_fabricate_an_annotation_span() {
     use crate::codec::ir::IrCitation;
     use crate::codec::url_citation_wire::{chat_url_annotations, url_annotations};
     let citation = |quote: &str| IrCitation {
-        kind: Some("web_search_result_location".to_owned()),
+        kind: Some("web_search_result_location".to_owned().into()),
         cited_text: Some(quote.to_owned()),
         url: Some("https://source.example".to_owned()),
         ..Default::default()
@@ -720,7 +720,8 @@ fn tail_usage_recovery_ignores_later_nonobject_members_named_usage() {
             r#"{{"content":"received content","usage":{{"prompt_tokens":7,"completion_tokens":11}}{suffix}"#
         );
         assert_eq!(
-            isolate_tail_usage_object(tail.as_bytes(), b"\"usage\""),
+            isolate_tail_usage_object(tail.as_bytes(), b"\"usage\"")
+                .map(crate::codec::json::legacy::tree),
             Some(tree::shared(
                 &json!({"prompt_tokens":7,"completion_tokens":11})
             ))
@@ -730,7 +731,8 @@ fn tail_usage_recovery_ignores_later_nonobject_members_named_usage() {
         isolate_tail_usage_object(
             br#"{"content":"received","usage": {"prompt_tokens":7},"other":true}"#,
             b"\"usage\""
-        ),
+        )
+        .map(crate::codec::json::legacy::tree),
         Some(tree::shared(&json!({"prompt_tokens":7})))
     );
     assert!(isolate_tail_usage_object(br#"{"metadata":{"usage":"echo"}}"#, b"\"usage\"").is_none());
@@ -760,7 +762,8 @@ fn tail_usage_recovery_accepts_only_json_whitespace() {
         isolate_tail_usage_object(
             b"{\"usage\" \t\r\n: \t\r\n{\"prompt_tokens\":7}",
             b"\"usage\""
-        ),
+        )
+        .map(crate::codec::json::legacy::tree),
         Some(tree::shared(&json!({"prompt_tokens":7})))
     );
 }
@@ -1045,7 +1048,7 @@ fn cohere_targeted_tool_degradation_is_visible() {
     let mut request = crate::codec::ir::IrRequest::default();
     request.tools.push(crate::codec::ir::IrTool {
         name: "chosen".into(),
-        input_schema: tree::shared(&json!({"type":"object"})),
+        input_schema: tree::shared(&json!({"type":"object"})).into(),
         description: None,
         cache_control: None,
         hosted: None,
@@ -1124,7 +1127,7 @@ fn bedrock_video_names_never_become_unsupported_wire_members() {
 fn leaf_usage_taps_preserve_exact_counts_when_the_payload_is_malformed() {
     use crate::codec::cells::RequestHandler;
     use crate::sdk::operation::OpVerb;
-    use busbar_contract::Count;
+    use busbar_plugin_sdk::count::Count;
     let cohere = crate::codec::cohere::handler::CohereRequestHandler;
     let bedrock = crate::codec::bedrock::handler::BedrockRequestHandler;
     let handlers: [(&str, &dyn RequestHandler); 2] = [("cohere", &cohere), ("bedrock", &bedrock)];
@@ -1945,7 +1948,7 @@ fn gemini_interleaved_media_keeps_dense_bedrock_and_cohere_text_indices() {
 fn malformed_leaf_recovery_keeps_full_billing_variants() {
     use crate::codec::cells::RequestHandler;
     use crate::sdk::operation::OpVerb;
-    use busbar_contract::billing::Billing;
+    use busbar_plugin_sdk::billing::Billing;
     let cohere = crate::codec::cohere::handler::CohereRequestHandler;
     let bedrock = crate::codec::bedrock::handler::BedrockRequestHandler;
     let handlers: [(&str, &dyn RequestHandler); 2] = [("cohere", &cohere), ("bedrock", &bedrock)];

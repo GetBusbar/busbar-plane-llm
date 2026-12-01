@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use crate::codec::cells::UsageTapFault;
 use crate::codec::protocol::HeadFields;
-use busbar_contract::billing::TokenUsage;
-use busbar_contract::upstream::{Disposition, StatusClass};
+use busbar_plugin_sdk::billing::TokenUsage;
+use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
 
 use super::arrive::Arrived;
 use super::attempt::StreamIntent;
@@ -101,7 +101,7 @@ pub struct Units {
     /// Authoritative exact billed counts; None preserves legacy whole-unit producers.
     /// Shared, so the cumulative units every relayed piece carries are handed on without copying
     /// the map.
-    pub exact_counts: Option<std::sync::Arc<BTreeMap<String, busbar_contract::Count>>>,
+    pub exact_counts: Option<std::sync::Arc<BTreeMap<String, busbar_plugin_sdk::count::Count>>>,
     /// Uncached input tokens.
     pub tokens_in: u64,
     /// Output tokens.
@@ -131,7 +131,7 @@ impl Units {
         if let Some(exact) = &mut u.exact_counts {
             // These are separately derived operation counts, not the legacy usage projections.
             for (class, amount) in &open {
-                let count = busbar_contract::Count::from_integer(i128::from(*amount))
+                let count = busbar_plugin_sdk::count::Count::from_integer(i128::from(*amount))
                     .expect("u64 count fits Count");
                 if count.fits_a_64_bit_column() {
                     exact.entry(class.clone()).or_insert(count);
@@ -205,7 +205,7 @@ pub struct Piece<'a> {
 
 /// WHY A DELIVERED ANSWER'S USAGE COULD NOT BE READ (owner rule UNREADABLE USAGE: usage that cannot
 /// be read is never estimated). The door states no usage class for such a unit (the request fee
-/// stays), states one USAGE_UNREAD record (INTERFACE-MOVE row 11: [`Unread::wire_reason`]) and warns
+/// stays), states one LEDGER_UNREAD record (INTERFACE-MOVE row 11: [`Unread::wire_reason`]) and warns
 /// once per (dialect, reason). Every reason is a fixed word: no byte of the body ever reaches the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unread {
@@ -235,14 +235,14 @@ impl Unread {
         }
     }
 
-    /// The USAGE_UNREAD reason byte (the wire set is closed): `UR_TRUNCATED` when the answer ran past
-    /// the tap's cap before its usage could be read, `UR_UNREADABLE` for every other reason.
+    /// The LEDGER_UNREAD reason byte (the wire set is closed): `LU_TRUNCATED` when the answer ran past
+    /// the tap's cap before its usage could be read, `LU_UNREADABLE` for every other reason.
     #[must_use]
     pub const fn wire_reason(self) -> u8 {
         match self {
-            Unread::Truncated => busbar_plugin_abi::plane::UR_TRUNCATED,
+            Unread::Truncated => crate::ledger::LU_TRUNCATED,
             Unread::Decode | Unread::BadJson | Unread::UnknownProtocol | Unread::Absent => {
-                busbar_plugin_abi::plane::UR_UNREADABLE
+                crate::ledger::LU_UNREADABLE
             }
         }
     }
@@ -530,7 +530,14 @@ impl Reply {
                 far_is_stream,
                 json_array: json_array(ctx),
                 client_include_usage: ctx.intent.client_include_usage,
-                request: ctx.arrived.parsed.as_ref(),
+                // SR5: a same-dialect relay re-emits the far end's bytes; only a writer that echoes
+                // request members into frames it writes itself (Responses) reads the caller's tree.
+                request: if ingress != egress || ingress == crate::codec::registry::PROTO_RESPONSES
+                {
+                    ctx.arrived.doc()
+                } else {
+                    None
+                },
                 handler: op,
                 meter: true,
                 translate_cap: ctx.translate_cap,
@@ -1063,7 +1070,7 @@ impl Reply {
             } => {
                 let cut = relay.cut(host, transport);
                 let refund = refunded || cut.refund_usage;
-                // A cut that bills and read none of its usage carries UR_TRUNCATED; a refund bills nothing.
+                // A cut that bills and read none of its usage carries LU_TRUNCATED; a refund bills nothing.
                 let unread = if refund { None } else { cut.unread };
                 let (units, usage_update) = if refund {
                     (Units::default(), UsageUpdate::Refund)
@@ -1223,7 +1230,12 @@ fn whole_piece<'a>(
         })
         .flatten()
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .map(|format| serde_json::json!({"response_format":format.trim()}));
+        .map(|format| {
+            let mut echo = br#"{"response_format":"#.to_vec();
+            crate::codec::wire::put_str(&mut echo, format.trim());
+            echo.push(b'}');
+            crate::codec::proto_codec::DocBuf::new(echo)
+        });
     let mut w = whole::translate(
         host,
         &whole::WholeCtx {
@@ -1237,7 +1249,11 @@ fn whole_piece<'a>(
             },
             wants_stream: ctx.intent.wants_stream,
             json_array: json_array(ctx),
-            request: ctx.arrived.parsed.as_ref().or(multipart_echo.as_ref()),
+            request: ctx.arrived.doc().or_else(|| {
+                multipart_echo
+                    .as_ref()
+                    .and_then(crate::codec::proto_codec::DocBuf::doc)
+            }),
             now_s: at.now_s,
             elapsed_ms: at.elapsed_ms,
             translate_cap: ctx.translate_cap,

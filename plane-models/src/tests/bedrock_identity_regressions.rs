@@ -6,7 +6,7 @@ use crate::exchange::reply::{
 };
 use crate::sdk::codec::CodecHost;
 use crate::sdk::operation::OpVerb;
-use busbar_contract::{
+use busbar_plugin_sdk::{
     billing::Billing,
     protocol::HeadFields,
     upstream::{Disposition, StatusClass},
@@ -416,7 +416,7 @@ fn native_images_and_citation_responses_retain_literal_bytes() {
             model: "model".into(),
             content_type: "application/json".into(),
             body: b"{}".to_vec().into(),
-            parsed: Some(tree::shared(&json!({}))),
+            dom: crate::exchange::arrive::LazyDom::held(tree::shared(&json!({}))),
             path: "/model/model/converse".into(),
             query: None,
             adhoc_provider: None,

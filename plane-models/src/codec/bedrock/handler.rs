@@ -12,9 +12,8 @@ use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
 use crate::codec::wire::{Json, Kind, Raw};
 use crate::sdk::operation::OpVerb;
-use busbar_contract::SlabBytes;
+use busbar_plugin_sdk::bounded::SlabBytes;
 use bytes::Bytes;
-use serde_json::Value;
 
 pub struct BedrockRequestHandler;
 /// This protocol's own chat instance; remove it and the registry arm and chat 404s via the
@@ -56,17 +55,16 @@ pub(crate) fn invoke_operation([query, documents, image, input]: [bool; 4]) -> O
 
 impl RequestHandler for BedrockRequestHandler {
     dialect_identity!(super::VENDOR_NAME);
-    fn upstream_path(&self, ctx: &EgressCtx) -> String {
-        if ctx.operation == OpVerb::CHAT {
-            let verb = if ctx.stream {
-                "converse-stream"
-            } else {
-                "converse"
-            };
-            return format!("/model/{}/{verb}", ctx.model);
-        }
-
-        format!("/model/{}/invoke", ctx.model)
+    fn write_upstream_path(&self, ctx: &EgressCtx, out: &mut String) {
+        out.push_str("/model/");
+        out.push_str(ctx.model);
+        out.push_str(if ctx.operation != OpVerb::CHAT {
+            "/invoke"
+        } else if ctx.stream {
+            "/converse-stream"
+        } else {
+            "/converse"
+        });
     }
     fn resolve_operation(&self, path: &str, body: &[u8]) -> Option<OpVerb> {
         if path.ends_with("/converse") || path.ends_with("/converse-stream") {
@@ -146,7 +144,7 @@ fn invoke_document(body: &[u8]) -> Result<Raw<'_>, serde_json::Error> {
 /// Billing previously used the bounded legacy parser, which lifts serde's recursion limit inside
 /// the plane's depth bound. Keep that acceptance and its empty-input refusal past the bound.
 fn billing_document(body: &[u8]) -> Result<Raw<'_>, serde_json::Error> {
-    if busbar_contract::json::exceeds_max_depth(body, crate::codec::json::MAX_JSON_DEPTH) {
+    if busbar_plugin_sdk::json::exceeds_max_depth(body, crate::codec::json::MAX_JSON_DEPTH) {
         return invoke_document(b"");
     }
     let mut de = serde_json::Deserializer::from_slice(body);
@@ -184,6 +182,22 @@ fn invoke_drop(name: &'static str) {
     );
 }
 
+/// `body` serialized (members in key order; a body that does not serialize is empty) on the thread's
+/// stage ([`crate::codec::wire::stage`]), as the request bytes the leaf seam owns.
+fn body_bytes<T: serde::Serialize>(body: &T) -> Bytes {
+    crate::codec::wire::stage::request_bytes(|out| {
+        crate::codec::json::legacy::write_into(out, body);
+    })
+}
+
+/// `body` serialized as [`body_bytes`] does, as the answer slab the leaf seam owns.
+fn body_slab<T: serde::Serialize>(body: &T) -> SlabBytes {
+    crate::codec::wire::stage::answer_slab(|out| {
+        crate::codec::json::legacy::write_into(out, body);
+        true
+    })
+}
+
 /// IR to Titan image request wire ([`BedrockImage::write_request`]): `taskType`, prompt `text` and
 /// `numberOfImages` only.
 pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
@@ -207,7 +221,7 @@ pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
             invoke_drop(name);
         }
     }
-    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
+    body_bytes(&body)
 }
 
 /// IR to Titan image response wire ([`BedrockImage::write_response`]).
@@ -226,9 +240,7 @@ pub fn write_image_response(r: &crate::codec::ir::image::ImageResp) -> WireBody 
     let body = TitanImageResponse {
         images: Base64Images(&r.images),
     };
-    WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
-    ))
+    WireBody::json(body_slab(&body))
 }
 
 // The InvokeModel wire bodies, serialized straight from borrowed IR (no JSON tree, no copies).
@@ -290,13 +302,13 @@ struct TitanEmbeddingsRequest<'a> {
 
 /// Titan embeddings response: `{embedding, inputTextTokenCount?}`.
 #[derive(serde::Serialize)]
-struct TitanEmbeddingsResponse<'a> {
+struct TitanEmbeddingsResponse<'a, C> {
     embedding: &'a [f32],
     #[serde(
         rename = "inputTextTokenCount",
         skip_serializing_if = "Option::is_none"
     )]
-    input_text_token_count: Option<Value>,
+    input_text_token_count: Option<C>,
 }
 
 /// Bedrock rerank request: `{api_version, documents, query, top_n?}`.
@@ -352,7 +364,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         _ingress: &str,
         body: &[u8],
-    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
         let value = billing_document(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
         Ok(read_embeddings_usage(value))
@@ -361,9 +373,9 @@ leaf_op! {
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
-    ) -> Option<busbar_contract::billing::Billing> {
+    ) -> Option<busbar_plugin_sdk::billing::Billing> {
         let value = billing_document(body).ok()?;
-        read_embeddings_usage(value).map(busbar_contract::billing::Billing::Tokens)
+        read_embeddings_usage(value).map(busbar_plugin_sdk::billing::Billing::Tokens)
     }
 
 }
@@ -389,7 +401,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     if r.normalize.is_some() {
         invoke_drop(super::NORMALIZE);
     }
-    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
+    body_bytes(&body)
 }
 
 /// IR to Titan embeddings response wire ([`BedrockEmbeddings::write_response`]).
@@ -409,9 +421,7 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
             .as_ref()
             .map(|u| crate::codec::usage_count::wire_token_count(u, "input", u.input)),
     };
-    WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
-    ))
+    WireBody::json(body_slab(&body))
 }
 /// Bedrock rerank models (`cohere.rerank-*`, `amazon.rerank-*`) via `/model/{id}/invoke`:
 struct BedrockRerank;
@@ -430,7 +440,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         _ingress: &str,
         body: &[u8],
-    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
         let value = billing_document(body).map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
         Ok(crate::codec::rerank_wire::read_usage(value, super::VENDOR_NAME))
@@ -439,18 +449,18 @@ leaf_op! {
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
-    ) -> Option<busbar_contract::billing::Billing> {
+    ) -> Option<busbar_plugin_sdk::billing::Billing> {
         let value = billing_document(body).ok()?;
         let search_units = crate::codec::rerank_wire::read_search_units(value, super::VENDOR_NAME);
         if let Some(usage) = crate::codec::rerank_wire::exact_usage(value, super::VENDOR_NAME) {
-            return Some(busbar_contract::billing::Billing::Tokens(usage));
+            return Some(busbar_plugin_sdk::billing::Billing::Tokens(usage));
         }
         Some(match search_units {
-            Some(count) => busbar_contract::billing::Billing::Counted {
-                class: crate::codec::ir::rerank::SEARCH_UNITS_CLASS.to_owned(),
+            Some(count) => busbar_plugin_sdk::billing::Billing::Counted {
+                class: String::from(crate::codec::ir::rerank::SEARCH_UNITS_CLASS),
                 count,
             },
-            None => busbar_contract::billing::Billing::Flat,
+            None => busbar_plugin_sdk::billing::Billing::Flat,
         })
     }
 
@@ -468,7 +478,7 @@ pub fn write_rerank_request(r: &crate::codec::ir::rerank::RerankReq) -> Bytes {
     if r.return_documents.is_some() {
         invoke_drop(keys::RETURN_DOCUMENTS);
     }
-    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
+    body_bytes(&body)
 }
 
 /// IR to rerank response wire ([`BedrockRerank::write_response`]).
@@ -480,9 +490,7 @@ pub fn write_rerank_response(r: &crate::codec::ir::rerank::RerankResp) -> WireBo
         id: r.id.as_deref(),
         results: RerankResults(&r.results),
     };
-    WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
-    ))
+    WireBody::json(body_slab(&body))
 }
 
 #[cfg(test)]
@@ -499,8 +507,8 @@ pub fn read_image_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::image::ImageReq, IngressReject> {
-    // TODO(cold): a malformed body owns its parser message on the refusal.
-    let wire = invoke_document(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
+    let wire = invoke_document(body)
+        .map_err(|e| IngressReject::BadRequest(crate::codec::cold::refusal(&e)))?;
     let [params, config] = wire.pick([super::TEXT_TO_IMAGE_PARAMS, super::IMAGE_GENERATION_CONFIG]);
     let [prompt, negative_prompt] =
         params.map_or([None; 2], |p| p.pick([keys::TEXT, super::NEGATIVE_TEXT]));
@@ -515,12 +523,8 @@ pub fn read_image_request(
         ])
     });
     Ok(crate::codec::ir::image::ImageReq {
-        prompt: prompt
-            .and_then(Json::text)
-            .map(std::borrow::Cow::into_owned),
-        negative_prompt: negative_prompt
-            .and_then(Json::text)
-            .map(std::borrow::Cow::into_owned),
+        prompt: prompt.and_then(Json::string),
+        negative_prompt: negative_prompt.and_then(Json::string),
         n: n.and_then(Raw::as_u64).and_then(|n| u32::try_from(n).ok()),
         seed: seed.and_then(Raw::as_u64),
         guidance_scale: guidance_scale
@@ -542,42 +546,37 @@ pub fn read_image_request(
             },
             _ => None,
         },
-        quality: quality
-            .and_then(Json::text)
-            .map(std::borrow::Cow::into_owned),
+        quality: quality.and_then(Json::string),
         ..Default::default()
     })
 }
 
 /// Wire to concrete `ImageResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::ImageResp, CodecError> {
-    // TODO(cold): a malformed body owns its parser message on the refusal.
-    let v = invoke_document(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
-    let images = v
+    let v = invoke_document(wire)
+        .map_err(|e| CodecError::Malformed(crate::codec::cold::refusal(&e)))?;
+    // The images are read straight into the answer's own list.
+    let mut resp = crate::codec::ir::image::ImageResp::default();
+    for value in v
         .member(super::IMAGES)
         .filter(|v| v.kind() == Kind::Array)
         .ok_or_else(|| CodecError::Malformed("image response requires an images array".into()))?
         .elems()
-        .map(|value| {
-            let b64 = value.text().ok_or_else(|| {
-                CodecError::Malformed("image response contains a non-string image".into())
-            })?;
-            Ok(crate::codec::framework::ImageOutput {
-                b64: Some(b64.into_owned()),
-                ..Default::default()
-            })
-        })
-        .collect::<Result<Vec<_>, CodecError>>()?;
+    {
+        let b64 = value.string().ok_or_else(|| {
+            CodecError::Malformed("image response contains a non-string image".into())
+        })?;
+        resp.images.push(crate::codec::framework::ImageOutput {
+            b64: Some(b64),
+            ..Default::default()
+        });
+    }
 
-    let cost_basis = Some(crate::codec::ir::image::CostBasis {
-        count: u32::try_from(images.len()).unwrap_or(u32::MAX),
+    resp.cost_basis = Some(crate::codec::ir::image::CostBasis {
+        count: u32::try_from(resp.images.len()).unwrap_or(u32::MAX),
         ..Default::default()
     });
-    Ok(crate::codec::ir::image::ImageResp {
-        images,
-        cost_basis,
-        ..Default::default()
-    })
+    Ok(resp)
 }
 
 /// Wire to concrete `EmbeddingsReq`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
@@ -585,32 +584,35 @@ pub fn read_embeddings_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsReq, IngressReject> {
-    // TODO(cold): a malformed body owns its parser message on the refusal.
-    let wire = invoke_document(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
+    let wire = invoke_document(body)
+        .map_err(|e| IngressReject::BadRequest(crate::codec::cold::refusal(&e)))?;
     let [text, dimensions, normalize] =
         wire.pick([super::INPUT_TEXT, keys::DIMENSIONS, super::NORMALIZE]);
-    let Some(text) = text.and_then(Json::text) else {
+    let Some(text) = text.and_then(Json::string) else {
         return Err(IngressReject::BadRequest(
             "invoke embeddings requires `inputText`".into(),
         ));
     };
-    Ok(crate::codec::ir::embeddings::EmbeddingsReq {
-        input: EmbInput::Text(vec![text.into_owned()]),
+    let mut req = crate::codec::ir::embeddings::EmbeddingsReq {
         dimensions: dimensions
             .and_then(Raw::as_u64)
             .and_then(|d| u32::try_from(d).ok()),
         normalize: normalize.and_then(Raw::as_bool),
-        encoding_formats: vec![EncFmt::Float],
         ..Default::default()
-    })
+    };
+    // The one input and its float encoding go straight into the request's own lists.
+    let EmbInput::Text(input) = &mut req.input;
+    input.push(text);
+    req.encoding_formats.push(EncFmt::Float);
+    Ok(req)
 }
 
 /// Wire to concrete `EmbeddingsResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_embeddings_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsResp, CodecError> {
-    // TODO(cold): a malformed body owns its parser message on the refusal.
-    let v = invoke_document(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+    let v = invoke_document(wire)
+        .map_err(|e| CodecError::Malformed(crate::codec::cold::refusal(&e)))?;
     let mut item = EmbeddingItem::default();
     {
         let f = v
@@ -619,9 +621,11 @@ pub fn read_embeddings_response(
             .ok_or_else(|| {
                 CodecError::Malformed("embedding response requires an embedding array".into())
             })?;
-        let values = f
-            .elems()
-            .map(|value| {
+        // The components are read straight into the item's own float vector.
+        item.vectors
+            .insert(EncFmt::Float, VectorData::Float(Vec::new()));
+        if let Some(VectorData::Float(values)) = item.vectors.get_mut(&EncFmt::Float) {
+            for value in f.elems() {
                 let number = value.as_f64().ok_or_else(|| {
                     CodecError::Malformed("embedding contains a nonnumeric component".into())
                 })?;
@@ -631,22 +635,20 @@ pub fn read_embeddings_response(
                         "embedding component exceeds the finite f32 range".into(),
                     ));
                 }
-                Ok(number)
-            })
-            .collect::<Result<Vec<_>, CodecError>>()?;
-        item.vectors
-            .insert(EncFmt::Float, VectorData::Float(values));
+                values.push(number);
+            }
+        }
     }
 
-    let usage = read_embeddings_usage(v);
-    Ok(EmbeddingsResp {
-        embeddings: vec![item],
-        usage,
+    let mut resp = EmbeddingsResp {
+        usage: read_embeddings_usage(v),
         ..Default::default()
-    })
+    };
+    resp.embeddings.push(item);
+    Ok(resp)
 }
 
-fn read_embeddings_usage(v: Raw<'_>) -> Option<busbar_contract::billing::TokenUsage> {
+fn read_embeddings_usage(v: Raw<'_>) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     crate::codec::usage_count::token_usage(
         super::VENDOR_NAME,
         Some(v),
@@ -662,51 +664,52 @@ pub fn read_rerank_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::rerank::RerankReq, IngressReject> {
-    // TODO(cold): a malformed body owns its parser message on the refusal.
-    let wire = invoke_document(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
+    let wire = invoke_document(body)
+        .map_err(|e| IngressReject::BadRequest(crate::codec::cold::refusal(&e)))?;
     let [query, documents, top_n, return_documents] = wire.pick([
         keys::QUERY,
         keys::DOCUMENTS,
         keys::TOP_N,
         keys::RETURN_DOCUMENTS,
     ]);
-    let query = query.and_then(Json::text).unwrap_or_default().into_owned();
-    let documents = crate::codec::rerank_wire::read_documents(documents)
-        .map_err(|message| IngressReject::BadRequest(message.into()))?;
-    if query.is_empty() || documents.is_empty() {
-        return Err(IngressReject::BadRequest(
-            "rerank request requires `query` and `documents`".into(),
-        ));
-    }
-    Ok(crate::codec::ir::rerank::RerankReq {
+    let mut req = crate::codec::ir::rerank::RerankReq {
         model: String::new(),
-        query,
-        documents,
+        query: query.and_then(Json::string).unwrap_or_default(),
         top_n: top_n
             .and_then(Raw::as_u64)
             .and_then(|n| u32::try_from(n).ok()),
 
         return_documents: return_documents.and_then(Raw::as_bool),
         ..Default::default()
-    })
+    };
+    // The documents are read straight into the request's own list.
+    crate::codec::rerank_wire::read_documents(documents, &mut req.documents)
+        .map_err(|message| IngressReject::BadRequest(message.into()))?;
+    if req.query.is_empty() || req.documents.is_empty() {
+        return Err(IngressReject::BadRequest(
+            "rerank request requires `query` and `documents`".into(),
+        ));
+    }
+    Ok(req)
 }
 
 /// Wire to concrete `RerankResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_rerank_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::rerank::RerankResp, CodecError> {
-    // TODO(cold): a malformed body owns its parser message on the refusal.
-    let v = invoke_document(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+    let v = invoke_document(wire)
+        .map_err(|e| CodecError::Malformed(crate::codec::cold::refusal(&e)))?;
     let [id, results] = v.pick([keys::ID, keys::RESULTS]);
-    Ok(crate::codec::ir::rerank::RerankResp {
-        id: id.and_then(Json::text).map(std::borrow::Cow::into_owned),
-        results: crate::codec::rerank_wire::read_results(results)
-            .map_err(|message| CodecError::Malformed(message.into()))?,
-
-        search_units: crate::codec::rerank_wire::read_search_units(v, super::VENDOR_NAME),
-        exact_usage: crate::codec::rerank_wire::exact_usage(v, super::VENDOR_NAME),
+    let mut resp = crate::codec::ir::rerank::RerankResp {
+        id: id.and_then(Json::string),
         ..Default::default()
-    })
+    };
+    // The ranking is read straight into the answer's own list.
+    crate::codec::rerank_wire::read_results(results, &mut resp.results)
+        .map_err(|message| CodecError::Malformed(message.into()))?;
+    resp.search_units = crate::codec::rerank_wire::read_search_units(v, super::VENDOR_NAME);
+    resp.exact_usage = crate::codec::rerank_wire::exact_usage(v, super::VENDOR_NAME);
+    Ok(resp)
 }
 
 /// This dialect's row of the leaf-op `(operation, protocol)` dispatch, carried on `super::ENTRY`.

@@ -20,12 +20,19 @@
     )
 )]
 
-pub use crate::sdk::codec::{CodecHost, EgressWire, TranslatedResponse, UsageTapFault, WireBody};
+use crate::codec::proto_codec::Doc;
+use crate::codec::wire::Raw;
+pub use crate::sdk::codec::{CodecError, TRANSLATE_BODY_MAX_BYTES_DEFAULT};
+pub use crate::sdk::codec::{
+    CodecHost, EgressShape, EgressWire, ResponseMetrics, TranslatedResponse, UsageTapFault,
+    WireBody,
+};
 use crate::sdk::ir::handle::IrHandle;
 use crate::sdk::operation::OpVerb;
-use busbar_contract::billing::{Billing, TokenUsage};
-pub use busbar_contract::codec::{CodecError, TRANSLATE_BODY_MAX_BYTES_DEFAULT};
+use busbar_plugin_sdk::billing::{Billing, TokenUsage};
+#[cfg(test)]
 use serde_json::Value;
+use std::borrow::Cow;
 
 /// What routing hands a request handler so it can render the upstream URL path. RESOLVED PRIMITIVES
 pub struct EgressCtx<'a> {
@@ -66,12 +73,13 @@ pub trait OperationHandler: Send + Sync {
     fn taps_usage(&self) -> bool {
         false
     }
-    /// The caller's stream intent, from the parsed ingress body. Chat reads the body's top-level
-    fn wants_stream(&self, _body: &Value) -> bool {
+    /// The caller's stream intent, read off the caller's checked document. Chat reads its top-level
+    fn wants_stream(&self, _body: Raw<'_>) -> bool {
         false
     }
-    /// A body-derived session-affinity key (used only when no affinity header is present). Chat uses
-    fn body_affinity_key<'a>(&self, _body: &'a Value) -> Option<&'a str> {
+    /// A body-derived session-affinity key (used only when no affinity header is present), read off
+    /// the caller's checked document. Chat uses
+    fn body_affinity_key<'a>(&self, _body: Raw<'a>) -> Option<Cow<'a, str>> {
         None
     }
     /// Extract billable usage from a complete same-protocol non-stream 2xx body (called once at stream
@@ -114,19 +122,51 @@ pub trait OperationHandler: Send + Sync {
         }
     }
 
-    /// Value-level codec bridge (request) — for engine seams that already hold a PARSED JSON body
+    /// Test-only tree view of [`Self::read_request_doc`]: the test's tree as the document.
+    #[cfg(test)]
     fn read_request_value(&self, v: &Value) -> Result<Box<dyn IrHandle>, IngressReject> {
-        let bytes = serde_json::to_vec(v).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
-        self.read_request(&bytes, crate::codec::protocol::APPLICATION_JSON)
+        let buf = crate::codec::proto_codec::DocBuf::of_tree(v);
+        match buf.doc() {
+            Some(doc) => self.read_request_doc(doc),
+            None => Err(IngressReject::BadRequest(String::new())),
+        }
     }
-    /// Value-level codec bridge (response).
+    /// Read the caller's checked document into this operation's IR. The default hands
+    /// [`Self::read_request`] the document as its shared tree writes it (Stage B: native); an
+    /// operation that reads the document where it lies overrides it.
+    fn read_request_doc(&self, doc: Doc<'_>) -> Result<Box<dyn IrHandle>, IngressReject> {
+        match crate::codec::proto_codec::bridge_doc_bytes(doc) {
+            Some(bytes) => self.read_request(&bytes, crate::codec::protocol::APPLICATION_JSON),
+            None => Err(IngressReject::BadRequest(String::new())),
+        }
+    }
+    /// Test-only tree view of [`Self::read_response_doc`]: the test's tree as the answer.
+    #[cfg(test)]
     fn read_response_value(
         &self,
         host: &dyn CodecHost,
         v: &Value,
     ) -> Result<Box<dyn IrHandle>, CodecError> {
-        let bytes = serde_json::to_vec(v).map_err(|e| CodecError::Malformed(e.to_string()))?;
-        self.read_response(host, &bytes)
+        let (bytes, cell) = crate::codec::proto_codec::tree_view_answer(v);
+        match crate::codec::proto_codec::AnswerDoc::read(&bytes, &cell) {
+            Some(answer) => self.read_response_doc(host, answer),
+            None => Err(CodecError::Malformed(String::new())),
+        }
+    }
+    /// Read a JSON answer's view into this operation's IR. The default hands
+    /// [`Self::read_response`] the answer as its bridge tree writes it (Stage B: native); an
+    /// operation whose reader reads the view overrides this.
+    fn read_response_doc(
+        &self,
+        host: &dyn CodecHost,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
+    ) -> Result<Box<dyn IrHandle>, CodecError> {
+        match crate::codec::proto_codec::read_bridge_answer(answer, |bytes| {
+            self.read_response(host, bytes)
+        }) {
+            Ok(read) => read,
+            Err(refusal) => Err(CodecError::Malformed(refusal)),
+        }
     }
 
     /// Wire → IR HANDLE (request). The OperationHandler owns the ENTIRE wire format: it receives RAW
@@ -161,5 +201,14 @@ pub trait RequestHandler: Send + Sync {
     }
 
     /// The `(protocol, operation) → path template` map: this protocol's upstream URL for the operation
-    fn upstream_path(&self, ctx: &EgressCtx) -> String;
+    /// appended to `out`.
+    fn write_upstream_path(&self, ctx: &EgressCtx, out: &mut String);
+
+    /// [`Self::write_upstream_path`] as a fresh string (test view).
+    #[cfg(test)]
+    fn upstream_path(&self, ctx: &EgressCtx) -> String {
+        let mut out = String::new();
+        self.write_upstream_path(ctx, &mut out);
+        out
+    }
 }

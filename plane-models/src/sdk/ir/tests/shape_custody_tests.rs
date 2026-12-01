@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::{ContentItem, DataRef, Shape};
-use busbar_contract::json::json;
+use busbar_plugin_sdk::json::json;
 use std::borrow::Cow;
 use std::cell::Cell;
 
@@ -38,7 +38,7 @@ fn shape_counting_does_not_retire_cleartext_copies_of_secret_text_arguments() {
     let request = crate::sdk::ir::invoke::InvokeReq {
         tool: "lookup".to_owned(),
         arguments: crate::sdk::secret_json::SecretJson::from_secure(
-            busbar_contract::secure::SecureVec::from(secret.to_string().as_bytes()),
+            busbar_plugin_sdk::secure::SecureVec::from(secret.to_string().as_bytes()),
         )
         .expect("a valid fixture document"),
         extra: Default::default(),

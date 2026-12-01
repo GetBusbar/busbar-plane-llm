@@ -95,7 +95,7 @@ fn legacy_source_only_vendor_media_keeps_existing_defaults() {
         };
         *source = crate::codec::ir::IrImageSource::Vendor {
             vendor: VENDOR_NAME,
-            value: s3_source(),
+            value: s3_source().into(),
         };
     }
     let writer = BedrockWriter;

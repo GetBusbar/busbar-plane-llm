@@ -6,7 +6,7 @@
 use super::super::proto_codec::protocol_for;
 use crate::codec::ir::IrStreamEvent;
 use crate::codec::protocol::IrError;
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::upstream::StatusClass;
 
 const TOKENS: [&str; 9] = [
     "api_error",

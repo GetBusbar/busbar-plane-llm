@@ -7,7 +7,7 @@ use super::{IrError, Map, Value};
 use crate::codec::json::legacy;
 use crate::codec::keys;
 use crate::codec::usage_count::{read_usage, CountRead, CountSlot, UsageCount};
-use busbar_contract::json::{json, JsonValueTrait};
+use busbar_plugin_sdk::json::{json, JsonValueTrait};
 
 /// Anthropic's usage counts, as data. The four totals come first, then the 5m/1h cache-creation
 /// tier split (slices of `cache_creation_input_tokens`, never additions to it), the separately

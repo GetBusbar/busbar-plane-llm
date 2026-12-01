@@ -10,8 +10,8 @@ use crate::codec::dialect::ir_parse_error;
 use crate::codec::ir::IrStreamEvent;
 use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
-use busbar_contract::http::StatusCode;
-use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+use http::StatusCode;
 
 use crate::codec::dialect::{bearer_error_code, CODE_INVALID_API_KEY};
 use crate::codec::framework::ERR_TYPE_OVERLOADED;
@@ -23,7 +23,7 @@ use crate::codec::protocol::{
 };
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::upstream::StatusClass;
 
 use super::proto_codec::*;
 use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
@@ -67,7 +67,7 @@ pub(crate) fn stream_event_name<'a>(
 fn unique_stream_member<'a>(bytes: &'a [u8], key: &str) -> Option<crate::codec::wire::Raw<'a>> {
     let mut field = None;
     let mut duplicate = false;
-    busbar_contract::spans::scan(bytes, 0, |member| {
+    busbar_plugin_sdk::spans::scan(bytes, 0, |member| {
         if member.is(key) {
             duplicate |= field
                 .replace(&bytes[member.value_start..member.value_end])
@@ -149,7 +149,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     frame_after_message_start: None,
     max_cache_control_breakpoints: None,
     #[cfg(test)]
-    quota_exceeded_status: busbar_contract::http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
+    quota_exceeded_status: http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
     ingress_is_eventstream: false,
     emits_sse_done_terminator: false,
     max_citations_per_delta: None,
@@ -157,7 +157,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     egress_user_agent: "OpenAI/Python 1.54.0",
     has_model_in_url: false,
     auth_failure_status_and_kind: (
-        busbar_contract::http::StatusCode::UNAUTHORIZED.as_u16(),
+        http::StatusCode::UNAUTHORIZED.as_u16(),
         crate::codec::protocol::ERR_TYPE_AUTHENTICATION,
     ),
     ingress_relayed_response_header_names: &[],
@@ -258,10 +258,10 @@ fn citation_bytes(c: &crate::codec::ir::IrCitation) -> usize {
     }
     let mut raw = Count(0);
     for payload in c.raw.iter().chain(c.cohere_group()) {
-        let _ = serde_json::to_writer(&mut raw, payload);
+        let _ = serde_json::to_writer(&mut raw, payload.tree());
     }
     std::mem::size_of::<crate::codec::ir::IrCitation>()
-        .saturating_add(len(&c.kind))
+        .saturating_add(c.kind.as_deref().map_or(0, str::len))
         .saturating_add(len(&c.cited_text))
         .saturating_add(len(&c.title))
         .saturating_add(len(&c.url))
@@ -901,7 +901,7 @@ fn responses_block_with_origin(
                     value: legacy::from_contract(&json!({
                         (keys::FILE_ID): obj.get(keys::FILE_ID).and_then(|v| v.as_str()).unwrap_or("")
                     }))
-                    .unwrap_or_default(),
+                    .unwrap_or_default().into(),
                 }
             };
             let kind = match &source {
@@ -1169,7 +1169,8 @@ fn responses_input_image_block(item: &Value) -> Option<crate::codec::ir::IrBlock
             source: crate::codec::ir::IrImageSource::Vendor {
                 vendor: VENDOR_NAME,
                 value: legacy::from_contract(&json!({ (keys::FILE_ID): file_id }))
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .into(),
             },
             cache_control: None,
             detail,
@@ -1344,7 +1345,7 @@ fn write_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Value {
             // The IR writes the schema members into the shared serde map (a bridge at that boundary).
             let mut f = serde_json::Map::new();
             f.insert(keys::TYPE.to_string(), serde_json::json!(keys::JSON_SCHEMA));
-            rf.write_json_schema_members(schema, &mut f);
+            rf.write_json_schema_members(schema.tree(), &mut f);
             legacy::to_contract(&serde_json::Value::Object(f)).unwrap_or_default()
         }
         None => json!({(keys::TYPE): "json_object"}),
@@ -1563,7 +1564,7 @@ struct ResponsesStream {
     /// Thinking signature by `output_index` (`IrDelta::SignatureDelta`). Responses has no signature
     /// frame; the blob is the finalized item's `encrypted_content` (RSP-01). Bounded like `reasoning_accum`.
     reasoning_sig_accum: std::collections::BTreeMap<usize, String>,
-    /// The original ingress request body, captured via [`ProtocolWriter::set_request_echo`] before
+    /// The original ingress request body, captured via [`ProtocolWriter::set_request_echo_doc`] before
     /// the first event. The spec requires every `Response` to mirror certain request members
     /// (`temperature`, `top_p`, `instructions`, `metadata`, `tool_choice`, `parallel_tool_calls`,
     /// `tools`). Streaming twin of `IrResponse::request_echo`. `None` when never set; the spec
@@ -1769,7 +1770,7 @@ impl ResponsesWriter {
     }
 
     /// Store the request-echo members of the original ingress request body (see
-    /// [`ProtocolWriter::set_request_echo`]): only the [`REQUEST_ECHO_MEMBERS`] that
+    /// [`ProtocolWriter::set_request_echo_doc`]): only the [`REQUEST_ECHO_MEMBERS`] that
     /// `fill_required_response_members` reads, not the whole body (its `input` can be megabytes).
     /// A non-object body echoes nothing, as it did when stored whole. A poisoned lock is a no-op
     /// (echo members take the spec defaults).
@@ -2327,18 +2328,19 @@ fn read_file_annotations(annotations: Option<&Value>) -> Vec<crate::codec::ir::I
         .iter()
         .filter_map(|a| {
             let kind = a.get(keys::TYPE)?.as_str()?;
-            if ![FILE_CITATION, CONTAINER_FILE_CITATION, FILE_PATH].contains(&kind) {
-                return None;
-            }
+            // The tag is the matching constant, borrowed.
+            let kind = [FILE_CITATION, CONTAINER_FILE_CITATION, FILE_PATH]
+                .into_iter()
+                .find(|known| *known == kind)?;
             let text = |k: &str| a.get(k).and_then(|v| v.as_str()).map(String::from);
             Some(crate::codec::ir::IrCitation {
-                kind: Some(kind.to_string()),
+                kind: Some(std::borrow::Cow::Borrowed(kind)),
                 file: Some(crate::codec::ir::IrFileLocation {
                     file_id: text(keys::FILE_ID),
                     filename: text(keys::FILENAME),
                     index: a.get(keys::INDEX).and_then(|v| v.as_i64()),
                 }),
-                raw: legacy::from_contract(a),
+                raw: legacy::from_contract(a).map(crate::codec::ir::IrJson::from_tree),
                 ..Default::default()
             })
         })
@@ -2353,7 +2355,7 @@ fn file_annotations(citations: &[crate::codec::ir::IrCitation]) -> Vec<Value> {
         .filter_map(|c| {
             let f = c.file.as_ref()?;
             if let Some(raw) = &c.raw {
-                return legacy::to_contract(raw);
+                return legacy::to_contract(raw.tree());
             }
             let mut a = Map::new();
             a.insert(keys::TYPE, json!(FILE_CITATION));
@@ -2376,12 +2378,12 @@ const MODERATION_CATEGORIES: &str = "categories";
 
 /// A response's `moderation.{input,output}` (each a `moderation_result`) -> the IR's safety verdicts
 /// one flagged verdict per category set `true`; scores do not cross.
-fn read_moderation(body: &Value) -> Vec<crate::codec::ir::IrSafetyVerdict> {
+fn read_moderation_of(moderation: Option<&Value>) -> Vec<crate::codec::ir::IrSafetyVerdict> {
     [MODERATION_INPUT, MODERATION_OUTPUT]
         .into_iter()
         .flat_map(|side| {
             crate::codec::ir::IrSafetyVerdict::flagged_categories(
-                body.get(MODERATION)
+                moderation
                     .and_then(|m| m.get(side))
                     .and_then(|r| r.get(MODERATION_CATEGORIES))
                     .and_then(legacy::from_contract)

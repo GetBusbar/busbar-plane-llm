@@ -24,6 +24,7 @@ fn through_seam(body: &Value) -> Value {
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
@@ -180,7 +181,7 @@ fn shr03_responses_file_id_reaches_chat() {
                 kind: crate::codec::ir::IrMediaKind::Document,
                 source: crate::codec::ir::IrImageSource::Vendor {
                     vendor: "responses",
-                    value: json!({"file_id": "file-abc"}),
+                    value: json!({"file_id": "file-abc"}).into(),
                 },
                 name: None,
                 cache_control: None,

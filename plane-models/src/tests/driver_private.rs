@@ -139,10 +139,10 @@ fn a_rewrite_with_tools_is_refused_before_replacing_the_conversation() {
     ] {
         let mut arrived = arrive("POST", target, head, body.as_bytes(), &()).expect("arrives");
         let original_bytes = arrived.body.clone();
-        let original_parsed = arrived.parsed.clone();
+        let original_parsed = arrived.json().cloned();
         assert_eq!(apply_rewrite(&mut arrived, with_tools), None, "{target}");
         assert_eq!(arrived.body, original_bytes, "{target}");
-        assert_eq!(arrived.parsed, original_parsed, "{target}");
+        assert_eq!(arrived.json().cloned(), original_parsed, "{target}");
 
         let bytes = apply_rewrite(&mut arrived, messages_only).expect("text rewrite applies");
         let rewritten: Value = tree::read(&bytes);
@@ -160,7 +160,7 @@ fn no_core_refusal_below_500_reads_as_an_internal_error() {
     use crate::codec::protocol::{KIND_API_ERROR, KIND_OVERLOADED};
     use crate::exchange::refuse::kind_of;
     let mut wrong = Vec::new();
-    for code in 0..=busbar_plugin_abi::fail::refused::R_VERSION + 1 {
+    for code in 0..=busbar_plugin_sdk::fail::refused::R_VERSION + 1 {
         for status in [400, 401, 402, 403, 404, 405, 408, 409, 413, 422, 429] {
             if kind_of(code, status) == KIND_API_ERROR {
                 wrong.push(format!(

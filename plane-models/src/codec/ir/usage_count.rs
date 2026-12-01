@@ -1,7 +1,7 @@
 //! The one seam every usage/billing count read in this crate goes through.
 
 use crate::codec::wire::{Json, Kind};
-use busbar_contract::Count;
+use busbar_plugin_sdk::count::Count;
 
 /// Read a count from the number's original decimal spelling (its lexeme), in whichever reading
 /// the value is: the span reader, the plane's tree or the legacy tree.
@@ -44,9 +44,9 @@ pub fn token_usage<'a, J: Json<'a>>(
     protocol: &'static str,
     usage: Option<J>,
     fields: &[(&'static str, &'static str)],
-) -> Option<busbar_contract::billing::TokenUsage> {
+) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     let usage = usage?;
-    let mut out = busbar_contract::billing::TokenUsage::default();
+    let mut out = busbar_plugin_sdk::billing::TokenUsage::default();
     let mut exact = std::collections::BTreeMap::new();
     for &(field, class) in fields {
         match exact_count_opt(Some(usage), field) {
@@ -79,55 +79,82 @@ pub fn token_usage<'a, J: Json<'a>>(
 
 /// Serialize a leaf's authoritative exact class count, preserving legacy whole producers.
 pub fn wire_token_count(
-    usage: &busbar_contract::billing::TokenUsage,
+    usage: &busbar_plugin_sdk::billing::TokenUsage,
     class: &str,
     whole: u64,
 ) -> serde_json::Value {
+    crate::codec::ir::num_value(wire_token_count_out(usage, class, whole))
+}
+
+/// [`wire_token_count`] as the number a writer writes (no tree).
+fn wire_token_count_out(
+    usage: &busbar_plugin_sdk::billing::TokenUsage,
+    class: &str,
+    whole: u64,
+) -> crate::codec::wire::NumOut {
+    use crate::codec::wire::NumOut;
     match &usage.exact_counts {
         Some(exact) => exact_class(exact, class).map_or_else(
             || {
                 if usage.refused_counts.is_empty() {
-                    serde_json::Value::from(0)
+                    NumOut::U64(0)
                 } else {
-                    serde_json::Value::Null
+                    NumOut::Null
                 }
             },
-            |n| serde_json::json!(n),
+            NumOut::Count,
         ),
-        None => serde_json::Value::from(whole),
+        None => NumOut::U64(whole),
     }
 }
 
-/// Serialize the sum of a leaf response's named classes (the `TokenUsage` twin of
-/// `IrUsage::wire_total`): `null` if any count was refused, the exact sum of `classes` when exact
-/// counts are carried, otherwise the legacy whole figure `whole`.
-pub fn wire_token_sum(
-    usage: &busbar_contract::billing::TokenUsage,
+/// The sum of a leaf response's named classes (the `TokenUsage` twin of `IrUsage::wire_total`), as
+/// the number a writer writes: `null` if any count was refused, the exact sum of `classes` when
+/// exact counts are carried, otherwise the legacy whole figure `whole`.
+fn wire_token_sum_out(
+    usage: &busbar_plugin_sdk::billing::TokenUsage,
     classes: &[&str],
     whole: u64,
-) -> serde_json::Value {
+) -> crate::codec::wire::NumOut {
     if !usage.refused_counts.is_empty() {
-        return serde_json::Value::Null;
+        return crate::codec::wire::NumOut::Null;
     }
-    wire_known_token_sum(usage, classes, whole)
+    wire_known_token_sum_out(usage, classes, whole)
 }
 
 /// Render an exact sum when the caller knows the requested classes were not refused.
 pub fn wire_known_token_sum(
-    usage: &busbar_contract::billing::TokenUsage,
+    usage: &busbar_plugin_sdk::billing::TokenUsage,
     classes: &[&str],
     whole: u64,
 ) -> serde_json::Value {
+    crate::codec::ir::num_value(wire_known_token_sum_out(usage, classes, whole))
+}
+
+/// [`wire_known_token_sum`] as the number a writer writes (no tree).
+fn wire_known_token_sum_out(
+    usage: &busbar_plugin_sdk::billing::TokenUsage,
+    classes: &[&str],
+    whole: u64,
+) -> crate::codec::wire::NumOut {
+    use crate::codec::wire::NumOut;
     match &usage.exact_counts {
         Some(exact) => Count::total(classes.iter().filter_map(|class| exact_class(exact, class)))
-            .map_or(serde_json::Value::Null, |n| serde_json::json!(n)),
-        None => serde_json::Value::from(whole),
+            .map_or(NumOut::Null, NumOut::Count),
+        None => NumOut::U64(whole),
     }
 }
 
 /// Serialize the exact token total of a leaf response.
-pub fn wire_token_total(usage: &busbar_contract::billing::TokenUsage) -> serde_json::Value {
-    wire_token_sum(
+pub fn wire_token_total(usage: &busbar_plugin_sdk::billing::TokenUsage) -> serde_json::Value {
+    crate::codec::ir::num_value(wire_token_total_out(usage))
+}
+
+/// [`wire_token_total`] as the number a writer writes (no tree).
+pub fn wire_token_total_out(
+    usage: &busbar_plugin_sdk::billing::TokenUsage,
+) -> crate::codec::wire::NumOut {
+    wire_token_sum_out(
         usage,
         &["input", "output", "cache_read", "cache_write"],
         usage
@@ -136,6 +163,28 @@ pub fn wire_token_total(usage: &busbar_contract::billing::TokenUsage) -> serde_j
             .saturating_add(usage.cache_read.unwrap_or(0))
             .saturating_add(usage.cache_creation.unwrap_or(0)),
     )
+}
+
+/// Add `n` to `class`'s exact count in `exact` (the store's class-keyed map): a class already held
+/// is summed in place, a new one keyed once. `false`, with `exact` unchanged, when the sum leaves
+/// the store's 64-bit column.
+pub fn add_exact_count(
+    exact: &mut std::collections::BTreeMap<String, Count>,
+    class: &str,
+    n: Count,
+) -> bool {
+    let previous = exact.get(class).copied().unwrap_or(Count::ZERO);
+    let sum = match previous.checked_add(n) {
+        Ok(sum) if sum.fits_a_64_bit_column() => sum,
+        _ => return false,
+    };
+    match exact.get_mut(class) {
+        Some(held) => *held = sum,
+        None => {
+            exact.insert(class.to_owned(), sum);
+        }
+    }
+    true
 }
 
 /// Read a reporting total without putting a priced parent beside its priced children.
@@ -226,7 +275,7 @@ fn spell<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>) {
         Kind::Object => {
             out.push(b'{');
             let mut first = true;
-            value.members(|name, member| {
+            value.tree_members(|name, member| {
                 if out.len() > SPELLING_BUDGET {
                     return;
                 }

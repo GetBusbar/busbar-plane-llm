@@ -4,7 +4,7 @@
 //! Tests for the one source-scoped extras alias, [`SourceScopedExtra`](super::SourceScopedExtra).
 
 use super::SourceScopedExtra;
-use busbar_contract::json::Value;
+use busbar_plugin_sdk::json::Value;
 use std::collections::BTreeMap;
 
 #[test]

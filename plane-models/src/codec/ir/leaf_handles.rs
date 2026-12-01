@@ -12,8 +12,8 @@ use crate::codec::ir::rerank::{RerankReq, RerankResp};
 use crate::sdk::ir::facts::IrFacts;
 use crate::sdk::ir::handle::sealed::Sealed;
 use crate::sdk::ir::handle::IrHandle;
-use busbar_contract::billing::Billing;
-use busbar_contract::SlabBytes;
+use busbar_plugin_sdk::billing::Billing;
+use busbar_plugin_sdk::bounded::SlabBytes;
 
 /// A leaf dialect writer's request body as the contract's byte slab the handle hands the engine.
 fn slab(body: &[u8]) -> SlabBytes {
@@ -58,7 +58,7 @@ macro_rules! leaf_handles {
                 leaf_handles!(@prepare_model $req, self.0, egress_proto, model);
                 let bytes = super::leaf_codec::$write_req(egress_proto, &self.0);
                 leaf_handles!(@refuse $refuse bytes egress_proto);
-                match busbar_contract::json::parse_value(&bytes) {
+                match busbar_plugin_sdk::json::parse_value(&bytes) {
                     Ok(v) => EgressWire::Json(v),
                     Err(_) if self.0.model == model => EgressWire::Bytes(slab(&bytes)),
                     Err(_) => {
@@ -93,7 +93,7 @@ macro_rules! leaf_handles {
                 if wb.content_type.as_bytes() != crate::codec::protocol::APPLICATION_JSON.as_bytes() {
                     return TranslatedResponse::Typed(wb);
                 }
-                match busbar_contract::json::parse_value(&wb.bytes) {
+                match busbar_plugin_sdk::json::parse_value(&wb.bytes) {
                     Ok(v) => TranslatedResponse::Json(v),
                     Err(_) => TranslatedResponse::Typed(wb),
                 }
@@ -115,8 +115,8 @@ macro_rules! leaf_handles {
         }
     };
     (@response_echo TranscriptionRespHandle) => {
-        fn apply_request_echo(&mut self, request: &busbar_contract::json::Value) {
-            use busbar_contract::json::JsonValueTrait as _;
+        fn apply_request_echo(&mut self, request: &busbar_plugin_sdk::json::Value) {
+            use busbar_plugin_sdk::json::JsonValueTrait as _;
             if let Some(format) = request.get("response_format").and_then(|f| f.as_str()) {
                 format.clone_into(self.0.response_format.get_or_insert_with(String::new));
             }
@@ -132,8 +132,8 @@ macro_rules! leaf_handles {
         None
     };
     (@response_echo EmbeddingsRespHandle) => {
-        fn apply_request_echo(&mut self, request: &busbar_contract::json::Value) {
-            use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
+        fn apply_request_echo(&mut self, request: &busbar_plugin_sdk::json::Value) {
+            use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _};
             self.0.gemini_batch_count = request
                 .get(crate::codec::keys::REQUESTS)
                 .and_then(|r| r.as_array())

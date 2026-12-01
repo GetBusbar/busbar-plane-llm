@@ -4,9 +4,9 @@
 //! Usage tiers and router metadata removal.
 
 use crate::codec::usage_census::tier_usage;
-use busbar_contract::billing::TokenUsage;
+use busbar_plugin_sdk::billing::TokenUsage;
 
-fn unit(usage: &busbar_contract::billing::Usage, k: &str) -> Option<u64> {
+fn unit(usage: &busbar_plugin_sdk::billing::Usage, k: &str) -> Option<u64> {
     usage.usage_units.get(k).copied()
 }
 
@@ -210,7 +210,7 @@ fn a_residual_never_reaches_a_bill() {
 
 /// The open classes a non-token answer ledgers, through both projections: the plane's `Units`
 fn non_token_open(
-    billing: busbar_contract::billing::Billing,
+    billing: busbar_plugin_sdk::billing::Billing,
 ) -> std::collections::BTreeMap<String, u64> {
     let usage = Some(billing);
     let governance = crate::exchange::reply::wire::open_units_of(&usage);
@@ -234,7 +234,7 @@ fn non_token_open(
 
 #[test]
 fn a_per_image_answer_ledgers_one_images_line() {
-    let open = non_token_open(busbar_contract::billing::Billing::Images {
+    let open = non_token_open(busbar_plugin_sdk::billing::Billing::Images {
         count: 3,
         size: None,
         quality: None,
@@ -246,7 +246,7 @@ fn a_per_image_answer_ledgers_one_images_line() {
             3
         )])
     );
-    assert!(non_token_open(busbar_contract::billing::Billing::Images {
+    assert!(non_token_open(busbar_plugin_sdk::billing::Billing::Images {
         count: 0,
         size: None,
         quality: None,
@@ -257,8 +257,8 @@ fn a_per_image_answer_ledgers_one_images_line() {
 #[test]
 fn a_transcription_duration_ledgers_one_audio_ms_line() {
     let ms = |text: &str| {
-        non_token_open(busbar_contract::billing::Billing::Duration {
-            seconds: busbar_contract::Count::parse(text).expect("a decimal"),
+        non_token_open(busbar_plugin_sdk::billing::Billing::Duration {
+            seconds: busbar_plugin_sdk::count::Count::parse(text).expect("a decimal"),
         })
         .get(crate::codec::ir::open_class::AUDIO_MS_CLASS)
         .copied()
@@ -266,8 +266,8 @@ fn a_transcription_duration_ledgers_one_audio_ms_line() {
     assert_eq!(ms("9"), Some(9_000));
     assert_eq!(ms("12.3456"), Some(12_345));
     assert_eq!(ms("0.0004"), None);
-    let open = non_token_open(busbar_contract::billing::Billing::Duration {
-        seconds: busbar_contract::Count::parse("1.5").expect("a decimal"),
+    let open = non_token_open(busbar_plugin_sdk::billing::Billing::Duration {
+        seconds: busbar_plugin_sdk::count::Count::parse("1.5").expect("a decimal"),
     });
     assert_eq!(open.len(), 1, "one line: {open:?}");
 }
@@ -275,14 +275,14 @@ fn a_transcription_duration_ledgers_one_audio_ms_line() {
 /// Neither a flat answer nor the TTS request-seam size is a reported count: no line.
 #[test]
 fn a_flat_answer_ledgers_no_open_class() {
-    assert!(non_token_open(busbar_contract::billing::Billing::Flat).is_empty());
+    assert!(non_token_open(busbar_plugin_sdk::billing::Billing::Flat).is_empty());
 }
 
 const SHIM: &str = crate::codec::gemini::GEMINI_JSON_ARRAY_SHIM_KEY;
 
 #[test]
 fn strip_router_shim_keys_removes_the_never_native_keys_per_egress() {
-    use super::strip_router_shim_keys;
+    use crate::codec::json::legacy::strip_router_shim_keys;
     use serde_json::json;
     let mut v = json!({"model": "p", "stream": true, (SHIM): true, "messages": []});
     assert!(strip_router_shim_keys(&mut v, "bedrock"));
@@ -316,7 +316,7 @@ fn strip_router_shim_keys_removes_the_never_native_keys_per_egress() {
 
 #[test]
 fn shim_strip_then_rewrite_model_keeps_the_model_cross_protocol() {
-    use super::strip_router_shim_keys;
+    use crate::codec::json::legacy::strip_router_shim_keys;
     use serde_json::json;
     let mut v = json!({"model": "router-placeholder", "stream": true, (SHIM): true});
     strip_router_shim_keys(&mut v, "openai");

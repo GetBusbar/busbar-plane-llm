@@ -61,6 +61,10 @@ pub(crate) use facts_impl::project;
 mod types;
 pub use types::*;
 
+/// The IR's pass-through JSON fields, staged (F4 Stage A2): captured text, or a bridge tree.
+pub mod ir_json;
+pub use ir_json::{IrJson, IrMembers, JsonBridge};
+
 /// The shape of a one-turn leaf request: one turn, no tools, no ceiling, and the text it carries.
 fn one_turn_shape(ir: &dyn crate::sdk::ir::facts::IrFacts) -> crate::sdk::ir::facts::Shape {
     let items = ir.content();

@@ -19,7 +19,7 @@ use crate::codec::leaf_codec::LeafCodec;
 use crate::codec::cells::OperationHandler;
 use crate::codec::cells::{EgressCtx, WireBody};
 use crate::sdk::operation::OpVerb;
-use busbar_contract::SlabBytes;
+use busbar_plugin_sdk::bounded::SlabBytes;
 use bytes::Bytes;
 use serde::Serialize;
 #[cfg(test)]
@@ -39,8 +39,6 @@ pub(crate) const PATH_AUDIO_TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
 /// preserves this intent for cross-dialect calls, and the OpenAI path uses it on generated paths.
 pub(crate) const PATH_AUDIO_TRANSLATIONS: &str = "/v1/audio/translations";
 const PATH_AUDIO_SPEECH: &str = "/v1/audio/speech";
-/// Egress-only (OpenAI ships no rerank surface; the arm is unreachable in practice).
-const PATH_RERANK: &str = "/v1/rerank";
 
 pub struct OpenAiRequestHandler;
 /// This protocol's OWN chat instance — delete this line (and the registry arm) and this
@@ -80,10 +78,10 @@ static PATHS: &[(OpVerb, &str)] = &[
 
 impl RequestHandler for OpenAiRequestHandler {
     dialect_identity!(super::VENDOR_NAME);
-    fn upstream_path(&self, ctx: &EgressCtx) -> String {
-        crate::codec::framework::path_of(PATHS, ctx.operation)
-            .unwrap_or(PATH_RERANK)
-            .into()
+    fn write_upstream_path(&self, ctx: &EgressCtx, out: &mut String) {
+        out.push_str(
+            crate::codec::framework::path_of(PATHS, ctx.operation).unwrap_or(PATH_CHAT_COMPLETIONS),
+        );
     }
     fn resolve_operation(&self, path: &str, _body: &[u8]) -> Option<OpVerb> {
         if path.ends_with(PATH_CHAT_COMPLETIONS) {
@@ -109,8 +107,8 @@ impl RequestHandler for OpenAiRequestHandler {
 use crate::codec::framework::MediaBlob;
 use crate::codec::framework::MediaPayload;
 use crate::codec::ir::audio::{SpeechReq, SpeechResp, TranscriptionReq, TranscriptionResp};
-use busbar_contract::billing::Billing;
-use busbar_contract::media::base64_decode;
+use busbar_plugin_sdk::billing::Billing;
+use busbar_plugin_sdk::media::base64_decode;
 
 /// An owned capture of a visited field for the multipart parser's regression assertions.
 #[cfg(test)]
@@ -378,7 +376,7 @@ struct TokenUsageWire<T> {
 /// The whisper duration usage object, `{"seconds": .., "type": "duration"}`.
 #[derive(Serialize)]
 struct DurationUsageWire<'a> {
-    seconds: &'a busbar_contract::Count,
+    seconds: &'a busbar_plugin_sdk::count::Count,
     #[serde(rename = "type")]
     kind: &'static str,
 }
@@ -519,7 +517,7 @@ fn parse_transcription_usage(
                 return Ok(None);
             }
             // TODO(cold): the malformed-usage refusal names the bad count.
-            let seconds = busbar_contract::Count::read_at(wire, "/usage/seconds")
+            let seconds = busbar_plugin_sdk::count::Count::read_at(wire, "/usage/seconds")
                 .map_err(|e| CodecError::Malformed(format!("usage.seconds: {e}")))?
                 .ok_or_else(|| {
                     CodecError::Malformed("usage.seconds: located then lost".to_string())
@@ -647,7 +645,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         _ingress: &str,
         body: &[u8],
-    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
         let value: Value = crate::codec::json::legacy::parse(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
         Ok(read_embeddings_usage(value.get(keys::USAGE)).map(|usage| usage.to_token_usage()))
@@ -656,7 +654,7 @@ leaf_op! {
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
-    ) -> Option<busbar_contract::billing::Billing> {
+    ) -> Option<busbar_plugin_sdk::billing::Billing> {
         let value: Value = crate::codec::json::legacy::parse(body).ok()?;
         read_embeddings_usage(value.get(keys::USAGE)).map(|usage| Billing::Tokens(usage.to_token_usage()))
     }
@@ -1114,19 +1112,26 @@ pub fn read_transcription_request(
     let complete = crate::codec::multipart::visit_transcription_fields(
         content_type,
         body,
-        |name, content_type, value| match name {
-            keys::MODEL => req.model = String::from_utf8_lossy(value).trim().to_string(),
-            super::LANGUAGE => {
+        |name, content_type, value| match name.known(&[
+            keys::MODEL,
+            super::LANGUAGE,
+            keys::PROMPT,
+            keys::RESPONSE_FORMAT,
+            keys::TEMPERATURE,
+            super::FILE,
+        ]) {
+            Some(keys::MODEL) => req.model = String::from_utf8_lossy(value).trim().to_string(),
+            Some(super::LANGUAGE) => {
                 req.source_language = Some(String::from_utf8_lossy(value).trim().to_string())
             }
-            keys::PROMPT => req.prompt = Some(String::from_utf8_lossy(value).into_owned()),
-            keys::RESPONSE_FORMAT => {
+            Some(keys::PROMPT) => req.prompt = Some(String::from_utf8_lossy(value).into_owned()),
+            Some(keys::RESPONSE_FORMAT) => {
                 req.response_format = Some(String::from_utf8_lossy(value).trim().to_string())
             }
-            keys::TEMPERATURE => {
+            Some(keys::TEMPERATURE) => {
                 req.temperature = String::from_utf8_lossy(value).trim().parse().ok()
             }
-            super::FILE => {
+            Some(super::FILE) => {
                 req.audio = Some(MediaBlob {
                     payload: MediaPayload::Bytes(SlabBytes::from(value)),
                     mime_type: content_type
@@ -1255,7 +1260,7 @@ pub fn read_speech_request(
         response_format: wire
             .get(keys::RESPONSE_FORMAT)
             .and_then(Value::as_str)
-            .map(str::to_string),
+            .map(|format| std::borrow::Cow::Owned(format.to_string())),
         instructions: wire
             .get(keys::INSTRUCTIONS)
             .and_then(Value::as_str)
@@ -1426,8 +1431,10 @@ pub fn read_embeddings_response(
 /// A complete root usage member can survive a cut before the containing embedding answer ends.
 pub(crate) fn truncated_embeddings_usage(
     prefix: &[u8],
-) -> Option<busbar_contract::billing::TokenUsage> {
-    let usage = crate::codec::usage_tail::isolate_tail_usage_object(prefix, b"\"usage\"")?;
+) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+    let usage = crate::codec::json::legacy::tree(
+        crate::codec::usage_tail::isolate_tail_usage_object(prefix, b"\"usage\"")?,
+    );
     read_embeddings_usage(Some(&usage)).map(|u| u.to_token_usage())
 }
 
@@ -1533,12 +1540,12 @@ pub fn read_image_request(
 /// refused, never read as 0. `null` or absent is no usage; a non-object `usage` is refused, naming
 /// `usage`; an object with no input/output count and no refusal (`{}`, a lone `total_tokens`) is no
 /// usage, so the answer bills its image count instead (never a silent zero).
-fn read_image_usage(v: &Value) -> Option<busbar_contract::billing::TokenUsage> {
+fn read_image_usage(v: &Value) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     let usage = v.get(keys::USAGE).filter(|u| !u.is_null())?;
     if !usage.is_object() {
         let refusal = crate::codec::usage_count::unreadable(keys::USAGE, usage);
         crate::codec::usage_count::refused_count(super::VENDOR_NAME, &refusal);
-        return Some(busbar_contract::billing::TokenUsage {
+        return Some(busbar_plugin_sdk::billing::TokenUsage {
             exact_counts: Some(BTreeMap::new()),
             refused_counts: vec![refusal.to_string()],
             ..Default::default()

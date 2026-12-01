@@ -16,6 +16,7 @@
 
 use super::*;
 use crate::codec_diagnostics::{diagnostic_texts, warnings, DiagnosticEvents};
+use serde_json::Value;
 
 /// Run `write` under a warn capture: the wire it wrote, parsed, and the capture.
 fn written(write: impl FnOnce() -> Vec<u8>) -> (Value, DiagnosticEvents) {
@@ -283,11 +284,11 @@ fn invoke_writers_write_the_tree_bytes() {
         .insert(EncFmt::Float, VectorData::Float(floats.clone()));
     let usages = [
         None,
-        Some(busbar_contract::billing::TokenUsage {
+        Some(busbar_plugin_sdk::billing::TokenUsage {
             input: 7,
             ..Default::default()
         }),
-        Some(busbar_contract::billing::TokenUsage {
+        Some(busbar_plugin_sdk::billing::TokenUsage {
             exact_counts: Some(Default::default()),
             refused_counts: vec!["input".into()],
             ..Default::default()

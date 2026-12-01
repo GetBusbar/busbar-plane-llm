@@ -22,6 +22,7 @@ fn prep(ingress: &'static str) -> crate::codec::egress_prep::EgressPrep {
         reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
         prompt_caching_allowed: true,
         cache_control_cap: None,
+        egress_shape: Default::default(),
         lane_caps: Default::default(),
     }
 }

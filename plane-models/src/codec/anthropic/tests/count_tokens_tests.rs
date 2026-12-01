@@ -163,7 +163,7 @@ fn count_tokens_answer_is_relayed_byte_exact_with_no_usage() {
     let ctx = ReplyCtx {
         arrived: &a,
         lane,
-        intent: stream_intent(handler, a.parsed.as_ref()),
+        intent: stream_intent(handler, a.intent_view()),
         caller_owned: false,
         translate_cap: shaping.translate_cap(),
     };

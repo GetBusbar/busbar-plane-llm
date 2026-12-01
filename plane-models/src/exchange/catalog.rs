@@ -22,7 +22,7 @@ pub const BETA_PATH: &str = "/v1beta/models";
 /// The listing route every dialect shares.
 pub const PATH: &str = "/v1/models";
 /// Single-model lookup, using only the caller-visible catalog names.
-pub const MODEL_PATH_PREFIX: &str = "/v1/models/";
+const MODEL_PATH_PREFIX: &str = "/v1/models/";
 
 /// The dialect a listing at `path` answers in, read off the request's head `fields` (lower-case
 /// names, every value in arrival order): the fingerprint headers the dialects declare, each with
@@ -105,15 +105,17 @@ pub fn render_listing(
         };
     }
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let value = dialect
-        .and_then(|d| d.models_list_envelope)
-        .map_or_else(|| serde_json::json!({}), |build| build(&names));
+    let mut body = Vec::new();
+    match dialect.and_then(|d| d.models_list_envelope) {
+        Some(build) => build(&names, &mut body),
+        None => body.extend_from_slice(b"{}"),
+    }
     Rendered {
         status: 200,
         fields: vec![(
             "content-type".to_string(),
             crate::codec::protocol::APPLICATION_JSON.as_bytes().to_vec(),
         )],
-        body: crate::codec::json::legacy::to_vec(&value).unwrap_or_default(),
+        body,
     }
 }

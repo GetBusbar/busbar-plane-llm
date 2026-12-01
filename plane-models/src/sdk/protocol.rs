@@ -3,10 +3,10 @@
 
 //! Established error and media vocabulary only the LLM dialects name.
 //!
-//! Moved from `busbar_contract::protocol` (busbar 6a5b41305b^): the engine names none of these, so
+//! Moved from `busbar_plugin_sdk::protocol` (busbar 6a5b41305b^): the engine names none of these, so
 //! they live with the one plane that does. The rest of that vocabulary stays in the contract.
 
-use busbar_contract::protocol::ERR_TYPE_NOT_FOUND;
+use busbar_plugin_sdk::protocol::ERR_TYPE_NOT_FOUND;
 
 /// Unknown-model / not-found forward kind (aliases the `not_found_error` type).
 pub const KIND_NOT_FOUND: &str = ERR_TYPE_NOT_FOUND;

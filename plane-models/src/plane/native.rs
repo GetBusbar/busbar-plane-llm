@@ -23,12 +23,12 @@
 //!   never learned is refused (automatic resubmission is forbidden). Otherwise the poll retrieves the run
 //!   while core's work is live, whatever the plane's record says (core settles the work, not the plane).
 //! - **Usage**: whichever answer reads a terminal snapshot with complete usage (the create's, a caller's
-//!   GET or resumed stream, or a recovery poll) states its components as USAGE rows by class plus ONE
+//!   GET or resumed stream, or a recovery poll) states its components as LEDGER rows by class plus ONE
 //!   RUN_USAGE naming the run (the record's `work`) and the snapshot's evidence digest. The answer does not
 //!   wait: core bills the run once by its receipt, and settles the work when the receipt commits. A
-//!   terminal snapshot whose usage cannot be read states the usage-unread mark (USAGE_UNREAD), never an
+//!   terminal snapshot whose usage cannot be read states the usage-unread mark (LEDGER_UNREAD), never an
 //!   estimate and never zero as if read; the run stays open for a later read or core's ceiling.
-//!   A run's statement (its USAGE rows and RUN_USAGE) is one unit: staged whole, then handed to the
+//!   A run's statement (its LEDGER rows and RUN_USAGE) is one unit: staged whole, then handed to the
 //!   answer in one `Writer::put_records`, so a row never leaves without its RUN_USAGE.
 //! - **A create that does not succeed**: only a definite provider refusal (a 4xx other than 408)
 //!   proves the provider started nothing: the create's own run (a continuation's too: it is new work)
@@ -36,7 +36,7 @@
 //!   plane cannot follow, a 2xx naming no valid id) proves nothing: a run whose provider id the
 //!   plane learned stays open for a later read or core's ceiling; one whose provider never named it
 //!   can never be read, so it settles at zero WITH the unread mark at once (empty RUN_USAGE plus
-//!   USAGE_UNREAD, one statement). A crash after the paid send and before the provider id is
+//!   LEDGER_UNREAD, one statement). A crash after the paid send and before the provider id is
 //!   published leaves a recorded run with no provider id: core closes it at its ceiling with the
 //!   unread mark (the published crash loss of one in-flight unit; designer 1A (b)).
 //! - **A failed record publication**: the held answer is dropped whole, its request fee included
@@ -51,13 +51,11 @@
 //! `in/<intent>` hold the frozen [`Record`] (format 2: the run id, no custody scope). An ambiguous
 //! public index counts unresolved public claims.
 
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::plane::{
-    self, tag, Forward, LookupHit, LookupRec, PlaneReq, StoreRec, Target, UsageRec, WorkAns,
-    WorkRec,
-};
-use busbar_plugin_abi::records::{tag as rtag, Full, Out, Records, Reply, Writer};
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::{Digest, Hash, HostExt as _};
+use busbar_plugin_sdk::plane;
+use busbar_plugin_sdk::typed::plane::{Answer, Answers, Body, Out, Req, Sink, Staged, Target};
+use busbar_plugin_sdk::typed::{Ctx, Full};
 use serde::{Deserialize, Serialize};
 
 use crate::describe::{self, id};
@@ -277,9 +275,9 @@ pub struct Native {
     /// The request fee is this session's to state: a billed route (`route_bills`) and a caller's request,
     /// never a recovery poll (RQ_RECOVERY: core's read of a run, not a caller's request).
     bills: bool,
-    /// The run statement the answer now held carries (its USAGE rows and RUN_USAGE, as staged): should
+    /// The run statement the answer now held carries (its LEDGER rows and RUN_USAGE, as staged): should
     /// that answer's record publication fail, this alone rides the failure answer, never its fee.
-    statement: Option<Reply>,
+    statement: Option<Staged>,
 }
 
 /// A streamed answer's state.
@@ -332,15 +330,13 @@ fn class_name(index: u32) -> Option<&'static str> {
 
 /// Core writes this fact only if no attempt of the exhausted walk sent a request.
 fn walk_unsent(bytes: &[u8]) -> Result<bool, Fail> {
-    use busbar_plugin_abi::fail::{fact::FACT_UNSENT, unsent};
-    for item in Records::new(bytes) {
-        let item = item?;
-        if item.tag == rtag::FACT {
-            let fact = item.pod::<busbar_plugin_abi::records::FactRec>()?;
-            if fact.key == FACT_UNSENT {
+    use busbar_plugin_sdk::fail::{fact::FACT_UNSENT, unsent};
+    for answer in Answers::new(bytes) {
+        if let Answer::Fact(key, value) = answer? {
+            if key == FACT_UNSENT {
                 return Ok(
                     (u64::from(unsent::UN_NO_ATTEMPT)..=u64::from(unsent::UN_OPEN_REFUSED))
-                        .contains(&fact.value),
+                        .contains(&value),
                 );
             }
         }
@@ -357,84 +353,64 @@ fn key(prefix: &str, name: &str) -> Vec<u8> {
 }
 
 /// LOOKUP(LK_CALLER) of one key.
-fn put_lookup(out: &mut Out<'_>, key: &[u8]) -> Result<(), Fail> {
-    out.put_pod_tail(
-        tag::LOOKUP,
-        &LookupRec {
-            flags: plane::LK_CALLER,
-            limit: 1,
-        },
-        key,
-    )?;
+fn put_lookup(out: &mut Out<'_, '_>, key: &[u8]) -> Result<(), Fail> {
+    out.lookup(plane::LK_CALLER, 1, key)?;
     Ok(())
 }
 
 /// STORE(LK_CALLER) of one record.
-fn put_store(out: &mut Out<'_>, key: &[u8], record: &Record) -> Result<(), Fail> {
+fn put_store(out: &mut Out<'_, '_>, key: &[u8], record: &Record) -> Result<(), Fail> {
     let value = serde_json::to_vec(record).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
-    let mut tail = Vec::with_capacity(key.len() + value.len());
-    tail.extend_from_slice(key);
-    tail.extend_from_slice(&value);
-    out.put_pod_tail(
-        tag::STORE,
-        &StoreRec {
-            flags: plane::LK_CALLER,
-            key_len: u32::try_from(key.len()).map_err(|_| Fail::failed(failed::F_LIMIT))?,
-            ttl_s: if record.settled() { SETTLED_TTL_S } else { 0 },
-        },
-        &tail,
-    )?;
+    u32::try_from(key.len()).map_err(|_| Fail::failed(failed::F_LIMIT))?;
+    let ttl_s = if record.settled() { SETTLED_TTL_S } else { 0 };
+    out.store(plane::LK_CALLER, ttl_s, key, &value)?;
     Ok(())
+}
+
+/// One nested text of a WORK intent.
+enum WorkText<'a> {
+    Ref(&'a str),
+    Target(&'a str),
 }
 
 /// WORK(op) with its nested texts and, for WORK_OPEN, the run's lifetime in seconds (nested
 /// WK_LIFETIME, U32Rec).
 fn put_work(
-    out: &mut impl Writer,
+    out: &mut impl Sink,
     op: u32,
-    texts: &[(u16, &str)],
+    texts: &[WorkText<'_>],
     lifetime_s: Option<u32>,
 ) -> Result<(), Fail> {
-    let mut tail = Reply::new();
-    for (t, text) in texts {
-        tail.put_text(*t, text)?;
+    let mut tail = Staged::new();
+    for text in texts {
+        match text {
+            WorkText::Ref(reference) => tail.wk_ref(reference)?,
+            WorkText::Target(target) => tail.wk_target(target)?,
+        }
     }
     if let Some(seconds) = lifetime_s {
-        tail.put_pod(
-            tag::WK_LIFETIME,
-            &busbar_plugin_abi::records::U32Rec {
-                value: seconds,
-                _r: 0,
-            },
-        )?;
+        tail.wk_lifetime(seconds)?;
     }
-    out.put_pod_tail(
-        tag::WORK,
-        &WorkRec {
-            check: CHECK_WORK,
-            op,
-        },
-        tail.as_bytes(),
-    )?;
+    out.work(CHECK_WORK, op, &tail)?;
     Ok(())
 }
 
-/// A run's final usage, stated once per answer: one USAGE row per class (the components of one class
+/// A run's final usage, stated once per answer: one LEDGER row per class (the components of one class
 /// summed, since USAGE is one running total per class: thoughts bill on the output class), then ONE
 /// RUN_USAGE naming the run and the SHA-256 of the snapshot the usage was read from. Core bills these
 /// rows to the run's payer, never to the stating request, exactly once by the run's receipt.
 ///
 /// All or nothing: the statement is staged whole ([`run_statement`]) and handed to `out` in one
-/// [`put_statement`]; on any failure `out` is untouched. A USAGE row that left without its RUN_USAGE
+/// [`put_statement`]; on any failure `out` is untouched. A LEDGER row that left without its RUN_USAGE
 /// would bill the answering request, and the open run would be billed again by its next read. Returns
 /// the statement, for the session to keep while its answer is held.
 fn put_run_usage(
-    h: &Host,
-    out: &mut impl Writer,
+    h: Ctx<'_>,
+    out: &mut impl Sink,
     run: &str,
     rows: &[Observation],
     evidence: &[u8],
-) -> Result<Reply, Fail> {
+) -> Result<Staged, Fail> {
     let staged = run_statement(h, run, rows, evidence)?;
     put_statement(out, &staged)?;
     Ok(staged)
@@ -443,18 +419,18 @@ fn put_run_usage(
 /// [`put_run_usage`]'s statement, staged: every class checked, every row and the RUN_USAGE written to
 /// its own buffer and the digest taken before anything reaches an answer.
 fn run_statement(
-    h: &Host,
+    h: Ctx<'_>,
     run: &str,
     rows: &[Observation],
     evidence: &[u8],
-) -> Result<Reply, Fail> {
-    let mut staged = Reply::new();
+) -> Result<Staged, Fail> {
+    let mut staged = Staged::new();
     let mut classes = std::collections::BTreeMap::new();
     for row in rows {
         for (class, count) in &row.counts {
             let total = classes
                 .entry(*class)
-                .or_insert(busbar_contract::Count::ZERO);
+                .or_insert(busbar_plugin_sdk::count::Count::ZERO);
             *total = total
                 .checked_add(*count)
                 .map_err(|_| Fail::failed(failed::F_LIMIT))?;
@@ -467,48 +443,36 @@ fn run_statement(
                 "a final usage class is not declared",
             ));
         };
-        let micros = count.micros();
-        let (amount, scale) = if micros % 1_000_000 == 0 {
-            (micros / 1_000_000, 0)
-        } else {
-            (micros, 6)
-        };
-        let amount = u64::try_from(amount).map_err(|_| Fail::failed(failed::F_LIMIT))?;
-        staged.put_pod_tail(
-            tag::USAGE,
-            &UsageRec {
-                amount,
-                scale,
-                source: plane::SRC_REPORTED,
-            },
-            name.as_bytes(),
-        )?;
+        let total_micros =
+            u64::try_from(count.micros()).map_err(|_| Fail::failed(failed::F_LIMIT))?;
+        staged.ledger(name, total_micros)?;
     }
     let mut digest = Digest::empty();
-    h.digest_into(Hash::Sha256, evidence, &mut digest)?;
-    let mut tail = Reply::new();
+    h.services()
+        .digest_into(Hash::Sha256, evidence, &mut digest)?;
+    let mut tail = Staged::new();
     // The run id rides WK_REF (the reference core answered at WORK_OPEN); the digest is recorded,
     // never compared: the receipt is (run, class, count) only.
-    tail.put_text(tag::WK_REF, run)?;
-    tail.put(tag::RU_EVIDENCE, digest.as_slice())?;
-    staged.put(tag::RUN_USAGE, tail.as_bytes())?;
+    tail.wk_ref(run)?;
+    tail.ru_evidence(digest.as_slice())?;
+    staged.run_usage(&tail)?;
     Ok(staged)
 }
 
-/// The one hand-off of a staged statement (USAGE rows and their RUN_USAGE, or an empty final and its
+/// The one hand-off of a staged statement (LEDGER rows and their RUN_USAGE, or an empty final and its
 /// unread mark) to an answer: ONE append, room for every record checked first, so a writer that fills
-/// between two records takes none of them (a USAGE row never leaves without its RUN_USAGE).
-fn put_statement(out: &mut impl Writer, staged: &Reply) -> Result<(), Fail> {
-    out.put_records(staged)?;
+/// between two records takes none of them (a LEDGER row never leaves without its RUN_USAGE).
+fn put_statement(out: &mut impl Sink, staged: &Staged) -> Result<(), Fail> {
+    out.staged(staged)?;
     Ok(())
 }
 
-/// The one form of "this usage could not be read" (USAGE_UNREAD, reason UR_UNREADABLE: a terminal
+/// The one form of "this usage could not be read" (LEDGER_UNREAD, reason LU_UNREADABLE: a terminal
 /// snapshot the plane read whose usage it cannot state, or a create whose provider never named its run,
-/// settled at zero beside it): never an estimate, never a zero stated as if read. UR_TRUNCATED is not
+/// settled at zero beside it): never an estimate, never a zero stated as if read. LU_TRUNCATED is not
 /// this plane's to state for a run: a cut answer of a named run leaves the run readable later.
-fn put_unread(out: &mut impl Writer) -> Result<(), Fail> {
-    out.put(tag::USAGE_UNREAD, &[plane::UR_UNREADABLE])?;
+fn put_unread(out: &mut impl Sink) -> Result<(), Fail> {
+    out.ledger_unread(crate::ledger::LU_UNREADABLE)?;
     Ok(())
 }
 
@@ -521,31 +485,27 @@ struct CoreAnswers {
 
 fn read_core(bytes: &[u8]) -> Result<CoreAnswers, Fail> {
     let mut answers = CoreAnswers::default();
-    for record in Records::new(bytes) {
-        let record = record?;
-        match record.tag {
-            tag::WORK_ANS => {
-                let (ans, tail) = record.pod_tail::<WorkAns>()?;
+    for answer in Answers::new(bytes) {
+        match answer? {
+            Answer::WorkAns {
+                status,
+                state,
+                nested,
+                ..
+            } => {
                 let (mut reference, mut target) = (None, None);
-                for nested in Records::new(tail) {
-                    let nested = nested?;
-                    match nested.tag {
-                        tag::WK_REF => reference = Some(nested.text()?.to_owned()),
-                        tag::WK_TARGET => target = Some(nested.text()?.to_owned()),
+                for inner in nested {
+                    match inner? {
+                        Answer::WkRef(text) => reference = Some(text.to_owned()),
+                        Answer::WkTarget(text) => target = Some(text.to_owned()),
                         _ => {}
                     }
                 }
-                answers.work = Some((ans.status, ans.state, reference, target));
+                answers.work = Some((status, state, reference, target));
             }
-            tag::LOOKUP_HIT => {
-                let (hit, tail) = record.pod_tail::<LookupHit>()?;
-                if hit.lookup == 0 {
-                    let at = usize::try_from(hit.key_len).unwrap_or(usize::MAX);
-                    if let Some(value) = tail.get(at..) {
-                        answers.hit = Some(value.to_vec());
-                    }
-                }
-            }
+            Answer::LookupHit {
+                lookup: 0, value, ..
+            } => answers.hit = Some(value.to_vec()),
             _ => {}
         }
     }
@@ -554,18 +514,17 @@ fn read_core(bytes: &[u8]) -> Result<CoreAnswers, Fail> {
 
 /// Start one native request (see the module doc).
 pub fn request(
-    h: &Host,
+    h: Ctx<'_>,
     settings: &Settings,
-    req: &PlaneReq<'_>,
-    body: &[u8],
-    out: &mut Out<'_>,
+    req: &Req<'_>,
+    lent: Body<'_>,
+    out: &mut Out<'_, '_>,
 ) -> Result<Native, Fail> {
+    let body = lent.get();
     let host = PlaneHost::new(h);
     let caller: Vec<(String, Vec<u8>)> = req
-        .headers
-        .get()
-        .iter()
-        .map(|p| (p.name.get().to_owned(), p.value.get().to_vec()))
+        .headers()
+        .map(|(name, value)| (name.to_owned(), value.to_vec()))
         .collect();
     let mut native = Native {
         op: Operation::Create,
@@ -586,17 +545,17 @@ pub fn request(
         stream: None,
         refused: None,
         judged: None,
-        bills: super::route_bills(req.route) && req.flags & plane::RQ_RECOVERY == 0,
+        bills: super::route_bills(req.route()) && req.flags() & plane::RQ_RECOVERY == 0,
         statement: None,
     };
     let enabled = !settings.native.models.is_empty();
-    if req.route == id::RECOVERY {
+    if req.route() == id::RECOVERY {
         if !enabled {
             put_rendered(out, &refusal(&host, 400, NOT_ENABLED))?;
             return Ok(native);
         }
-        let work = req.work.get();
-        if req.flags & plane::RQ_RECOVERY == 0 || work.is_empty() || work.len() > MAX_WORK_REF {
+        let work = req.work();
+        if req.flags() & plane::RQ_RECOVERY == 0 || work.is_empty() || work.len() > MAX_WORK_REF {
             put_rendered(out, &refusal(&host, 400, "invalid native recovery poll"))?;
             return Ok(native);
         }
@@ -606,13 +565,13 @@ pub fn request(
             stream: false,
             last_event_id: None,
         };
-        put_work(out, plane::WORK_FIND, &[(tag::WK_REF, work)], None)?;
+        put_work(out, plane::WORK_FIND, &[WorkText::Ref(work)], None)?;
         native.work_ref = Some(work.to_owned());
         native.stage = Stage::FindWork;
         return Ok(native);
     }
     let target = super::target_of(req);
-    let op = match interactions::operation(req.method.get(), &target) {
+    let op = match interactions::operation(req.method(), &target) {
         Ok(op) => op,
         Err(message) => {
             let message = if enabled { message } else { NOT_ENABLED };
@@ -662,7 +621,7 @@ pub fn request(
                     return Ok(native);
                 }
             };
-            if req.flags & plane::RQ_PROJECT != 0 {
+            if req.flags() & plane::RQ_PROJECT != 0 {
                 // The stored predecessor of a continuation is outside the text supplied on this request.
                 let view = super::project::from_ir(
                     &prompt,
@@ -671,7 +630,9 @@ pub fn request(
                 );
                 super::put_projection(out, create.model.as_str(), &view)?;
             }
-            native.body = bytes::Bytes::copy_from_slice(body);
+            // SR5c: core lent the body past the call: keep that memory, not a copy.
+            let held = lent.hold().map(bytes::Bytes::from_owner);
+            native.body = kept_body(body, held);
             let opt_in = opt_in.clone();
             let previous = create.previous_interaction_id;
             native.create = Some(create);
@@ -708,7 +669,12 @@ pub fn request(
 
 impl Native {
     /// A create's durable work (the run id and its lifetime), before any paid send.
-    fn open(&mut self, h: &Host, opt_in: &NativeModel, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn open(
+        &mut self,
+        h: Ctx<'_>,
+        opt_in: &NativeModel,
+        out: &mut Out<'_, '_>,
+    ) -> Result<(), Fail> {
         let Some(create) = &self.create else {
             return Err(Fail::failed(failed::F_INTERNAL));
         };
@@ -729,7 +695,7 @@ impl Native {
             self.stage = Stage::Refusing;
             return Ok(());
         }
-        let intent = hex::encode(h.random::<32>()?);
+        let intent = hex::encode(h.services().random::<32>()?);
         let mut poll = String::with_capacity(RECOVERY_PREFIX.len() + intent.len());
         poll.push_str(RECOVERY_PREFIX);
         poll.push_str(&intent);
@@ -739,7 +705,7 @@ impl Native {
         put_work(
             out,
             plane::WORK_OPEN,
-            &[(tag::WK_TARGET, &poll)],
+            &[WorkText::Target(&poll)],
             Some(RUN_LIFETIME_S),
         )?;
         self.record = Some(Record {
@@ -772,24 +738,24 @@ impl Native {
         model: &str,
         status: u16,
         why: &'static str,
-        out: &mut Out<'_>,
+        out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
-        out.put_pod(tag::FORWARD, &Forward { flags: 0, _r: 0 })?;
-        out.put_fact_text(plane::W_MEMBER, model)?;
+        out.forward(0)?;
+        out.fact_text(plane::W_MEMBER, model)?;
         self.judged = Some((status, why));
         self.stage = Stage::Refusing;
         Ok(())
     }
 
     /// The deferred FORWARD: the model, the stream want, and the member pin of a stored run.
-    fn forward(&mut self, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn forward(&mut self, out: &mut Out<'_, '_>) -> Result<(), Fail> {
         let streaming = match &self.op {
             Operation::Create => self.create.as_ref().is_some_and(|c| c.stream),
             Operation::Get { stream, .. } => *stream,
             _ => false,
         };
         let flags = if streaming { plane::FWD_STREAM } else { 0 };
-        out.put_pod(tag::FORWARD, &Forward { flags, _r: 0 })?;
+        out.forward(flags)?;
         let model = self
             .found
             .as_ref()
@@ -798,21 +764,21 @@ impl Native {
             .or_else(|| self.create.as_ref().map(|create| create.model.as_str()))
             .unwrap_or_default();
         if !model.is_empty() {
-            out.put_fact_text(plane::W_MEMBER, model)?;
+            out.fact_text(plane::W_MEMBER, model)?;
         }
         if streaming {
-            out.put_fact(plane::W_STREAM, 1)?;
+            out.fact(plane::W_STREAM, 1)?;
         }
         if let Some(found) = &self.found {
             if !found.upstream.is_empty() {
-                out.put_fact_text(plane::W_UPSTREAM, &found.upstream)?;
+                out.fact_text(plane::W_UPSTREAM, &found.upstream)?;
             }
         }
         self.stage = Stage::Forwarded;
         Ok(())
     }
 
-    fn forward_stored(&mut self, h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn forward_stored(&mut self, h: Ctx<'_>, out: &mut Out<'_, '_>) -> Result<(), Fail> {
         if !matches!(self.op, Operation::Delete { .. }) {
             return self.forward(out);
         }
@@ -824,10 +790,10 @@ impl Native {
             return self.answer(out, &unavailable(DELETE_UNAVAILABLE));
         }
         row.delete_intent = Some(DeleteIntent {
-            generation: hex::encode(h.random::<32>()?),
+            generation: hex::encode(h.services().random::<32>()?),
             unsettled: !row.settled(),
         });
-        let publication = Publication::new(Change::ArmDelete, row.clone(), Reply::new(), false);
+        let publication = Publication::new(Change::ArmDelete, row.clone(), Staged::new(), false);
         publication.lookup(out)?;
         self.publication = Some(Box::new(publication));
         self.stage = Stage::ReadDelete;
@@ -835,7 +801,7 @@ impl Native {
     }
 
     /// Answer the client now and end the session's work.
-    fn answer(&mut self, out: &mut impl Writer, rendered: &Rendered) -> Result<(), Fail> {
+    fn answer(&mut self, out: &mut impl Sink, rendered: &Rendered) -> Result<(), Fail> {
         put_rendered(out, rendered)?;
         self.stage = Stage::Done;
         Ok(())
@@ -848,13 +814,13 @@ impl Native {
     )]
     pub fn piece(
         &mut self,
-        h: &Host,
+        h: Ctx<'_>,
         settings: &Settings,
         from: u32,
         exchange: u32,
         flags: u32,
         bytes: &[u8],
-        out: &mut Out<'_>,
+        out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
         let host = PlaneHost::new(h);
         if let Some(mut publication) = self.publication.take() {
@@ -889,7 +855,7 @@ impl Native {
                         .record
                         .clone()
                         .ok_or(Fail::failed(failed::F_INTERNAL))?;
-                    let held = std::mem::replace(&mut publication.held, Reply::new());
+                    let held = std::mem::replace(&mut publication.held, Staged::new());
                     let next = Publication::new(Change::Final, record, held, publication.head_sent);
                     next.lookup(out)?;
                     self.publication = Some(Box::new(next));
@@ -942,7 +908,7 @@ impl Native {
                     || (self.stage == Stage::Forwarded && walk_unsent(bytes)?))
             {
                 self.change = Some(Change::UndoDelete);
-                let mut held = Reply::new();
+                let mut held = Staged::new();
                 self.answer(&mut held, &rendered)?;
                 return self.publish_or_send(held, false, out);
             }
@@ -962,7 +928,7 @@ impl Native {
                 // Every far-end piece is held: a first bind, a deletion, or a run's final usage can
                 // each publish the record before the answer leaves.
                 let head_sent = self.stream.as_ref().is_some_and(|stream| stream.head_sent);
-                let mut held = Reply::new();
+                let mut held = Staged::new();
                 self.far_end(h, flags, bytes, &mut held)?;
                 self.publish_or_send(held, head_sent, out)
             }
@@ -971,7 +937,7 @@ impl Native {
     }
 
     /// A create's work answered: its reference is the run id.
-    fn opened(&mut self, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+    fn opened(&mut self, bytes: &[u8], out: &mut Out<'_, '_>) -> Result<(), Fail> {
         let answers = read_core(bytes)?;
         let reference = match answers.work {
             Some((0, _, Some(reference), _))
@@ -1005,7 +971,7 @@ impl Native {
         host: &PlaneHost<'_>,
         status: u16,
         why: &'static str,
-        out: &mut Out<'_>,
+        out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
         match self.create.as_ref().map(|create| create.model) {
             Some(model) => self.refuse_admitted(model.as_str(), status, why, out),
@@ -1016,11 +982,11 @@ impl Native {
     /// A stored operation's or continuation's record answered.
     fn looked_up(
         &mut self,
-        h: &Host,
+        h: Ctx<'_>,
         host: &PlaneHost<'_>,
         settings: &Settings,
         bytes: &[u8],
-        out: &mut Out<'_>,
+        out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
         let id = match &self.op {
             Operation::Create => self
@@ -1034,7 +1000,7 @@ impl Native {
         }
         .ok_or_else(|| Fail::failed(failed::F_INTERNAL))?;
         let record = match index::read_public(id, bytes) {
-            Ok(index::Public::Run(record)) => record,
+            Ok(index::Public::Run(record)) => *record,
             Err(_) => {
                 return self.refuse(
                     host,
@@ -1091,7 +1057,7 @@ impl Native {
     }
 
     /// A recovery poll's work answered.
-    fn found_work(&mut self, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+    fn found_work(&mut self, bytes: &[u8], out: &mut Out<'_, '_>) -> Result<(), Fail> {
         let answers = read_core(bytes)?;
         let Some((0, state, _, Some(target))) = answers.work else {
             return self.answer(out, &unavailable("original recovery work unavailable"));
@@ -1125,7 +1091,12 @@ impl Native {
     }
 
     /// A recovery poll's intent record answered.
-    fn found_intent(&mut self, intent: &str, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+    fn found_intent(
+        &mut self,
+        intent: &str,
+        bytes: &[u8],
+        out: &mut Out<'_, '_>,
+    ) -> Result<(), Fail> {
         let Ok(Some(record)) = index::read_private(intent, bytes) else {
             return self.answer(
                 out,
@@ -1153,7 +1124,7 @@ impl Native {
         self.resume_recovery(record, out)
     }
 
-    fn found_legacy_content(&mut self, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+    fn found_legacy_content(&mut self, bytes: &[u8], out: &mut Out<'_, '_>) -> Result<(), Fail> {
         let record = self
             .record
             .take()
@@ -1171,7 +1142,7 @@ impl Native {
                 // private intent; all index updates recheck both caller-scoped rows under CAS.
                 self.record = Some(record);
                 self.change = Some(Change::Delete);
-                let mut held = Reply::new();
+                let mut held = Staged::new();
                 self.answer(&mut held, &unavailable(DELETED_RECOVERY))?;
                 self.publish_or_send(held, false, out)
             }
@@ -1188,7 +1159,7 @@ impl Native {
         }
     }
 
-    fn resume_recovery(&mut self, record: Record, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn resume_recovery(&mut self, record: Record, out: &mut Out<'_, '_>) -> Result<(), Fail> {
         // Core polls only while the run's work is live, and core alone settles it (when the run's
         // receipt commits): a record already `final` may have stated a usage whose commit was lost, so
         // the poll reads and states it again; the receipt makes it one bill.
@@ -1214,10 +1185,10 @@ impl Native {
     /// Encode the attempt on the member core chose (pinned for a stored run).
     pub fn upstream(
         &mut self,
-        h: &Host,
+        h: Ctx<'_>,
         settings: &Settings,
         target: &Target<'_>,
-        out: &mut Out<'_>,
+        out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
         let host = PlaneHost::new(h);
         let prepared = match self.judged {
@@ -1236,13 +1207,13 @@ impl Native {
         };
         match prepared {
             Ok(request) => {
-                out.put_text(rtag::H_METHOD, request.verb)?;
-                out.put_text(rtag::H_PATH, &request.target)?;
+                out.method(request.verb)?;
+                out.path(&request.target)?;
                 for (name, value) in &request.fields {
-                    out.put_pair(rtag::PAIR, name, value)?;
+                    out.pair(name, value)?;
                 }
                 if !request.body.is_empty() {
-                    out.put(tag::UP_BODY, &request.body)?;
+                    out.up_body(&request.body)?;
                 }
                 if matches!(self.op, Operation::Delete { .. }) {
                     self.stage = Stage::Forwarded;
@@ -1251,15 +1222,7 @@ impl Native {
             }
             Err((status, why)) => {
                 self.refused = Some(refusal(&host, status, why));
-                out.put_pod_tail(
-                    tag::ATTEMPT,
-                    &plane::AttemptRec {
-                        verdict: plane::ATT_DECLINE,
-                        class: plane::FC_CLIENT,
-                        retry_after_s: 0,
-                    },
-                    why.as_bytes(),
-                )?;
+                out.attempt(plane::ATT_DECLINE, plane::FC_CLIENT, 0, why)?;
                 Ok(())
             }
         }
@@ -1356,10 +1319,10 @@ impl Native {
     /// The far end's answer, piece by piece.
     fn far_end(
         &mut self,
-        h: &Host,
+        h: Ctx<'_>,
         flags: u32,
         bytes: &[u8],
-        out: &mut impl Writer,
+        out: &mut impl Sink,
     ) -> Result<(), Fail> {
         if flags & plane::P_HEAD != 0 {
             let head = super::head_of(bytes)?;
@@ -1410,7 +1373,7 @@ impl Native {
     }
 
     /// A buffered answer, complete.
-    fn whole(&mut self, h: &Host, out: &mut impl Writer) -> Result<(), Fail> {
+    fn whole(&mut self, h: Ctx<'_>, out: &mut impl Sink) -> Result<(), Fail> {
         let body = std::mem::take(&mut self.response);
         let rendered = Rendered {
             status: self.status,
@@ -1482,9 +1445,9 @@ impl Native {
 
     fn publish_or_send(
         &mut self,
-        held: Reply,
+        held: Staged,
         head_sent: bool,
-        out: &mut Out<'_>,
+        out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
         let Some(change) = self.change.take() else {
             self.statement = None;
@@ -1501,14 +1464,14 @@ impl Native {
     }
 
     /// Settle a terminal snapshot's usage (`body`, answered under `status`), without waiting for core:
-    /// complete usage is stated once as USAGE rows plus the run's RUN_USAGE ([`put_run_usage`]) and the
+    /// complete usage is stated once as LEDGER rows plus the run's RUN_USAGE ([`put_run_usage`]) and the
     /// record moves to `final`; a run still in flight states nothing; a snapshot whose usage cannot be
     /// read states the usage-unread mark and leaves the run open (a later read, or core's ceiling, closes
     /// it); a response that names no run of this caller is audited degraded.
     fn settle_usage(
         &mut self,
-        h: &Host,
-        out: &mut impl Writer,
+        h: Ctx<'_>,
+        out: &mut impl Sink,
         status: u16,
         body: &[u8],
         profile: bool,
@@ -1571,14 +1534,14 @@ impl Native {
     /// never the run's usage (core keeps it on this unit beside a RUN_USAGE). Called where the answer
     /// opens, once per answer; a held answer that never leaves (a failed publication) takes it along:
     /// the fee is dropped with it, never forwarded (only the run's statement is, [`Self::statement`]).
-    fn put_fee(&self, out: &mut impl Writer, status: u16) -> Result<(), Full> {
+    fn put_fee(&self, out: &mut impl Sink, status: u16) -> Result<(), Full> {
         super::put_usage_rows(out, &[], super::fee_incurred(self.bills, status))
     }
 
     /// A create the provider definitely refused (a 4xx other than 408) started no paid run: its own run
     /// is closed once, with no usage (an empty final), so core settles the work and bills nothing beyond
     /// the create. Never for an ambiguous answer: the receipt would make the zero final.
-    fn release(&mut self, h: &Host, out: &mut impl Writer, evidence: &[u8]) -> Result<(), Fail> {
+    fn release(&mut self, h: Ctx<'_>, out: &mut impl Sink, evidence: &[u8]) -> Result<(), Fail> {
         if let Some(reference) = self.work_ref.take() {
             self.statement = Some(put_run_usage(h, out, &reference, &[], evidence)?);
         }
@@ -1588,10 +1551,10 @@ impl Native {
     /// An ambiguous create (a 408, a 5xx, a cut, a stream the plane cannot follow, a 2xx naming no
     /// valid id) whose provider never named its run: no read can ever state it (a recovery poll
     /// refuses a create with no provider id), so its run settles now at zero WITH the unread mark,
-    /// one statement (an empty RUN_USAGE plus USAGE_UNREAD), never a zero as if read. A run the
+    /// one statement (an empty RUN_USAGE plus LEDGER_UNREAD), never a zero as if read. A run the
     /// provider named (its id bound, published or not) stays open for a later read or core's
     /// ceiling. Anything but a create states nothing here.
-    fn abandon(&mut self, h: &Host, out: &mut impl Writer, evidence: &[u8]) -> Result<(), Fail> {
+    fn abandon(&mut self, h: Ctx<'_>, out: &mut impl Sink, evidence: &[u8]) -> Result<(), Fail> {
         if self.create.is_none() || self.record.as_ref().is_some_and(|r| !r.id.is_empty()) {
             return Ok(());
         }
@@ -1608,7 +1571,7 @@ impl Native {
     /// The far end failed mid-answer: accounting stays unresolved (a named run stays open for a later
     /// read or core's ceiling, [`Self::abandon`] settles an unnamed one); the client reads the failure in
     /// its stream, or a 503.
-    fn interrupted(&mut self, h: &Host, out: &mut impl Writer, message: &str) -> Result<(), Fail> {
+    fn interrupted(&mut self, h: Ctx<'_>, out: &mut impl Sink, message: &str) -> Result<(), Fail> {
         let head_sent = self.stream.as_ref().is_some_and(|s| s.head_sent);
         self.failed(h, out, message, head_sent)
     }
@@ -1616,8 +1579,8 @@ impl Native {
     /// [`Self::interrupted`], knowing whether the client's head was already written.
     fn failed(
         &mut self,
-        h: &Host,
-        out: &mut impl Writer,
+        h: Ctx<'_>,
+        out: &mut impl Sink,
         message: &str,
         head_sent: bool,
     ) -> Result<(), Fail> {
@@ -1627,8 +1590,8 @@ impl Native {
         if head_sent {
             let mut event = Vec::new();
             error_event(message, &mut event);
-            out.put(tag::BODY, &event)?;
-            out.put(tag::END, &[])?;
+            out.body(&event)?;
+            out.end()?;
             self.stage = Stage::Done;
             Ok(())
         } else {
@@ -1683,10 +1646,10 @@ impl Native {
     /// with the run's final usage.
     fn stream_piece(
         &mut self,
-        h: &Host,
+        h: Ctx<'_>,
         body: &[u8],
         last: bool,
-        out: &mut impl Writer,
+        out: &mut impl Sink,
     ) -> Result<(), Fail> {
         let Some(mut state) = self.stream.take() else {
             return Ok(());
@@ -1704,11 +1667,11 @@ impl Native {
 
     fn stream_step(
         &mut self,
-        h: &Host,
+        h: Ctx<'_>,
         state: &mut StreamState,
         body: &[u8],
         last: bool,
-        out: &mut impl Writer,
+        out: &mut impl Sink,
     ) -> Result<(), &'static str> {
         if !state.head_sent && state.prelude.is_empty() && !body.is_empty() {
             let event_stream = self.fields.iter().any(|(name, value)| {
@@ -1774,8 +1737,7 @@ impl Native {
             let parts: Vec<_> = std::iter::once(prelude.as_slice())
                 .chain(output.iter().map(Vec::as_slice))
                 .collect();
-            out.put_parts(tag::BODY, &parts)
-                .map_err(|_| "answer does not fit")?;
+            out.body_parts(&parts).map_err(|_| "answer does not fit")?;
         }
         let Some(completion) = completion else {
             return Ok(());
@@ -1793,9 +1755,8 @@ impl Native {
                 &["stream does not establish supported complete final usage evidence"],
             )
             .map_err(|_| "answer does not fit")?;
-            out.put(tag::BODY, &tail)
-                .map_err(|_| "answer does not fit")?;
-            out.put(tag::END, &[]).map_err(|_| "answer does not fit")?;
+            out.body(&tail).map_err(|_| "answer does not fit")?;
+            out.end().map_err(|_| "answer does not fit")?;
             self.stage = Stage::Done;
             return Ok(());
         };
@@ -1807,15 +1768,14 @@ impl Native {
         // The run's usage is stated beside the terminal frames; the tail is never held for core.
         self.settle_usage(h, out, status, &terminal.interaction, supported)
             .map_err(|_| "cannot settle the stream's usage")?;
-        out.put(tag::BODY, &tail)
-            .map_err(|_| "answer does not fit")?;
-        out.put(tag::END, &[]).map_err(|_| "answer does not fit")?;
+        out.body(&tail).map_err(|_| "answer does not fit")?;
+        out.end().map_err(|_| "answer does not fit")?;
         self.stage = Stage::Done;
         Ok(())
     }
 
     /// The session is over: a run's final usage, if read, was stated in an answer; nothing more is owed.
-    pub fn end(self, _h: &Host, _out: &mut Out<'_>) -> Result<(), Fail> {
+    pub fn end(self, _h: Ctx<'_>, _out: &mut Out<'_, '_>) -> Result<(), Fail> {
         Ok(())
     }
 }
@@ -1839,3 +1799,9 @@ fn error_event(message: &str, bytes: &mut Vec<u8>) {
 #[cfg(test)]
 #[path = "../tests/native_tests.rs"]
 mod tests;
+
+/// The body a create's session keeps (its upstream request is built from it later): the memory
+/// core lent past the call when it is `held` (SR5c, `plane::hold_body`), else the door's one copy.
+pub(crate) fn kept_body(body: &[u8], held: Option<bytes::Bytes>) -> bytes::Bytes {
+    held.unwrap_or_else(|| crate::exchange::arrive::copied(body))
+}

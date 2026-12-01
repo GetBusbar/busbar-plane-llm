@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
+use serde_json::{json, Value};
 
 #[test]
 fn path_model_extracts_the_segment_before_the_last_colon() {
@@ -162,7 +163,7 @@ fn transcription_read_response_captures_input_and_output_token_counts() {
         .expect("valid response");
     let r = ir;
     assert_eq!(r.text, "hello");
-    let Some(busbar_contract::billing::Billing::Tokens(usage)) = r.usage else {
+    let Some(busbar_plugin_sdk::billing::Billing::Tokens(usage)) = r.usage else {
         panic!("expected token usage");
     };
     assert_eq!(usage.input, 11);
@@ -386,7 +387,7 @@ fn image_response_usage_metadata_is_never_billed() {
     let resp = super::read_image_response(&wire).unwrap();
     assert_eq!(resp.usage, None);
     match resp.billing() {
-        Some(busbar_contract::billing::Billing::Images { count, .. }) => assert_eq!(count, 1),
+        Some(busbar_plugin_sdk::billing::Billing::Images { count, .. }) => assert_eq!(count, 1),
         other => panic!("an Imagen answer bills per image, got {other:?}"),
     }
 }
@@ -411,7 +412,7 @@ fn imagen_answer_with_usage_metadata_bills_per_image() {
     assert!(
         matches!(
             resp.billing(),
-            Some(busbar_contract::billing::Billing::Images { count: 2, .. })
+            Some(busbar_plugin_sdk::billing::Billing::Images { count: 2, .. })
         ),
         "{:?}",
         resp.billing()
@@ -438,7 +439,7 @@ fn image_response_without_usage_bills_per_image() {
     .unwrap();
     let resp = super::read_image_response(&wire).unwrap();
     match resp.billing() {
-        Some(busbar_contract::billing::Billing::Images { count, .. }) => {
+        Some(busbar_plugin_sdk::billing::Billing::Images { count, .. }) => {
             assert_eq!(count, 2)
         }
         other => panic!("per-image Imagen response must bill Images, got {other:?}"),
@@ -815,8 +816,9 @@ fn a_json_error_shaped_speech_body_is_not_served_as_audio() {
 fn a_duration_billed_transcription_writes_no_usage_metadata() {
     let ir = TranscriptionResp {
         text: "hi".into(),
-        usage: Some(busbar_contract::billing::Billing::Duration {
-            seconds: busbar_contract::Count::parse("12.5").expect("12.5 is an exact decimal"),
+        usage: Some(busbar_plugin_sdk::billing::Billing::Duration {
+            seconds: busbar_plugin_sdk::count::Count::parse("12.5")
+                .expect("12.5 is an exact decimal"),
         }),
         ..Default::default()
     };
@@ -833,7 +835,7 @@ fn gemini_transcription_forwards_caller_prompt_and_temperature() {
         temperature: Some(0.5),
         audio: Some(crate::codec::framework::MediaBlob {
             payload: crate::codec::framework::MediaPayload::Bytes(
-                busbar_contract::SlabBytes::from(&b"x"[..]),
+                busbar_plugin_sdk::bounded::SlabBytes::from(&b"x"[..]),
             ),
             mime_type: "audio/mpeg".to_owned(),
             pcm: None,
@@ -1030,8 +1032,8 @@ fn transcription_response_reads_no_audio_duration_member() {
     let back = read_transcription_response(&serde_json::to_vec(&wire).unwrap()).expect("read");
     assert_eq!(
         back.usage,
-        Some(busbar_contract::billing::Billing::Tokens(
-            busbar_contract::billing::TokenUsage {
+        Some(busbar_plugin_sdk::billing::Billing::Tokens(
+            busbar_plugin_sdk::billing::TokenUsage {
                 exact_counts: Some(Default::default()),
                 ..Default::default()
             }
@@ -1048,17 +1050,17 @@ fn transcription_response_reads_token_usage() {
     let back = read_transcription_response(&serde_json::to_vec(&wire).unwrap()).expect("read");
     assert_eq!(
         back.usage,
-        Some(busbar_contract::billing::Billing::Tokens(
-            busbar_contract::billing::TokenUsage {
+        Some(busbar_plugin_sdk::billing::Billing::Tokens(
+            busbar_plugin_sdk::billing::TokenUsage {
                 exact_counts: Some(
                     [
                         (
                             "input".to_owned(),
-                            busbar_contract::Count::parse("7").unwrap()
+                            busbar_plugin_sdk::count::Count::parse("7").unwrap()
                         ),
                         (
                             "output".to_owned(),
-                            busbar_contract::Count::parse("3").unwrap()
+                            busbar_plugin_sdk::count::Count::parse("3").unwrap()
                         ),
                     ]
                     .into()
@@ -1079,7 +1081,7 @@ fn image_response_writer_writes_no_usage_metadata() {
             b64: Some("aGVsbG8=".into()),
             ..Default::default()
         }],
-        usage: Some(busbar_contract::billing::TokenUsage {
+        usage: Some(busbar_plugin_sdk::billing::TokenUsage {
             input: 10,
             output: 5,
             ..Default::default()
@@ -1166,7 +1168,7 @@ fn embeddings_refuse_every_malformed_coordinate_and_recover_usage_independently(
         assert_eq!(usage.input, 5);
         assert_eq!(
             EMB.recover_response_billing(crate::codec::test_host::HOST, &body),
-            Some(busbar_contract::billing::Billing::Tokens(usage))
+            Some(busbar_plugin_sdk::billing::Billing::Tokens(usage))
         );
     }
 

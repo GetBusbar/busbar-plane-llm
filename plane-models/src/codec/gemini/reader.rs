@@ -1,27 +1,70 @@
 const INITIAL_THINKING_INDEX: usize = 0;
 
-/// A `functionResponse.response` as the tool result's text. `response` must be a JSON object, so a
+/// A `functionResponse.response` as the tool result's text, written into `out` (the result block's
+/// own text, empty). `response` must be a JSON object, so a
 /// plain result rides in an `{"output": <result>}` envelope (the one the Gemini writer puts a text
 /// result in); read across to another dialect that envelope is the result itself, so a lone
 /// `output` member reads as its value: a string as its text, a number, boolean or array as its
 /// JSON. Any other response (several members, an object or null `output`, an `error`) reads as its
-/// own JSON text, as before; the writer reads that text back as the same object.
-fn function_response_text(response: &serde_json::Value) -> String {
-    let text = |value: &serde_json::Value| {
-        crate::codec::json::legacy::to_string(value).unwrap_or_else(|_| "unknown".to_string())
+/// own JSON text, as before; the writer reads that text back as the same object. An absent
+/// response reads as `null`.
+fn function_response_text(
+    response: Option<crate::codec::wire::Raw<'_>>,
+    scratch: &mut crate::codec::wire::Scratch,
+    out: &mut String,
+) {
+    use crate::codec::json::legacy;
+    use crate::codec::wire::Raw;
+    // The JSON text as the shared tree wrote it (its spelling of numbers), until F4: written into
+    // the scratch text buffer, then onto `out`.
+    let text = |value: Raw<'_>, scratch: &mut crate::codec::wire::Scratch, out: &mut String| {
+        let mut bytes = core::mem::take(&mut scratch.text);
+        bytes.clear();
+        legacy::write_into(&mut bytes, &legacy::tree(value));
+        out.push_str(core::str::from_utf8(&bytes).unwrap_or_default());
+        scratch.text = bytes;
     };
-    let lone_output = response
-        .as_object()
-        .filter(|members| members.len() == 1)
-        .and_then(|members| members.get(keys::OUTPUT));
-    match lone_output {
-        Some(serde_json::Value::String(result)) => result.clone(),
-        Some(result) if !result.is_object() && !result.is_null() => text(result),
-        _ => text(response),
+    let Some(response) = response else {
+        return text(Raw::new(b"null"), scratch, out);
+    };
+    let mut members = 0usize;
+    let mut output = None;
+    response.each_member(scratch, |key, value, _| {
+        members += 1;
+        if key.is(keys::OUTPUT) {
+            output = Some(value);
+        }
+        true
+    });
+    match output.filter(|_| members == 1) {
+        Some(result) if result.is_string() => {
+            if let Some(result) = result.str() {
+                *out = result.decode();
+            }
+        }
+        Some(result) if !result.is_object() && !result.is_null() => text(result, scratch, out),
+        _ => text(response, scratch, out),
     }
 }
 
-use crate::codec::ir::{IrBlockOrigin, IrBlockOrigins, IrBlockSource};
+/// The native call id on a `functionCall` / `functionResponse` object read in place (IR audit
+/// GEM-08): its `id` when that is a non-empty string.
+fn gemini_wire_call_id(obj: crate::codec::wire::Raw<'_>) -> Option<crate::codec::wire::Str<'_>> {
+    obj.member(keys::ID)
+        .and_then(crate::codec::wire::Raw::str)
+        .filter(|id| !id.is_empty())
+}
+
+/// A call's id or name as the call ledger keys it: the request's own text, borrowed unless it spells
+/// an escape (then decoded once, as [`Str::decode`] reads it).
+fn ledger_text(text: crate::codec::wire::Str<'_>) -> std::borrow::Cow<'_, str> {
+    match text.plain() {
+        Some(plain) => std::borrow::Cow::Borrowed(plain),
+        None => std::borrow::Cow::Owned(text.decode()),
+    }
+}
+
+use crate::codec::ir::{IrBlockOrigin, IrBlockSource};
 
 static SYSTEM_PART_SOURCE: IrBlockSource = IrBlockSource {
     dialect: COUNT_LABEL,
@@ -57,7 +100,7 @@ static LOGPROBS_SOURCE: IrBlockSource = IrBlockSource {
 };
 
 use super::*;
-use crate::codec::dialect::ir_parse_error;
+use crate::codec::cold::ir_parse_error;
 use crate::codec::keys;
 use crate::codec::wire::{Raw, Str};
 
@@ -100,14 +143,17 @@ impl ProtocolReader for GeminiReader {
         Some(map_gemini_finish_reason(token))
     }
 
-    fn recover_truncated_usage(&self, tail: &[u8]) -> Option<busbar_contract::billing::TokenUsage> {
+    fn recover_truncated_usage(
+        &self,
+        tail: &[u8],
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
         let v = super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usageMetadata\"")?;
 
-        let mut usage = crate::codec::usage_count::read_usage(COUNT_LABEL, Some(&v), USAGE).ok()?;
+        let mut usage = crate::codec::usage_count::read_usage(COUNT_LABEL, Some(v), USAGE).ok()?;
         usage.detail.usage_identity_note = crate::codec::usage_count::stated_total_note(
             COUNT_LABEL,
             GEMINI_USAGE_IDENTITY,
-            v.get(FIELD_TOTAL_TOKEN_COUNT),
+            v.member(FIELD_TOTAL_TOKEN_COUNT),
             &mut usage,
         );
         Some(usage.to_token_usage())
@@ -132,27 +178,26 @@ impl ProtocolReader for GeminiReader {
         let provider_code = code
             .and_then(|c| {
                 c.as_u64()
-                    .map(|n| n.to_string())
+                    .map(crate::codec::cold::refusal)
                     .or_else(|| c.str().map(Str::decode))
             })
             .or_else(|| grpc_status.map(Str::decode));
 
         let structured_type = grpc_status.map(Str::decode);
 
-        // TODO(cold): a 400/413 body is lowercased once to name a context-length refusal.
+        // A 400/413 body is searched once, ASCII case folded, to name a context-length refusal.
         let provider_code = {
             let st = status.as_u16();
             if st == 400 || st == 413 {
-                let lower = String::from_utf8_lossy(body).to_lowercase();
-                if lower.contains("input is longer than the maximum number of tokens")
-                    || (lower.contains(keys::MAXIMUM_TOKENS) && lower.contains(keys::REQUESTED))
-                    || (lower.contains("token count")
-                        && (lower.contains("exceeds") || lower.contains("exceed"))
-                        && lower.contains("maximum"))
-                    || (lower.contains("exceeds the maximum")
-                        && (lower.contains(keys::TOKEN) || lower.contains("context")))
+                let has = |needle: &str| contains_ignore_ascii_case(body, needle);
+                if has("input is longer than the maximum number of tokens")
+                    || (has(keys::MAXIMUM_TOKENS) && has(keys::REQUESTED))
+                    || (has("token count") && (has("exceeds") || has("exceed")) && has("maximum"))
+                    || (has("exceeds the maximum") && (has(keys::TOKEN) || has("context")))
                 {
-                    Some(crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH.to_string())
+                    Some(crate::codec::cold::refusal(
+                        crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH,
+                    ))
                 } else {
                     provider_code
                 }
@@ -188,7 +233,7 @@ impl ProtocolReader for GeminiReader {
                     | Some(GRPC_UNAUTHENTICATED)
             );
             if has_api_key_invalid_reason || (status_is_auth_shaped && api_key_message) {
-                (401u16, Some(keys::AUTH_WORD.to_string()))
+                (401u16, Some(crate::codec::cold::refusal(keys::AUTH_WORD)))
             } else {
                 (status.as_u16(), provider_code)
             }
@@ -207,15 +252,6 @@ impl ProtocolReader for GeminiReader {
         crate::codec::dialect_classify::gemini(status, body)
     }
 
-    fn read_request(
-        &self,
-        body: &serde_json::Value,
-    ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        // A tree a caller already holds (the projection, a test): its bytes read as the document.
-        let bytes = crate::codec::json::legacy::to_vec(body).map_err(|_| ir_parse_error())?;
-        read_request_doc(crate::codec::wire::document(&bytes).map_err(|_| ir_parse_error())?)
-    }
-
     fn read_request_body(
         &self,
         body: &[u8],
@@ -225,503 +261,59 @@ impl ProtocolReader for GeminiReader {
         read_request_doc(doc).map_err(crate::codec::proto_codec::BodyRefused::Ir)
     }
 
-    fn read_response_events(
+    fn read_response_frame_events(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        _event_type: &str,
-        data: &serde_json::Value,
+        frame: crate::codec::proto_codec::StreamFrame<'_>,
         state: &mut crate::codec::ir::StreamDecodeState,
-    ) -> Vec<IrStreamEvent> {
-        let mut out: Vec<IrStreamEvent> = Vec::new();
-
-        if data.as_str() == Some(crate::codec::dialect::SSE_DONE_SENTINEL) || !data.is_object() {
-            return out;
-        }
-
-        state.gemini_usage.observe(data);
-
-        if let Some(error) = stream_error(data, &mut state.gemini_usage) {
-            out.push(IrStreamEvent::Error(error));
-            return out;
-        }
-
-        let candidates_absent = candidates_absent(data);
-        let block_reason = candidates_absent
-            .then(|| prompt_block_reason(data))
-            .flatten();
-        if candidates_absent && block_reason.is_none() && data.get(FIELD_USAGE_METADATA).is_some() {
-            if !state.started {
-                if let Some(model) = streamed_model_version(data) {
-                    state.gemini_pending_model = Some(String::from(model));
-                }
-            }
-            return out;
-        }
-
-        if !state.started {
-            state.started = true;
-            let id = data
-                .get(FIELD_RESPONSE_ID)
-                .and_then(|i| i.as_str())
-                .map(String::from);
-            let pending_model = state.gemini_pending_model.take();
-            let model = streamed_model_version(data)
-                .map(String::from)
-                .or(pending_model)
-                .or_else(|| {
-                    data.get(keys::MODEL)
-                        .and_then(|m| m.as_str())
-                        .map(String::from)
-                });
-            out.push(IrStreamEvent::MessageStart {
-                role: crate::codec::ir::IrRole::Assistant,
-                usage: None,
-                id,
-                created: None,
-                model,
-            });
-        }
-
-        if let Some(block_reason) = block_reason {
-            close_open_blocks(state, &mut out);
-            out.push(IrStreamEvent::MessageDelta {
-                stop_reason: Some(prompt_block_stop_reason(block_reason)),
-                stop_sequence: None,
-                usage: state.gemini_usage.terminal_usage(),
-                stop_detail: None,
-            });
-            out.push(IrStreamEvent::MessageStop);
-            return out;
-        }
-
-        let candidates = data.get(FIELD_CANDIDATES).and_then(|c| c.as_array());
-
-        if let Some(cands) = candidates {
-            if cands.len() > 1 && !state.multi_candidate_warned {
-                state.multi_candidate_warned = true;
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::wire("candidates[]"),
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [candidates = cands.len(),],
-                    "gemini stream chunk carried multiple candidates; only candidates[0] survives IR translation — a cross-protocol hop drops the rest (a same-protocol relay preserves all)"
-                );
-            }
-        }
-
-        if let Some(candidate) = candidates.and_then(|cands| cands.first()) {
-            if let Some(content) = candidate.get(keys::CONTENT) {
-                let role_val = content
-                    .get(keys::ROLE)
-                    .and_then(|r| r.as_str())
-                    .unwrap_or("");
-
-                if role_val == keys::MODEL || role_val.is_empty() {
-                    if let Some(parts_arr) = content.get(FIELD_PARTS).and_then(|p| p.as_array()) {
-                        for (part_index, part) in parts_arr.iter().enumerate() {
-                            if part.get(FIELD_THOUGHT).and_then(|t| t.as_bool()) == Some(true) {
-                                let text = part
-                                    .get(keys::TEXT)
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or_default();
-                                let signature =
-                                    part.get(FIELD_THOUGHT_SIGNATURE).and_then(|v| v.as_str());
-                                if (!text.is_empty() || signature.is_some_and(|s| !s.is_empty()))
-                                    && !state.text_block_open
-                                    && state.open_tools.is_empty()
-                                    && state.next_ir_index == 0
-                                {
-                                    state.reasoning_seen = true;
-                                    if !state.thinking_block_open {
-                                        state.thinking_block_open = true;
-                                        state.block_origins.insert(
-                                            INITIAL_THINKING_INDEX,
-                                            IrBlockOrigin::at(&RESPONSE_PART_SOURCE),
-                                        );
-                                        out.push(IrStreamEvent::BlockStart {
-                                            index: INITIAL_THINKING_INDEX,
-                                            block: crate::codec::ir::IrBlockMeta::Thinking {
-                                                kind: Some(
-                                                    crate::codec::ir::IrThinkingKind::Summary,
-                                                ),
-                                            },
-                                            refusal: false,
-                                        });
-                                    }
-                                    if !text.is_empty() {
-                                        out.push(IrStreamEvent::BlockDelta {
-                                            index: 0,
-                                            delta: crate::codec::ir::IrDelta::ThinkingDelta(
-                                                text.to_string(),
-                                            ),
-                                        });
-                                    }
-                                    if let Some(sig) = signature {
-                                        out.push(IrStreamEvent::BlockDelta {
-                                            index: 0,
-                                            delta: crate::codec::ir::IrDelta::SignatureDelta(
-                                                sig.to_string(),
-                                            ),
-                                        });
-                                    }
-                                }
-                                continue;
-                            }
-
-                            if let Some(text) = part.get(keys::TEXT).and_then(|t| t.as_str()) {
-                                if !text.is_empty() {
-                                    let ti = match state.text_index {
-                                        Some(ti) if !state.text_block_closed => ti,
-                                        _ => {
-                                            state.text_block_start = state.streamed_chars;
-                                            match state.claim_ir_index() {
-                                                Ok(index) => index,
-                                                Err(error) => {
-                                                    return vec![IrStreamEvent::Error(error)];
-                                                }
-                                            }
-                                        }
-                                    };
-                                    state.text_block_closed = false;
-                                    if state.thinking_block_open {
-                                        state.thinking_block_open = false;
-                                        out.push(IrStreamEvent::BlockStop { index: 0 });
-                                    }
-                                    if !state.text_block_open {
-                                        state.text_block_open = true;
-                                        state.text_index = Some(ti);
-                                        state
-                                            .block_origins
-                                            .insert(ti, IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
-                                        out.push(IrStreamEvent::BlockStart {
-                                            index: ti,
-                                            block: crate::codec::ir::IrBlockMeta::Text,
-                                            refusal: false,
-                                        });
-                                    }
-
-                                    if state
-                                        .gemini_citations
-                                        .retain_text_fragment(state.streamed_text.len(), text.len())
-                                    {
-                                        let answer_start = state.streamed_text.len();
-                                        let char_start = state.streamed_chars;
-                                        extend_char_marks(
-                                            &mut state.streamed_char_marks,
-                                            &mut state.streamed_chars,
-                                            state.streamed_text.len(),
-                                            text,
-                                        );
-                                        state.streamed_text.push_str(text);
-                                        state.gemini_citations.record_part(
-                                            part_index,
-                                            (answer_start, char_start),
-                                            (ti, state.text_block_start),
-                                            (text.len(), state.streamed_chars - char_start),
-                                        );
-                                    }
-                                    out.push(IrStreamEvent::BlockDelta {
-                                        index: ti,
-                                        delta: crate::codec::ir::IrDelta::TextDelta(
-                                            text.to_string(),
-                                        ),
-                                    });
-                                }
-                            }
-
-                            if let Some(func_call) = part.get(FIELD_FUNCTION_CALL) {
-                                let name_val = func_call
-                                    .get(keys::NAME)
-                                    .and_then(|n| n.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-
-                                if !name_val.is_empty()
-                                    && state.open_tools.len() >= MAX_GEMINI_TOOL_FRAMES
-                                    && !state.tool_frame_cap_warned
-                                {
-                                    state.tool_frame_cap_warned = true;
-                                    crate::codec::drops::writer_drop!(
-                                        crate::codec::drops::wire(
-                                            "candidates[].content.parts[].functionCall"
-                                        ),
-                                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                        [cap = MAX_GEMINI_TOOL_FRAMES,],
-                                        "gemini stream exceeded MAX_GEMINI_TOOL_FRAMES concurrent tool-call frames; new functionCall parts are being dropped for the rest of this stream"
-                                    );
-                                }
-
-                                if !name_val.is_empty()
-                                    && state.open_tools.len() < MAX_GEMINI_TOOL_FRAMES
-                                {
-                                    let tool_call_index = state.open_tools.len();
-                                    let ir_idx = match state.claim_ir_index() {
-                                        Ok(index) => index,
-                                        Err(error) => return vec![IrStreamEvent::Error(error)],
-                                    };
-                                    state.open_tools.insert(ir_idx);
-
-                                    if state.thinking_block_open {
-                                        state.thinking_block_open = false;
-                                        out.push(IrStreamEvent::BlockStop { index: 0 });
-                                    }
-
-                                    if state.text_block_open {
-                                        state.text_block_open = false;
-                                        state.text_block_closed = true;
-                                        let ti = state.text_index.unwrap_or(0);
-                                        out.push(IrStreamEvent::BlockStop { index: ti });
-                                    }
-
-                                    let args = empty_object_if_absent(func_call.get(FIELD_ARGS));
-
-                                    let turn_salt =
-                                        data.get(FIELD_RESPONSE_ID).and_then(|v| v.as_str());
-
-                                    let id = gemini_call_id(func_call)
-                                        .map(std::borrow::Cow::into_owned)
-                                        .unwrap_or_else(|| {
-                                            synth_tool_call_id(
-                                                tool_call_index,
-                                                &name_val,
-                                                turn_salt.unwrap_or(""),
-                                            )
-                                        });
-                                    state
-                                        .block_origins
-                                        .insert(ir_idx, IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
-                                    out.push(IrStreamEvent::BlockStart {
-                                        index: ir_idx,
-                                        block: crate::codec::ir::IrBlockMeta::ToolUse {
-                                            id,
-                                            name: name_val,
-                                        },
-                                        refusal: false,
-                                    });
-
-                                    if state.carries_tool_signatures {
-                                        if let Some(sig) = part
-                                            .get(FIELD_THOUGHT_SIGNATURE)
-                                            .and_then(|v| v.as_str())
-                                        {
-                                            out.push(IrStreamEvent::BlockDelta {
-                                                index: ir_idx,
-                                                delta: crate::codec::ir::IrDelta::SignatureDelta(
-                                                    sig.to_owned(),
-                                                ),
-                                            });
-                                        }
-                                    }
-                                    let args_str = crate::codec::json::legacy::to_string(&args)
-                                        .unwrap_or_default();
-                                    out.push(IrStreamEvent::BlockDelta {
-                                        index: ir_idx,
-                                        delta: crate::codec::ir::IrDelta::InputJsonDelta(args_str),
-                                    });
-                                }
-                            }
-
-                            if let Some(block) = read_gemini_media_part(part) {
-                                if state.thinking_block_open {
-                                    state.thinking_block_open = false;
-                                    out.push(IrStreamEvent::BlockStop { index: 0 });
-                                }
-                                if state.text_block_open {
-                                    state.text_block_open = false;
-                                    state.text_block_closed = true;
-                                    out.push(IrStreamEvent::BlockStop {
-                                        index: state.text_index.unwrap_or(0),
-                                    });
-                                }
-                                let index = match state.claim_ir_index() {
-                                    Ok(index) => index,
-                                    Err(error) => return vec![IrStreamEvent::Error(error)],
-                                };
-                                state
-                                    .block_origins
-                                    .insert(index, IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
-                                out.push(IrStreamEvent::BlockStart {
-                                    index,
-                                    block: crate::codec::ir::IrBlockMeta::Image,
-                                    refusal: false,
-                                });
-                                out.push(IrStreamEvent::BlockDelta {
-                                    index,
-                                    delta: crate::codec::ir::IrDelta::MediaDelta(Box::new(block)),
-                                });
-                                out.push(IrStreamEvent::BlockStop { index });
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut cloned_bytes = 0;
-            let all_citations = match read_gemini_streamed_citations(
-                candidate,
-                &state.streamed_text,
-                &state.streamed_char_marks,
-                &mut state.gemini_citations,
-                &mut cloned_bytes,
-            ) {
-                Ok(citations) => citations,
-                Err(citations) => {
-                    crate::codec::drops::writer_drop!(
-                        crate::codec::drops::wire("candidates[].groundingMetadata"),
-                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                        [],
-                        "grounding metadata exceeded the existing citation retention bound; \
-                         unretainable citations are omitted without changing text or usage"
-                    );
-                    citations
-                }
-            };
-            let mut by_block: std::collections::BTreeMap<usize, Vec<crate::codec::ir::IrCitation>> =
-                std::collections::BTreeMap::new();
-            let fallback = state
-                .text_index
-                .map(|i| (i, state.text_block_start))
-                .or(state.gemini_citations.last_closed_text)
-                .unwrap_or((usize::MAX, state.text_block_start));
-            project_citations(
-                all_citations,
-                &state.gemini_citations.blocks,
-                |_| fallback,
-                &GeminiCharIndex::from_marks(&state.streamed_text, &state.streamed_char_marks),
-                &mut cloned_bytes,
-                |target, c| by_block.entry(target).or_default().push(c),
-            );
-            for (target, citations) in by_block {
-                if target != usize::MAX && state.text_index != Some(target) {
-                    out.push(IrStreamEvent::BlockDelta {
-                        index: target,
-                        delta: crate::codec::ir::IrDelta::CitationsDelta(citations),
-                    });
-                    continue;
-                }
-                if !citations.is_empty() && state.text_block_closed && !state.text_block_open {
-                    if let Some(ti) = state.text_index {
-                        out.push(IrStreamEvent::BlockDelta {
-                            index: ti,
-                            delta: crate::codec::ir::IrDelta::CitationsDelta(citations),
-                        });
-                    }
-                } else if !citations.is_empty() {
-                    let ti = match state.text_index {
-                        Some(index) => index,
-                        None => match state.claim_ir_index() {
-                            Ok(index) => index,
-                            Err(error) => return vec![IrStreamEvent::Error(error)],
-                        },
-                    };
-                    if !state.text_block_open {
-                        if state.thinking_block_open {
-                            state.thinking_block_open = false;
-                            out.push(IrStreamEvent::BlockStop { index: 0 });
-                        }
-                        state.text_block_open = true;
-                        state.text_index = Some(ti);
-                        state
-                            .block_origins
-                            .insert(ti, IrBlockOrigin::at(&CITATION_SOURCE));
-                        out.push(IrStreamEvent::BlockStart {
-                            index: ti,
-                            block: crate::codec::ir::IrBlockMeta::Text,
-                            refusal: false,
-                        });
-                    }
-                    out.push(IrStreamEvent::BlockDelta {
-                        index: ti,
-                        delta: crate::codec::ir::IrDelta::CitationsDelta(citations),
-                    });
-                }
-            }
-
-            let stream_logprobs = read_gemini_logprobs(candidate.get(FIELD_LOGPROBS_RESULT));
-            if !stream_logprobs.is_empty() {
-                let ti = match state.text_index {
-                    Some(ti) if !state.text_block_closed => ti,
-                    _ => match state.claim_ir_index() {
-                        Ok(index) => index,
-                        Err(error) => return vec![IrStreamEvent::Error(error)],
-                    },
-                };
-                if !state.text_block_open {
-                    state.text_block_closed = false;
-
-                    if state.thinking_block_open {
-                        state.thinking_block_open = false;
-                        out.push(IrStreamEvent::BlockStop { index: 0 });
-                    }
-                    state.text_block_open = true;
-                    state.text_index = Some(ti);
-                    state
-                        .block_origins
-                        .insert(ti, IrBlockOrigin::at(&LOGPROBS_SOURCE));
-                    out.push(IrStreamEvent::BlockStart {
-                        index: ti,
-                        block: crate::codec::ir::IrBlockMeta::Text,
-                        refusal: false,
-                    });
-                }
-                out.push(IrStreamEvent::BlockDelta {
-                    index: ti,
-                    delta: crate::codec::ir::IrDelta::LogprobsDelta(stream_logprobs),
-                });
-            }
-
-            if let Some(finish_reason_val) =
-                candidate.get(FIELD_FINISH_REASON).and_then(|r| r.as_str())
-            {
-                let mut stop_reason = map_gemini_finish_reason(finish_reason_val);
-
-                if stop_reason == crate::codec::ir::IrStopReason::EndTurn
-                    && !state.open_tools.is_empty()
-                {
-                    stop_reason = crate::codec::ir::IrStopReason::ToolUse;
-                }
-
-                close_open_blocks(state, &mut out);
-
-                let usage = state.gemini_usage.terminal_usage();
-
-                if stop_reason == crate::codec::ir::IrStopReason::Error {
-                    out.push(IrStreamEvent::Error(stream_generation_error(
-                        finish_reason_val,
-                        &mut state.gemini_usage,
-                    )));
-                }
-
-                out.push(IrStreamEvent::MessageDelta {
-                    stop_reason: Some(stop_reason),
-
-                    stop_sequence: None,
-                    usage,
-                    stop_detail: None,
-                });
-                out.push(IrStreamEvent::MessageStop);
-            }
-        }
-
-        out
+        out: &mut Vec<IrStreamEvent>,
+    ) {
+        read_frame_events(frame.raw(), state, out);
     }
 
-    fn read_response(
+    /// Gemini reports no stream usage beside its frames' own reads.
+    fn recover_frame_usage(
+        &self,
+        _frame: crate::codec::proto_codec::StreamFrame<'_>,
+    ) -> Option<crate::codec::proto_codec::ReportedStreamUsage> {
+        None
+    }
+
+    /// Gemini recovers no answer usage beyond its reader's.
+    fn recover_response_usage_doc(
+        &self,
+        _answer: crate::codec::proto_codec::AnswerDoc<'_>,
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+        None
+    }
+
+    fn read_response_doc(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        body: &serde_json::Value,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        // A tree a caller already holds (the projection, a test): its bytes read as the document.
-        let bytes = crate::codec::json::legacy::to_vec(body).map_err(|_| ir_parse_error())?;
-        read_response_doc(crate::codec::wire::document(&bytes).map_err(|_| ir_parse_error())?)
+        read_response_doc(answer.raw())
     }
 
-    fn read_response_body(
+    fn read_request_doc(
         &self,
-        _host: &dyn crate::codec::cells::CodecHost,
+        doc: crate::codec::proto_codec::Doc<'_>,
+    ) -> Result<crate::codec::ir::IrRequest, IrError> {
+        read_request_doc(doc.raw())
+    }
+
+    fn read_response_answer(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
         let doc = crate::codec::wire::document(body)
             .map_err(crate::codec::proto_codec::BodyRefused::Document)?;
+        if !crate::codec::wire::scan::valid(body) {
+            // Cold: the plane's document check admits a body the shared tree's reader refuses;
+            // it is read as the tree read reads it.
+            return crate::codec::proto_codec::read_response_tree(self, host, body);
+        }
         read_response_doc(doc).map_err(crate::codec::proto_codec::BodyRefused::Ir)
     }
 
@@ -759,8 +351,8 @@ impl ProtocolReader for GeminiReader {
 }
 
 /// Observe billing and native terminal signals without projecting content into translation IR.
-pub(crate) fn observe_native_stream_usage(
-    data: &serde_json::Value,
+pub(crate) fn observe_native_stream_usage<'a, J: crate::codec::wire::Json<'a>>(
+    data: J,
     usage: &mut StreamUsage,
 ) -> Option<IrError> {
     usage.observe(data);
@@ -768,15 +360,15 @@ pub(crate) fn observe_native_stream_usage(
         return Some(error);
     }
     if let Some(reason) = data
-        .get(FIELD_CANDIDATES)
-        .and_then(serde_json::Value::as_array)
-        .and_then(|candidates| candidates.first())
-        .and_then(|candidate| candidate.get(FIELD_FINISH_REASON))
-        .and_then(serde_json::Value::as_str)
+        .member(FIELD_CANDIDATES)
+        .filter(|c| c.kind() == crate::codec::wire::Kind::Array)
+        .and_then(|candidates| candidates.elems().next())
+        .and_then(|candidate| candidate.member(FIELD_FINISH_REASON))
+        .and_then(J::text)
     {
         usage.note_terminal();
-        if map_gemini_finish_reason(reason) == crate::codec::ir::IrStopReason::Error {
-            return Some(stream_generation_error(reason, usage));
+        if map_gemini_finish_reason(&reason) == crate::codec::ir::IrStopReason::Error {
+            return Some(stream_generation_error(&reason, usage));
         }
     } else if candidates_absent(data) && prompt_block_reason(data).is_some() {
         usage.note_terminal();
@@ -784,24 +376,27 @@ pub(crate) fn observe_native_stream_usage(
     None
 }
 
-fn streamed_model_version(data: &serde_json::Value) -> Option<&str> {
-    data.get(FIELD_MODEL_VERSION)
-        .and_then(serde_json::Value::as_str)
+fn streamed_model_version(data: Raw<'_>) -> Option<Str<'_>> {
+    data.member(FIELD_MODEL_VERSION)
+        .and_then(Raw::str)
         .filter(|model| !model.is_empty())
 }
 
-fn stream_error(data: &serde_json::Value, usage: &mut StreamUsage) -> Option<IrError> {
-    let error = data.get(keys::ERROR_WORD)?.as_object()?;
+fn stream_error<'a, J: crate::codec::wire::Json<'a>>(
+    data: J,
+    usage: &mut StreamUsage,
+) -> Option<IrError> {
+    let error = data
+        .member(keys::ERROR_WORD)
+        .filter(|e| e.kind() == crate::codec::wire::Kind::Object)?;
     usage.note_failure(StreamFailure::Provider);
-    let status = error.get(keys::STATUS).and_then(serde_json::Value::as_str);
-    let code = error.get(keys::CODE).and_then(serde_json::Value::as_u64);
-    let message = error
-        .get(keys::MESSAGE)
-        .and_then(serde_json::Value::as_str)
-        .or(status);
+    let status = error.member(keys::STATUS).and_then(J::text);
+    let code = error.member(keys::CODE).and_then(J::as_u64);
+    let message = error.member(keys::MESSAGE).and_then(J::text);
+    let class = gemini_error_status_class(status.as_deref(), code);
     Some(IrError {
-        class: gemini_error_status_class(status, code),
-        provider_signal: message.map(String::from),
+        class,
+        provider_signal: message.or(status).map(crate::codec::cold::refusal),
         retry_after: None,
     })
 }
@@ -810,7 +405,7 @@ fn stream_generation_error(reason: &str, usage: &mut StreamUsage) -> IrError {
     usage.note_failure(StreamFailure::Generation);
     IrError {
         class: StatusClass::ServerError,
-        provider_signal: Some(String::from(reason)),
+        provider_signal: Some(crate::codec::cold::refusal(reason)),
         retry_after: None,
     }
 }
@@ -841,7 +436,7 @@ fn close_open_blocks(
 }
 
 /// A `functionCall.args` as the IR's pass-through tool input, captured once where it lies, with the
-/// numbers and strings the caller wrote; absent, `{}` (see [`empty_object_if_absent`]).
+/// numbers and strings the caller wrote; absent, `{}`.
 fn tool_input_of_args(
     args: Option<Raw<'_>>,
     scratch: &mut crate::codec::wire::Scratch,
@@ -857,75 +452,80 @@ fn tool_input_of_args(
 /// strings the caller wrote. The members the shared (serde) carry, tool and slot readers still take
 /// are handed to them as a tree (`legacy::tree`, a bridge #13 F4 deletes).
 fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
-    use crate::codec::json::legacy;
-    use crate::codec::wire::Json as _;
+    use crate::codec::json::RawJson;
     if !doc.is_object() {
         return Err(ir_parse_error());
     }
     // One scratch for the exchange's captures and member walks, released when the read ends.
     let mut scratch = crate::codec::wire::Scratch::default();
-    // Every top-level member but `contents` (read in place below), for the shared readers.
-    let mut top = serde_json::Map::new();
-    doc.each_member(&mut scratch, |key, value, _| {
-        if !key.is(FIELD_CONTENTS) {
-            top.insert(key.decode(), legacy::tree(value));
-        }
-        true
-    });
-    let obj = &top;
 
-    let mut extra = serde_json::Map::new();
-    let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
-    let mut block_origins = IrBlockOrigins::default();
+    // The request is read straight into the IR it returns: its blocks, messages, tools and their
+    // origins are pushed where the IR keeps them.
+    let mut ir = crate::codec::ir::IrRequest::default();
 
     let mut tool_call_index: usize = 0;
 
     let mut call_ledger = GeminiCallLedger::default();
 
-    if let Some(sys_instr) = obj.get(FIELD_SYSTEM_INSTRUCTION) {
-        if let Some(parts_arr) = sys_instr.get(FIELD_PARTS).and_then(|p| p.as_array()) {
-            for part in parts_arr {
-                if let Some(text_val) = part.get(keys::TEXT).and_then(|t| t.as_str()) {
-                    system_blocks.push(crate::codec::ir::IrBlock::text(text_val.to_string()));
-                    block_origins
-                        .system
-                        .push(IrBlockOrigin::at(&SYSTEM_PART_SOURCE));
-                }
-            }
+    for part in doc
+        .member(FIELD_SYSTEM_INSTRUCTION)
+        .and_then(|instruction| instruction.member(FIELD_PARTS))
+        .filter(|parts| parts.is_array())
+        .into_iter()
+        .flat_map(Raw::elems)
+    {
+        if let Some(text) = part.member(keys::TEXT).and_then(Raw::str) {
+            ir.system
+                .push(crate::codec::ir::IrBlock::text(text.decode()));
+            ir.block_origins
+                .system
+                .push(IrBlockOrigin::at(&SYSTEM_PART_SOURCE));
         }
     }
 
-    let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
     if let Some(contents_val) = doc.member(FIELD_CONTENTS) {
         if !contents_val.is_array() {
             return Err(ir_parse_error());
         }
         for (turn, content_val) in contents_val.elems().enumerate() {
-            let role_text = content_val.member(keys::ROLE).and_then(|r| r.text());
-            let role = match role_text.as_deref().unwrap_or("") {
-                keys::USER | "" => crate::codec::ir::IrRole::User,
-                keys::MODEL => crate::codec::ir::IrRole::Assistant,
-                _ => return Err(ir_parse_error()),
+            let role = match content_val.member(keys::ROLE).and_then(Raw::str) {
+                None => crate::codec::ir::IrRole::User,
+                Some(role) if role.is(keys::USER) || role.is_empty() => {
+                    crate::codec::ir::IrRole::User
+                }
+                Some(role) if role.is(keys::MODEL) => crate::codec::ir::IrRole::Assistant,
+                Some(_) => return Err(ir_parse_error()),
             };
-
-            let mut msg_content = Vec::new();
-            let mut msg_origins = Vec::new();
 
             let parts_val = content_val.member(FIELD_PARTS);
             if parts_val.is_some_and(|pv| !pv.is_array()) {
                 return Err(ir_parse_error());
             }
+
+            // The turn's blocks and their origins go straight into the turn the IR keeps.
+            ir.messages.push(crate::codec::ir::IrMessage {
+                role,
+                content: Vec::new(),
+            });
+            ir.block_origins.messages.push(Vec::new());
+            let (Some(message), Some(msg_origins)) =
+                (ir.messages.last_mut(), ir.block_origins.messages.last_mut())
+            else {
+                // Both were pushed just above.
+                continue;
+            };
+            let msg_content = &mut message.content;
             for part in parts_val.into_iter().flat_map(Raw::elems) {
                 if part.member(FIELD_THOUGHT).and_then(Raw::as_bool) == Some(true) {
                     let text = part
                         .member(keys::TEXT)
-                        .and_then(|t| t.text())
-                        .map(std::borrow::Cow::into_owned)
+                        .and_then(Raw::str)
+                        .map(Str::decode)
                         .unwrap_or_default();
                     let signature = part
                         .member(FIELD_THOUGHT_SIGNATURE)
-                        .and_then(|s| s.text())
-                        .map(std::borrow::Cow::into_owned);
+                        .and_then(Raw::str)
+                        .map(Str::decode);
 
                     let (signature, signature_origin) =
                         crate::codec::ir::sig_envelope::read_carried_opt(signature, None);
@@ -938,29 +538,37 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                         signature_origin,
                     });
                     msg_origins.push(IrBlockOrigin::at(&REQUEST_PART_SOURCE));
-                } else if let Some(text_val) = part.member(keys::TEXT).and_then(|t| t.text()) {
-                    msg_content.push(crate::codec::ir::IrBlock::text(text_val.into_owned()));
+                } else if let Some(text_val) = part.member(keys::TEXT).and_then(Raw::str) {
+                    msg_content.push(crate::codec::ir::IrBlock::text(text_val.decode()));
                     msg_origins.push(IrBlockOrigin::at(&REQUEST_PART_SOURCE));
                 } else if let Some(func_call) = part.member(FIELD_FUNCTION_CALL) {
-                    let name = func_call
-                        .member(keys::NAME)
-                        .and_then(|n| n.text())
-                        .map(std::borrow::Cow::into_owned)
-                        .unwrap_or_default();
+                    let name_text = func_call.member(keys::NAME).and_then(Raw::str);
+                    let name = name_text.map(Str::decode).unwrap_or_default();
 
                     let args = tool_input_of_args(func_call.member(FIELD_ARGS), &mut scratch);
 
-                    let id = gemini_call_id(func_call)
-                        .map(std::borrow::Cow::into_owned)
+                    let wire_id = gemini_wire_call_id(func_call);
+                    let id = wire_id
+                        .map(Str::decode)
                         .unwrap_or_else(|| synth_tool_call_id(tool_call_index, &name, ""));
                     tool_call_index += 1;
-                    call_ledger.record_call(&id, &name, turn);
+                    // The ledger keys the call by the request's own text; only a synthesized id,
+                    // which the request does not hold, is the ledger's own copy.
+                    let id_key = match wire_id {
+                        Some(wire_id) => ledger_text(wire_id),
+                        None => std::borrow::Cow::Owned(id.clone()),
+                    };
+                    call_ledger.record_call(
+                        id_key,
+                        name_text.map(ledger_text).unwrap_or_default(),
+                        turn,
+                    );
 
                     let thought_signature = part
                         .member(FIELD_THOUGHT_SIGNATURE)
-                        .and_then(|s| s.text())
+                        .and_then(Raw::str)
                         .filter(|s| !s.is_empty())
-                        .map(std::borrow::Cow::into_owned);
+                        .map(Str::decode);
                     msg_content.push(crate::codec::ir::IrBlock::ToolUse {
                         id,
                         name,
@@ -972,133 +580,131 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                 } else if let Some(func_resp) = part.member(FIELD_FUNCTION_RESPONSE) {
                     let name = func_resp
                         .member(keys::NAME)
-                        .and_then(|n| n.text())
-                        .map(std::borrow::Cow::into_owned)
+                        .and_then(Raw::str)
+                        .map(ledger_text)
                         .unwrap_or_default();
+                    let explicit_id = gemini_call_id(func_resp);
                     let response = func_resp.member(keys::RESPONSE);
-                    // The shared tree of the response until F4: its text and error test read it.
-                    let response_val = response.map_or(serde_json::Value::Null, legacy::tree);
 
-                    let response_text = function_response_text(&response_val);
-
-                    let tool_use_id =
-                        call_ledger.pair_response(gemini_call_id(func_resp).as_deref(), &name);
-
-                    let is_error = response_val.as_object().is_some_and(|o| {
-                        o.get(keys::ERROR_WORD).is_some_and(|e| !e.is_null())
-                            && !o.contains_key(keys::OUTPUT)
+                    let is_error = response.is_some_and(|o| {
+                        o.is_object()
+                            && o.member(keys::ERROR_WORD).is_some_and(|e| !e.is_null())
+                            && o.member(keys::OUTPUT).is_none()
                     });
-                    let mut content = vec![crate::codec::ir::IrBlock::text(response_text)];
                     let response_origin = if response.is_some() {
                         IrBlockOrigin::at(&FUNCTION_RESPONSE_SOURCE)
                     } else {
                         IrBlockOrigin::default()
                     };
-                    let mut child_origins = vec![response_origin];
-
-                    for part in func_resp
-                        .member(FIELD_PARTS)
-                        .into_iter()
-                        .flat_map(Raw::elems)
-                    {
-                        if let Some(block) = read_gemini_media_part(part) {
-                            content.push(block);
-                            child_origins.push(IrBlockOrigin::at(&FUNCTION_RESPONSE_PART_SOURCE));
-                        }
-                    }
                     msg_content.push(crate::codec::ir::IrBlock::ToolResult {
-                        tool_use_id,
-                        content,
+                        tool_use_id: String::new(),
+                        content: Vec::new(),
                         is_error,
                         cache_control: None,
                     });
                     msg_origins.push(IrBlockOrigin {
                         source: Some(&REQUEST_PART_SOURCE),
-                        children: child_origins,
+                        children: Vec::new(),
                     });
+                    // The call it answers is paired straight into the result's id slot; the
+                    // result's text and media go straight into the result block and its origin:
+                    // the response's text first, then each media part.
+                    if let (
+                        Some(crate::codec::ir::IrBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            ..
+                        }),
+                        Some(origin),
+                    ) = (msg_content.last_mut(), msg_origins.last_mut())
+                    {
+                        call_ledger.pair_response_into(explicit_id.as_deref(), &name, tool_use_id);
+                        content.push(crate::codec::ir::IrBlock::text(String::new()));
+                        if let Some(crate::codec::ir::IrBlock::Text { text, .. }) =
+                            content.last_mut()
+                        {
+                            function_response_text(response, &mut scratch, text);
+                        }
+                        origin.children.push(response_origin);
+                        for part in func_resp
+                            .member(FIELD_PARTS)
+                            .into_iter()
+                            .flat_map(Raw::elems)
+                        {
+                            if let Some(block) = read_gemini_media_part(part) {
+                                content.push(block);
+                                origin
+                                    .children
+                                    .push(IrBlockOrigin::at(&FUNCTION_RESPONSE_PART_SOURCE));
+                            }
+                        }
+                    }
                 } else if let Some(block) = read_gemini_media_part(part) {
                     msg_content.push(block);
                     msg_origins.push(IrBlockOrigin::at(&REQUEST_PART_SOURCE));
                 }
             }
-
-            messages.push(crate::codec::ir::IrMessage {
-                role,
-                content: msg_content,
-            });
-            block_origins.messages.push(msg_origins);
         }
     }
 
-    let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
-    let mut hosted_tools: Vec<crate::codec::ir::IrHostedTool> = Vec::new();
-    if let Some(tools_arr) = obj.get(keys::TOOLS).and_then(|t| t.as_array()) {
-        for tool_val in tools_arr {
-            if let Some(func_decls) = tool_val
-                .get(FIELD_FUNCTION_DECLARATIONS)
-                .and_then(|f| f.as_array())
-            {
-                for func_decl in func_decls {
-                    let name = func_decl
-                        .get(keys::NAME)
-                        .and_then(|n| n.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let description = func_decl
-                        .get(keys::DESCRIPTION)
-                        .and_then(|d| d.as_str().map(String::from));
-
-                    let parameters = func_decl
-                        .get("parametersJsonSchema")
-                        .cloned()
-                        .or_else(|| {
-                            func_decl
-                                .get(keys::PARAMETERS)
-                                .map(gemini_openapi_schema_to_json_schema)
-                        })
-                        .unwrap_or(serde_json::Value::Null);
-
-                    tools.push(crate::codec::ir::IrTool {
-                        name,
-                        description,
-                        input_schema: parameters,
-                        cache_control: None,
-                        hosted: None,
-                        strict: None,
-                    });
+    for tool_val in doc
+        .member(keys::TOOLS)
+        .filter(|tools| tools.is_array())
+        .into_iter()
+        .flat_map(Raw::elems)
+    {
+        for func_decl in tool_val
+            .member(FIELD_FUNCTION_DECLARATIONS)
+            .filter(|decls| decls.is_array())
+            .into_iter()
+            .flat_map(Raw::elems)
+        {
+            let [name, description, json_schema, parameters] = func_decl.pick([
+                keys::NAME,
+                keys::DESCRIPTION,
+                "parametersJsonSchema",
+                keys::PARAMETERS,
+            ]);
+            let input_schema = match (json_schema, parameters) {
+                (Some(schema), _) => RawJson::capture(schema, &mut scratch),
+                (None, Some(parameters)) => {
+                    read_gemini_openapi_schema(parameters, &mut scratch, RawJson::capture)
                 }
+                (None, None) => None,
             }
-
-            let (typed, raw) = read_gemini_hosted_tools(tool_val);
-            hosted_tools.extend(typed);
-            tools.extend(raw);
+            .unwrap_or_else(RawJson::null);
+            ir.tools.push(crate::codec::ir::IrTool {
+                name: name.and_then(Raw::str).map(Str::decode).unwrap_or_default(),
+                description: description.and_then(Raw::str).map(Str::decode),
+                input_schema,
+                cache_control: None,
+                hosted: None,
+                strict: None,
+            });
         }
+        read_gemini_hosted_tools(tool_val, &mut scratch, &mut ir.hosted_tools, &mut ir.tools);
     }
 
-    let max_tokens = obj
-        .get(FIELD_GENERATION_CONFIG)
-        .and_then(|gc| gc.get(FIELD_MAX_OUTPUT_TOKENS))
-        .and_then(|v| v.as_i64())
+    let gen_config = doc.member(FIELD_GENERATION_CONFIG);
+    ir.max_tokens = gen_config
+        .and_then(|gc| gc.member(FIELD_MAX_OUTPUT_TOKENS))
+        .and_then(Raw::as_i64)
         .filter(|&v| v > 0)
         .and_then(|v| u32::try_from(v).ok());
 
-    let response_format = read_gemini_response_format(obj.get(FIELD_GENERATION_CONFIG));
+    ir.response_format = read_gemini_response_format(gen_config, &mut scratch);
 
-    let logprobs = obj
-        .get(FIELD_GENERATION_CONFIG)
-        .and_then(|gc| gc.get(FIELD_RESPONSE_LOGPROBS))
-        .and_then(|v| v.as_bool());
-    let top_logprobs = obj
-        .get(FIELD_GENERATION_CONFIG)
-        .and_then(|gc| gc.get(keys::LOGPROBS))
-        .and_then(|v| v.as_u64())
+    ir.logprobs = gen_config
+        .and_then(|gc| gc.member(FIELD_RESPONSE_LOGPROBS))
+        .and_then(Raw::as_bool);
+    ir.top_logprobs = gen_config
+        .and_then(|gc| gc.member(keys::LOGPROBS))
+        .and_then(Raw::as_u64)
         .and_then(|v| u32::try_from(v).ok());
 
-    let thinking_config = obj
-        .get(FIELD_GENERATION_CONFIG)
-        .and_then(|gc| gc.get(FIELD_THINKING_CONFIG));
-    let reasoning = match thinking_config
-        .and_then(|tc| tc.get(FIELD_THINKING_BUDGET))
+    let thinking_config = gen_config.and_then(|gc| gc.member(FIELD_THINKING_CONFIG));
+    ir.reasoning = match thinking_config
+        .and_then(|tc| tc.member(FIELD_THINKING_BUDGET))
         .filter(|b| !b.is_null())
     {
         Some(budget) => match read_gemini_thinking_budget(budget).ok_or_else(ir_parse_error)? {
@@ -1109,44 +715,24 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
         },
 
         None => thinking_config
-            .and_then(|tc| tc.get("thinkingLevel"))
-            .and_then(|v| v.as_str())
-            .and_then(read_gemini_thinking_level),
+            .and_then(|tc| tc.member("thinkingLevel"))
+            .and_then(Raw::str)
+            .and_then(|level| short_text(level, read_gemini_thinking_level))
+            .flatten(),
     };
-    let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    ir.stream = doc.member("stream").and_then(Raw::as_bool).unwrap_or(false);
 
-    let tool_choice = read_gemini_tool_choice(obj.get(keys::TOOL_CONFIG));
+    let tool_config = doc.member(keys::TOOL_CONFIG);
+    ir.tool_choice = read_gemini_tool_choice(tool_config);
 
-    let allowed_tools = read_gemini_allowed_tools(obj.get(keys::TOOL_CONFIG));
+    read_gemini_allowed_tools(tool_config, &mut ir.allowed_tools);
 
-    if let Some(model_val) = obj.get(keys::MODEL) {
-        extra.insert(keys::MODEL.to_string(), model_val.clone());
-    }
+    ir.extra = read_gemini_unmodelled(doc, &mut scratch);
 
-    crate::codec::carry::keep_unmodelled(super::map::REQUEST, obj, &mut extra);
+    ir.metadata = read_gemini_labels(doc.member(FIELD_LABELS), &mut scratch);
 
-    let mut ir = crate::codec::ir::IrRequest {
-        block_origins,
-        reasoning,
-        logprobs,
-        top_logprobs,
-        system: system_blocks,
-        messages,
-        tools,
-        max_tokens,
-        tool_choice,
-        stream,
-        response_format,
-        extra,
-
-        metadata: read_gemini_labels(obj.get(FIELD_LABELS)),
-        allowed_tools,
-        hosted_tools,
-
-        output_modalities: read_gemini_response_modalities(obj.get(FIELD_GENERATION_CONFIG)),
-        ..Default::default()
-    };
-    crate::codec::carry::read_fields(super::map::REQUEST, obj, &mut ir);
+    read_gemini_response_modalities(gen_config, &mut ir.output_modalities);
+    crate::codec::carry::read_fields_doc(super::map::REQUEST, doc, &mut ir);
     Ok(ir)
 }
 
@@ -1164,23 +750,13 @@ mod native_origin_tests;
 /// and logprob readers still take are handed to them as a tree (`legacy::tree`, a bridge #13 F4
 /// deletes).
 fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrError> {
-    use crate::codec::json::legacy;
     use crate::codec::wire::Json as _;
     if !doc.is_object() {
         return Err(ir_parse_error());
     }
     // One scratch for the exchange's captures and member walks, released when the read ends.
     let mut scratch = crate::codec::wire::Scratch::default();
-    // Every top-level member but `candidates` (read in place below), for the shared readers.
-    let mut top = serde_json::Map::new();
-    doc.each_member(&mut scratch, |key, value, _| {
-        if !key.is(FIELD_CANDIDATES) {
-            top.insert(key.decode(), legacy::tree(value));
-        }
-        true
-    });
-    let body = serde_json::Value::Object(top);
-    let text_of = |value: Option<Raw<'_>>| value.and_then(|v| v.text()).map(|t| t.into_owned());
+    let text_of = |value: Option<Raw<'_>>| value.and_then(Raw::str).map(Str::decode);
     let [model_version, model, response_id] =
         doc.pick([FIELD_MODEL_VERSION, keys::MODEL, FIELD_RESPONSE_ID]);
     let model = text_of(model_version.or(model));
@@ -1196,25 +772,28 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
     // SAFETY-filtered-candidate tolerance below. Usage is surfaced when present.
     let no_candidates = candidates_val.is_none_or(|c| c.elems().next().is_none());
     if no_candidates {
-        if let Some(block_reason) = prompt_block_reason(&body) {
-            let usage = read_gemini_usage(&body)?;
-            return Ok(crate::codec::ir::IrResponse {
+        if let Some(block_reason) = prompt_block_reason(doc) {
+            let usage = read_gemini_usage(doc)?;
+            let mut response = crate::codec::ir::IrResponse {
                 logprobs: Vec::new(),
                 role: crate::codec::ir::IrRole::Assistant,
                 content: Vec::new(),
-                stop_reason: Some(prompt_block_stop_reason(block_reason)),
+                stop_reason: Some(prompt_block_stop_reason(&block_reason)),
                 usage,
                 model,
                 id,
                 created: None,
                 system_fingerprint: None,
                 stop_sequence: None,
-                safety: super::read_safety_ratings(&body, &serde_json::Value::Null),
+                safety: Vec::new(),
 
                 request_echo: None,
                 stop_detail: None,
                 ..Default::default()
-            });
+            };
+            // The verdicts are read straight into the answer's list.
+            super::read_safety_ratings(doc, None, &mut response.safety);
+            return Ok(response);
         }
     }
 
@@ -1235,33 +814,21 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
         );
     }
 
-    // The candidate's members but `content` (its parts are read in place below), for the shared
-    // readers; a grounded candidate's `content` too, as grounding supports are located by part.
-    let grounded = candidate
-        .member(super::citations::FIELD_GROUNDING_METADATA)
-        .is_some();
-    let mut candidate_members = serde_json::Map::new();
-    candidate.each_member(&mut scratch, |key, value, _| {
-        if grounded || !key.is(keys::CONTENT) {
-            candidate_members.insert(key.decode(), legacy::tree(value));
-        }
-        true
-    });
-    let candidate_tree = serde_json::Value::Object(candidate_members);
+    // The answer is read straight into the IR it returns: its blocks and their origins are pushed
+    // where the IR keeps them.
+    let mut response = crate::codec::ir::IrResponse::default();
 
-    let mut content: Vec<crate::codec::ir::IrBlock> = Vec::new();
-    let mut block_origins = IrBlockOrigins::default();
-
-    if let Some(block) = super::citations::read_grounding_record(&candidate_tree) {
-        content.push(block);
-        block_origins
+    if let Some(block) = super::citations::read_grounding_record(candidate) {
+        response.content.push(block);
+        response
+            .block_origins
             .response
             .push(IrBlockOrigin::at(&GROUNDING_SOURCE));
     }
 
     let mut tool_call_index: usize = 0;
 
-    let tool_id_turn_salt = response_id.and_then(|v| v.text()).unwrap_or_default();
+    let tool_id_turn_salt = text_of(response_id).unwrap_or_default();
     if let Some(parts_arr) = candidate
         .at(&[keys::CONTENT, FIELD_PARTS])
         .filter(|p| p.is_array())
@@ -1281,7 +848,7 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
                         text_of(thought_signature),
                         Some(crate::codec::ir::IrSignatureOrigin::Gemini),
                     );
-                content.push(crate::codec::ir::IrBlock::Thinking {
+                response.content.push(crate::codec::ir::IrBlock::Thinking {
                     text,
                     signature,
                     redacted: false,
@@ -1289,13 +856,15 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
                     kind: Some(crate::codec::ir::IrThinkingKind::Summary),
                     signature_origin,
                 });
-                block_origins
+                response
+                    .block_origins
                     .response
                     .push(IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
             } else if let Some(text) = text_of(text) {
                 if !text.is_empty() {
-                    content.push(crate::codec::ir::IrBlock::text(text));
-                    block_origins
+                    response.content.push(crate::codec::ir::IrBlock::text(text));
+                    response
+                        .block_origins
                         .response
                         .push(IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
                 }
@@ -1319,28 +888,30 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
                     });
                 tool_call_index += 1;
 
-                content.push(crate::codec::ir::IrBlock::ToolUse {
+                response.content.push(crate::codec::ir::IrBlock::ToolUse {
                     id,
                     name: name_val,
                     input: args,
                     cache_control: None,
                     thought_signature: text_of(thought_signature).filter(|s| !s.is_empty()),
                 });
-                block_origins
+                response
+                    .block_origins
                     .response
                     .push(IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
             }
 
             if let Some(block) = read_gemini_media_part(part) {
-                content.push(block);
-                block_origins
+                response.content.push(block);
+                response
+                    .block_origins
                     .response
                     .push(IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
             }
         }
     }
 
-    attach_gemini_citations_to_text_blocks(&candidate_tree, &mut content);
+    attach_gemini_citations_to_text_blocks(candidate, &mut response.content, &mut scratch);
 
     let stop_reason = candidate
         .member(FIELD_FINISH_REASON)
@@ -1349,7 +920,8 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
 
     let stop_reason = match stop_reason {
         Some(crate::codec::ir::IrStopReason::EndTurn)
-            if content
+            if response
+                .content
                 .iter()
                 .any(|b| matches!(b, crate::codec::ir::IrBlock::ToolUse { .. })) =>
         {
@@ -1358,29 +930,550 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
         other => other,
     };
 
-    let usage = read_gemini_usage(&body)?;
+    let usage = read_gemini_usage(doc)?;
 
-    let logprobs = read_gemini_logprobs(candidate_tree.get(FIELD_LOGPROBS_RESULT));
+    // The logprobs and verdicts are read straight into the answer's lists.
+    response.logprobs.clear();
+    read_gemini_logprobs(
+        candidate.member(FIELD_LOGPROBS_RESULT),
+        &mut response.logprobs,
+    );
 
-    Ok(crate::codec::ir::IrResponse {
-        block_origins,
-        logprobs,
-        role: crate::codec::ir::IrRole::Assistant,
-        content,
-        stop_reason,
-        usage,
-        model,
-        id,
+    response.role = crate::codec::ir::IrRole::Assistant;
+    response.stop_reason = stop_reason;
+    response.usage = usage;
+    response.model = model;
+    response.id = id;
+    response.created = read_gemini_create_time(doc)
+        .as_deref()
+        .and_then(gemini_rfc3339_to_epoch);
+    response.system_fingerprint = None;
+    response.stop_sequence = None;
+    response.safety.clear();
+    super::read_safety_ratings(doc, Some(candidate), &mut response.safety);
+    response.request_echo = None;
+    response.stop_detail = None;
+    Ok(response)
+}
 
-        created: read_gemini_create_time(&body)
-            .as_deref()
-            .and_then(gemini_rfc3339_to_epoch),
-        system_fingerprint: None,
-        stop_sequence: None,
-        safety: super::read_safety_ratings(&body, &candidate_tree),
+/// Whether `needle` (lower-case ASCII) occurs in `body`, ASCII letters compared without case.
+fn contains_ignore_ascii_case(body: &[u8], needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    !needle.is_empty()
+        && body
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
 
-        request_echo: None,
-        stop_detail: None,
-        ..Default::default()
-    })
+/// A frame whose read was refused: that refusal alone, in the frame's own event buffer (the events
+/// read before it are discarded).
+fn only_error(out: &mut Vec<IrStreamEvent>, error: IrError) {
+    out.clear();
+    out.push(IrStreamEvent::Error(error));
+}
+
+/// One far-end stream frame, read where it lies, to its IR stream events.
+fn read_frame_events(
+    data: Raw<'_>,
+    state: &mut crate::codec::ir::StreamDecodeState,
+    out: &mut Vec<IrStreamEvent>,
+) {
+    use crate::codec::wire::Json as _;
+
+    if !data.is_object() {
+        return;
+    }
+
+    state.gemini_usage.observe(data);
+
+    if let Some(error) = stream_error(data, &mut state.gemini_usage) {
+        out.push(IrStreamEvent::Error(error));
+        return;
+    }
+
+    let candidates_absent = candidates_absent(data);
+    let block_reason = candidates_absent
+        .then(|| prompt_block_reason(data))
+        .flatten();
+    if candidates_absent && block_reason.is_none() && data.member(FIELD_USAGE_METADATA).is_some() {
+        if !state.started {
+            if let Some(model) = streamed_model_version(data) {
+                state.gemini_pending_model = Some(model.decode());
+            }
+        }
+        return;
+    }
+
+    if !state.started {
+        state.started = true;
+        let id = data
+            .member(FIELD_RESPONSE_ID)
+            .and_then(Raw::str)
+            .map(Str::decode);
+        let pending_model = state.gemini_pending_model.take();
+        let model = streamed_model_version(data)
+            .map(Str::decode)
+            .or(pending_model)
+            .or_else(|| data.member(keys::MODEL).and_then(Raw::str).map(Str::decode));
+        out.push(IrStreamEvent::MessageStart {
+            role: crate::codec::ir::IrRole::Assistant,
+            usage: None,
+            id,
+            created: None,
+            model,
+        });
+    }
+
+    if let Some(block_reason) = block_reason {
+        close_open_blocks(state, out);
+        out.push(IrStreamEvent::MessageDelta {
+            stop_reason: Some(prompt_block_stop_reason(&block_reason)),
+            stop_sequence: None,
+            usage: state.gemini_usage.terminal_usage(),
+            stop_detail: None,
+        });
+        out.push(IrStreamEvent::MessageStop);
+        return;
+    }
+
+    let candidates = data
+        .member(FIELD_CANDIDATES)
+        .filter(|candidates| candidates.is_array());
+
+    if let Some(cands) = candidates {
+        if cands.elems().nth(1).is_some() && !state.multi_candidate_warned {
+            state.multi_candidate_warned = true;
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::wire("candidates[]"),
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [candidates = cands.elems().count(),],
+                "gemini stream chunk carried multiple candidates; only candidates[0] survives IR translation — a cross-protocol hop drops the rest (a same-protocol relay preserves all)"
+            );
+        }
+    }
+
+    let Some(candidate) = candidates.and_then(|cands| cands.elems().next()) else {
+        return;
+    };
+    if let Some(content) = candidate.member(keys::CONTENT) {
+        let role_ok = content
+            .member(keys::ROLE)
+            .and_then(Raw::str)
+            .is_none_or(|role| role.is(keys::MODEL) || role.is_empty());
+
+        if role_ok {
+            for (part_index, part) in content
+                .member(FIELD_PARTS)
+                .filter(|parts| parts.is_array())
+                .into_iter()
+                .flat_map(Raw::elems)
+                .enumerate()
+            {
+                if let Err(error) = read_frame_part(part_index, part, data, state, out) {
+                    return only_error(out, error);
+                }
+            }
+        }
+    }
+
+    let mut scratch = crate::codec::wire::Scratch::default();
+    let mut cloned_bytes = 0;
+    // The frame's citations are read into the stream's reused list, then projected out of it.
+    let mut all_citations = std::mem::take(&mut state.gemini_citations.frame_citations);
+    all_citations.clear();
+    if read_gemini_streamed_citations_into(
+        candidate,
+        &state.streamed_text,
+        &state.streamed_char_marks,
+        &mut state.gemini_citations,
+        &mut cloned_bytes,
+        &mut scratch,
+        &mut all_citations,
+    ) {
+        crate::codec::drops::writer_drop!(
+            crate::codec::drops::wire("candidates[].groundingMetadata"),
+            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+            [],
+            "grounding metadata exceeded the existing citation retention bound; \
+             unretainable citations are omitted without changing text or usage"
+        );
+    }
+    let mut by_block: std::collections::BTreeMap<usize, Vec<crate::codec::ir::IrCitation>> =
+        std::collections::BTreeMap::new();
+    let fallback = state
+        .text_index
+        .map(|i| (i, state.text_block_start))
+        .or(state.gemini_citations.last_closed_text)
+        .unwrap_or((usize::MAX, state.text_block_start));
+    project_citations(
+        all_citations.drain(..),
+        &state.gemini_citations.blocks,
+        |_| fallback,
+        &GeminiCharIndex::from_marks(&state.streamed_text, &state.streamed_char_marks),
+        &mut cloned_bytes,
+        |target, c| by_block.entry(target).or_default().push(c),
+    );
+    state.gemini_citations.frame_citations = all_citations;
+    for (target, citations) in by_block {
+        if target != usize::MAX && state.text_index != Some(target) {
+            out.push(IrStreamEvent::BlockDelta {
+                index: target,
+                delta: crate::codec::ir::IrDelta::CitationsDelta(citations),
+            });
+            continue;
+        }
+        if !citations.is_empty() && state.text_block_closed && !state.text_block_open {
+            if let Some(ti) = state.text_index {
+                out.push(IrStreamEvent::BlockDelta {
+                    index: ti,
+                    delta: crate::codec::ir::IrDelta::CitationsDelta(citations),
+                });
+            }
+        } else if !citations.is_empty() {
+            let ti = match state.text_index {
+                Some(index) => index,
+                None => match state.claim_ir_index() {
+                    Ok(index) => index,
+                    Err(error) => return only_error(out, error),
+                },
+            };
+            if !state.text_block_open {
+                if state.thinking_block_open {
+                    state.thinking_block_open = false;
+                    out.push(IrStreamEvent::BlockStop { index: 0 });
+                }
+                state.text_block_open = true;
+                state.text_index = Some(ti);
+                state
+                    .block_origins
+                    .insert(ti, IrBlockOrigin::at(&CITATION_SOURCE));
+                out.push(IrStreamEvent::BlockStart {
+                    index: ti,
+                    block: crate::codec::ir::IrBlockMeta::Text,
+                    refusal: false,
+                });
+            }
+            out.push(IrStreamEvent::BlockDelta {
+                index: ti,
+                delta: crate::codec::ir::IrDelta::CitationsDelta(citations),
+            });
+        }
+    }
+
+    // The frame's logprobs are read into the stream's reused list; a non-empty read is handed to
+    // its delta as it stands.
+    state.gemini_frame_logprobs.clear();
+    read_gemini_logprobs(
+        candidate.member(FIELD_LOGPROBS_RESULT),
+        &mut state.gemini_frame_logprobs,
+    );
+    if !state.gemini_frame_logprobs.is_empty() {
+        let ti = match state.text_index {
+            Some(ti) if !state.text_block_closed => ti,
+            _ => match state.claim_ir_index() {
+                Ok(index) => index,
+                Err(error) => return only_error(out, error),
+            },
+        };
+        if !state.text_block_open {
+            state.text_block_closed = false;
+
+            if state.thinking_block_open {
+                state.thinking_block_open = false;
+                out.push(IrStreamEvent::BlockStop { index: 0 });
+            }
+            state.text_block_open = true;
+            state.text_index = Some(ti);
+            state
+                .block_origins
+                .insert(ti, IrBlockOrigin::at(&LOGPROBS_SOURCE));
+            out.push(IrStreamEvent::BlockStart {
+                index: ti,
+                block: crate::codec::ir::IrBlockMeta::Text,
+                refusal: false,
+            });
+        }
+        out.push(IrStreamEvent::BlockDelta {
+            index: ti,
+            delta: crate::codec::ir::IrDelta::LogprobsDelta(std::mem::take(
+                &mut state.gemini_frame_logprobs,
+            )),
+        });
+    }
+
+    if let Some(finish_reason_val) = candidate.member(FIELD_FINISH_REASON).and_then(|r| r.text()) {
+        let mut stop_reason = map_gemini_finish_reason(&finish_reason_val);
+
+        if stop_reason == crate::codec::ir::IrStopReason::EndTurn && !state.open_tools.is_empty() {
+            stop_reason = crate::codec::ir::IrStopReason::ToolUse;
+        }
+
+        close_open_blocks(state, out);
+
+        let usage = state.gemini_usage.terminal_usage();
+
+        if stop_reason == crate::codec::ir::IrStopReason::Error {
+            out.push(IrStreamEvent::Error(stream_generation_error(
+                &finish_reason_val,
+                &mut state.gemini_usage,
+            )));
+        }
+
+        out.push(IrStreamEvent::MessageDelta {
+            stop_reason: Some(stop_reason),
+
+            stop_sequence: None,
+            usage,
+            stop_detail: None,
+        });
+        out.push(IrStreamEvent::MessageStop);
+    }
+}
+
+/// One part of a frame's first candidate to its IR stream events. `Err`: the stream's block
+/// index space is exhausted (the frame is then that refusal alone).
+fn read_frame_part(
+    part_index: usize,
+    part: Raw<'_>,
+    data: Raw<'_>,
+    state: &mut crate::codec::ir::StreamDecodeState,
+    out: &mut Vec<IrStreamEvent>,
+) -> Result<(), IrError> {
+    if part.member(FIELD_THOUGHT).and_then(Raw::as_bool) == Some(true) {
+        let text = part.member(keys::TEXT).and_then(Raw::str);
+        let signature = part.member(FIELD_THOUGHT_SIGNATURE).and_then(Raw::str);
+        let text_present = text.is_some_and(|t| !t.is_empty());
+        if (text_present || signature.is_some_and(|s| !s.is_empty()))
+            && !state.text_block_open
+            && state.open_tools.is_empty()
+            && state.next_ir_index == 0
+        {
+            state.reasoning_seen = true;
+            if !state.thinking_block_open {
+                state.thinking_block_open = true;
+                state.block_origins.insert(
+                    INITIAL_THINKING_INDEX,
+                    IrBlockOrigin::at(&RESPONSE_PART_SOURCE),
+                );
+                out.push(IrStreamEvent::BlockStart {
+                    index: INITIAL_THINKING_INDEX,
+                    block: crate::codec::ir::IrBlockMeta::Thinking {
+                        kind: Some(crate::codec::ir::IrThinkingKind::Summary),
+                    },
+                    refusal: false,
+                });
+            }
+            if let Some(text) = text.filter(|_| text_present) {
+                out.push(IrStreamEvent::BlockDelta {
+                    index: 0,
+                    delta: crate::codec::ir::IrDelta::ThinkingDelta(text.decode()),
+                });
+            }
+            if let Some(sig) = signature {
+                out.push(IrStreamEvent::BlockDelta {
+                    index: 0,
+                    delta: crate::codec::ir::IrDelta::SignatureDelta(sig.decode()),
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(text) = part
+        .member(keys::TEXT)
+        .and_then(Raw::str)
+        .filter(|text| !text.is_empty())
+    {
+        let text = text.decode();
+        let ti = match state.text_index {
+            Some(ti) if !state.text_block_closed => ti,
+            _ => {
+                state.text_block_start = state.streamed_chars;
+                state.claim_ir_index()?
+            }
+        };
+        state.text_block_closed = false;
+        if state.thinking_block_open {
+            state.thinking_block_open = false;
+            out.push(IrStreamEvent::BlockStop { index: 0 });
+        }
+        if !state.text_block_open {
+            state.text_block_open = true;
+            state.text_index = Some(ti);
+            state
+                .block_origins
+                .insert(ti, IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
+            out.push(IrStreamEvent::BlockStart {
+                index: ti,
+                block: crate::codec::ir::IrBlockMeta::Text,
+                refusal: false,
+            });
+        }
+
+        if state
+            .gemini_citations
+            .retain_text_fragment(state.streamed_text.len(), text.len())
+        {
+            let answer_start = state.streamed_text.len();
+            let char_start = state.streamed_chars;
+            extend_char_marks(
+                &mut state.streamed_char_marks,
+                &mut state.streamed_chars,
+                state.streamed_text.len(),
+                &text,
+            );
+            state.streamed_text.push_str(&text);
+            state.gemini_citations.record_part(
+                part_index,
+                (answer_start, char_start),
+                (ti, state.text_block_start),
+                (text.len(), state.streamed_chars - char_start),
+            );
+        }
+        out.push(IrStreamEvent::BlockDelta {
+            index: ti,
+            delta: crate::codec::ir::IrDelta::TextDelta(text),
+        });
+    }
+
+    if let Some(func_call) = part.member(FIELD_FUNCTION_CALL) {
+        let name_val = func_call
+            .member(keys::NAME)
+            .and_then(Raw::str)
+            .map(Str::decode)
+            .unwrap_or_default();
+
+        if !name_val.is_empty()
+            && state.open_tools.len() >= MAX_GEMINI_TOOL_FRAMES
+            && !state.tool_frame_cap_warned
+        {
+            state.tool_frame_cap_warned = true;
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::wire("candidates[].content.parts[].functionCall"),
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [cap = MAX_GEMINI_TOOL_FRAMES,],
+                "gemini stream exceeded MAX_GEMINI_TOOL_FRAMES concurrent tool-call frames; new functionCall parts are being dropped for the rest of this stream"
+            );
+        }
+
+        if !name_val.is_empty() && state.open_tools.len() < MAX_GEMINI_TOOL_FRAMES {
+            let tool_call_index = state.open_tools.len();
+            let ir_idx = state.claim_ir_index()?;
+            state.open_tools.insert(ir_idx);
+
+            if state.thinking_block_open {
+                state.thinking_block_open = false;
+                out.push(IrStreamEvent::BlockStop { index: 0 });
+            }
+
+            if state.text_block_open {
+                state.text_block_open = false;
+                state.text_block_closed = true;
+                let ti = state.text_index.unwrap_or(0);
+                out.push(IrStreamEvent::BlockStop { index: ti });
+            }
+
+            // The call's `args` as canonical text, the numbers and strings the provider wrote;
+            // absent, `{}`.
+            let mut scratch = crate::codec::wire::Scratch::default();
+            let args = match func_call.member(FIELD_ARGS) {
+                Some(args) => crate::codec::json::RawJson::capture(args, &mut scratch)
+                    .unwrap_or_else(crate::codec::json::RawJson::null),
+                None => crate::codec::json::RawJson::empty_object(),
+            };
+
+            let id = gemini_wire_call_id(func_call)
+                .map(Str::decode)
+                .unwrap_or_else(|| {
+                    let salt = data
+                        .member(FIELD_RESPONSE_ID)
+                        .and_then(Raw::str)
+                        .map(Str::decode)
+                        .unwrap_or_default();
+                    synth_tool_call_id(tool_call_index, &name_val, &salt)
+                });
+            state
+                .block_origins
+                .insert(ir_idx, IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
+            out.push(IrStreamEvent::BlockStart {
+                index: ir_idx,
+                block: crate::codec::ir::IrBlockMeta::ToolUse { id, name: name_val },
+                refusal: false,
+            });
+
+            if state.carries_tool_signatures {
+                if let Some(sig) = part.member(FIELD_THOUGHT_SIGNATURE).and_then(Raw::str) {
+                    out.push(IrStreamEvent::BlockDelta {
+                        index: ir_idx,
+                        delta: crate::codec::ir::IrDelta::SignatureDelta(sig.decode()),
+                    });
+                }
+            }
+            // The captured text is handed to the delta as it is (no copy).
+            out.push(IrStreamEvent::BlockDelta {
+                index: ir_idx,
+                delta: crate::codec::ir::IrDelta::InputJsonDelta(args.into_text()),
+            });
+        }
+    }
+
+    if let Some(block) = read_gemini_media_part(part) {
+        if state.thinking_block_open {
+            state.thinking_block_open = false;
+            out.push(IrStreamEvent::BlockStop { index: 0 });
+        }
+        if state.text_block_open {
+            state.text_block_open = false;
+            state.text_block_closed = true;
+            out.push(IrStreamEvent::BlockStop {
+                index: state.text_index.unwrap_or(0),
+            });
+        }
+        let index = state.claim_ir_index()?;
+        state
+            .block_origins
+            .insert(index, IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
+        out.push(IrStreamEvent::BlockStart {
+            index,
+            block: crate::codec::ir::IrBlockMeta::Image,
+            refusal: false,
+        });
+        out.push(IrStreamEvent::BlockDelta {
+            index,
+            delta: crate::codec::ir::IrDelta::MediaDelta(Box::new(block)),
+        });
+        out.push(IrStreamEvent::BlockStop { index });
+    }
+    Ok(())
+}
+
+/// The caller's members no row of the request map models (and its `model`), kept verbatim as the
+/// IR's pass-through members: one canonical object, in name order, the last of a repeated name.
+fn read_gemini_unmodelled(
+    doc: Raw<'_>,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> crate::codec::ir::IrMembers {
+    let mut name = String::new();
+    let kept = crate::codec::json::RawJson::written(|out| {
+        let mut members = crate::codec::wire::Obj::open(out);
+        doc.each_member(scratch, |key, value, scratch| {
+            if key.is(FIELD_CONTENTS) {
+                return true;
+            }
+            name.clear();
+            key.decode_into(&mut name);
+            if name == keys::MODEL || !crate::codec::carry::models(super::map::REQUEST, &name) {
+                if let Some(slot) = members.key(&name) {
+                    let at = slot.len();
+                    if !crate::codec::wire::respell(value, slot, scratch) {
+                        slot.truncate(at);
+                        crate::codec::wire::put_null(slot);
+                    }
+                }
+            }
+            true
+        });
+        members.close();
+    });
+    crate::codec::ir::IrMembers::from_raw(kept)
 }

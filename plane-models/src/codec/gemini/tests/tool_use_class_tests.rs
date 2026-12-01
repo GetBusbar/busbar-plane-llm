@@ -8,7 +8,7 @@
 //! plane states the count it read; the price comes only from the operator's rate (LEDGER-PLANE-DECIDES).
 
 use super::super::proto_codec::Protocol;
-use busbar_contract::Count;
+use busbar_plugin_sdk::count::Count;
 use std::collections::BTreeMap;
 
 /// The recorded Vertex grounding turn: prompt 18, candidates 89 + thoughts 83, tool-use 32, total 222.
@@ -24,12 +24,12 @@ fn exact(want: &[(&str, u64)]) -> BTreeMap<String, Count> {
         .collect()
 }
 
-/// The USAGE rows the plane states for a ledgered usage, as `(class, amount, scale)`.
-fn stated(t: &busbar_contract::billing::TokenUsage) -> Vec<(&'static str, u64, u32)> {
+/// The LEDGER rows the plane states for a ledgered usage, as `(class, total_micros)`.
+fn stated(t: &busbar_plugin_sdk::billing::TokenUsage) -> Vec<(&'static str, u64)> {
     let units = crate::exchange::reply::Units::of(Some(t), BTreeMap::new());
     crate::plane::usage_rows(&units)
         .iter()
-        .map(|r| (r.class, r.amount, r.scale))
+        .map(|r| (r.class, r.total_micros))
         .collect()
 }
 
@@ -63,7 +63,7 @@ fn a_grounded_turn_ledgers_the_tool_use_count_as_its_own_class_and_input_as_1_5_
         assert!(t.refused_counts.is_empty(), "{path}: {t:?}");
         let rows = stated(&t);
         assert!(
-            rows.contains(&("input", 18, 0)) && rows.contains(&(TOOL_USE, 32, 0)),
+            rows.contains(&("input", 18_000_000)) && rows.contains(&(TOOL_USE, 32_000_000)),
             "{path}: the plane states input 18 and its tool-use class 32: {rows:?}"
         );
         assert!(

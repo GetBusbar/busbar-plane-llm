@@ -6,7 +6,7 @@
 use super::Value;
 use crate::codec::json::legacy;
 use crate::codec::keys;
-use busbar_contract::json::{JsonContainerTrait, JsonValueTrait};
+use busbar_plugin_sdk::json::{JsonContainerTrait, JsonValueTrait};
 
 /// Validate the policy fields this reader promotes, before any optional projection can erase them.
 pub(super) fn validate_hosted_tool(tool: &Value) -> Result<(), super::IrError> {

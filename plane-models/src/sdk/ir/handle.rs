@@ -5,11 +5,13 @@
 
 pub mod handle_impl {
     use super::sealed;
-    use crate::sdk::codec::{CodecHost, EgressWire, TranslatedResponse};
+    use crate::sdk::codec::CodecError;
+    use crate::sdk::codec::{
+        CodecHost, EgressShape, EgressWire, ResponseMetrics, TranslatedResponse,
+    };
     use crate::sdk::ir::facts::IrFacts;
-    use busbar_contract::billing::{Billing, TokenUsage};
-    use busbar_contract::bounded::SlabBytes;
-    use busbar_contract::codec::CodecError;
+    use busbar_plugin_sdk::billing::{Billing, TokenUsage};
+    use busbar_plugin_sdk::bounded::SlabBytes;
 
     /// The type-erased request/response an `OperationHandler` yields, now that the `IrReq`/`IrResp`
     pub trait IrHandle: sealed::Sealed + Send {
@@ -53,6 +55,20 @@ pub mod handle_impl {
             }
         }
 
+        /// The final-body sibling of [`Self::write_egress_request`]: the egress body written with the
+        /// router's `shape` applied ([`EgressWire::Body`]), for a handle whose writer writes bytes. The
+        /// default hands back [`Self::write_egress_request`], which the router still shapes.
+        fn write_egress_body(
+            &mut self,
+            host: &dyn CodecHost,
+            egress_proto: &str,
+            model: &str,
+            shape: EgressShape,
+        ) -> EgressWire {
+            let _ = shape;
+            self.write_egress_request(host, egress_proto, model)
+        }
+
         /// OPAQUE egress path (multipart/audio): `set_model` + the `egress_proto` dialect's final bytes.
         fn write_egress_request_bytes(&mut self, _egress_proto: &str, _model: &str) -> SlabBytes {
             SlabBytes::default()
@@ -87,7 +103,23 @@ pub mod handle_impl {
         }
 
         /// Capture the ORIGINAL ingress request body — called once (when the caller has a
-        fn apply_request_echo(&mut self, _ingress_request_body: &busbar_contract::json::Value) {}
+        fn apply_request_echo(&mut self, _ingress_request_body: &busbar_plugin_sdk::json::Value) {}
+
+        /// [`Self::apply_request_echo`] over the caller's checked document (A2 request-body read
+        /// seam). The default bridges over the document's shared tree, written into the contract's
+        /// tree as the caller's request was before; a handle that reads the document where it lies
+        /// overrides it.
+        fn apply_request_echo_doc(
+            &mut self,
+            ingress_request_body: crate::codec::proto_codec::Doc<'_>,
+        ) {
+            if let Some(body) = ingress_request_body
+                .tree()
+                .and_then(crate::codec::json::legacy::to_contract)
+            {
+                self.apply_request_echo(&body);
+            }
+        }
 
         /// Re-emit a buffered response as the `ingress_protocol` dialect's native STREAM bytes (an
         fn wrap_buffered_as_stream(
@@ -107,6 +139,20 @@ pub mod handle_impl {
             _ingress_serves_op: bool,
         ) -> TranslatedResponse {
             TranslatedResponse::Untranslatable
+        }
+
+        /// The final-body sibling of [`Self::write_ingress_response`]: the answer written with the
+        /// `metrics` the caller asked for in place ([`TranslatedResponse::Body`]). The default hands
+        /// back [`Self::write_ingress_response`], which the caller still post-processes.
+        fn write_ingress_body(
+            &self,
+            host: &dyn CodecHost,
+            ingress_protocol: &str,
+            ingress_serves_op: bool,
+            metrics: Option<ResponseMetrics>,
+        ) -> TranslatedResponse {
+            let _ = metrics;
+            self.write_ingress_response(host, ingress_protocol, ingress_serves_op)
         }
 
         /// OPAQUE ingress path (audio / the opaque bridge). Default `Untranslatable`.

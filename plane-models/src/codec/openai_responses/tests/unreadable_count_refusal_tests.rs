@@ -93,13 +93,13 @@ fn truncated_recovery_refuses_a_stringified_count_and_recovers_the_readable_ones
 
 // The normalized input is total minus cache. An unreadable cache operand makes that
 // derived class unknown; it must never turn the full prompt into uncached billing.
-fn assert_refused_cache_preserves_output(usage: &busbar_contract::billing::TokenUsage) {
+fn assert_refused_cache_preserves_output(usage: &busbar_plugin_sdk::billing::TokenUsage) {
     assert_eq!(
         usage.exact_counts,
         Some(
             [(
                 "output".to_owned(),
-                busbar_contract::Count::parse("9").unwrap()
+                busbar_plugin_sdk::count::Count::parse("9").unwrap()
             )]
             .into()
         )
@@ -237,11 +237,11 @@ fn cache_write_tokens_keep_their_own_tier_on_every_path() {
                         [
                             (
                                 "input".to_owned(),
-                                busbar_contract::Count::parse("100").unwrap()
+                                busbar_plugin_sdk::count::Count::parse("100").unwrap()
                             ),
                             (
                                 "output".to_owned(),
-                                busbar_contract::Count::parse("9").unwrap()
+                                busbar_plugin_sdk::count::Count::parse("9").unwrap()
                             ),
                         ]
                         .into()
@@ -255,15 +255,15 @@ fn cache_write_tokens_keep_their_own_tier_on_every_path() {
                         [
                             (
                                 "input".to_owned(),
-                                busbar_contract::Count::parse("60").unwrap()
+                                busbar_plugin_sdk::count::Count::parse("60").unwrap()
                             ),
                             (
                                 "output".to_owned(),
-                                busbar_contract::Count::parse("9").unwrap()
+                                busbar_plugin_sdk::count::Count::parse("9").unwrap()
                             ),
                             (
                                 "cache_write".to_owned(),
-                                busbar_contract::Count::parse("40").unwrap()
+                                busbar_plugin_sdk::count::Count::parse("40").unwrap()
                             ),
                         ]
                         .into()

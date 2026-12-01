@@ -6,7 +6,7 @@
 use crate::codec::cells::CodecHost;
 use crate::sdk::operation::OpVerb;
 pub use crate::sdk::protocol::{IrError, EGRESS_UA_DEFAULT, KIND_NOT_FOUND, TEXT_EVENT_STREAM};
-pub use busbar_contract::protocol::{
+pub use busbar_plugin_sdk::protocol::{
     find_frame_terminator, sse_line_spans, HeadFields, SseFrames, APPLICATION_JSON,
     DISPOSITION_CONTEXT_LENGTH, ERR_TYPE_API_ERROR, ERR_TYPE_AUTHENTICATION,
     ERR_TYPE_INSUFFICIENT_QUOTA, ERR_TYPE_INVALID_REQUEST, ERR_TYPE_NOT_FOUND, ERR_TYPE_PERMISSION,
@@ -33,35 +33,39 @@ pub type ClaimsFn = fn(HeadFields<'_>, &str) -> Option<ClaimStrength>;
 pub type ResidualClaimsFn = fn(&str) -> Option<ClaimStrength>;
 
 /// A protocol's RESPONSE-side vendor-metadata reporter: given a response body, the vendor-scoped
-pub type VendorResponseMetadataFn = fn(&serde_json::Value) -> Vec<&'static str>;
+pub type VendorResponseMetadataFn = fn(crate::codec::wire::Raw<'_>, &mut Vec<&'static str>);
+
+/// A protocol's list-models envelope writer: the caller-visible model names written as the
+/// dialect's `GET /v1(beta)/models` answer onto the buffer.
+pub type ModelsListEnvelopeFn = fn(&[&str], &mut Vec<u8>);
 
 /// A streaming JSON-array reframer: consumes a protocol's event-stream response bytes and re-emits
 pub trait ArrayStreamFramer: Send {
-    /// Feed a chunk of event-stream bytes; return JSON-array bytes for whatever complete frames are
-    fn feed(&mut self, chunk: &[u8]) -> Vec<u8>;
+    /// Feed a chunk of event-stream bytes; append to `out` the JSON-array bytes for whatever complete frames are
+    fn feed(&mut self, chunk: &[u8], out: &mut Vec<u8>);
 
     /// Close the array at end-of-stream when this framer sits DOWNSTREAM of a cross-protocol
-    fn finish_for_translate(&mut self, translate_aborted: bool) -> Vec<u8>;
+    /// (the closing bytes are appended to `out`).
+    fn finish_for_translate(&mut self, translate_aborted: bool, out: &mut Vec<u8>);
 
-    /// Terminate the array with a trailing protocol-shaped SERVER-ERROR element, then the closing `]`.
-    fn finish_with_server_error(&mut self, message: &str) -> Vec<u8>;
+    /// Terminate the array with a trailing protocol-shaped SERVER-ERROR element, then the closing `]`,
+    /// appended to `out`.
+    fn finish_with_server_error(&mut self, message: &str, out: &mut Vec<u8>);
 }
 
 /// **THE 4TH NEUTRAL SEAM.** The per-PROTOCOL computed-codec facade
 pub trait DialectCodec: Send + Sync {
     fn probe_body(&self, host: &dyn CodecHost, model: &str) -> Vec<u8>;
-    fn apply_rewrite_to_ingress_body(
+    fn recover_truncated_usage(
         &self,
-        obj: &mut serde_json::Map<String, serde_json::Value>,
-        messages: &[serde_json::Value],
-        tools: &[serde_json::Value],
-    ) -> bool;
-    fn recover_truncated_usage(&self, tail: &[u8]) -> Option<busbar_contract::billing::TokenUsage>;
+        tail: &[u8],
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage>;
     fn ingress_response_request_id(
         &self,
         host: &dyn CodecHost,
         upstream_request_id: Option<&str>,
     ) -> Option<(&'static str, String)>;
+    #[cfg(test)]
     fn write_error(
         &self,
         host: &dyn CodecHost,
@@ -69,33 +73,56 @@ pub trait DialectCodec: Send + Sync {
         kind: &str,
         message: &str,
     ) -> serde_json::Value;
-    fn requested_candidate_count(&self, body: &serde_json::Value) -> Option<u64>;
     fn write_response_exception(
         &self,
         host: &dyn CodecHost,
         err: &crate::sdk::upstream::CanonicalSignal,
     ) -> Option<(String, String)>;
-    fn write_error_frame(
-        &self,
-        host: &dyn CodecHost,
-        err: &crate::sdk::upstream::CanonicalSignal,
-    ) -> Option<(String, serde_json::Value)>;
     fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>);
     /// The head fields this dialect's error response carries beside its body, given the built
+    #[cfg(test)]
     fn error_response_fields(
         &self,
         host: &dyn CodecHost,
         kind: &str,
         envelope: &serde_json::Value,
     ) -> Vec<(String, Vec<u8>)>;
+    /// A refusal's whole native answer as bytes: the envelope appended to `out`, its head fields
+    /// to `fields`. `false`: the envelope did not serialize (the caller answers its agnostic one).
+    fn write_error_response(
+        &self,
+        host: &dyn CodecHost,
+        status: u16,
+        kind: &str,
+        message: &str,
+        fields: &mut Vec<(String, Vec<u8>)>,
+        out: &mut Vec<u8>,
+    ) -> bool;
+    /// The terminal stream-error frame as bytes, appended to `out`; `false` when the dialect frames none.
+    fn write_error_frame_into(
+        &self,
+        host: &dyn CodecHost,
+        err: &crate::sdk::upstream::CanonicalSignal,
+        out: &mut crate::codec::proto_codec::Frames,
+    ) -> bool;
     /// The dialect's array-stream framer for a JSON-array ingress client, or `None` when this
     fn make_array_stream_framer(&self) -> Option<Box<dyn ArrayStreamFramer>>;
     /// The upstream request path for a (streaming) request against this dialect — the health probe's
-    fn upstream_path_for_stream(&self, model: &str, stream: bool) -> String;
+    fn write_upstream_path(&self, model: &str, stream: bool, out: &mut String);
     /// Install the authoritative lane model into a same-protocol passthrough body if the dialect
     fn rewrite_model_if_needed(&self, body: &mut serde_json::Value, model: &str) -> bool;
     /// Reshape a path-base (URL-model) lane's body for this dialect (e.g. drop the body `model`,
     fn reshape_for_path_base(&self, body: &mut serde_json::Value) -> bool;
+
+    /// A2 request-body read seam ([`crate::codec::proto_codec::Doc`]). Apply a hook's rewrite reply to the caller's body of this dialect, the rewritten body written
+    /// into `out` ([`crate::codec::proto_codec::ProtocolWriter::rewrite_ingress_body_into`]).
+    fn rewrite_ingress_body_into(
+        &self,
+        body: crate::codec::proto_codec::Doc<'_>,
+        messages: Option<crate::codec::wire::Raw<'_>>,
+        tools: Option<crate::codec::wire::Raw<'_>>,
+        out: &mut Vec<u8>,
+    ) -> crate::codec::proto_codec::RewriteOutcome;
 }
 
 /// EVERYTHING CORE KNOWS ABOUT A PROTOCOL, declared once by the protocol itself.
@@ -184,7 +211,7 @@ pub struct ProtocolDecl {
     pub egress_stream_accept: &'static str,
 
     /// This protocol's `GET /v1(beta)/models` (list-models) response ENVELOPE builder, or `None`
-    pub models_list_envelope: Option<fn(&[&str]) -> serde_json::Value>,
+    pub models_list_envelope: Option<ModelsListEnvelopeFn>,
 
     /// This dialect's single caller-visible catalog model, shared by list and retrieve.
     pub model_object: Option<fn(&str) -> serde_json::Value>,

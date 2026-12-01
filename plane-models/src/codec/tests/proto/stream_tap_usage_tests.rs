@@ -202,7 +202,7 @@ fn exact_fractional_stream_usage_survives_every_raw_chunk_boundary() {
                 .unwrap()
                 .count()
                 .unwrap(),
-            busbar_contract::Count::parse("27.5").unwrap(),
+            busbar_plugin_sdk::count::Count::parse("27.5").unwrap(),
             "split {at}"
         );
         assert_eq!(
@@ -212,7 +212,7 @@ fn exact_fractional_stream_usage_survives_every_raw_chunk_boundary() {
                 .unwrap()
                 .count()
                 .unwrap(),
-            busbar_contract::Count::ZERO,
+            busbar_plugin_sdk::count::Count::ZERO,
             "split {at}"
         );
     }
@@ -252,7 +252,7 @@ fn assert_exact_numeric_stream(raw: &str, refused: bool) {
             } else {
                 assert_eq!(
                     input.unwrap().count().unwrap(),
-                    busbar_contract::Count::parse(raw).unwrap()
+                    busbar_plugin_sdk::count::Count::parse(raw).unwrap()
                 );
             }
             assert_eq!(
@@ -262,7 +262,7 @@ fn assert_exact_numeric_stream(raw: &str, refused: bool) {
                     .unwrap()
                     .count()
                     .unwrap(),
-                busbar_contract::Count::ZERO
+                busbar_plugin_sdk::count::Count::ZERO
             );
         }
     }

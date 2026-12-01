@@ -158,3 +158,57 @@ fn write_bytes(token: &str, bytes: Option<&[u8]>, bytes_null: bool) -> serde_jso
         None => serde_json::json!(token.as_bytes()),
     }
 }
+
+/// [`write_token_logprobs`] written onto `out`, the same bytes the tree prints (members in name
+/// order), with no tree built.
+pub fn write_token_logprobs_into(lps: &[IrTokenLogprob], out: &mut Vec<u8>) {
+    use crate::codec::wire::{NumOut, Obj};
+    let mut logprobs = Obj::open(out);
+    if let Some(mut content) = logprobs.arr(keys::CONTENT) {
+        for lp in lps {
+            let mut entry = content.obj();
+            write_bytes_into(&mut entry, &lp.token, lp.bytes.as_deref(), lp.bytes_null);
+            entry.num(keys::LOGPROB, NumOut::F64(lp.logprob));
+            entry.str(keys::TOKEN, &lp.token);
+            if let Some(mut top) = entry.arr(keys::TOP_LOGPROBS) {
+                for t in &lp.top {
+                    let mut alternative = top.obj();
+                    write_bytes_into(&mut alternative, &t.token, t.bytes.as_deref(), t.bytes_null);
+                    alternative.num(keys::LOGPROB, NumOut::F64(t.logprob));
+                    alternative.str(keys::TOKEN, &t.token);
+                    alternative.close();
+                }
+                top.close();
+            }
+            entry.close();
+        }
+        content.close();
+    }
+    logprobs.null(keys::REFUSAL);
+    logprobs.close();
+}
+
+/// The `bytes` member [`write_bytes`] makes, written onto `entry`.
+fn write_bytes_into(
+    entry: &mut crate::codec::wire::Obj<'_, '_>,
+    token: &str,
+    bytes: Option<&[u8]>,
+    bytes_null: bool,
+) {
+    let Some(out) = entry.key(keys::BYTES) else {
+        return;
+    };
+    let bytes = match bytes {
+        Some(bytes) => bytes,
+        None if bytes_null => {
+            crate::codec::wire::put_null(out);
+            return;
+        }
+        None => token.as_bytes(),
+    };
+    let mut list = crate::codec::wire::Arr::open(out);
+    for &byte in bytes {
+        list.u64(u64::from(byte));
+    }
+    list.close();
+}
