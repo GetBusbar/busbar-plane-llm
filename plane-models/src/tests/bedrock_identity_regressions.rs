@@ -327,9 +327,9 @@ fn lost_url_images_warn_once_audit_and_preserve_paid_work() {
         assert_eq!(
             whole.dropped,
             if drop {
-                vec!["ir.images[].url", "data"]
+                vec!["ir.images[].url"]
             } else {
-                vec!["data"]
+                Vec::new()
             }
         );
         assert_eq!(
@@ -484,15 +484,7 @@ fn dropped_image_urls_keep_recorded_token_usage_and_no_image_charge() {
     // cross-protocol seam too (they were residuals that billed nothing).
     assert_eq!((usage.input, usage.output), (17, 19));
     assert!(usage.residual_units.is_empty(), "{usage:?}");
-    assert_eq!(
-        whole.dropped,
-        [
-            "ir.images[].url",
-            "data",
-            "usage.input_tokens",
-            "usage.output_tokens"
-        ]
-    );
+    assert_eq!(whole.dropped, ["ir.images[].url"]);
     assert!(!diagnostic_texts(&cap)
         .iter()
         .any(|event| event.contains("SECRET")));

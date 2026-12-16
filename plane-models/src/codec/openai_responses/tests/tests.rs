@@ -590,6 +590,8 @@ fn responses_writer_compacts_media_gaps_and_keeps_terminal_item_positions() {
     }
     assert_eq!(terminal["output"][1]["content"][0]["text"], "after");
     assert_eq!(terminal["output"][2]["arguments"], "{}");
+    assert_eq!(added[2]["item"]["status"], "in_progress");
+    assert_eq!(terminal["output"][2]["status"], "completed");
     assert_eq!(terminal["usage"]["output_tokens"], 5);
     writer.write_response_events(host, &IrStreamEvent::MessageStop);
 
@@ -1372,6 +1374,32 @@ fn test_write_response_function_call_item_has_native_id() {
         id.starts_with("fc_") && id.len() > 3,
         "function_call item id must be a native opaque fc_ token, got {id}"
     );
+}
+
+#[test]
+fn buffered_function_call_reports_its_output_status() {
+    use crate::codec::ir::{IrBlock, IrResponse, IrStopReason};
+
+    for (reason, expected) in [
+        (IrStopReason::ToolUse, "completed"),
+        (IrStopReason::MaxTokens, "incomplete"),
+    ] {
+        let response = IrResponse {
+            content: vec![IrBlock::ToolUse {
+                id: "call_abc".into(),
+                name: "get_weather".into(),
+                input: serde_json::json!({"city": "SF"}).into(),
+                cache_control: None,
+                thought_signature: None,
+            }],
+            stop_reason: Some(reason),
+            ..Default::default()
+        };
+        let writer = ResponsesWriter;
+        let output = writer.write_response(crate::codec::test_host::HOST, &response);
+        assert_eq!(output["output"][0]["type"], "function_call");
+        assert_eq!(output["output"][0]["status"], expected);
+    }
 }
 
 /// The NON-streaming `read_response` tool-use override must NOT clobber a

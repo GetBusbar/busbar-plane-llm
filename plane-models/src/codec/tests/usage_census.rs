@@ -124,9 +124,15 @@ pub(crate) fn bump(usage: &mut serde_json::Value, path: &str, by: u64) {
     let mut parts = path.split('.').peekable();
     while let Some(part) = parts.next() {
         if parts.peek().is_none() {
-            let was = at[part].as_u64().unwrap_or(0);
+            let was = at
+                .get(part)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
             at[part] = serde_json::json!(was + by);
         } else {
+            if at.get(part).is_none() {
+                at[part] = serde_json::json!({});
+            }
             at = &mut at[part];
         }
     }

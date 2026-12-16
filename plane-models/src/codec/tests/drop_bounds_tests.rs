@@ -80,7 +80,9 @@ fn drop_bounds_all_walk_collections_are_bounded_and_ordered() {
     let body = json!({"blocks": (0..10000).map(|n| json!({"type": format!("unknown_{n}")})).collect::<Vec<_>>()});
     assert_bounds(&grammar.unmodelled(&tree::shared(&body)));
     let mut visits = 0;
-    visit(&tree::shared(&body), grammar.at, &mut |_| {
+    let shared = tree::shared(&body);
+    let root = &shared;
+    visit_dyn(&root, grammar.at, &mut |_| {
         visits += 1;
         visits < MAX_DROP_PATHS
     });

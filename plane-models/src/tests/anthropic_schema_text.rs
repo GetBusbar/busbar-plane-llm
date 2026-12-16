@@ -44,7 +44,7 @@ fn openai_request(function: Value) -> Value {
 
 fn schemas() -> Value {
     tree::read_str(include_str!(
-        "../../../plane-models-plugin/tests/vendor_spec/anthropic-e50cf35b.yml"
+        "../../../plane-models-plugin/tests/vendor_spec/anthropic-e50cf35b.schemas.json"
     ))
 }
 

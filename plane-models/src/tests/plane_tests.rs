@@ -554,3 +554,15 @@ fn a_total_stated_twice_is_the_same_row() {
         sorted
     });
 }
+
+/// `Target::flags()` bit `TGT_CALLER_OWNED` alone selects caller-owned failure handling; unrelated
+/// flag bits such as `TGT_SIGHT` never activate it.
+#[test]
+fn target_caller_owned_reads_only_the_caller_owned_flag_bit() {
+    assert!(!target_caller_owned(0));
+    assert!(!target_caller_owned(plane::TGT_SIGHT));
+    assert!(target_caller_owned(plane::TGT_CALLER_OWNED));
+    assert!(target_caller_owned(
+        plane::TGT_SIGHT | plane::TGT_CALLER_OWNED
+    ));
+}

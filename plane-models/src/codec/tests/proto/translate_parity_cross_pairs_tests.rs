@@ -12,6 +12,18 @@ const LANE_MODEL: &str = "gpt-4o-mini";
 /// Fixed epoch handed to `prepare_for_ingress` for the synthesized `created` boundary signal.
 const FIXED_NOW: u64 = 1_752_000_000;
 
+struct FixedResponsesClock;
+
+impl crate::codec::cells::CodecHost for FixedResponsesClock {
+    fn fill_entropy(&self, bytes: &mut [u8]) -> bool {
+        crate::codec::test_host::HOST.fill_entropy(bytes)
+    }
+
+    fn wall_clock_now(&self) -> Option<u64> {
+        Some(FIXED_NOW)
+    }
+}
+
 /// The production REQUEST translate steps for an arbitrary `ingress`→`egress` lane, byte-for-byte.
 fn translate_request(ingress: &'static str, egress: &str, body: &str) -> Vec<u8> {
     let ingress_p = crate::codec::proto_codec::protocol_for(ingress).expect("ingress protocol");
@@ -176,9 +188,12 @@ fn translate_response(egress: &str, ingress: &'static str, body: &str) -> Vec<u8
         .read_response(crate::codec::test_host::HOST, &v)
         .expect("reads");
     crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, FIXED_NOW).unwrap();
-    let mut out = ingress_p
-        .writer()
-        .write_response(crate::codec::test_host::HOST, &resp);
+    let host: &dyn crate::codec::cells::CodecHost = if ingress == "responses" {
+        &FixedResponsesClock
+    } else {
+        crate::codec::test_host::HOST
+    };
+    let mut out = ingress_p.writer().write_response(host, &resp);
     ingress_p
         .writer()
         .inject_response_metrics(&mut out, Some(123));

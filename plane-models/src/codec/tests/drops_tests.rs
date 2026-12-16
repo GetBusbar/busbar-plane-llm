@@ -883,11 +883,19 @@ fn the_answer_walk_names_only_true_drops_over_the_golden_corpus() {
         named.sort();
         let true_drops: &[&str] = match far {
             "responses" => &[
+                "background",
+                "completed_at",
+                "frequency_penalty",
                 "parallel_tool_calls",
+                "presence_penalty",
+                "store",
                 "temperature",
+                "text",
                 "tool_choice",
                 "tools",
+                "top_logprobs",
                 "top_p",
+                "truncation",
             ],
             "anthropic" => &["usage.output_tokens_details"],
             _ => &[],
