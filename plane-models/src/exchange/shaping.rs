@@ -18,6 +18,7 @@
     )
 )]
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 use crate::codec::egress_prep::LaneCaps;
@@ -106,6 +107,7 @@ pub struct FarShape<'a> {
 
 /// One pool member as the pool names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub struct Member {
     /// The member's configured name: the model key.
     pub model: String,
@@ -115,6 +117,7 @@ pub struct Member {
 
 /// THE TABLES, read once per generation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg(test)]
 pub struct Shaping {
     /// Every configured model, by name.
     pub lanes: BTreeMap<String, Lane>,
@@ -129,6 +132,7 @@ pub struct Shaping {
     pub request_body_max_bytes: Option<usize>,
 }
 
+#[cfg(test)]
 impl Shaping {
     /// The translation cap this generation enforces, in bytes: the kernel's `limits.request_body_max_bytes`
     #[must_use]
@@ -157,4 +161,5 @@ impl Shaping {
     }
 }
 
+#[cfg(test)]
 impl super::arrive::Catalogue for Shaping {}

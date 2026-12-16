@@ -12,6 +12,7 @@ pub mod refuse;
 pub mod reply;
 // A test fixture: 1.5.5-shaped settings read into one-generation tables, as the exchange tests build them.
 #[cfg(test)]
+#[cfg(test)]
 pub mod settings;
 pub mod shaping;
 #[cfg(test)]

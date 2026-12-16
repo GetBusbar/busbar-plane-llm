@@ -1,3 +1,0 @@
-  {
- "choices" : [ { "message" : { "content" : "ok\/\u00e9" } , "finish_reason" : "length" } ] ,
- "usage" : { "prompt_tokens" : 1 , "completion_tokens" : 1 } }

@@ -136,10 +136,15 @@ pub struct Relay {
     json_array: Option<Box<dyn ArrayStreamFramer>>,
     nonstream_buf: Vec<u8>,
     nonstream_buf_truncated: bool,
+    /// Cached `(buf_len, span_start, span_end)` from `scan::valid_span(&nonstream_buf)` when an
+    /// intermediate `streamed_usage_update` already validated the buffered whole body.
+    nonstream_valid: Option<(usize, usize, usize)>,
     defer_nonstream: bool,
+    root_usage_enabled: bool,
     root_usage: Option<root_usage::RootUsage>,
     probe_gemini_array: bool,
     native_array: Option<Box<GeminiArray>>,
+    stop_scan_enabled: bool,
     stop_scan: Option<StopKeyScanner>,
     upstream_failed: bool,
     first_byte: bool,
@@ -254,7 +259,7 @@ impl Relay {
     /// OPEN the relay over a translator and a framer already made (see [`parts`]), its same-dialect
     /// usage copy bounded at the plane's `translate_cap`.
     #[must_use]
-    pub fn from_parts(
+    fn from_parts(
         ingress: &str,
         far_is_stream: bool,
         handler: &'static dyn OperationHandler,
@@ -264,13 +269,22 @@ impl Relay {
         json_array: Option<Box<dyn ArrayStreamFramer>>,
     ) -> Self {
         let ingress_decl = decl(ingress);
-        let stop_scan = (!far_is_stream && translate.is_none())
+        let root_usage_enabled = !far_is_stream && handler.taps_usage() && meter;
+        let stop_key = (!far_is_stream && translate.is_none())
             .then(|| {
-                crate::codec::proto_codec::with_reader(ingress, |r| r.stop_reason_key())
-                    .flatten()
-                    .and_then(StopKeyScanner::new)
+                crate::codec::proto_codec::with_reader(ingress, |r| r.stop_reason_key()).flatten()
             })
             .flatten();
+        let stop_scan_enabled = stop_key.is_some();
+        // When `nonstream_buf` retains the prefix (metered whole answers), both `RootUsage` and
+        // `StopKeyScanner` are built lazily only if the buffer overflows its cap or `end`/`cut`
+        // needs them. Unmetered whole answers do not buffer `nonstream_buf`, so `stop_scan` runs
+        // eagerly there.
+        let stop_scan = if !root_usage_enabled {
+            stop_key.and_then(StopKeyScanner::new)
+        } else {
+            None
+        };
         Relay {
             keeps_output: false,
             ingress: ingress_decl
@@ -289,16 +303,45 @@ impl Relay {
             json_array,
             nonstream_buf: Vec::new(),
             nonstream_buf_truncated: false,
+            nonstream_valid: None,
             defer_nonstream: false,
-            root_usage: (!far_is_stream && handler.taps_usage() && meter)
-                .then(|| root_usage::RootUsage::new(translate_cap)),
+            root_usage_enabled,
+            root_usage: None,
             probe_gemini_array: false,
             native_array: None,
+            stop_scan_enabled,
             stop_scan,
             upstream_failed: false,
             first_byte: false,
             reported_usage: None,
         }
+    }
+
+    fn ensure_root_usage(&mut self) -> Option<&mut root_usage::RootUsage> {
+        if !self.root_usage_enabled {
+            return None;
+        }
+        if self.root_usage.is_none() {
+            let mut scan = root_usage::RootUsage::new(self.translate_cap);
+            scan.feed(&self.nonstream_buf);
+            self.root_usage = Some(scan);
+        }
+        self.root_usage.as_mut()
+    }
+
+    fn ensure_stop_scan(&mut self) -> Option<&mut StopKeyScanner> {
+        if !self.stop_scan_enabled {
+            return None;
+        }
+        if self.stop_scan.is_none() {
+            let mut scan =
+                crate::codec::proto_codec::with_reader(self.ingress, |r| r.stop_reason_key())
+                    .flatten()
+                    .and_then(StopKeyScanner::new)?;
+            scan.feed(&self.nonstream_buf);
+            self.stop_scan = Some(scan);
+        }
+        self.stop_scan.as_mut()
     }
 
     /// Hand the stream's translator the request id the caller's head states, so a terminal error
@@ -361,8 +404,11 @@ impl Relay {
                 self.probe_gemini_array = false;
                 if *first == b'[' {
                     self.native_array = Some(Box::new(GeminiArray::new(self.translate_cap)));
+                    self.root_usage_enabled = false;
                     self.root_usage = None;
+                    self.stop_scan_enabled = false;
                     self.stop_scan = None;
+                    self.nonstream_valid = None;
                 }
             }
         }
@@ -386,14 +432,8 @@ impl Relay {
             }
             return (cow_or_nothing(out), false);
         }
-        if let Some(scan) = self.stop_scan.as_mut() {
-            scan.feed(chunk);
-        }
         let mut truncated_now = false;
-        if !self.far_is_stream && self.handler.taps_usage() && self.meter {
-            if let Some(scan) = &mut self.root_usage {
-                scan.feed(chunk);
-            }
+        if self.root_usage_enabled {
             let cap = self.translate_cap;
             // A held buffer released at its cap is moved out, so a truncated tap holds no more.
             let available = if self.nonstream_buf_truncated {
@@ -401,11 +441,35 @@ impl Relay {
             } else {
                 cap.saturating_sub(self.nonstream_buf.len())
             };
-            self.nonstream_buf
-                .extend_from_slice(&chunk[..chunk.len().min(available)]);
             if chunk.len() > available && !self.nonstream_buf_truncated {
+                if let Some(scan) = self.ensure_root_usage() {
+                    scan.feed(chunk);
+                }
+                if let Some(scan) = self.ensure_stop_scan() {
+                    scan.feed(chunk);
+                }
+                self.nonstream_buf.extend_from_slice(&chunk[..available]);
                 self.nonstream_buf_truncated = true;
+                self.nonstream_valid = None;
                 truncated_now = true;
+            } else if self.nonstream_buf_truncated {
+                if let Some(scan) = &mut self.root_usage {
+                    scan.feed(chunk);
+                }
+                if let Some(scan) = self.stop_scan.as_mut() {
+                    scan.feed(chunk);
+                }
+            } else {
+                if let Some(scan) = &mut self.root_usage {
+                    scan.feed(chunk);
+                }
+                if let Some(scan) = self.stop_scan.as_mut() {
+                    scan.feed(chunk);
+                }
+                self.nonstream_buf.extend_from_slice(chunk);
+                if !chunk.is_empty() {
+                    self.nonstream_valid = None;
+                }
             }
             if self.defer_nonstream {
                 if !self.nonstream_buf_truncated {
@@ -417,6 +481,8 @@ impl Relay {
                 released.extend_from_slice(&chunk[available..]);
                 return (Fed::Bytes(Cow::Owned(released)), truncated_now);
             }
+        } else if let Some(scan) = self.stop_scan.as_mut() {
+            scan.feed(chunk);
         }
         if let Some(framer) = self.json_array.as_mut() {
             let mut framed = Vec::new();
@@ -495,6 +561,9 @@ impl Relay {
         } else {
             tail
         };
+        if self.stop_scan.is_none() && self.stop_scan_enabled && !self.nonstream_buf.is_empty() {
+            let _ = self.ensure_stop_scan();
+        }
         let generation_failed = self
             .stop_scan
             .as_ref()
@@ -506,6 +575,14 @@ impl Relay {
                 .flatten()
             })
             == Some(crate::codec::ir::IrStopReason::Error);
+        if self.chat_usage
+            && self.ingress == PROTO_GEMINI
+            && self.root_usage_enabled
+            && self.root_usage.is_none()
+            && !self.nonstream_buf.is_empty()
+        {
+            let _ = self.ensure_root_usage();
+        }
         let mut open_billing: Option<Billing> = None;
         let mut tap_fault = None;
         let mut output = None;
@@ -569,18 +646,24 @@ impl Relay {
                 }
             }
         } else if !self.far_is_stream && !self.nonstream_buf.is_empty() {
+            let validated_span = self
+                .nonstream_valid
+                .take()
+                .and_then(|(len, s, e)| (len == self.nonstream_buf.len()).then_some((s, e)));
             let buf = std::mem::take(&mut self.nonstream_buf);
             if self.chat_usage {
-                let (failed, tapped, refused) = crate::codec::chat_handle::inspect_response_usage(
-                    host,
-                    self.ingress,
-                    &buf,
-                    |ir| {
-                        if self.keeps_output {
-                            output = super::output::document(ir);
-                        }
-                    },
-                );
+                let (failed, tapped, refused) =
+                    crate::codec::chat_handle::inspect_response_usage_validated(
+                        host,
+                        self.ingress,
+                        &buf,
+                        validated_span,
+                        |ir| {
+                            if self.keeps_output {
+                                output = super::output::document(ir);
+                            }
+                        },
+                    );
                 if failed {
                     None
                 } else {
@@ -777,6 +860,14 @@ impl Relay {
             };
         }
         self.upstream_failed = had_first && transport;
+        if self.upstream_failed
+            && !self.far_is_stream
+            && self.root_usage_enabled
+            && self.root_usage.is_none()
+            && !self.nonstream_buf.is_empty()
+        {
+            let _ = self.ensure_root_usage();
+        }
         let billing = self.incurred_billing(host);
         let open_units = wire::open_units_of(&billing);
         let usage = match billing {
@@ -893,13 +984,56 @@ impl Relay {
         } else if let Some(array) = &self.native_array {
             array.usage()
         } else {
-            return self.streamed_usage(host);
+            return self.streamed_usage_nonstream(host);
         };
         if now == self.reported_usage.as_ref() {
             return None;
         }
         self.reported_usage = now.cloned();
         now.map(crate::codec::ir::IrUsage::to_token_usage)
+    }
+
+    fn streamed_usage_nonstream(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+    ) -> Option<TokenUsage> {
+        if self.root_usage.is_some() {
+            return self.streamed_usage(host);
+        }
+        if !self.root_usage_enabled || self.nonstream_buf_truncated || self.nonstream_buf.is_empty()
+        {
+            return None;
+        }
+        if !looks_like_complete_object(&self.nonstream_buf) {
+            return None;
+        }
+        if self.chat_usage && self.ingress == PROTO_GEMINI {
+            let _ = self.ensure_root_usage();
+            return self.streamed_usage(host);
+        }
+        let span = match self.nonstream_valid {
+            Some((len, s, e)) if len == self.nonstream_buf.len() => Some((s, e)),
+            _ => {
+                let sp = crate::codec::wire::scan::valid_span(&self.nonstream_buf);
+                if let Some((s, e)) = sp {
+                    self.nonstream_valid = Some((self.nonstream_buf.len(), s, e));
+                }
+                sp
+            }
+        };
+        span?;
+        let usage = if self.image_op_reads_usage() || self.openai_embeddings {
+            match self
+                .handler
+                .recover_response_billing(host, &self.nonstream_buf)
+            {
+                Some(Billing::Tokens(tokens)) => Some(tokens),
+                _ => None,
+            }
+        } else {
+            wire::reported_usage(self.ingress, &self.nonstream_buf)
+        };
+        usage.filter(|u| !u.refused_counts.is_empty())
     }
 
     fn ambiguous_gemini_chat_usage(&self) -> bool {
@@ -924,6 +1058,10 @@ impl Relay {
         {
             return false;
         }
+        self.ambiguous_retained_gemini_usage_body()
+    }
+
+    fn ambiguous_retained_gemini_usage_body(&self) -> bool {
         let Ok(doc) = crate::codec::wire::document(&self.nonstream_buf) else {
             return false;
         };
@@ -1035,14 +1173,30 @@ impl Relay {
         if let Some(t) = self.translate.as_ref() {
             return t.usage().map(|u| Billing::Tokens(u.to_token_usage()));
         }
-        if !self.upstream_failed
-            || self.far_is_stream
-            || self.ambiguous_gemini_chat_usage()
-            || self.ambiguous_retained_gemini_usage()
-        {
+        if !self.upstream_failed || self.far_is_stream {
             return None;
         }
-        if let Some(scan) = self.root_usage.as_ref() {
+        let local_scan = (self.root_usage.is_none()
+            && self.root_usage_enabled
+            && !self.nonstream_buf.is_empty())
+        .then(|| {
+            let mut scan = root_usage::RootUsage::new(self.translate_cap);
+            scan.feed(&self.nonstream_buf);
+            scan
+        });
+        let scan_ref = self.root_usage.as_ref().or(local_scan.as_ref());
+        let ambiguous_gemini = self.chat_usage
+            && self.ingress == PROTO_GEMINI
+            && scan_ref.is_some_and(root_usage::RootUsage::ambiguous_gemini_usage);
+        let ambiguous_retained = self.chat_usage
+            && self.ingress == PROTO_GEMINI
+            && !self.nonstream_buf_truncated
+            && scan_ref.is_some_and(root_usage::RootUsage::stopped)
+            && self.ambiguous_retained_gemini_usage_body();
+        if ambiguous_gemini || ambiguous_retained {
+            return None;
+        }
+        if let Some(scan) = scan_ref {
             if let Some(buf) = scan.finish() {
                 // A cut answer is marked by its cut (`cut_unread`), whatever it recovered.
                 return self.billing_from_projection(host, scan, &buf).0;
@@ -1052,7 +1206,9 @@ impl Relay {
             return None;
         }
         if self.image_op_reads_usage() {
-            self.note_unbilled_usage_metadata();
+            if scan_ref.is_some_and(root_usage::RootUsage::usage_metadata_seen) {
+                crate::codec::registry::note_unbilled_image_metadata(self.ingress);
+            }
             // For an incomplete root only an explicitly reported token measure is recoverable.
             return self
                 .handler
@@ -1131,6 +1287,17 @@ pub(super) fn interrupted(stream_fault: Option<&str>) -> bool {
 /// finds reported; a cut-short one with nothing read is marked `Truncated`, any other `Unreadable`.
 fn cut_short(buf: &[u8]) -> bool {
     busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(buf).is_err_and(|e| e.is_eof())
+}
+
+fn looks_like_complete_object(buf: &[u8]) -> bool {
+    let first = buf
+        .iter()
+        .find(|b| !matches!(**b, b' ' | b'\t' | b'\r' | b'\n'));
+    let last = buf
+        .iter()
+        .rev()
+        .find(|b| !matches!(**b, b' ' | b'\t' | b'\r' | b'\n'));
+    matches!((first, last), (Some(b'{'), Some(b'}')))
 }
 
 fn bytes_or_nothing<'a>(out: Vec<u8>) -> Fed<'a> {

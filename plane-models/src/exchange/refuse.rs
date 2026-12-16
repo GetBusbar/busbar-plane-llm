@@ -2,9 +2,11 @@
 //! the previous release answered in.
 
 use crate::codec::protocol::{
-    APPLICATION_JSON, KIND_API_ERROR, KIND_INSUFFICIENT_QUOTA, KIND_INVALID_REQUEST,
-    KIND_NOT_FOUND, KIND_OVERLOADED, KIND_PERMISSION, KIND_RATE_LIMIT, KIND_REQUEST_TOO_LARGE,
+    APPLICATION_JSON, ERR_TYPE_INVALID_REQUEST, KIND_API_ERROR, KIND_INSUFFICIENT_QUOTA,
+    KIND_INVALID_REQUEST, KIND_NOT_FOUND, KIND_OVERLOADED, KIND_PERMISSION, KIND_RATE_LIMIT,
+    KIND_REQUEST_TOO_LARGE,
 };
+use crate::codec::registry::{PROTO_OPENAI, PROTO_RESPONSES};
 use busbar_plugin_sdk::fail::refused;
 use serde::Serialize;
 
@@ -127,6 +129,30 @@ pub fn model_not_found(model: &str, shaped: Option<&str>) -> String {
         || format!("The model '{model}' does not exist or you do not have access to it."),
         str::to_string,
     )
+}
+
+pub(crate) fn uses_openai_model_error(envelope: &str) -> bool {
+    matches!(envelope, PROTO_OPENAI | PROTO_RESPONSES)
+}
+
+/// The OpenAI request error for an unknown model selected by a model-taking operation.
+pub(crate) fn openai_model_error(model: &str) -> Rendered {
+    let body = serde_json::json!({
+        "error": {
+            "message": model_not_found(model, None),
+            "type": ERR_TYPE_INVALID_REQUEST,
+            "param": "model",
+            "code": "model_not_found",
+        },
+    });
+    Rendered {
+        status: 404,
+        fields: vec![(
+            "content-type".to_owned(),
+            APPLICATION_JSON.as_bytes().to_vec(),
+        )],
+        body: crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
+    }
 }
 
 /// RENDER A CORE REFUSAL in `envelope`'s dialect (IF §12.15): `code` is the REFUSAL's generic `R_*`/`F_*`

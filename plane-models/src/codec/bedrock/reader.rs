@@ -325,13 +325,21 @@ impl ProtocolReader for BedrockReader {
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
-        use crate::codec::proto_codec::{read_response_tree, BodyRefused};
-        if crate::codec::wire::scan::valid(body) {
-            if let Ok(doc) = crate::codec::wire::document(body) {
-                return self.answer_from(doc).map_err(BodyRefused::Ir);
-            }
+        use crate::codec::proto_codec::{answer_document, read_response_tree, BodyRefused};
+        match answer_document(body) {
+            Some(doc) => self.answer_from(doc).map_err(BodyRefused::Ir),
+            None => read_response_tree(self, host, body),
         }
-        read_response_tree(self, host, body)
+    }
+
+    fn read_response_validated(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _body: &[u8],
+        doc: crate::codec::wire::Raw<'_>,
+    ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
+        self.answer_from(doc)
+            .map_err(crate::codec::proto_codec::BodyRefused::Ir)
     }
 
     fn reads_eventstream_event(&self, event_type: &str) -> bool {
@@ -1316,10 +1324,6 @@ impl BedrockReader {
         Ok(ir)
     }
 }
-
-#[cfg(test)]
-#[path = "tests/unreadable_count_refusal_tests.rs"]
-mod unreadable_count_refusal_tests;
 
 #[cfg(test)]
 #[path = "tests/reader_block_origin_tests.rs"]

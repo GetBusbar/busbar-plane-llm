@@ -207,6 +207,16 @@ impl ProtocolReader for AnthropicReader {
             None => read_response_tree(self, host, body),
         }
     }
+
+    fn read_response_validated(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _body: &[u8],
+        doc: crate::codec::wire::Raw<'_>,
+    ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
+        self.read_answer(doc)
+            .map_err(crate::codec::proto_codec::BodyRefused::Ir)
+    }
 }
 
 impl AnthropicReader {
@@ -621,10 +631,6 @@ fn contains_lowered(hay: &str, needle: &str) -> bool {
         needle.chars().all(|n| lowered.next() == Some(n))
     })
 }
-
-#[cfg(test)]
-#[path = "tests/unreadable_count_refusal_tests.rs"]
-mod unreadable_count_refusal_tests;
 
 #[cfg(test)]
 #[path = "tests/reader_block_origin_tests.rs"]

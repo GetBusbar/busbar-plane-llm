@@ -10,7 +10,25 @@ use super::canon::Canon;
 use super::read::Num;
 use super::read::{Str, Unescaped};
 use crate::codec::json;
-use std::io::Write as _;
+
+/// Append `bytes` with `serde_json`'s string escapes (no surrounding quotes), copying unescaped
+/// runs in chunks.
+fn push_escaped_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut start = 0;
+    let mut buf = [0u8; 6];
+    for (i, &byte) in bytes.iter().enumerate() {
+        if let Some(n) = super::read::escape(byte, &mut buf) {
+            if start < i {
+                out.extend_from_slice(&bytes[start..i]);
+            }
+            out.extend_from_slice(&buf[..n]);
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+}
 
 /// `content` as a JSON string, quotes included, appended to `out`: the escapes `serde_json` writes.
 pub(super) fn push_string(out: &mut Vec<u8>, content: impl Iterator<Item = u8>) {
@@ -28,7 +46,11 @@ pub(super) fn push_string(out: &mut Vec<u8>, content: impl Iterator<Item = u8>) 
 /// `parts` joined as ONE JSON string (quotes and `serde_json`'s escapes once): the concatenation of the
 /// pieces, without building it.
 pub fn put_str_iter<'a>(out: &mut Vec<u8>, parts: impl Iterator<Item = &'a str>) {
-    push_string(out, parts.flat_map(str::bytes));
+    out.push(b'"');
+    for part in parts {
+        push_escaped_bytes(out, part.as_bytes());
+    }
+    out.push(b'"');
 }
 
 /// A number's lexeme, verbatim.
@@ -37,13 +59,21 @@ pub(super) fn put_lexeme_bytes(out: &mut Vec<u8>, lexeme: &[u8]) {
 }
 
 /// `text` as a JSON string: quotes and `serde_json`'s escapes.
+#[inline(never)]
 pub fn put_str(out: &mut Vec<u8>, text: &str) {
-    push_string(out, text.bytes());
+    out.push(b'"');
+    push_escaped_bytes(out, text.as_bytes());
+    out.push(b'"');
 }
 
 /// The pieces of one text, end to end, as one JSON string (no joined copy is made).
+#[inline(never)]
 pub fn put_str_parts(out: &mut Vec<u8>, parts: &[&str]) {
-    push_string(out, parts.iter().flat_map(|part| part.bytes()));
+    out.push(b'"');
+    for part in parts {
+        push_escaped_bytes(out, part.as_bytes());
+    }
+    out.push(b'"');
 }
 
 /// A caller's string, re-spelled as the tree wrote it (decoded, then escaped as `put_str` does).
@@ -53,16 +83,32 @@ pub fn put_text(out: &mut Vec<u8>, text: Str<'_>) {
 }
 
 /// An unsigned integer.
-pub fn put_u64(out: &mut Vec<u8>, n: u64) {
-    let _ = write!(out, "{n}");
+#[inline(never)]
+pub fn put_u64(out: &mut Vec<u8>, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
 }
 
 /// A signed integer.
+#[inline(never)]
 pub fn put_i64(out: &mut Vec<u8>, n: i64) {
-    let _ = write!(out, "{n}");
+    if n < 0 {
+        out.push(b'-');
+    }
+    put_u64(out, n.unsigned_abs());
 }
 
 /// A float as the plane's JSON writer spells it; `null` when it is not finite.
+#[inline(never)]
 pub fn put_f64(out: &mut Vec<u8>, n: f64) {
     if n.is_finite() {
         json::write_into(out, &n);
@@ -88,8 +134,11 @@ pub fn put_lexeme(out: &mut Vec<u8>, n: Num<'_>) {
 }
 
 /// Canonical JSON text written as one JSON string (OpenAI `arguments`): the text, escaped.
+#[inline(never)]
 pub fn put_embedded(out: &mut Vec<u8>, canon: Canon<'_>) {
-    push_string(out, canon.bytes().iter().copied());
+    out.push(b'"');
+    push_escaped_bytes(out, canon.bytes());
+    out.push(b'"');
 }
 
 /// A number a writer decided, written as today's writer spells it.
@@ -143,6 +192,7 @@ impl core::fmt::Display for NumOut {
 }
 
 /// A [`NumOut`], written.
+#[inline(never)]
 pub fn put_num(out: &mut Vec<u8>, n: NumOut) {
     match n {
         NumOut::U64(n) => put_u64(out, n),
@@ -260,6 +310,7 @@ impl<'o, 'r> Obj<'o, 'r> {
 
     /// An object over a pass-through object; writes `{`. Members of `rest` named in `skip` are
     /// never written.
+    #[inline(never)]
     pub fn open_over(
         out: &'o mut Vec<u8>,
         rest: Canon<'r>,
@@ -271,6 +322,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// As [`Obj::open_over`], the pass-through members read from the IR's ordered map.
+    #[inline(never)]
     pub fn open_over_extra(
         out: &'o mut Vec<u8>,
         extra: &'r json::ExtraOf<'r>,
@@ -294,6 +346,7 @@ impl<'o, 'r> Obj<'o, 'r> {
         }
     }
 
+    #[inline(never)]
     fn put_rest(&mut self, key: RestKey<'_>, value: &[u8]) {
         if !self.first {
             self.out.push(b',');
@@ -311,6 +364,7 @@ impl<'o, 'r> Obj<'o, 'r> {
 
     /// Write every pass-through member that sorts before `key`; whether the pass-through object
     /// holds `key` and wins, in which case that member is written too.
+    #[inline(never)]
     fn flush_before(&mut self, key: &str) -> bool {
         while let Some((name, value)) = self.peek() {
             let order = name.cmp_str(key);
@@ -338,6 +392,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     /// `,"key":`. Returns the buffer to write the value into. `None`: the pass-through object holds
     /// `key` and wins ([`Clash::RestWins`]); that member is already written and the caller writes
     /// nothing.
+    #[inline(never)]
     pub fn key(&mut self, key: &str) -> Option<&mut Vec<u8>> {
         debug_assert!(
             self.last.0 == self.last.1
@@ -362,6 +417,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Member `key` as a string.
+    #[inline(never)]
     pub fn str(&mut self, key: &str, value: &str) {
         if let Some(out) = self.key(key) {
             put_str(out, value);
@@ -377,6 +433,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Member `key` as a boolean.
+    #[inline(never)]
     pub fn bool(&mut self, key: &str, value: bool) {
         if let Some(out) = self.key(key) {
             put_bool(out, value);
@@ -384,6 +441,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Member `key` as an unsigned integer.
+    #[inline(never)]
     pub fn u64(&mut self, key: &str, value: u64) {
         if let Some(out) = self.key(key) {
             put_u64(out, value);
@@ -391,6 +449,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Member `key` as a signed integer.
+    #[inline(never)]
     pub fn i64(&mut self, key: &str, value: i64) {
         if let Some(out) = self.key(key) {
             put_i64(out, value);
@@ -406,6 +465,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Member `key` as a decided number.
+    #[inline(never)]
     pub fn num(&mut self, key: &str, value: NumOut) {
         if let Some(out) = self.key(key) {
             put_num(out, value);
@@ -413,6 +473,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Member `key` as `null`.
+    #[inline(never)]
     pub fn null(&mut self, key: &str) {
         if let Some(out) = self.key(key) {
             put_null(out);
@@ -420,6 +481,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Member `key` as a pass-through value: a copy.
+    #[inline(never)]
     pub fn canon(&mut self, key: &str, value: Canon<'_>) {
         if let Some(out) = self.key(key) {
             out.extend_from_slice(value.bytes());
@@ -427,6 +489,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Member `key` as a pass-through value written as a JSON string.
+    #[inline(never)]
     pub fn embedded(&mut self, key: &str, value: Canon<'_>) {
         if let Some(out) = self.key(key) {
             put_embedded(out, value);
@@ -470,6 +533,7 @@ impl<'o, 'r> Obj<'o, 'r> {
 
     /// Truncate `out` to `mark`, forget the member written since, and give back the pass-through
     /// members that were written since (they are written again at their place).
+    #[inline(never)]
     pub fn undo(&mut self, mark: Mark) {
         self.out.truncate(mark.len);
         self.first = mark.first;
@@ -485,6 +549,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Write the remaining pass-through members, then `}`.
+    #[inline(never)]
     pub fn close(mut self) {
         while let Some((name, value)) = self.peek() {
             self.take();
@@ -510,6 +575,7 @@ impl<'o> Arr<'o> {
     }
 
     /// Begin an element: writes `,` when needed; the element goes into the returned buffer.
+    #[inline(never)]
     pub fn item(&mut self) -> &mut Vec<u8> {
         if !self.first {
             self.out.push(b',');
@@ -519,11 +585,13 @@ impl<'o> Arr<'o> {
     }
 
     /// An element as a string.
+    #[inline(never)]
     pub fn str(&mut self, value: &str) {
         put_str(self.item(), value);
     }
 
     /// An element as an unsigned integer.
+    #[inline(never)]
     pub fn u64(&mut self, value: u64) {
         put_u64(self.item(), value);
     }

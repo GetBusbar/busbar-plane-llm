@@ -1,1 +1,0 @@
-{"id":"resp_f","status":"failed","output":[],"error":{"code":"server_error","message":"boom"},"usage":{"input_tokens":5,"output_tokens":2}}

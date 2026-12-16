@@ -133,6 +133,7 @@ pub(super) struct RootUsage {
     capture: Vec<u8>,
     capturing: bool,
     oversized: bool,
+    error_oversized: bool,
     values: Map<String, Value>,
     // Counts come from validated original arrays, never from a synthetic wire member.
     array_key: Option<usize>,
@@ -176,6 +177,7 @@ impl RootUsage {
             capture: Vec::new(),
             capturing: false,
             oversized: false,
+            error_oversized: false,
             values: Map::new(),
             array_key: None,
             arrays: [None; 3],
@@ -242,6 +244,7 @@ impl RootUsage {
                     .as_deref()
                     .is_some_and(|n| matches!(n, "status" | "error"))
                 {
+                    self.error_oversized = true;
                     self.bad = true;
                 }
                 self.capture.clear();
@@ -774,13 +777,9 @@ impl RootUsage {
         if self.bad || !self.done || self.string || !self.scalar.is_empty() {
             return None;
         }
-        // A missing/oversized failure discriminator cannot be safely interpreted as success.
-        if self.oversized
-            && self
-                .name
-                .as_deref()
-                .is_some_and(|n| matches!(n, "status" | "error"))
-        {
+        // A missing/oversized failure discriminator cannot be safely interpreted as success,
+        // even if a later top-level member (such as `usage`) resets per-member `self.oversized`.
+        if self.error_oversized {
             return None;
         }
         serde_json::to_vec(&self.values).ok()

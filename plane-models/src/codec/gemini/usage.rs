@@ -3,11 +3,8 @@
 use super::*;
 use crate::codec::carry::{Dir, Word};
 use crate::codec::ir::IrUsage;
-use crate::codec::usage_count::{
-    read_count, read_usage, unreadable, CountRead, CountSlot, UsageCount,
-};
-use crate::codec::wire::put_str;
-use crate::codec::wire::Json;
+use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
+use crate::codec::wire::{put_str, DynJson, Json};
 
 /// Gemini's usage counts, as data. `cachedContentTokenCount` is a slice inside `promptTokenCount`, so
 /// it is subtracted (saturating) there and carried as `cache_read_input_tokens`, as Bedrock's and
@@ -68,8 +65,9 @@ pub(super) const USAGE: &[UsageCount] = &[
 /// they agree), `usageMetadata.trafficType` (informational, ON_DEMAND vs PROVISIONED) and the
 /// top-level `createTime` (a sibling of `usageMetadata`).
 pub(super) fn read_gemini_usage<'a, J: Json<'a>>(data: J) -> Result<IrUsage, IrError> {
+    let u = data.member(FIELD_USAGE_METADATA);
     read_gemini_usage_metadata(
-        data.member(FIELD_USAGE_METADATA),
+        u.as_ref().map(|x| x as &dyn DynJson<'a>),
         read_gemini_create_time(data),
         DetailText::default(),
     )
@@ -91,25 +89,56 @@ fn rewritten(slot: Option<String>, text: &str) -> String {
     kept
 }
 
-fn read_gemini_usage_metadata<'a, J: Json<'a>>(
-    u: Option<J>,
+#[inline(never)]
+fn read_gemini_usage_metadata(
+    u: Option<&dyn DynJson<'_>>,
     create_time: Option<String>,
     mut reuse: DetailText,
 ) -> Result<IrUsage, IrError> {
-    let mut usage = read_usage(COUNT_LABEL, u, USAGE)?;
-    usage.detail.usage_identity_note = crate::codec::usage_count::stated_total_note(
-        COUNT_LABEL,
-        GEMINI_USAGE_IDENTITY,
-        u.and_then(|u| u.member(FIELD_TOTAL_TOKEN_COUNT)),
-        &mut usage,
-    );
-    usage.detail.traffic_type = u
-        .and_then(|u| u.member(FIELD_TRAFFIC_TYPE))
-        .and_then(J::text)
-        .map(|text| rewritten(reuse.traffic_type.take(), &text));
+    let mut usage = crate::codec::usage_count::read_usage_dyn(COUNT_LABEL, u, USAGE)?;
+    let mut note = None;
+    let mut has_total = false;
+    if let Some(u) = u {
+        has_total = u.with_member(FIELD_TOTAL_TOKEN_COUNT, &mut |total| {
+            note = crate::codec::usage_count::stated_total_note_if_dyn(
+                COUNT_LABEL,
+                GEMINI_USAGE_IDENTITY,
+                Some(total),
+                &mut usage,
+                true,
+            );
+        });
+    }
+    if !has_total {
+        note = crate::codec::usage_count::stated_total_note_if_dyn(
+            COUNT_LABEL,
+            GEMINI_USAGE_IDENTITY,
+            None,
+            &mut usage,
+            true,
+        );
+    }
+    usage.detail.usage_identity_note = note;
+    let mut traffic_type = None;
+    let mut service_tier = None;
+    if let Some(u) = u {
+        u.with_member(FIELD_TRAFFIC_TYPE, &mut |v| {
+            if let Some(text) = v.text() {
+                traffic_type = Some(rewritten(reuse.traffic_type.take(), &text));
+            }
+        });
+        u.with_member(FIELD_SERVICE_TIER, &mut |v| {
+            if let Some(text) = v.text() {
+                if let Some(word) = crate::codec::carry::word_in(WORDS_SERVED_TIER, &text) {
+                    service_tier = Some(rewritten(reuse.service_tier.take(), word));
+                }
+            }
+        });
+    }
+    usage.detail.traffic_type = traffic_type;
     usage.detail.create_time = create_time;
     usage.detail.by_modality = u.and_then(|metadata| {
-        read_by_modality(
+        read_by_modality_dyn(
             metadata,
             usage.detail.input_audio_tokens,
             usage.detail.output_audio_tokens,
@@ -117,11 +146,7 @@ fn read_gemini_usage_metadata<'a, J: Json<'a>>(
     });
 
     // The neutral word for the tier that served the turn (absent, or not a string: `None`).
-    usage.detail.service_tier = u
-        .and_then(|u| u.member(FIELD_SERVICE_TIER))
-        .and_then(J::text)
-        .and_then(|text| crate::codec::carry::word_in(WORDS_SERVED_TIER, &text))
-        .map(|word| rewritten(reuse.service_tier.take(), word));
+    usage.detail.service_tier = service_tier;
     Ok(usage)
 }
 
@@ -238,12 +263,8 @@ impl StreamUsage {
 
     pub(super) fn terminal_usage(&self) -> IrUsage {
         self.latest.clone().unwrap_or_else(|| {
-            read_gemini_usage_metadata(
-                None::<crate::codec::wire::Raw<'_>>,
-                None,
-                DetailText::default(),
-            )
-            .expect("an absent usage report is readable")
+            read_gemini_usage_metadata(None, None, DetailText::default())
+                .expect("an absent usage report is readable")
         })
     }
 
@@ -295,53 +316,63 @@ impl StreamUsage {
             }
         }
         metadata.close();
-        self.latest = read_gemini_usage_metadata(
-            Some(crate::codec::wire::Raw::new(&self.document)),
-            create_time,
-            reuse,
-        )
-        .ok();
+        let raw = crate::codec::wire::Raw::new(&self.document);
+        self.latest = read_gemini_usage_metadata(Some(&raw), create_time, reuse).ok();
     }
 
     pub(super) fn observe<'a, J: Json<'a>>(&mut self, frame: J) {
+        self.observe_dyn(&frame);
+    }
+
+    #[inline(never)]
+    fn observe_dyn<'a>(&mut self, frame: &dyn DynJson<'a>) {
         let mut changed = false;
-        if let Some(report) = frame
-            .member(FIELD_USAGE_METADATA)
-            .filter(|report| report.kind() == crate::codec::wire::Kind::Object)
-        {
+        frame.with_member(FIELD_USAGE_METADATA, &mut |report| {
+            if report.kind() != crate::codec::wire::Kind::Object {
+                return;
+            }
             // Omitted fields retain the previous cumulative report. Reconcile the latest
             // itemized counts against the last total Gemini actually supplied.
             for field in STREAM_COUNTS {
-                if let Some(value) = report
-                    .member(field)
-                    .filter(|value| value.kind() != crate::codec::wire::Kind::Null)
-                {
+                report.with_member(field, &mut |value| {
+                    if value.kind() == crate::codec::wire::Kind::Null {
+                        return;
+                    }
                     self.spare.clear();
-                    snapshot_count(field, value, &mut self.spare);
+                    snapshot_count_dyn(value, &mut self.spare);
                     self.keep(field);
                     changed = true;
-                }
+                });
             }
 
             for field in [FIELD_TRAFFIC_TYPE, FIELD_SERVICE_TIER] {
-                if let Some(text) = report.member(field).and_then(metadata_string) {
-                    self.spare.clear();
-                    put_str(&mut self.spare, &text);
-                    self.keep(field);
-                    changed = true;
-                }
+                report.with_member(field, &mut |value| {
+                    if let Some(text) = metadata_string_dyn(value) {
+                        self.spare.clear();
+                        put_str(&mut self.spare, &text);
+                        self.keep(field);
+                        changed = true;
+                    }
+                });
             }
             for list in MODALITY_LISTS {
-                if let Some(entries) = report.member(list) {
+                report.with_member(list, &mut |entries| {
                     self.spare.clear();
-                    if snapshot_modality_list(entries, list != MODALITY_LISTS[2], &mut self.spare) {
+                    if snapshot_modality_list_dyn(
+                        entries,
+                        list != MODALITY_LISTS[2],
+                        &mut self.spare,
+                    ) {
                         self.keep(list);
                         changed = true;
                     }
-                }
+                });
             }
-        }
-        let timestamp = frame.member(FIELD_CREATE_TIME).and_then(metadata_string);
+        });
+        let mut timestamp = None;
+        frame.with_member(FIELD_CREATE_TIME, &mut |v| {
+            timestamp = metadata_string_dyn(v);
+        });
         if changed || timestamp.is_some() {
             self.reread(timestamp.as_deref());
         }
@@ -349,25 +380,25 @@ impl StreamUsage {
 }
 
 /// Retain exact counts and a bounded diagnostic value for anything unreadable, written onto `out`.
-fn snapshot_count<'a, J: Json<'a>>(field: &'static str, value: J, out: &mut Vec<u8>) {
+#[inline(never)]
+fn snapshot_count_dyn(value: &dyn DynJson<'_>, out: &mut Vec<u8>) {
     if value.kind() == crate::codec::wire::Kind::Number {
-        let short = value.lexeme(|lexeme| {
+        let mut wrote_short = false;
+        value.with_lexeme(&mut |lexeme| {
             if lexeme.len() <= 64 {
                 out.extend_from_slice(lexeme.as_bytes());
-                true
-            } else {
-                false
+                wrote_short = true;
             }
         });
-        if short == Some(true) {
+        if wrote_short {
             return;
         }
-        if let Some(count) = read_count(value) {
+        if let Some(count) = crate::codec::usage_count::read_count_dyn(value) {
             out.extend_from_slice(count.to_decimal_string().as_bytes());
             return;
         }
     }
-    let spelling = unreadable(field, value).spelling;
+    let spelling = crate::codec::usage_count::bounded_spelling_dyn(value);
     let mut scratch = crate::codec::wire::Scratch::default();
     match crate::codec::json::RawJson::capture_text(spelling.as_bytes(), &mut scratch) {
         Some(text) => out.extend_from_slice(text.canon().bytes()),
@@ -376,7 +407,7 @@ fn snapshot_count<'a, J: Json<'a>>(field: &'static str, value: J, out: &mut Vec<
 }
 
 /// A non-empty informational word of at most 1 KiB.
-fn metadata_string<'a, J: Json<'a>>(value: J) -> Option<std::borrow::Cow<'a, str>> {
+fn metadata_string_dyn<'a>(value: &dyn DynJson<'a>) -> Option<std::borrow::Cow<'a, str>> {
     const MAX_METADATA_STRING_BYTES: usize = 1024;
     value
         .text()
@@ -387,43 +418,57 @@ fn metadata_string<'a, J: Json<'a>>(value: J) -> Option<std::borrow::Cow<'a, str
 /// value is not a list or holds none. The first audio entry supplies audio attribution for input
 /// and output. Other presentation-only counts use the last matching entry. A present empty list
 /// clears the previous report for this side.
-fn snapshot_modality_list<'a, J: Json<'a>>(value: J, first_audio: bool, out: &mut Vec<u8>) -> bool {
+#[inline(never)]
+fn snapshot_modality_list_dyn(
+    value: &dyn DynJson<'_>,
+    first_audio: bool,
+    out: &mut Vec<u8>,
+) -> bool {
     if value.kind() != crate::codec::wire::Kind::Array {
         return false;
     }
+    const MODALITIES: [&str; 4] = [MODALITY_TEXT, MODALITY_IMAGE, MODALITY_VIDEO, GEMINI_AUDIO];
     let mut kept = crate::codec::wire::Arr::open(out);
+    let mut winners: [Option<usize>; 4] = [None; 4];
     let mut any_entry = false;
-    for modality in [MODALITY_TEXT, MODALITY_IMAGE, MODALITY_VIDEO, GEMINI_AUDIO] {
-        let mut first = None;
-        let mut last = None;
-        for entry in value.elems() {
-            any_entry = true;
-            if entry
-                .member(FIELD_MODALITY)
-                .is_some_and(|m| m.text_is(modality))
-            {
-                first = first.or(Some(entry));
-                last = Some(entry);
+    let mut index = 0usize;
+    value.for_each_elem_while(&mut |entry| {
+        any_entry = true;
+        entry.with_member(FIELD_MODALITY, &mut |m| {
+            for (slot, modality) in MODALITIES.iter().enumerate() {
+                if m.text_is(modality) {
+                    let want_first = *modality == GEMINI_AUDIO && first_audio;
+                    if winners[slot].is_none() || !want_first {
+                        winners[slot] = Some(index);
+                    }
+                    break;
+                }
             }
-        }
-        let Some(first) = first else {
+        });
+        index += 1;
+        true
+    });
+    for (slot, &modality) in MODALITIES.iter().enumerate() {
+        let Some(target) = winners[slot] else {
             continue;
-        };
-        let entry = if modality == GEMINI_AUDIO && first_audio {
-            first
-        } else {
-            last.unwrap_or(first)
         };
         let mut projected = kept.obj();
         projected.str(FIELD_MODALITY, modality);
-        if let Some(count) = entry
-            .member(FIELD_TOKEN_COUNT)
-            .filter(|count| count.kind() != crate::codec::wire::Kind::Null)
-        {
-            if let Some(slot) = projected.key(FIELD_TOKEN_COUNT) {
-                snapshot_count(FIELD_TOKEN_COUNT, count, slot);
+        let mut seen = 0usize;
+        value.for_each_elem_while(&mut |entry| {
+            if seen == target {
+                entry.with_member(FIELD_TOKEN_COUNT, &mut |count| {
+                    if count.kind() != crate::codec::wire::Kind::Null {
+                        if let Some(slot) = projected.key(FIELD_TOKEN_COUNT) {
+                            snapshot_count_dyn(count, slot);
+                        }
+                    }
+                });
+                return false;
             }
-        }
+            seen += 1;
+            true
+        });
         projected.close();
     }
     let kept_any = !kept.is_empty();
@@ -457,31 +502,42 @@ const MODALITY_VIDEO: &str = "VIDEO";
 
 /// `usageMetadata.{prompt,candidates,cache}TokensDetails[]{modality,tokenCount}` -> the IR's
 /// by-modality split (presentation only, never billed).
-fn read_by_modality<'a, J: Json<'a>>(
-    u: J,
+#[inline(never)]
+fn read_by_modality_dyn(
+    u: &dyn DynJson<'_>,
     input_audio: Option<u64>,
     output_audio: Option<u64>,
 ) -> Option<crate::codec::ir::IrUsageByModality> {
-    if !MODALITY_LISTS.iter().any(|l| u.member(l).is_some()) {
+    let mut any_list = false;
+    for list in MODALITY_LISTS {
+        if u.with_member(list, &mut |_| {}) {
+            any_list = true;
+            break;
+        }
+    }
+    if !any_list {
         return None;
     }
     let side = |list: &str| {
         let mut c = crate::codec::ir::IrModalityCounts::default();
-        for e in u.member(list).into_iter().flat_map(J::elems) {
-            let n = e.member(FIELD_TOKEN_COUNT).and_then(J::as_u64);
-            let Some(modality) = e.member(FIELD_MODALITY) else {
-                continue;
-            };
-            if modality.text_is(MODALITY_TEXT) {
-                c.text = n;
-            } else if modality.text_is(MODALITY_IMAGE) {
-                c.image = n;
-            } else if modality.text_is(GEMINI_AUDIO) {
-                c.audio = n;
-            } else if modality.text_is(MODALITY_VIDEO) {
-                c.video = n;
-            }
-        }
+        u.with_member(list, &mut |entries| {
+            entries.for_each_elem_while(&mut |e| {
+                let mut n = None;
+                e.with_member(FIELD_TOKEN_COUNT, &mut |v| n = v.as_u64());
+                e.with_member(FIELD_MODALITY, &mut |modality| {
+                    if modality.text_is(MODALITY_TEXT) {
+                        c.text = n;
+                    } else if modality.text_is(MODALITY_IMAGE) {
+                        c.image = n;
+                    } else if modality.text_is(GEMINI_AUDIO) {
+                        c.audio = n;
+                    } else if modality.text_is(MODALITY_VIDEO) {
+                        c.video = n;
+                    }
+                });
+                true
+            });
+        });
         c
     };
     let [mut input, mut output, cache] = MODALITY_LISTS.map(side);

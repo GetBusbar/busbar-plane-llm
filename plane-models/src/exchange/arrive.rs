@@ -103,15 +103,28 @@ pub struct Arrived {
 pub struct LazyDom {
     /// The body is one JSON document (scanned, or read into a tree at the door).
     validated: bool,
+    /// Top-level member spans and cache-control flag recorded during the arrival's single
+    /// validating scan (`None` when parsed as a tree or after a hook rewrite).
+    scan: Option<scan::ScanIndex>,
     /// The tree, once read.
     tree: std::sync::OnceLock<Option<Value>>,
 }
 
 impl LazyDom {
-    /// A scanned body's lazy tree.
+    /// A scanned body's lazy tree (no cached member index, e.g. after a hook rewrite).
     fn scanned() -> Self {
         Self {
             validated: true,
+            scan: None,
+            tree: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// A scanned body's lazy tree together with the index recorded during validation.
+    fn scanned_with(index: scan::ScanIndex) -> Self {
+        Self {
+            validated: true,
+            scan: Some(index),
             tree: std::sync::OnceLock::new(),
         }
     }
@@ -120,6 +133,7 @@ impl LazyDom {
     pub(crate) fn held(tree: Value) -> Self {
         Self {
             validated: true,
+            scan: None,
             tree: std::sync::OnceLock::from(Some(tree)),
         }
     }
@@ -132,6 +146,13 @@ impl Arrived {
         self.dom.validated
     }
 
+    /// The top-level member spans and cache-control flag recorded during the arrival's validating
+    /// scan, when the body has not been rewritten since.
+    #[must_use]
+    pub(crate) fn scan_index(&self) -> Option<&scan::ScanIndex> {
+        self.dom.scan.as_ref()
+    }
+
     /// The body as the caller's checked document, its bridge tree shared by every reader that
     /// bridges. `None`: the body is not JSON.
     #[must_use]
@@ -139,7 +160,11 @@ impl Arrived {
         if !self.dom.validated {
             return None;
         }
-        Raw::checked(&self.body).map(|raw| Doc::new(raw, &self.dom.tree))
+        let raw = match self.dom.scan.as_ref() {
+            Some(index) => self.body.get(index.span.0..index.span.1).map(Raw::new),
+            None => Raw::checked(&self.body),
+        };
+        raw.map(|raw| Doc::new(raw, &self.dom.tree))
     }
 
     /// The checked document itself, what a handler reads the stream intent off
@@ -256,6 +281,47 @@ fn content_type(fields: HeadFields<'_>) -> String {
         .and_then(|(_, v)| super::reply::wire::head_text(v))
         .unwrap_or("")
         .to_string()
+}
+
+/// Recover a body-selected model from a core refusal's lent request without copying the body.
+pub(crate) fn request_body_model(
+    protocol: &str,
+    path: &str,
+    fields: HeadFields<'_>,
+    body: &[u8],
+    default_model: Option<&str>,
+) -> Option<String> {
+    let handler = decl(protocol)?.handler?;
+    handler.operation_handler(handler.resolve_operation(path, body)?)?;
+    let ct = content_type(fields);
+    let media_type = crate::codec::ir::media_type_essence(&ct);
+    let model = if is_multipart(media_type) {
+        super::multipart::multipart_model(&ct, body).map(Cow::into_owned)
+    } else if json_or_unspecified(media_type) {
+        scan::validate_and_index(body).and_then(|index| scanned_model(body, &index, default_model))
+    } else {
+        None
+    };
+    model.filter(|name| !name.is_empty())
+}
+
+fn is_multipart(media_type: &str) -> bool {
+    media_type
+        .split_once('/')
+        .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("multipart"))
+}
+
+/// The scanned body's last `model` member wins. Only an object without it uses the default.
+fn scanned_model(
+    body: &[u8],
+    index: &scan::ScanIndex,
+    default_model: Option<&str>,
+) -> Option<String> {
+    match scan::model_from_index(body, index) {
+        Some(named) => named,
+        None if index.object => default_model.map(str::to_string),
+        None => None,
+    }
 }
 
 /// The two convenience surfaces: `/{name}/v1/messages` (a pool or model named in the path) and
@@ -510,10 +576,10 @@ fn body_arrival(
                 )
             }
             (None, false) => {
-                if !scan::valid(body) {
+                let Some(index) = scan::validate_and_index(body) else {
                     return Err(body_parse_declined(proto));
-                }
-                scanned = Some(scan::head(body));
+                };
+                scanned = Some(index);
                 None
             }
         }
@@ -523,19 +589,12 @@ fn body_arrival(
     handled?;
     let model = match model_hint {
         Some(m) => Some(m),
-        None if media_type
-            .split_once('/')
-            .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("multipart")) =>
-        {
+        None if is_multipart(media_type) => {
             super::multipart::multipart_model(&ct, body).map(std::borrow::Cow::into_owned)
         }
-        None => match scanned.as_mut() {
-            // The scanned body: its last `model` member, read where it lies.
-            Some(head) => match head.model.take() {
-                Some(named) => named,
-                None if head.object => default_model.map(str::to_string),
-                None => None,
-            },
+        None => match scanned.as_ref() {
+            // The scanned body: its last `model` member, read directly from the recorded index.
+            Some(index) => scanned_model(body, index, default_model),
             None => match parsed.as_ref().and_then(|v| v.get("model")) {
                 Some(named) => named.as_str().map(str::to_string),
                 None if parsed.as_ref().is_some_and(Value::is_object) => {
@@ -565,7 +624,7 @@ fn body_arrival(
         body: kept.unwrap_or_else(|| copied(body)),
         dom: match (parsed, scanned) {
             (Some(tree), _) => LazyDom::held(tree),
-            (None, Some(_)) => LazyDom::scanned(),
+            (None, Some(index)) => LazyDom::scanned_with(index),
             (None, None) => LazyDom::default(),
         },
         path: path.to_string(),

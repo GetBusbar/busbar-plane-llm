@@ -8,15 +8,22 @@
 //! path here, core composes none) and the route's configured parameters (`Target.params`). Nothing here reads a pool, a provider host or a credential:
 //! those are core's.
 
-use std::collections::BTreeMap;
+use std::hash::BuildHasher;
+use std::sync::{Arc, RwLock};
 
 use serde_json::Map;
 
 use crate::codec::ir::provider_settings::ProviderKeys;
 #[cfg(test)]
 use crate::codec::{egress_prep::LaneCaps, ir::provider_settings::glob_match};
-use crate::exchange::shaping::{Lane, Shaping};
+#[cfg(test)]
+use std::collections::BTreeMap;
+
+use crate::exchange::shaping::Lane;
+#[cfg(test)]
+use crate::exchange::shaping::Shaping;
 use crate::options::{self, Place, SetOption};
+#[cfg(test)]
 use crate::settings::Settings;
 
 impl ProviderKeys {
@@ -198,9 +205,143 @@ pub fn of_target(
     })
 }
 
+/// Maximum entries retained in a per-instance [`LaneCache`].
+const LANE_CACHE_CAP: usize = 256;
+
+struct LaneKey {
+    protocol: String,
+    member: String,
+    base_path: String,
+    upstream: String,
+    provider: String,
+    params_path: Option<String>,
+    default_max_tokens: Option<u32>,
+    reasoning: bool,
+    prompt_caching: bool,
+    context_max: Option<usize>,
+    ingress: &'static str,
+    asked: String,
+}
+
+impl LaneKey {
+    fn from_view(target: &TargetView<'_>, ingress: &'static str, asked: &str) -> Self {
+        Self {
+            protocol: target.protocol.to_owned(),
+            member: target.member.to_owned(),
+            base_path: target.base_path.to_owned(),
+            upstream: target.upstream.to_owned(),
+            provider: target.provider.to_owned(),
+            params_path: target.params.path.map(str::to_owned),
+            default_max_tokens: target.params.default_max_tokens,
+            reasoning: target.params.reasoning,
+            prompt_caching: target.params.prompt_caching,
+            context_max: target.params.context_max,
+            ingress,
+            asked: asked.to_owned(),
+        }
+    }
+
+    fn matches(&self, target: &TargetView<'_>, ingress: &'static str, asked: &str) -> bool {
+        self.ingress == ingress
+            && self.default_max_tokens == target.params.default_max_tokens
+            && self.reasoning == target.params.reasoning
+            && self.prompt_caching == target.params.prompt_caching
+            && self.context_max == target.params.context_max
+            && self.asked == asked
+            && self.member == target.member
+            && self.upstream == target.upstream
+            && self.protocol == target.protocol
+            && self.base_path == target.base_path
+            && self.params_path.as_deref() == target.params.path
+            && self.provider == target.provider
+    }
+}
+
+fn lane_key_hash(target: &TargetView<'_>, ingress: &'static str, asked: &str) -> u64 {
+    foldhash::fast::FixedState::default().hash_one((
+        target.protocol,
+        target.member,
+        target.base_path,
+        target.upstream,
+        target.provider,
+        target.params.path,
+        target.params.default_max_tokens,
+        target.params.reasoning,
+        target.params.prompt_caching,
+        target.params.context_max,
+        ingress,
+        asked,
+    ))
+}
+
+#[derive(Default)]
+struct LaneCacheInner {
+    buckets: foldhash::HashMap<u64, Vec<(LaneKey, Arc<Lane>)>>,
+    len: usize,
+}
+
+/// Per-instance bounded cache of parsed [`Lane`] configurations keyed by the full target inputs.
+/// Compares every key field byte-for-byte on lookup so one member can never read another's lane,
+/// and drops with the owning [`crate::Llm`] instance.
+#[derive(Default)]
+pub struct LaneCache {
+    inner: RwLock<LaneCacheInner>,
+}
+
+impl LaneCache {
+    /// Return a cached `Arc<Lane>` for `(target, ingress, asked)` or parse and cache it on a miss.
+    ///
+    /// # Errors
+    /// Propagates [`Unservable`] from [`of_target`]; failures are never cached.
+    pub fn get_or_build(
+        &self,
+        target: &TargetView<'_>,
+        ingress: &'static str,
+        asked: &str,
+    ) -> Result<Arc<Lane>, Unservable> {
+        let hash = lane_key_hash(target, ingress, asked);
+        {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(bucket) = guard.buckets.get(&hash) {
+                for (key, lane) in bucket {
+                    if key.matches(target, ingress, asked) {
+                        return Ok(Arc::clone(lane));
+                    }
+                }
+            }
+        }
+        let built = Arc::new(of_target(target, ingress, asked)?);
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(bucket) = guard.buckets.get(&hash) {
+            for (key, lane) in bucket {
+                if key.matches(target, ingress, asked) {
+                    return Ok(Arc::clone(lane));
+                }
+            }
+        }
+        if guard.len >= LANE_CACHE_CAP {
+            guard.buckets.clear();
+            guard.len = 0;
+        }
+        guard.buckets.entry(hash).or_default().push((
+            LaneKey::from_view(target, ingress, asked),
+            Arc::clone(&built),
+        ));
+        guard.len += 1;
+        Ok(built)
+    }
+}
+
 /// The one-lane tables an attempt is written from: the lane keyed by its member, and the instance's
 /// request-shaping defaults.
 #[must_use]
+#[cfg(test)]
 pub fn shaping_of(lane: Lane, settings: &Settings) -> Shaping {
     let mut lanes = BTreeMap::new();
     lanes.insert(lane.provider.clone(), lane);

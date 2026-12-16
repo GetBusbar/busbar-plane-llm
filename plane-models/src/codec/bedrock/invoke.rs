@@ -336,7 +336,7 @@ impl Transcoder {
                     return;
                 };
                 let kind = last_str(event.as_slice(), "type").unwrap_or_default();
-                if kind.contains(['\r', '\n']) {
+                if kind.is_empty() || kind.contains(['\r', '\n']) {
                     sse_error(
                         &mut self.framed,
                         "api_error",

@@ -33,26 +33,40 @@ pub struct Scratch {
 
 /// The members of `object` pushed on `entries` in name order, a repeated name's members in the
 /// order written; where they lie in `entries`.
+struct KeyOrd<'a>(&'a [u8]);
+impl PartialEq for KeyOrd<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for KeyOrd<'_> {}
+impl PartialOrd for KeyOrd<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for KeyOrd<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        Unescaped::of(self.0).cmp(Unescaped::of(other.0))
+    }
+}
+
 fn sort_run(object: &[u8], entries: &mut Vec<Entry>) -> Option<(usize, usize)> {
     let base = entries.len();
+    let mut ordered: std::collections::BTreeMap<KeyOrd<'_>, Entry> =
+        std::collections::BTreeMap::new();
     let walked = scan(object, 0, |m| {
-        let new = Entry {
-            key: (m.key_start, m.key_start + m.raw_key.len()),
-            value: (m.value_start, m.value_end),
-        };
-        // Ordered at insert by unescaped name; a repeated name goes after its earlier members, so
-        // those stay in the order written.
-        let at = base
-            + entries[base..].partition_point(|e| {
-                Unescaped::of(key_bytes(object, e)).cmp(Unescaped::of(key_bytes(object, &new)))
-                    != core::cmp::Ordering::Greater
-            });
-        entries.insert(at, new);
+        let key = (m.key_start, m.key_start + m.raw_key.len());
+        ordered.insert(
+            KeyOrd(&object[key.0..key.1]),
+            Entry {
+                key,
+                value: (m.value_start, m.value_end),
+            },
+        );
     });
-    if walked.is_none() {
-        entries.truncate(base);
-        return None;
-    }
+    walked?;
+    entries.extend(ordered.into_values());
     Some((base, entries.len()))
 }
 

@@ -19,7 +19,7 @@ pub struct Node<'a> {
 impl<'a> Node<'a> {
     /// The document's root, once the whole document reads as JSON within the depth bound.
     pub fn parse(doc: &'a [u8]) -> Option<Self> {
-        crate::codec::json::legacy::parse::<serde::de::IgnoredAny>(doc).ok()?;
+        crate::codec::json::parse::<serde::de::IgnoredAny>(doc).ok()?;
         let start = doc
             .iter()
             .position(|b| !b.is_ascii_whitespace())

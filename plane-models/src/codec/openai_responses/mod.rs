@@ -366,6 +366,7 @@ const STATUS_COMPLETED: &str = "completed";
 const STATUS_FAILED: &str = "failed";
 const STATUS_INCOMPLETE: &str = "incomplete";
 const STATUS_SEARCHING: &str = "searching";
+const COMPLETED_AT: &str = "completed_at";
 
 /// Output item `type` values on the `/v1/responses` wire.
 pub const ITEM_TYPE_FUNCTION_CALL: &str = keys::FUNCTION_CALL;
@@ -503,7 +504,7 @@ fn zero_responses_usage() -> Value {
 /// The request members a `Response` echoes (read by `fill_required_response_members`), and the
 /// `model` [`ResponsesWriter::carried_model`] falls back to; the streaming writer latches only these
 /// from the ingress body.
-const REQUEST_ECHO_MEMBERS: [&str; 8] = [
+const REQUEST_ECHO_MEMBERS: &[&str] = &[
     keys::MODEL,
     keys::INSTRUCTIONS,
     keys::TOOLS,
@@ -512,34 +513,52 @@ const REQUEST_ECHO_MEMBERS: [&str; 8] = [
     keys::METADATA,
     keys::TEMPERATURE,
     TOP_P,
+    keys::TEXT,
+    keys::TOP_LOGPROBS,
+    PREVIOUS_RESPONSE_ID,
+    "reasoning",
+    "max_output_tokens",
+    "max_tool_calls",
+    "safety_identifier",
+    "prompt_cache_key",
 ];
 
-/// Fill the members the spec marks required that the writer cannot derive from the IR: the
-/// request-echo fields (`instructions`, `tools`, `tool_choice`, `parallel_tool_calls`, `metadata`,
-/// `temperature`, `top_p`) and nullable `incomplete_details`. A sampling member (`temperature`,
-/// `top_p`) the caller did not echo is `unstated_sampling`: `None` writes `null` (the spec types
-/// both `number | null`), the truthful value when neither the caller nor the far end stated one.
+/// Complete the response resource's required members from the request and the gateway's defaults.
+/// A synthetic failure may have no sample at all and keeps unstated sampling values null.
 fn fill_required_response_members(
     obj: &mut Map,
     echo: Option<&Value>,
     unstated_sampling: Option<f64>,
+    host: &dyn crate::codec::cells::CodecHost,
+    full_resource: bool,
 ) {
-    let unstated = || unstated_sampling.map_or(Value::new(), |n| json!(n));
     let echoed = |key: &str| {
         echo.and_then(|e| e.get(key))
             .filter(|v| !v.is_null())
             .cloned()
     };
-    let defaults: [(&str, Value); 8] = [
+    let status = obj.get(&keys::STATUS).and_then(Value::as_str);
+    let unstated_sampling = unstated_sampling
+        .or_else(|| (echo.is_some() && status != Some(STATUS_FAILED)).then_some(1.0));
+    let unstated = || unstated_sampling.map_or(Value::new(), |n| json!(n));
+    let mut tools = echoed(keys::TOOLS).unwrap_or_else(|| json!([]));
+    if let Some(tools) = tools.as_array_mut().filter(|_| full_resource) {
+        for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
+            if tool.get(&keys::TYPE).and_then(Value::as_str) == Some(keys::FUNCTION) {
+                for key in [keys::DESCRIPTION, keys::PARAMETERS, keys::STRICT] {
+                    tool.entry(key).or_insert_with(Value::new);
+                }
+            }
+        }
+    }
+    let completed = status == Some(STATUS_COMPLETED);
+    let defaults = [
         (INCOMPLETE_DETAILS, Value::new()),
         (
             keys::INSTRUCTIONS,
             echoed(keys::INSTRUCTIONS).unwrap_or(Value::new()),
         ),
-        (
-            keys::TOOLS,
-            echoed(keys::TOOLS).unwrap_or_else(|| json!([])),
-        ),
+        (keys::TOOLS, tools),
         (
             keys::TOOL_CHOICE,
             echoed(keys::TOOL_CHOICE).unwrap_or_else(|| json!(keys::AUTO)),
@@ -560,6 +579,51 @@ fn fill_required_response_members(
     ];
     for (key, value) in defaults {
         obj.entry(key).or_insert(value);
+    }
+    // Preserve the released transport-abort frame, which has no generated response resource.
+    if !full_resource {
+        return;
+    }
+
+    let completion = if completed {
+        host.wall_clock_now()
+    } else {
+        None
+    };
+    let mut text = echoed(keys::TEXT)
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if let Some(text) = text.as_object_mut() {
+        text.entry(keys::FORMAT)
+            .or_insert_with(|| json!({ (keys::TYPE): keys::TEXT }));
+    }
+    let defaults = [
+        (COMPLETED_AT, json!(completion)),
+        (keys::TEXT, text),
+        (
+            keys::TOP_LOGPROBS,
+            echoed(keys::TOP_LOGPROBS).unwrap_or_else(|| json!(0)),
+        ),
+        ("truncation", json!("disabled")),
+        ("presence_penalty", json!(0)),
+        ("frequency_penalty", json!(0)),
+        (FIELD_STORE, Value::from(false)),
+        ("background", Value::from(false)),
+        (keys::SERVICE_TIER, json!("default")),
+    ];
+    for (key, value) in defaults {
+        obj.entry(key).or_insert(value);
+    }
+    for key in [
+        PREVIOUS_RESPONSE_ID,
+        "reasoning",
+        "max_output_tokens",
+        "max_tool_calls",
+        "safety_identifier",
+        "prompt_cache_key",
+    ] {
+        obj.entry(key)
+            .or_insert_with(|| echoed(key).unwrap_or_default());
     }
 }
 
@@ -1777,9 +1841,9 @@ impl ResponsesWriter {
     fn store_request_echo(&self, body: &Value) {
         let echo = body.is_object().then(|| {
             let mut members = Map::new();
-            for key in REQUEST_ECHO_MEMBERS {
+            for &key in REQUEST_ECHO_MEMBERS {
                 if let Some(value) = body.get(key) {
-                    members.insert(&key, value.clone());
+                    members.insert(key, value.clone());
                 }
             }
             Value::from(members)
@@ -2214,16 +2278,8 @@ impl ResponsesWriter {
 mod tests;
 
 #[cfg(test)]
-#[path = "tests/input_hardening_tests.rs"]
-mod input_hardening_tests;
-
-#[cfg(test)]
 #[path = "tests/field_carry_tests.rs"]
 mod field_carry_tests;
-
-#[cfg(test)]
-#[path = "tests/float_usage_tests.rs"]
-mod float_usage_tests;
 
 #[cfg(test)]
 #[path = "tests/annotation_stream_tests.rs"]
@@ -2240,10 +2296,6 @@ mod ir_slot_wiring_tests;
 #[cfg(test)]
 #[path = "tests/ir_round3_tests.rs"]
 mod ir_round3_tests;
-
-#[cfg(test)]
-#[path = "tests/usage_census_tests.rs"]
-mod usage_census_tests;
 
 #[cfg(test)]
 #[path = "tests/df_map_audit_tests.rs"]
@@ -2437,10 +2489,6 @@ fn wire_url_annotations(
         .filter_map(legacy::to_contract)
         .collect()
 }
-
-#[cfg(test)]
-#[path = "tests/number_lexeme_tests.rs"]
-mod number_lexeme_tests;
 
 // ---------------------------------------------------------------------------------------------------
 // Adapters between this dialect's tree code and the tree-free `slots.rs` (marked): a tree is written to

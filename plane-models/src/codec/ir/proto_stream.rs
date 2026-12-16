@@ -1423,8 +1423,7 @@ impl StreamTranslate {
             let edit = self.framing.same_proto_edit(data.as_bytes());
             if edit == SameProtoEdit::Keep
                 || (!reads
-                    && crate::codec::json::legacy::parse_str::<serde::de::IgnoredAny>(&data)
-                        .is_err())
+                    && crate::codec::json::parse_str::<serde::de::IgnoredAny>(&data).is_err())
             {
                 continue;
             }

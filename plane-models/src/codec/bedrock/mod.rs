@@ -2397,16 +2397,8 @@ fn write_stream_usage(
 mod tests;
 
 #[cfg(test)]
-#[path = "tests/input_hardening_tests.rs"]
-mod input_hardening_tests;
-
-#[cfg(test)]
 #[path = "tests/field_carry_tests.rs"]
 mod field_carry_tests;
-
-#[cfg(test)]
-#[path = "tests/usage_float_tests.rs"]
-mod usage_float_tests;
 
 #[cfg(test)]
 #[path = "tests/usage_census_tests.rs"]
@@ -2521,14 +2513,6 @@ fn wire_total(usage: &crate::codec::ir::IrUsage, classes: &[&str], whole: u64) -
 fn ser(value: &Value) -> serde_json::Value {
     legacy::from_contract(value).expect("the tree bridges")
 }
-
-#[cfg(test)]
-#[path = "tests/number_lexeme_tests.rs"]
-mod number_lexeme_tests;
-
-#[cfg(test)]
-#[path = "tests/bridge_number_tests.rs"]
-mod bridge_number_tests;
 
 #[cfg(test)]
 #[path = "tests/egress_depth_bound_tests.rs"]

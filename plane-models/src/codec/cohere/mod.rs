@@ -1633,10 +1633,6 @@ impl CohereWriter {
 mod tests;
 
 #[cfg(test)]
-#[path = "tests/input_hardening_tests.rs"]
-mod input_hardening_tests;
-
-#[cfg(test)]
 #[path = "tests/egress_media_regression_tests.rs"]
 mod egress_media_regression_tests;
 
@@ -1689,10 +1685,6 @@ mod citation_scaling_tests;
 #[path = "tests/wire_index_tests.rs"]
 mod wire_index_tests;
 
-#[cfg(test)]
-#[path = "tests/number_lexeme_tests.rs"]
-mod number_lexeme_tests;
-
 /// The IR's wire count of a usage class, as the plane's tree (the IR hands it as a serde tree: a bridge at
 /// that boundary, #13 F4 deletes it).
 fn wire_count(usage: &crate::codec::ir::IrUsage, class: &str, whole: u64) -> Value {
@@ -1707,10 +1699,6 @@ fn wire_total(usage: &crate::codec::ir::IrUsage, classes: &[&str], whole: u64) -
 #[cfg(test)]
 #[path = "tests/embedding_bytes_tests.rs"]
 mod embedding_bytes_tests;
-
-#[cfg(test)]
-#[path = "tests/bridge_number_tests.rs"]
-mod bridge_number_tests;
 
 #[cfg(test)]
 #[path = "tests/request_media_tests.rs"]

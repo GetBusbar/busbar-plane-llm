@@ -1424,20 +1424,12 @@ mod tests;
 mod text_chunk_tests;
 
 #[cfg(test)]
-#[path = "tests/input_hardening_tests.rs"]
-mod input_hardening_tests;
-
-#[cfg(test)]
 #[path = "tests/audio_format_regression_tests.rs"]
 mod audio_format_regression_tests;
 
 #[cfg(test)]
 #[path = "tests/field_carry_tests.rs"]
 mod field_carry_tests;
-
-#[cfg(test)]
-#[path = "tests/float_usage_tests.rs"]
-mod float_usage_tests;
 
 #[cfg(test)]
 #[path = "tests/ir_mapping_tests.rs"]
@@ -1450,10 +1442,6 @@ mod ir_slot_wiring_tests;
 #[cfg(test)]
 #[path = "tests/ir_round3_tests.rs"]
 mod ir_round3_tests;
-
-#[cfg(test)]
-#[path = "tests/usage_census_tests.rs"]
-mod usage_census_tests;
 
 #[cfg(test)]
 #[path = "tests/df_map_audit_tests.rs"]
@@ -1504,7 +1492,3 @@ const TRANSCRIPT: &str = "transcript";
 #[cfg(test)]
 #[path = "tests/audit_tool_controls_tests.rs"]
 mod audit_tool_controls_tests;
-
-#[cfg(test)]
-#[path = "tests/number_lexeme_tests.rs"]
-mod number_lexeme_tests;

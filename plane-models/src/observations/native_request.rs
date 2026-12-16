@@ -134,7 +134,7 @@ pub fn prepare_create(
     } else {
         // The selected model is encoded on the thread's stage and spliced from there.
         crate::codec::wire::stage::with_stage(|encoded| {
-            crate::codec::json::legacy::write_into(encoded, &lane.wire_model());
+            crate::codec::json::write_into(encoded, &lane.wire_model());
             if encoded.is_empty() {
                 return Err("cannot encode selected native model");
             }

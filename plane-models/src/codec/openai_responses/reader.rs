@@ -301,6 +301,16 @@ impl ProtocolReader for ResponsesReader {
         self.read_response_shared(host, body)
     }
 
+    fn read_response_validated(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        body: &[u8],
+        doc: crate::codec::wire::Raw<'_>,
+    ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
+        self.answer_in_place(body, doc)
+            .map_err(crate::codec::proto_codec::BodyRefused::Ir)
+    }
+
     /// IR-18: a reasoning item's `encrypted_content` on the Responses wire is OpenAI-minted.
     fn stream_signature_origin(
         &self,
@@ -1844,7 +1854,3 @@ impl ResponsesReader {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "tests/unreadable_count_refusal_tests.rs"]
-mod unreadable_count_refusal_tests;

@@ -6,14 +6,20 @@
 
 use crate::codec::ir::rerank::RerankResult;
 use crate::codec::keys;
-use crate::codec::wire::{Json, Kind};
+use crate::codec::wire::{DynJson, Json, Kind};
 use serde_json::Value;
 
 /// A ranked text as the wire states it: a bare string, or a `{text}` object.
-fn text_of<'a, J: Json<'a>>(v: J) -> Option<String> {
-    v.text()
-        .or_else(|| v.member(keys::TEXT).and_then(Json::text))
-        .map(std::borrow::Cow::into_owned)
+#[inline(never)]
+fn text_of_dyn(v: &dyn DynJson<'_>) -> Option<String> {
+    if let Some(t) = v.text() {
+        return Some(t.into_owned());
+    }
+    let mut found = None;
+    v.with_member(keys::TEXT, &mut |child| {
+        found = child.text().map(std::borrow::Cow::into_owned);
+    });
+    found
 }
 
 /// `documents[]` -> texts in the original order, appended to `out` (the IR's own list). A malformed
@@ -22,13 +28,32 @@ pub fn read_documents<'a, J: Json<'a>>(
     v: Option<J>,
     out: &mut Vec<String>,
 ) -> Result<(), &'static str> {
+    read_documents_dyn(v.as_ref().map(|x| x as &dyn DynJson<'a>), out)
+}
+
+#[inline(never)]
+fn read_documents_dyn(
+    v: Option<&dyn DynJson<'_>>,
+    out: &mut Vec<String>,
+) -> Result<(), &'static str> {
     let entries = v
         .filter(|v| v.kind() == Kind::Array)
         .ok_or("rerank documents must be an array")?;
-    for entry in entries.elems() {
-        out.push(text_of(entry).ok_or("rerank document must be text or a text object")?);
+    let mut err = None;
+    entries.for_each_elem_while(&mut |entry| match text_of_dyn(entry) {
+        Some(text) => {
+            out.push(text);
+            true
+        }
+        None => {
+            err = Some("rerank document must be text or a text object");
+            false
+        }
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Read every ranked result into `out` (the IR's own list), refusing malformed entries instead of
@@ -37,33 +62,61 @@ pub fn read_results<'a, J: Json<'a>>(
     v: Option<J>,
     out: &mut Vec<RerankResult>,
 ) -> Result<(), &'static str> {
+    read_results_dyn(v.as_ref().map(|x| x as &dyn DynJson<'a>), out)
+}
+
+#[inline(never)]
+fn read_results_dyn(
+    v: Option<&dyn DynJson<'_>>,
+    out: &mut Vec<RerankResult>,
+) -> Result<(), &'static str> {
     let entries = v
         .filter(|v| v.kind() == Kind::Array)
         .ok_or("rerank results must be an array")?;
-    for entry in entries.elems() {
-        let index = entry
-            .member(keys::INDEX)
-            .and_then(Json::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or("rerank result requires an integer index")?;
-        let relevance_score = entry
-            .member(keys::RELEVANCE_SCORE)
-            .and_then(Json::as_f64)
-            .ok_or("rerank result requires a numeric relevance_score")?;
-        let document = match entry.member(keys::DOCUMENT) {
-            None => None,
-            Some(document) if document.kind() == Kind::Null => None,
-            Some(document) => Some(
-                text_of(document).ok_or("rerank result document must be text or a text object")?,
-            ),
+    let mut err = None;
+    entries.for_each_elem_while(&mut |entry| {
+        let mut index = None;
+        entry.with_member(keys::INDEX, &mut |v| {
+            index = v.as_u64().and_then(|n| usize::try_from(n).ok());
+        });
+        let Some(index) = index else {
+            err = Some("rerank result requires an integer index");
+            return false;
         };
+        let mut relevance_score = None;
+        entry.with_member(keys::RELEVANCE_SCORE, &mut |v| {
+            relevance_score = v.as_f64();
+        });
+        let Some(relevance_score) = relevance_score else {
+            err = Some("rerank result requires a numeric relevance_score");
+            return false;
+        };
+        let mut document = None;
+        let mut doc_err = false;
+        entry.with_member(keys::DOCUMENT, &mut |doc| {
+            if doc.kind() == Kind::Null {
+                return;
+            }
+            match text_of_dyn(doc) {
+                Some(text) => document = Some(text),
+                None => doc_err = true,
+            }
+        });
+        if doc_err {
+            err = Some("rerank result document must be text or a text object");
+            return false;
+        }
         out.push(RerankResult {
             index,
             relevance_score,
             document,
         });
+        true
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Search units are independent of the ranked payload. Keep them readable even when a malformed

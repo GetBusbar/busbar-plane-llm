@@ -744,23 +744,30 @@ impl Blocks {
     /// `None` when it models it, or when `block` is not an object at all (wrong-typed input the
     /// reader refuses in its own error envelope). A keyed block's kind is its least member name
     /// that is no companion (the first a tree held, in name order).
-    fn unmodelled_kind<'a, J: crate::codec::wire::Json<'a>>(
+    #[inline(never)]
+    fn unmodelled_kind_dyn<'a>(
         &self,
-        block: J,
+        block: &dyn crate::codec::wire::DynJson<'a>,
     ) -> Option<Cow<'a, str>> {
         if block.kind() != crate::codec::wire::Kind::Object {
             return None;
         }
         match self.tag {
-            Some(tag) => match block.member(tag).and_then(J::text) {
-                Some(kind) if self.modelled.contains(&kind.as_ref()) => None,
-                Some(kind) => Some(kind),
-                None => Some(Cow::Borrowed("")),
-            },
+            Some(tag) => {
+                let mut found = None;
+                block.with_member(tag, &mut |member| {
+                    found = member.text();
+                });
+                match found {
+                    Some(kind) if self.modelled.contains(&kind.as_ref()) => None,
+                    Some(kind) => Some(kind),
+                    None => Some(Cow::Borrowed("")),
+                }
+            }
             None => {
                 let mut modelled = false;
                 let mut least: Option<Cow<'a, str>> = None;
-                block.members(|key, _| {
+                block.for_each_member(&mut |key, _| {
                     if self.modelled.contains(&key.as_ref()) {
                         modelled = true;
                     } else if !self.companions.contains(&key.as_ref())
@@ -780,17 +787,22 @@ impl Blocks {
 
     /// Whether the reader models `block`.
     pub fn models<'a, J: crate::codec::wire::Json<'a>>(&self, block: J) -> bool {
-        self.unmodelled_kind(block).is_none()
+        self.unmodelled_kind_dyn(&block).is_none()
     }
 
     /// The notation-A path of every block kind in `body` the reader does not model, each once, in
     /// the order met: `messages[].content[].type=document`, or `contents[].parts[].toolCall` for a
     /// keyed block.
     pub fn unmodelled<'a, J: crate::codec::wire::Json<'a>>(&self, body: J) -> Vec<String> {
+        self.unmodelled_dyn(&body)
+    }
+
+    #[inline(never)]
+    fn unmodelled_dyn(&self, body: &dyn crate::codec::wire::DynJson<'_>) -> Vec<String> {
         let at = self.at.join(".");
         let mut out = Paths::default();
-        visit(body, self.at, &mut |block| {
-            if let Some(kind) = self.unmodelled_kind(block) {
+        visit_dyn(body, self.at, &mut |block| {
+            if let Some(kind) = self.unmodelled_kind_dyn(block) {
                 match self.tag {
                     Some(_) if kind.is_empty() => {
                         out.push(&at);
@@ -806,29 +818,32 @@ impl Blocks {
 }
 
 /// Visit matching blocks without retaining an input-sized intermediate collection.
-fn visit<'a, J: crate::codec::wire::Json<'a>>(
-    v: J,
+#[inline(never)]
+fn visit_dyn<'a>(
+    v: &dyn crate::codec::wire::DynJson<'a>,
     at: &[&str],
-    f: &mut impl FnMut(J) -> bool,
+    f: &mut dyn FnMut(&dyn crate::codec::wire::DynJson<'a>) -> bool,
 ) -> bool {
     let Some((step, rest)) = at.split_first() else {
         return f(v);
     };
+    let mut keep_going = true;
     match step.strip_suffix("[]") {
         Some(key) => {
-            for item in v.member(key).into_iter().flat_map(J::elems) {
-                if !visit(item, rest, f) {
-                    return false;
-                }
-            }
+            v.with_member(key, &mut |list| {
+                list.for_each_elem_while(&mut |item| {
+                    keep_going = visit_dyn(item, rest, f);
+                    keep_going
+                });
+            });
         }
         None => {
-            if let Some(inner) = v.member(step) {
-                return visit(inner, rest, f);
-            }
+            v.with_member(step, &mut |inner| {
+                keep_going = visit_dyn(inner, rest, f);
+            });
         }
     }
-    true
+    keep_going
 }
 
 /// The warn of a request block the far end's dialect has no form for.
@@ -849,7 +864,16 @@ pub fn note_unmodelled_blocks<'a, J: crate::codec::wire::Json<'a>>(
     body: J,
     message: &'static str,
 ) {
-    for path in grammar.iter().flat_map(|g| g.unmodelled(body)) {
+    note_unmodelled_blocks_dyn(grammar, &body, message);
+}
+
+#[inline(never)]
+fn note_unmodelled_blocks_dyn(
+    grammar: &[Blocks],
+    body: &dyn crate::codec::wire::DynJson<'_>,
+    message: &'static str,
+) {
+    for path in grammar.iter().flat_map(|g| g.unmodelled_dyn(body)) {
         note(Dropped::new(
             path,
             &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,

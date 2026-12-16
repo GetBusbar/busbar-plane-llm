@@ -167,7 +167,7 @@ pub fn relay(
 /// and the far end's own message (else the generic one); within one, verbatim.
 /// `retry_after_s` is forwarded as a `Retry-After` header on cross-dialect responses.
 #[must_use]
-pub fn client_fault(
+fn client_fault(
     host: &dyn crate::codec::cells::CodecHost,
     ingress: &str,
     egress: &str,

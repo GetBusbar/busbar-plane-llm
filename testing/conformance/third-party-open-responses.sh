@@ -16,12 +16,12 @@
 # product-suites.tsv llm-open-responses, the claimed surface of owner ruling D1; the gate row states the same in
 # suites.tsv), passed verbatim as the runner's own --filter. `-` runs every test the runner has. The launcher keeps no
 # id list of its own; the runner's ids are written to ids.tsv from its own source.
-# Legs, run once, each its own count: CONTROL (the runner against the beranekio mockserver directly), NEGATIVE CONTROL
+# Legs, run once, each its own count: CONTROL (the runner against the independent Open Responses echo server), NEGATIVE CONTROL
 # (a peer answering 404 to every call, which must grade red), SUBJECT SAME-DIALECT (Busbar whose provider speaks
-# `protocol: responses`, the mockserver upstream) and SUBJECT TRANSLATED (Busbar whose provider speaks `protocol:
+# `protocol: responses`, the echo server upstream) and SUBJECT TRANSLATED (Busbar whose provider speaks `protocol:
 # openai`, Chat Completions, the same mockserver upstream). If the mockserver is itself not green under the runner the
 # suite has NO control: the verdict says unarmed (not-run), and a test red on both control and subject is the
-# mockserver's or the judge's, listed as such in blame.tsv; a test red on the subject only is Busbar's.
+# reference's or the judge's, listed as such in blame.tsv; a test red on the subject only is Busbar's.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$here/third-party-lib.sh"
@@ -72,7 +72,7 @@ awk '/^    id: "/ { gsub(/.*id: "|",?$/, ""); id = $0 } /^    name: "/ { n = $0;
 tp_selection open-responses
 
 DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); UP=$((TP_PORT_BASE + 2)); PEER=$((TP_PORT_BASE + 3))
-DATA2=$((TP_PORT_BASE + 4)); ADMIN2=$((TP_PORT_BASE + 5))
+DATA2=$((TP_PORT_BASE + 4)); ADMIN2=$((TP_PORT_BASE + 5)); REFERENCE=$((TP_PORT_BASE + 6))
 
 leg() { # leg <name> <base url> <key>: the runner's own command, one run
   # the key through the runner's own OPENRESPONSES_API_KEY, never as a command-line flag: `bun run` echoes the script line and its
@@ -95,16 +95,20 @@ leg() { # leg <name> <base url> <key>: the runner's own command, one run
 
 tp_beranekio
 tp_beranekio_mock "$UP"
-leg control "http://127.0.0.1:$UP/v1" fixture-only
+[ -x "$O/reference" ] || tp_die "the Open Responses reference server is not staged"
+"$O/reference" -addr "127.0.0.1:$REFERENCE" > "$CONFORMANCE_OUT/reference.log" 2>&1 &
+TP_PIDS="$TP_PIDS $!"
+tp_wait_http "http://127.0.0.1:$REFERENCE/v1/responses" 30 || tp_die "the Open Responses reference server did not come up"
+leg control "http://127.0.0.1:$REFERENCE/v1" fixture-only
 tp_nginx_404 "$PEER"
 leg negative "http://127.0.0.1:$PEER/v1" fixture-only
 
-subject() { # subject <leg name> <engine name> <data> <admin> <provider protocol>
+subject() { # subject <leg name> <engine name> <data> <admin> <provider protocol> <upstream port>
   tp_pools upstream gpt-4o-mini
   tp_engine "$2" "$3" "$4" \
     "upstream:
   protocol: $5
-  base_url: \"http://127.0.0.1:$UP\"
+  base_url: \"http://127.0.0.1:$6\"
   error_map: {}" \
     "providers:
   upstream:
@@ -116,17 +120,18 @@ $TP_POOLS"
   docker logs "tp-engine-$2-$3" > "$CONFORMANCE_OUT/engine-$2.log" 2>&1 || true
   if grep -rqF "$KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "the caller key appears in a log"; fi
 }
-subject same same "$DATA" "$ADMIN" responses
-subject xlate xlate "$DATA2" "$ADMIN2" openai
+subject same same "$DATA" "$ADMIN" responses "$REFERENCE"
+subject xlate xlate "$DATA2" "$ADMIN2" openai "$UP"
 
 # blame: a test red on a subject is Busbar's unless it is red on the control too (the mockserver's or the judge's)
 : > "$CONFORMANCE_OUT/blame.tsv"
 for s in same xlate; do
-  grep -P '^fail\t' "$CONFORMANCE_OUT/$s.tests.tsv" | while IFS=$'\t' read -r _ id nm; do
+  while IFS=$'\t' read -r result id nm; do
+    [ "$result" = fail ] || continue
     if grep -qP "^pass\t$id\t" "$CONFORMANCE_OUT/control.tests.tsv"; then who=busbar-plane-models
-    else who="not busbar: also red on the control (the beranekio mockserver or the judge)"; fi
+    else who="not busbar: also red on the control (the reference or the judge)"; fi
     printf '%s\t%s\t%s\t%s\n' "$s" "$id" "$nm" "$who"
-  done >> "$CONFORMANCE_OUT/blame.tsv"
+  done < "$CONFORMANCE_OUT/$s.tests.tsv" >> "$CONFORMANCE_OUT/blame.tsv"
 done
 busbar_red=$(grep -c 'busbar-plane-models$' "$CONFORMANCE_OUT/blame.tsv" || true)
 red_ids=$(cut -f1,2 "$CONFORMANCE_OUT/blame.tsv" | tr '\t' ':' | paste -sd, - | tr -d '"')
@@ -134,17 +139,27 @@ selected=${CONFORMANCE_SELECTION:--}
 
 # the gate's report: the runner's own counts of both subjects (same-dialect and translated) and both controls
 if [ "$control_F" -eq 0 ] && [ "$control_S" -eq 0 ]; then control_state=$(tp_control_state "$control_P" "$control_F" "$control_T"); else control_state=fail; fi
+# The runner's in-process schema fixture must pass if selected. Every server-dependent row of the
+# negative peer must fail. Both kinds of row stay in the judge's run and in its recorded counts.
+local_case=response-output-phase-schema
+local_passes=$(awk -F '\t' -v id="$local_case" '$1 == "pass" && $2 == id { n++ } END { print n + 0 }' "$CONFORMANCE_OUT/negative.tests.tsv")
+local_expected=0
+if [ "$selected" = - ] || [[ ",${selected#select=}," == *",$local_case,"* ]]; then local_expected=1; fi
+negative_state=not-red
+if [ "$local_passes" -eq "$local_expected" ] && [ "$negative_S" -eq 0 ]; then
+  negative_state=$(tp_negative_state "$((negative_P - local_passes))" "$negative_F" "$((negative_T - local_passes))")
+fi
 tp_report openresponses/openresponses "$OR_REF" "$OR_REF" \
   "$((same_P + xlate_P))" "$((same_F + xlate_F))" "$((same_S + xlate_S))" "$((same_T + xlate_T))" \
-  "$control_state" "$(tp_negative_state "$negative_P" "$negative_F" "$negative_T")"
+  "$control_state" "$negative_state"
 
 armed=true; { [ "$control_F" -ne 0 ] || [ "$control_P" -eq 0 ] || [ "$control_S" -ne 0 ]; } && armed=false
-if [ "$negative_P" -ne 0 ]; then
-  tp_verdict fail true "the negative control (a peer answering 404) was not red: $negative_P passed"
+if [ "$negative_state" != graded-red ]; then
+  tp_verdict fail true "the negative control (a peer answering 404) did not fail every server-dependent case"
 elif [ "$same_F" -ne 0 ] || [ "$xlate_F" -ne 0 ] || [ "$same_T" -eq 0 ] || [ "$xlate_T" -eq 0 ] || [ "$same_S" -ne 0 ] || [ "$xlate_S" -ne 0 ]; then
   tp_verdict fail "$armed" "Open Responses compliance, selection $selected: same-dialect $same_P of $same_T passed, translated $xlate_P of $xlate_T passed, control $control_P of $control_T; red (leg:id): $red_ids; see blame.tsv"
 elif [ "$armed" = false ]; then
-  tp_verdict not-run false "subjects pass ($same_P of $same_T same-dialect, $xlate_P of $xlate_T translated) but the beranekio mockserver is not green under the runner ($control_P of $control_T), so there is no control leg"
+  tp_verdict not-run false "subjects pass ($same_P of $same_T same-dialect, $xlate_P of $xlate_T translated) but the reference is not green under the runner ($control_P of $control_T), so there is no control leg"
 else
   tp_verdict pass true "Open Responses compliance, selection $selected: same-dialect $same_P of $same_T, translated $xlate_P of $xlate_T, control $control_P of $control_T"
 fi

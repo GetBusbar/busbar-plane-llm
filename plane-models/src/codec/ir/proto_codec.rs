@@ -132,12 +132,15 @@ impl Frames {
         self.spans.clear();
     }
 
-    /// Append one frame named `event` whose data `write` writes onto the buffer it is handed.
-    pub fn push(&mut self, event: &str, write: impl FnOnce(&mut Vec<u8>)) {
+    #[inline(never)]
+    fn begin_frame(&mut self, event: &str) -> (usize, usize) {
         let start = self.bytes.len();
         self.bytes.extend_from_slice(event.as_bytes());
-        let name_end = self.bytes.len();
-        write(&mut self.bytes);
+        (start, self.bytes.len())
+    }
+
+    #[inline(never)]
+    fn end_frame(&mut self, start: usize, name_end: usize) {
         self.spans.push(FrameSpan {
             start,
             name_end,
@@ -145,8 +148,16 @@ impl Frames {
         });
     }
 
+    /// Append one frame named `event` whose data `write` writes onto the buffer it is handed.
+    pub fn push(&mut self, event: &str, write: impl FnOnce(&mut Vec<u8>)) {
+        let (start, name_end) = self.begin_frame(event);
+        write(&mut self.bytes);
+        self.end_frame(start, name_end);
+    }
+
     /// Append one frame whose data is a shared tree, written as the SSE framer writes it (the tree
     /// bridge; a writer that writes bytes calls [`Self::push`]).
+    #[inline(never)]
     pub fn push_tree(&mut self, event: &str, data: &serde_json::Value) {
         self.push(event, |out| {
             crate::codec::json::legacy::write_into(out, data)
@@ -215,6 +226,22 @@ pub fn request_trees(body: &[u8]) -> Option<(crate::codec::json::Value, serde_js
 /// document handed to [`ProtocolReader::read_request_doc`] with that tree kept as the bridge tree.
 ///
 /// # Errors
+#[cold]
+#[inline(never)]
+fn parse_request_tree(
+    body: &[u8],
+) -> Result<
+    (
+        crate::codec::wire::Raw<'_>,
+        std::sync::OnceLock<Option<serde_json::Value>>,
+    ),
+    BodyRefused,
+> {
+    let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
+    let raw = crate::codec::wire::document(body).map_err(BodyRefused::Document)?;
+    Ok((raw, std::sync::OnceLock::from(Some(tree))))
+}
+
 /// As [`ProtocolReader::read_request_body`].
 #[cold]
 #[inline(never)]
@@ -222,12 +249,28 @@ pub fn read_request_tree<R: ProtocolReader + ?Sized>(
     reader: &R,
     body: &[u8],
 ) -> Result<crate::codec::ir::IrRequest, BodyRefused> {
-    let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
-    let raw = crate::codec::wire::document(body).map_err(BodyRefused::Document)?;
-    let cell = std::sync::OnceLock::from(Some(tree));
+    let (raw, cell) = parse_request_tree(body)?;
     reader
         .read_request_doc(Doc::new(raw, &cell))
         .map_err(BodyRefused::Ir)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_response_tree(body: &[u8]) -> Result<TreeCell, BodyRefused> {
+    let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
+    Ok(TreeCell::from(tree))
+}
+
+#[cold]
+#[inline(never)]
+fn answer_doc_from_cell<'a>(body: &'a [u8], cell: &'a TreeCell) -> AnswerDoc<'a> {
+    AnswerDoc::read(body, cell).unwrap_or(AnswerDoc {
+        raw: crate::codec::wire::Raw::new(body),
+        bytes: body,
+        mask: None,
+        tree: cell,
+    })
 }
 
 /// [`ProtocolReader::read_response_answer`]'s default (and [`ProtocolReader::read_response_body`]'s
@@ -245,14 +288,8 @@ pub fn read_response_tree<R: ProtocolReader + ?Sized>(
     host: &dyn crate::codec::cells::CodecHost,
     body: &[u8],
 ) -> Result<crate::codec::ir::IrResponse, BodyRefused> {
-    let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
-    let cell = TreeCell::from(tree);
-    let answer = AnswerDoc::read(body, &cell).unwrap_or(AnswerDoc {
-        raw: crate::codec::wire::Raw::new(body),
-        bytes: body,
-        mask: None,
-        tree: &cell,
-    });
+    let cell = parse_response_tree(body)?;
+    let answer = answer_doc_from_cell(body, &cell);
     reader
         .read_response_doc(host, answer)
         .map_err(BodyRefused::Ir)
@@ -271,19 +308,12 @@ pub fn bridge_doc_bytes(doc: Doc<'_>) -> Option<Vec<u8>> {
 /// The most the answer bridge's buffer keeps between answers.
 const BRIDGE_KEEP: usize = 1 << 20;
 
-/// The operation bridge (`OperationHandler::read_response_doc`'s default; Stage B: native): `read`
-/// is handed the answer's bridge tree written as `serde_json` writes it, the bytes the operation's
-/// reader was handed before. The bytes are written into this thread's bridge buffer, reused across
-/// answers and cleared per use, so the bridge grows no fresh buffer per answer.
-///
-/// # Errors
-/// The serializer's refusal text.
 #[cold]
 #[inline(never)]
-pub fn read_bridge_answer<R>(
+fn with_bridge_answer_bytes(
     answer: AnswerDoc<'_>,
-    read: impl FnOnce(&[u8]) -> R,
-) -> Result<R, String> {
+    read: &mut dyn FnMut(&[u8]),
+) -> Result<(), String> {
     thread_local! {
         static BRIDGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
     }
@@ -298,6 +328,27 @@ pub fn read_bridge_answer<R>(
         BRIDGE.set(bytes);
     }
     answered
+}
+
+/// The operation bridge (`OperationHandler::read_response_doc`'s default; Stage B: native): `read`
+/// is handed the answer's bridge tree written as `serde_json` writes it, the bytes the operation's
+/// reader was handed before. The bytes are written into this thread's bridge buffer, reused across
+/// answers and cleared per use, so the bridge grows no fresh buffer per answer.
+///
+/// # Errors
+/// The serializer's refusal text.
+pub fn read_bridge_answer<R>(
+    answer: AnswerDoc<'_>,
+    read: impl FnOnce(&[u8]) -> R,
+) -> Result<R, String> {
+    let mut read = Some(read);
+    let mut out = None;
+    with_bridge_answer_bytes(answer, &mut |bytes| {
+        if let Some(f) = read.take() {
+            out = Some(f(bytes));
+        }
+    })?;
+    Ok(out.expect("bridge callback ran once"))
 }
 
 /// Test-only: a test's answer tree as the bytes and kept bridge tree an [`AnswerDoc`] reads.
@@ -324,10 +375,8 @@ fn tree_view_frame(data: &serde_json::Value) -> (String, TreeCell) {
 /// reads as its tree read reads it.
 #[must_use]
 pub fn answer_document(body: &[u8]) -> Option<crate::codec::wire::Raw<'_>> {
-    if !crate::codec::wire::scan::valid(body) {
-        return None;
-    }
-    crate::codec::wire::document(body).ok()
+    let (start, end) = crate::codec::wire::scan::valid_span(body)?;
+    Some(crate::codec::wire::Raw::new(&body[start..end]))
 }
 
 /// SR5 ASK-1: one value of an answer, read where it lies (a span of [`answer_document`]) or in the
@@ -732,8 +781,6 @@ pub enum RewriteOutcome {
 /// shared tree and the reply's `messages`/`tools` read as trees, `apply` edits the body's members
 /// in place, and every member it changed or removed is spliced into the caller's bytes in `out`
 /// (the members it left alone keep their bytes).
-#[cold]
-#[inline(never)]
 pub fn rewrite_by_tree(
     body: Doc<'_>,
     messages: Option<crate::codec::wire::Raw<'_>>,
@@ -744,6 +791,28 @@ pub fn rewrite_by_tree(
         &[serde_json::Value],
         &[serde_json::Value],
     ) -> bool,
+) -> RewriteOutcome {
+    let mut apply = Some(apply);
+    rewrite_by_tree_dyn(body, messages, tools, out, &mut |obj, m, t| {
+        apply.take().is_some_and(|f| f(obj, m, t))
+    })
+}
+
+type TreeApply<'a> = dyn FnMut(
+        &mut serde_json::Map<String, serde_json::Value>,
+        &[serde_json::Value],
+        &[serde_json::Value],
+    ) -> bool
+    + 'a;
+
+#[cold]
+#[inline(never)]
+fn rewrite_by_tree_dyn(
+    body: Doc<'_>,
+    messages: Option<crate::codec::wire::Raw<'_>>,
+    tools: Option<crate::codec::wire::Raw<'_>>,
+    out: &mut Vec<u8>,
+    apply: &mut TreeApply<'_>,
 ) -> RewriteOutcome {
     use busbar_plugin_sdk::spans;
     let list = |items: Option<crate::codec::wire::Raw<'_>>| match items {
@@ -805,6 +874,11 @@ pub fn rewrite_member_into(
 ) -> RewriteOutcome {
     out.clear();
     write(out);
+    finish_rewrite_member(body, key, out)
+}
+
+#[inline(never)]
+fn finish_rewrite_member(body: Doc<'_>, key: &str, out: &mut Vec<u8>) -> RewriteOutcome {
     let value = core::mem::take(out);
     let value = value.as_slice();
     let raw = body.raw();
@@ -909,7 +983,7 @@ fn rewrite_model_in_tree(body: &mut serde_json::Value, model: &str) -> bool {
         if obj.get("model").and_then(|m| m.as_str()) == Some(model) {
             return false;
         }
-        obj.insert("model".to_string(), serde_json::json!(model));
+        obj.insert("model".to_string(), serde_json::Value::from(model));
         return true;
     }
     false
@@ -1198,6 +1272,20 @@ pub trait ProtocolReader: Send + Sync {
         body: &[u8],
     ) -> Result<crate::codec::ir::IrResponse, BodyRefused> {
         read_response_tree(self, host, body)
+    }
+
+    /// Read a whole response whose bytes were already accepted by [`crate::codec::wire::scan::valid_span`],
+    /// taking its trimmed [`crate::codec::wire::Raw`] document directly so the body is not scanned twice.
+    ///
+    /// # Errors
+    /// As [`Self::read_response_answer`].
+    fn read_response_validated(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        body: &[u8],
+        _doc: crate::codec::wire::Raw<'_>,
+    ) -> Result<crate::codec::ir::IrResponse, BodyRefused> {
+        self.read_response_answer(host, body)
     }
 
     // --------------------------------------------------------------------------------------------

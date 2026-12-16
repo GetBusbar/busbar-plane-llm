@@ -301,3 +301,23 @@ mod usage_tap_count_tests;
 #[cfg(test)]
 #[path = "tests/wire_tests.rs"]
 mod wire_tests;
+
+#[cfg(test)]
+#[path = "tests/number_lexeme_matrix_tests.rs"]
+mod number_lexeme_matrix_tests;
+
+#[cfg(test)]
+#[path = "tests/input_hardening_matrix_tests.rs"]
+mod input_hardening_matrix_tests;
+
+#[cfg(test)]
+#[path = "tests/float_usage_matrix_tests.rs"]
+mod float_usage_matrix_tests;
+
+#[cfg(test)]
+#[path = "tests/unreadable_count_refusal_matrix_tests.rs"]
+mod unreadable_count_refusal_matrix_tests;
+
+#[cfg(test)]
+#[path = "tests/openai_family_usage_census_tests.rs"]
+mod openai_family_usage_census_tests;
