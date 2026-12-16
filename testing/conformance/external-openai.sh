@@ -64,7 +64,7 @@ streams:
   session:
     model: $RT_MODEL" \
   -e CONFORMANCE_FIXTURE_KEY=fixture-only
-KEY=$(tp_mint "$ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$TP_GRANT],\"allowed_streams\":[\"$RT_MODEL\"]}")
+KEY=$(tp_mint "$ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[\"*\"],\"allowed_streams\":[\"$RT_MODEL\"]}")
 [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
 leg subject "http://127.0.0.1:$DATA/v1" "$KEY"
 tp_report beranekio/openai-compatibility-tester 65fbb9b8 "$TP_BERANEKIO_REF" \
