@@ -126,6 +126,10 @@ tp_plugins() { # tp_plugins <engine dir>: the packs the job hands over, staged i
     TP_PLUGINS="$TP_PLUGINS
     - { url: \"https://conformance.forge.example/plugins/${f##*/}\", sha256: \"$sum\" }"
   done
+  TP_PLUGINS="$TP_PLUGINS
+secrets:
+  file: { module: file }
+  env: { module: env }"
 }
 
 tp_engine() { # tp_engine <name> <data port> <admin port> <providers.yaml text> <settings blocks text> [-e VAR=value ...]
