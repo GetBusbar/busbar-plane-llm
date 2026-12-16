@@ -47,8 +47,8 @@ fn rows() -> Vec<(String, String)> {
         .collect();
     assert_eq!(
         rows.len(),
-        7,
-        "the plane's suites.tsv has seven rows (llm-openai-sdk is an integration suite, owner Q2)"
+        2,
+        "the plane's suites.tsv has two gate rows (product suites run in conformance-suites, owner #14; llm-openai-sdk is an integration suite, owner Q2)"
     );
     rows
 }
@@ -326,24 +326,16 @@ fn the_rows_selection_cell_becomes_the_judges_own_selection_argument() {
 fn every_gate_row_with_a_selecting_judge_states_its_selection() {
     let table = launcher("suites.tsv");
     for file in SELECTING {
-        let row = table
+        let Some(row) = table
             .lines()
             .find(|l| !l.starts_with('#') && l.ends_with(file))
-            .unwrap_or_else(|| panic!("suites.tsv has a row for {file}"));
+        else {
+            continue;
+        };
         let cmd = row.split_once('\t').expect("id TAB command").1;
         assert!(
             cmd.starts_with("CONFORMANCE_SELECTION="),
             "{file}: the gate row runs the judge with no stated selection: {cmd}"
-        );
-    }
-    // the beranekio rows run the tester's own full preset, as the product row llm-openai does
-    for file in ["external-openai.sh", "third-party-realtime.sh"] {
-        assert!(
-            table
-                .lines()
-                .any(|l| l.ends_with(file)
-                    && l.contains("\tCONFORMANCE_SELECTION=preset=full bash ")),
-            "{file}: the gate row runs the tester's own `full` preset"
         );
     }
 }
