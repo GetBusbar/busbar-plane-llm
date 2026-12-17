@@ -2016,10 +2016,11 @@ fn inject_stream_usage(
     body_is_json: bool,
     payload: bytes::Bytes,
 ) -> Result<bytes::Bytes, Answer> {
+    let already_opted_in = ingress == lane.dialect && intent.client_include_usage;
     if !(intent.wants_stream
         && body_is_json
         && decl(lane.dialect).is_some_and(|d| d.stream_usage_requires_opt_in)
-        && !intent.client_include_usage)
+        && !already_opted_in)
     {
         return Ok(payload);
     }
