@@ -30,7 +30,8 @@ pub struct Observation {
     pub evidence: Vec<u8>,
 }
 
-const MAX_BODY: usize = 1024 * 1024;
+/// The largest create body, run evidence or final snapshot the plane buffers.
+pub(super) const MAX_BODY: usize = 1024 * 1024;
 /// The longest provider account namespace a binding holds.
 pub const MAX_PARTITION: usize = 128;
 /// The longest model name a create may select.

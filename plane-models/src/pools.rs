@@ -677,6 +677,15 @@ fn judge_pools(
                     format!("pool '{pool}' references unknown model '{model}'"),
                 );
             }
+            if member
+                .get("reasoning")
+                .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(_)))
+            {
+                refusals.push(
+                    error::POOL_MEMBERS_INVALID,
+                    format!("pool '{pool}' member '{model}' reasoning must be a boolean"),
+                );
+            }
             match member.get("context_max") {
                 None | Some(Value::Null) => {}
                 Some(value) => match value.as_u64() {

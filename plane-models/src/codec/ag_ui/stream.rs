@@ -270,6 +270,22 @@ impl ClientStream for Stream {
         self.parent = v["parentRunId"].as_str().map(str::to_owned);
     }
     fn frames(&mut self, _: &dyn CodecHost, ev: &IrStreamEvent) -> Result<Vec<Value>, IrError> {
+        // Every tool start is one pending id in the run's single RUN_FINISHED frame: bounded as
+        // every other writer bounds a stream's blocks.
+        if !self.terminal
+            && self.pending.len() >= crate::codec::ir::MAX_STREAM_BLOCKS
+            && matches!(
+                ev,
+                IrStreamEvent::BlockStart {
+                    block: IrBlockMeta::ToolUse { .. },
+                    ..
+                }
+            )
+        {
+            return Err(caller::invalid(
+                "tool calls exceeded the stream block limit",
+            ));
+        }
         self.events(ev)
             .into_iter()
             .map(|e| serde_json::to_value(e).map_err(|e| caller::invalid(e.to_string())))

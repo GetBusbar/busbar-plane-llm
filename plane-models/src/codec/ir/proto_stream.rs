@@ -1139,14 +1139,17 @@ impl StreamTranslate {
         let relays_pieces = self.same_proto && !self.framing.same_proto_edits();
         let ahead = std::mem::take(&mut self.forwarded_ahead);
         if self.egress_eventstream {
-            let framed = self.feed_eventstream(host, chunk);
+            let retained = self.buf.len();
+            let (framed, valid) = self.feed_eventstream(host, chunk, !relays_pieces);
             if !relays_pieces {
                 return Cow::Owned(framed);
             }
             if self.aborted {
                 // A malformed frame: only the valid frames this piece completed reach the caller, less
                 // the part of them it already has; never the malformed remainder.
-                return Cow::Owned(framed.get(ahead..).map(<[u8]>::to_vec).unwrap_or_default());
+                let end = valid.saturating_sub(retained);
+                let start = ahead.saturating_sub(retained).min(end);
+                return Cow::Borrowed(chunk.get(start..end).unwrap_or_default());
             }
             self.forwarded_ahead = self.buf.len();
             return Cow::Borrowed(chunk);
@@ -1194,18 +1197,20 @@ impl StreamTranslate {
 
     /// Egress is binary AWS event-stream framing (Bedrock ConverseStream). The event name is in the
     /// `:event-type` header, not the payload; the Bedrock reader keys off a `type` field, so the
-    /// header is folded into the payload.
+    /// header is folded into the payload. Returns the bytes for the caller (a same-protocol stream's
+    /// complete frames only when `copy_frames`) and the length of the valid frames drained.
     fn feed_eventstream(
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
         chunk: &[u8],
-    ) -> Vec<u8> {
+        copy_frames: bool,
+    ) -> (Vec<u8>, usize) {
         self.buf.extend_from_slice(chunk);
         let mut out: Vec<u8> = Vec::new();
 
-        let (frames, status, _valid_consumed) = crate::codec::eventstream::drain_frames_signaled(
+        let (frames, status, valid_consumed) = crate::codec::eventstream::drain_frames_signaled(
             &mut self.buf,
-            if self.same_proto {
+            if self.same_proto && copy_frames {
                 Some(&mut out)
             } else {
                 None
@@ -1291,7 +1296,7 @@ impl StreamTranslate {
         {
             self.abort();
         }
-        out
+        (out, valid_consumed)
     }
 
     /// Drain every complete blank-line-delimited SSE frame of `src` (the buffer, or a piece on a

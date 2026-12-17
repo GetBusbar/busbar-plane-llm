@@ -19,10 +19,14 @@ const PATHS: &[&str] = &[
     "/v1/images/generations",
     "/v1/audio/speech",
     "/v1/audio/transcriptions",
-    "/v1/rerank",
+    "/v1/audio/translations",
     "/v1/responses",
     "/v1/messages",
     "/v1/messages/count_tokens",
+    "/p/v1/messages",
+    "/anthropic/m/v1/messages",
+    "/v1/ag-ui/p",
+    "/v1/ui-message-stream/p",
     "/v2/chat",
     "/v2/embed",
     "/v2/rerank",
@@ -31,8 +35,10 @@ const PATHS: &[&str] = &[
     "/v1beta/models/m:embedContent",
     "/v1beta/models/m:batchEmbedContents",
     "/model/m/invoke",
+    "/model/m/invoke-with-response-stream",
     "/model/m/converse",
     "/model/m/converse-stream",
+    "/model/m/count-tokens",
 ];
 
 /// Read `data` as one untrusted request: byte 0 picks the path and the content type, the rest is the

@@ -568,29 +568,26 @@ fn json_inner(
             delivered(host, ctx, status, APPLICATION_JSON.as_bytes(), body),
         ),
         TranslatedResponse::Json(translated) => {
-            match crate::codec::json::legacy::from_contract(&translated) {
-                Some(mut translated) => {
-                    if ctx.operation == OpVerb::CHAT {
-                        if let Some(dialect) = decl(ctx.ingress).and_then(|d| d.dialect()) {
-                            dialect.inject_response_metrics(&mut translated, ctx.elapsed_ms);
-                        }
+            let written = if ctx.operation == OpVerb::CHAT {
+                crate::codec::json::legacy::from_contract(&translated).and_then(|mut tree| {
+                    if let Some(dialect) = decl(ctx.ingress).and_then(|d| d.dialect()) {
+                        dialect.inject_response_metrics(&mut tree, ctx.elapsed_ms);
                     }
-                    match crate::codec::json::legacy::to_vec(&translated) {
-                        Ok(body) if ctx.json_array && ctx.wants_stream => {
-                            synthesized_array(host, ctx, status, usage, &body)
-                        }
-                        Ok(body) => whole(
-                            WholeEnd::Delivered,
-                            usage,
-                            delivered(host, ctx, status, APPLICATION_JSON.as_bytes(), body),
-                        ),
-                        Err(_) => whole(
-                            WholeEnd::NotTranslatable,
-                            usage,
-                            internal(host, ctx.ingress, 500),
-                        ),
-                    }
+                    crate::codec::json::legacy::to_vec(&tree).ok()
+                })
+            } else {
+                // A leaf operation's answer takes no edit: it is written straight off the contract.
+                crate::codec::json::legacy::contract_to_vec(&translated).ok()
+            };
+            match written {
+                Some(body) if ctx.json_array && ctx.wants_stream => {
+                    synthesized_array(host, ctx, status, usage, &body)
                 }
+                Some(body) => whole(
+                    WholeEnd::Delivered,
+                    usage,
+                    delivered(host, ctx, status, APPLICATION_JSON.as_bytes(), body),
+                ),
                 None => whole(
                     WholeEnd::NotTranslatable,
                     usage,

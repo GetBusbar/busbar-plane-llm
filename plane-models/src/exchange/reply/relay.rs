@@ -139,6 +139,9 @@ pub struct Relay {
     /// Cached `(buf_len, span_start, span_end)` from `scan::valid_span(&nonstream_buf)` when an
     /// intermediate `streamed_usage_update` already validated the buffered whole body.
     nonstream_valid: Option<(usize, usize, usize)>,
+    /// The buffered whole body's root nesting, walked piece by piece, so it is validated once its root
+    /// value closes rather than on every piece that happens to end at an inner `}`.
+    root_depth: RootDepth,
     defer_nonstream: bool,
     root_usage_enabled: bool,
     root_usage: Option<root_usage::RootUsage>,
@@ -304,6 +307,7 @@ impl Relay {
             nonstream_buf: Vec::new(),
             nonstream_buf_truncated: false,
             nonstream_valid: None,
+            root_depth: RootDepth::default(),
             defer_nonstream: false,
             root_usage_enabled,
             root_usage: None,
@@ -467,6 +471,7 @@ impl Relay {
                     scan.feed(chunk);
                 }
                 self.nonstream_buf.extend_from_slice(chunk);
+                self.root_depth.feed(chunk);
                 if !chunk.is_empty() {
                     self.nonstream_valid = None;
                 }
@@ -1011,6 +1016,13 @@ impl Relay {
             let _ = self.ensure_root_usage();
             return self.streamed_usage(host);
         }
+        // Past its root's close a body takes only whitespace or stops being one document, so it is
+        // judged once: a later piece neither changes the verdict nor re-reads the usage.
+        if !self.root_depth.may_be_complete()
+            || std::mem::replace(&mut self.root_depth.judged, true)
+        {
+            return None;
+        }
         let span = match self.nonstream_valid {
             Some((len, s, e)) if len == self.nonstream_buf.len() => Some((s, e)),
             _ => {
@@ -1287,6 +1299,61 @@ pub(super) fn interrupted(stream_fault: Option<&str>) -> bool {
 /// finds reported; a cut-short one with nothing read is marked `Truncated`, any other `Unreadable`.
 fn cut_short(buf: &[u8]) -> bool {
     busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(buf).is_err_and(|e| e.is_eof())
+}
+
+/// An incremental walk of a whole body's root nesting: whether the bytes fed so far could be one
+/// complete JSON container, so the O(n) validation runs on that prefix alone.
+#[derive(Debug, Default)]
+struct RootDepth {
+    depth: u32,
+    in_string: bool,
+    escaped: bool,
+    /// The root container closed.
+    closed: bool,
+    /// A byte no single container document holds: a scalar root, a stray closer, or a byte past
+    /// the root's close that is not whitespace.
+    broken: bool,
+    /// The closed body was validated and its usage read.
+    judged: bool,
+}
+
+impl RootDepth {
+    fn feed(&mut self, chunk: &[u8]) {
+        for &c in chunk {
+            if self.broken {
+                return;
+            }
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if c == b'\\' {
+                    self.escaped = true;
+                } else if c == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match c {
+                b' ' | b'\t' | b'\r' | b'\n' => {}
+                _ if self.closed => self.broken = true,
+                b'{' | b'[' => self.depth = self.depth.saturating_add(1),
+                b'}' | b']' => match self.depth.checked_sub(1) {
+                    Some(depth) => {
+                        self.depth = depth;
+                        self.closed = depth == 0;
+                    }
+                    None => self.broken = true,
+                },
+                _ if self.depth == 0 => self.broken = true,
+                b'"' => self.in_string = true,
+                _ => {}
+            }
+        }
+    }
+
+    fn may_be_complete(&self) -> bool {
+        self.closed && !self.broken
+    }
 }
 
 fn looks_like_complete_object(buf: &[u8]) -> bool {

@@ -410,4 +410,30 @@ mod tests {
         assert_eq!(error.code(), refused::R_CONFIG);
         assert!(error.text().contains("1048576-byte"));
     }
+
+    /// Every descriptor carries the baseline instructions, so 1024 profiles already exceed the byte
+    /// bound: the count is judged first and names only a catalog past 1024 profiles.
+    #[test]
+    fn catalog_admission_names_the_profile_count_only_past_1024() {
+        let codex = |count: usize| Codex {
+            version: 1,
+            profiles: (0..count)
+                .map(|n| Profile {
+                    alias: format!("m{n}"),
+                    display_name: None,
+                    context_window: 1,
+                })
+                .collect(),
+            ..Codex::default()
+        };
+        let at = codex(MAX_PROFILES).admit().unwrap_err();
+        assert!(at.text().contains("1048576-byte"), "{}", at.text());
+        let over = codex(MAX_PROFILES + 1).admit().unwrap_err();
+        assert_eq!(over.code(), refused::R_CONFIG);
+        assert!(
+            over.text().contains("exceeds 1024 profiles"),
+            "{}",
+            over.text()
+        );
+    }
 }
