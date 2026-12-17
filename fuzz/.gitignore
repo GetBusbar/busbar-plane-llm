@@ -1,7 +1,6 @@
 # cargo-fuzz build + run artifacts — never committed.
 /target
-# Seeds (seed-*) are committed; what the fuzzer grows is not.
-/corpus/*/*
-!/corpus/*/seed-*
+# Fuzz corpora are generated/cached outside git; deterministic seeds live in unit tests.
+/corpus
 /artifacts
 /coverage

@@ -1,0 +1,38 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Anthropic API (extracted schema fragments)",
+    "x-source-spec": "anthropic-e50cf35b.yml",
+    "x-source-sha256": "d1d189d791d1b551b33edebe9a60d63836d167070863ef366969e0df1e9c4f55"
+  },
+  "components": {
+    "schemas": {
+      "ErrorResponse": {
+        "type": "object",
+        "required": [
+          "error",
+          "request_id",
+          "type"
+        ]
+      },
+      "InputSchema": {
+        "type": "object",
+        "required": [
+          "type"
+        ]
+      },
+      "ModelInfo": {
+        "type": "object",
+        "required": [
+          "capabilities",
+          "created_at",
+          "display_name",
+          "id",
+          "max_input_tokens",
+          "max_tokens",
+          "type"
+        ]
+      }
+    }
+  }
+}

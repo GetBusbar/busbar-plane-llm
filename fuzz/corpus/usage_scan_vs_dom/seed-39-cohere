@@ -1,1 +1,0 @@
-{"finish_reason":"COMPLETE","message":{"content":[{"type":"text","text":"a"}]},"usage":{"tokens":{"input_tokens":2,"output_tokens":1}},"usage":{"billed_units":{"input_tokens":3,"output_tokens":"x"}}}

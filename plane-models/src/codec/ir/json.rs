@@ -56,7 +56,6 @@ impl JsonDocument for serde::de::IgnoredAny {
 ///
 /// # Errors
 /// As [`JsonDocument::parse_json`].
-#[inline]
 pub fn parse<T: JsonDocument>(bytes: &[u8]) -> Result<T, Error> {
     T::parse_json(bytes)
 }
@@ -65,7 +64,6 @@ pub fn parse<T: JsonDocument>(bytes: &[u8]) -> Result<T, Error> {
 ///
 /// # Errors
 /// As [`parse`].
-#[inline]
 pub fn parse_str<T: JsonDocument>(s: &str) -> Result<T, Error> {
     parse(s.as_bytes())
 }
@@ -74,14 +72,12 @@ pub fn parse_str<T: JsonDocument>(s: &str) -> Result<T, Error> {
 ///
 /// # Errors
 /// A value the facade cannot write (a map key that is not a string).
-#[inline]
 pub fn to_vec<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
     busbar_plugin_sdk::json::to_vec(value)
 }
 
 /// Write a document onto the end of `out`, in place (no intermediate buffer). A document that does
 /// not write adds nothing.
-#[inline]
 pub fn write_into<T: serde::Serialize + ?Sized>(out: &mut Vec<u8>, value: &T) {
     let mark = out.len();
     if busbar_plugin_sdk::json::to_writer(&mut *out, value).is_err() {
@@ -93,9 +89,19 @@ pub fn write_into<T: serde::Serialize + ?Sized>(out: &mut Vec<u8>, value: &T) {
 ///
 /// # Errors
 /// As [`to_vec`].
-#[inline]
 pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, Error> {
     busbar_plugin_sdk::json::to_string(value)
+}
+
+/// Build a JSON object from `(key, value)` pairs without invoking `sonic_rs::json!`'s per-field
+/// `to_value().unwrap()` and unwind-table expansion at every call site.
+#[inline(never)]
+pub fn object(entries: &mut [(&str, Value)]) -> Value {
+    let mut map = Map::new();
+    for (key, value) in entries {
+        map.insert(*key, std::mem::replace(value, Value::new()));
+    }
+    Value::from(map)
 }
 
 /// The contract's tree of a plane document: the plane's tree is the facade's, so the document crosses
@@ -115,6 +121,7 @@ pub fn from_contract(value: &Value) -> Option<Value> {
 }
 
 /// Whether `value` nests no deeper than [`MAX_JSON_DEPTH`] containers.
+#[inline(never)]
 fn within_bound(value: &Value) -> bool {
     use busbar_plugin_sdk::json::JsonContainerTrait;
     let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
@@ -391,6 +398,7 @@ mod golden_bytes_tests;
 
 // Validate duplicates independently without retaining or reserializing generated text.
 // Numeric visitors discard values; accounting always reads the original exact-number JSON.
+#[inline(never)]
 pub(crate) fn validate_unique_json(bytes: &[u8]) -> Result<(), serde_json::Error> {
     use serde::Deserialize;
     struct Unique;

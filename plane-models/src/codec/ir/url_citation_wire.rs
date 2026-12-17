@@ -5,7 +5,7 @@
 //! codecs, in a module named for the mechanism so neither dialect imports the other (design F3
 //! self-contained).
 
-use crate::codec::wire::Json;
+use crate::codec::wire::{DynJson, Json};
 use std::borrow::Cow;
 
 /// Build a Responses `annotations` array from the IR citations annotating a span of assistant text
@@ -112,14 +112,14 @@ fn chat_annotations(
             continue;
         }
         let mut uc = serde_json::Map::new();
-        uc.insert("url".to_string(), serde_json::json!(url));
+        uc.insert("url".to_string(), serde_json::Value::from(url));
         uc.insert(
             "title".to_string(),
-            serde_json::json!(citation_title(c, url)),
+            serde_json::Value::from(citation_title(c, url)),
         );
         if let Some((start, end)) = span {
-            uc.insert("start_index".to_string(), serde_json::json!(start));
-            uc.insert("end_index".to_string(), serde_json::json!(end));
+            uc.insert("start_index".to_string(), serde_json::Value::from(start));
+            uc.insert("end_index".to_string(), serde_json::Value::from(end));
         }
         out.push(serde_json::json!({
             "type": "url_citation",
@@ -173,33 +173,29 @@ pub(crate) fn citation_span(
 /// the Chat and Responses readers (mirroring `url_annotations` in the write direction).
 /// Read in place from a span or a tree alike ([`Json`]).
 pub fn read_url_annotations<'a, J: Json<'a>>(annotations: J) -> Vec<crate::codec::ir::IrCitation> {
+    read_url_annotations_dyn(&annotations)
+}
+
+#[inline(never)]
+fn read_url_annotations_dyn(annotations: &dyn DynJson<'_>) -> Vec<crate::codec::ir::IrCitation> {
     let mut out = Vec::new();
-    for entry in annotations.elems() {
-        if !entry
-            .member("type")
-            .is_some_and(|t| t.text_is("url_citation"))
-        {
-            continue;
-        }
-
-        let citation = entry.member("url_citation").unwrap_or(entry);
-
-        let Some(url) = citation
-            .member("url")
-            .and_then(J::text)
-            .filter(|u| !u.is_empty())
-        else {
-            continue;
+    let mut push_citation = |citation: &dyn DynJson<'_>| {
+        let mut url = None;
+        citation.with_member("url", &mut |v| {
+            url = v.text().filter(|u| !u.is_empty()).map(Cow::into_owned);
+        });
+        let Some(url) = url else {
+            return;
         };
-        let title = citation
-            .member("title")
-            .and_then(J::text)
-            .filter(|t| !t.is_empty())
-            .map(Cow::into_owned);
-        let (start_index, end_index) = match (
-            citation.member("start_index").and_then(J::as_i64),
-            citation.member("end_index").and_then(J::as_i64),
-        ) {
+        let mut title = None;
+        citation.with_member("title", &mut |v| {
+            title = v.text().filter(|t| !t.is_empty()).map(Cow::into_owned);
+        });
+        let mut start = None;
+        citation.with_member("start_index", &mut |v| start = v.as_i64());
+        let mut end = None;
+        citation.with_member("end_index", &mut |v| end = v.as_i64());
+        let (start_index, end_index) = match (start, end) {
             (Some(s), Some(e)) if s >= 0 && e >= s => (Some(s), Some(e)),
             _ => (None, None),
         };
@@ -208,7 +204,7 @@ pub fn read_url_annotations<'a, J: Json<'a>>(annotations: J) -> Vec<crate::codec
             kind: Some(std::borrow::Cow::Borrowed("web_search_result_location")),
             cited_text: None,
             title,
-            url: Some(url.into_owned()),
+            url: Some(url),
             document_index: None,
             start_index,
             end_index,
@@ -216,7 +212,22 @@ pub fn read_url_annotations<'a, J: Json<'a>>(annotations: J) -> Vec<crate::codec
             raw: None,
             ..Default::default()
         });
-    }
+    };
+    annotations.for_each_elem_while(&mut |entry| {
+        let mut is_url_citation = false;
+        entry.with_member("type", &mut |t| {
+            is_url_citation = t.text_is("url_citation");
+        });
+        if is_url_citation {
+            let had_nested = entry.with_member("url_citation", &mut |nested| {
+                push_citation(nested);
+            });
+            if !had_nested {
+                push_citation(entry);
+            }
+        }
+        true
+    });
     out
 }
 

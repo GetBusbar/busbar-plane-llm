@@ -55,7 +55,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=ed20b35e8b85bb3c2317e6ca08966fadf866c6f9#ed20b35e8b85bb3c2317e6ca08966fadf866c6f9"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=af7d3105adf78b4e131fdf4e383da015065009fb#af7d3105adf78b4e131fdf4e383da015065009fb"
 dependencies = [
  "loom",
  "zerocopy",
@@ -92,7 +92,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-sdk"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=ed20b35e8b85bb3c2317e6ca08966fadf866c6f9#ed20b35e8b85bb3c2317e6ca08966fadf866c6f9"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=af7d3105adf78b4e131fdf4e383da015065009fb#af7d3105adf78b4e131fdf4e383da015065009fb"
 dependencies = [
  "base64",
  "busbar-ffi",
@@ -403,9 +403,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "proc-macro2"

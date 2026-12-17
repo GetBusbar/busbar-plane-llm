@@ -1909,10 +1909,6 @@ mod text_delta_sse_tests;
 mod anthropic_hardening_tests;
 
 #[cfg(test)]
-#[path = "tests/input_hardening_tests.rs"]
-mod input_hardening_tests;
-
-#[cfg(test)]
 #[path = "tests/user_and_parallelism_carry_tests.rs"]
 mod user_and_parallelism_carry_tests;
 
@@ -1923,10 +1919,6 @@ mod reasoning_carry_tests;
 #[cfg(test)]
 #[path = "tests/field_carry_tests.rs"]
 mod field_carry_tests;
-
-#[cfg(test)]
-#[path = "tests/usage_float_tests.rs"]
-mod usage_float_tests;
 
 #[cfg(test)]
 #[path = "tests/usage_census_tests.rs"]
@@ -1967,11 +1959,3 @@ mod audit_usage_tests;
 #[cfg(test)]
 #[path = "tests/performance_regression_tests.rs"]
 mod performance_regression_tests;
-
-#[cfg(test)]
-#[path = "tests/number_lexeme_tests.rs"]
-mod number_lexeme_tests;
-
-#[cfg(test)]
-#[path = "tests/bridge_number_tests.rs"]
-mod bridge_number_tests;

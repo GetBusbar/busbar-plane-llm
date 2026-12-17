@@ -17,7 +17,7 @@
 # time, granted exactly the pools of the models the selected tests send.
 # SELECTION (an argument, never an edit): only the operations plane-models declares. Selected: chat completions create
 # (plain and stream), responses create (plain and stream), embeddings create, moderations create, images generate,
-# audio transcriptions and translations create, models list and retrieve, realtime client_secrets create.
+# audio transcriptions and translations create, models list and retrieve. Realtime client_secrets create is served by busbar-plane-streaming (judged by its own suites) and is omitted here.
 # Not selected, `route not declared` (published as unserved, never counted): chat completions retrieve, update, list,
 # delete (stored completions) and chat/completions/test_messages.py; responses retrieve, cancel, delete, compact and
 # input items; images edit and create_variation; models delete. Not selected, `no request` (they raise in the client
@@ -62,8 +62,7 @@ TP_PIDS="$TP_PIDS $!"
 tp_wait_http "http://127.0.0.1:$MOCK/_x-steady/health" 120 || tp_die "the SDK's mock server did not come up (log $CONFORMANCE_OUT/steady.log)"
 
 R=tests/api_resources
-SELECT=("$R/test_embeddings.py" "$R/test_moderations.py" "$R/audio/test_transcriptions.py" "$R/audio/test_translations.py"
-  "$R/realtime/test_client_secrets.py")
+SELECT=("$R/test_embeddings.py" "$R/test_moderations.py" "$R/audio/test_transcriptions.py" "$R/audio/test_translations.py")
 for c in TestCompletions TestAsyncCompletions; do
   for t in test_method_create_overload_1 test_method_create_overload_2 test_method_create_with_all_params_overload_1 \
     test_method_create_with_all_params_overload_2 test_raw_response_create_overload_1 test_raw_response_create_overload_2 \
@@ -95,20 +94,15 @@ leg control "http://127.0.0.1:$MOCK"
 tp_nginx_404 "$PEER"
 leg negative "http://127.0.0.1:$PEER/v1"
 
-# The models the selected tests send to the model plane (model= and "model": literals of the selected files but the
-# realtime one, read from the pinned source; the placeholder "model" and "x" only appear in unselected or nested tool
-# schemas). Each is a pool of one lane at Steady sending that same model id (tp_pools). The realtime client secret is
-# the streaming plane's (plane-streaming docs/voice.md): its session model, the "model" literal of
-# realtime/test_client_secrets.py, is the one member of `streams.models`, on a provider of that plane's own word
-# (openai_realtime) at the same Steady, which the key holds under its `allowed_streams` grant.
+# The models the selected tests send to the model plane (model= and "model": literals of the selected files,
+# read from the pinned source; the placeholder "model" and "x" only appear in unselected or nested tool
+# schemas). Each is a pool of one lane at Steady sending that same model id (tp_pools).
 MODELS=$(cd "$SDK" && grep -ohE 'model="[^"]+"|"model": "[^"]+"' $R/test_embeddings.py $R/test_moderations.py \
   $R/audio/test_transcriptions.py $R/audio/test_translations.py \
   $R/chat/test_completions.py $R/test_responses.py $R/test_images.py \
   | sed -E 's/^model="([^"]+)"$/\1/; s/^"model": "([^"]+)"$/\1/' | grep -vxE 'model|x' | sort -u)
 MODELS=$(printf '%s\n%s\n' "$MODELS" "$(cd "$SDK" && sed -n '/def test_method_retrieve/,/)/p' $R/test_models.py | sed -nE 's/^ +"([^"]+)",$/\1/p')" | sort -u)
 [ "$(printf '%s\n' "$MODELS" | wc -l)" -gt 3 ] || tp_die "the selected tests' models were not read"
-RT=$(cd "$SDK" && sed -nE 's/^ {16}"model": "([^"]+)",?$/\1/p' $R/realtime/test_client_secrets.py | sort -u)
-[ "$(printf '%s\n' "$RT" | wc -l)" -eq 1 ] && [ -n "$RT" ] || tp_die "the realtime test's one session model was not read (got: $RT)"
 mapfile -t ms <<< "$MODELS"
 tp_pools openai "${ms[@]}"
 # The OpenAI API lets moderations, images generations and responses omit `model`; plane-models routes such a request only
@@ -155,25 +149,12 @@ tp_engine openai "$DATA" "$ADMIN" \
   "openai:
   protocol: openai
   base_url: \"http://127.0.0.1:$MAPPED\"
-  error_map: {}
-openai-realtime:
-  protocol: openai_realtime
-  base_url: \"http://127.0.0.1:$MAPPED\"
-  auth: bearer" \
+  error_map: {}" \
   "providers:
   openai:
     api_key: none
-  openai-realtime:
-    api_key: none
-$TP_POOLS
-streams:
-  insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }
-  models:
-    \"$RT\":
-      provider: openai-realtime
-  session:
-    model: \"$RT\""
-KEY=$(tp_mint "$ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$TP_GRANT],\"allowed_streams\":[\"$RT\"]}")
+$TP_POOLS"
+KEY=$(tp_mint "$ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$TP_GRANT]}")
 [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
 # Chat and Responses share model ids in the SDK. A lane has one egress dialect, so keep a separate native
 # Responses configuration instead of translating these requests to Chat (in particular, prewarm must not cross

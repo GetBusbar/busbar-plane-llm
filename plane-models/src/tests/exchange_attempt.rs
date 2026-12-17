@@ -2179,6 +2179,20 @@ fn a_caller_already_opted_in_stays_opted_in() {
     assert_eq!(r.body, body.as_bytes(), "the caller's own bytes");
 }
 
+#[test]
+fn a_cross_dialect_stream_with_smuggled_include_usage_still_injects_usage_for_openai() {
+    let h = head(&[("content-type", "application/json")]);
+    let body = r#"{"model":"gpt","max_tokens":64,"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}"#;
+    let a = arrived("/v1/messages", &h, body);
+    let r = build(HOST, &a, &h, &shaping(), "p", "gpt").expect("built");
+    let v: Value = tree::read(&r.body);
+    assert_eq!(
+        tree::at(&v, "/stream_options/include_usage"),
+        Some(&json!(true)),
+        "cross-dialect translation to OpenAI must still inject stream_options.include_usage: {v}"
+    );
+}
+
 /// Rehomes `crates/busbar-llm/src/engine/engine_tests/inject_include_usage_tests.rs::an_existing_stream_options_is_edited_in_place`.
 #[test]
 fn the_usage_ask_edits_an_existing_stream_options_in_place_byte_for_byte() {

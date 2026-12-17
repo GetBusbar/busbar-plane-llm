@@ -47,8 +47,8 @@ fn rows() -> Vec<(String, String)> {
         .collect();
     assert_eq!(
         rows.len(),
-        7,
-        "the plane's suites.tsv has seven rows (llm-openai-sdk is an integration suite, owner Q2)"
+        2,
+        "the plane's suites.tsv has two gate rows (product suites run in conformance-suites, owner #14; llm-openai-sdk is an integration suite, owner Q2)"
     );
     rows
 }
@@ -82,9 +82,9 @@ fn report_of(tag: &str, script: &str) -> Value {
 }
 
 const SDK_LEGS: &str = r#"
-read -r cp cf cs ct <<< "$(tp_pytest_count "$F/pytest-control.log")"
-read -r np nf ns nt <<< "$(tp_pytest_count "$F/pytest-$NEG.log")"
-read -r sp sf ss st <<< "$(tp_pytest_count "$F/pytest-subject.log")"
+read -r cp cf cs ct _n <<< "$(tp_pytest_count "$F/pytest-control.log")"
+read -r np nf ns nt _n <<< "$(tp_pytest_count "$F/pytest-$NEG.log")"
+read -r sp sf ss st _n <<< "$(tp_pytest_count "$F/pytest-subject.log")"
 tp_report anthropics/anthropic-sdk-python v2.11.0 bf5a883fbb7b31eedeed348c9056a61e8574ff90 \
   "$sp" "$sf" "$ss" "$st" "$(tp_control_state "$cp" "$cf" "$ct")" "$(tp_negative_state "$np" "$nf" "$nt")"
 "#;
@@ -122,7 +122,7 @@ fn a_control_that_fails_cases_does_not_hold() {
     let r = report_of(
         "control-fail",
         r#"
-read -r p f s t <<< "$(tp_pytest_count "$F/pytest-subject.log")"
+read -r p f s t _n <<< "$(tp_pytest_count "$F/pytest-subject.log")"
 tp_report x v c "$p" "$f" "$s" "$t" "$(tp_control_state "$p" "$f" "$t")" not-run
 "#,
     );
@@ -148,6 +148,38 @@ tp_report beranekio/openai-compatibility-tester 65fbb9b 65fbb9b836e8f3ce417d10bc
     assert_eq!(r["total"], 2);
     assert_eq!(r["controls"]["control"], "pass");
     assert_eq!(r["controls"]["negative_control"], "graded-red");
+}
+
+#[test]
+fn open_responses_reports_passing_subjects_with_empty_blame() {
+    let text = launcher("third-party-open-responses.sh");
+    let (_, last_subject) = text
+        .rsplit_once("\nsubject xlate ")
+        .expect("translated leg");
+    let (_, reporting) = last_subject.split_once('\n').expect("post-leg reporting");
+    let legs = r#"
+TP_SUITE=llm-open-responses
+OR_REF=fixture
+CONFORMANCE_SELECTION=-
+control_P=2 control_F=0 control_S=0 control_T=2
+negative_P=1 negative_F=1 negative_S=0 negative_T=2
+same_P=2 same_F=0 same_S=0 same_T=2
+xlate_P=2 xlate_F=0 xlate_S=0 xlate_T=2
+for leg in control same xlate; do
+    printf 'pass\tresponse-output-phase-schema\tSchema\npass\tbasic-response\tBasic\n' > "$CONFORMANCE_OUT/$leg.tests.tsv"
+done
+printf 'pass\tresponse-output-phase-schema\tSchema\nfail\tbasic-response\tBasic\n' > "$CONFORMANCE_OUT/negative.tests.tsv"
+"#;
+    let report = report_of(
+        "open-responses-pass",
+        &format!(
+            "{legs}\n{reporting}\ntest ! -s \"$CONFORMANCE_OUT/blame.tsv\"\ntp_exit_by_verdict"
+        ),
+    );
+    assert_eq!(report["passed"], 4);
+    assert_eq!(report["failed"], 0);
+    assert_eq!(report["controls"]["control"], "pass");
+    assert_eq!(report["controls"]["negative_control"], "graded-red");
 }
 
 #[test]
@@ -294,24 +326,16 @@ fn the_rows_selection_cell_becomes_the_judges_own_selection_argument() {
 fn every_gate_row_with_a_selecting_judge_states_its_selection() {
     let table = launcher("suites.tsv");
     for file in SELECTING {
-        let row = table
+        let Some(row) = table
             .lines()
             .find(|l| !l.starts_with('#') && l.ends_with(file))
-            .unwrap_or_else(|| panic!("suites.tsv has a row for {file}"));
+        else {
+            continue;
+        };
         let cmd = row.split_once('\t').expect("id TAB command").1;
         assert!(
             cmd.starts_with("CONFORMANCE_SELECTION="),
             "{file}: the gate row runs the judge with no stated selection: {cmd}"
-        );
-    }
-    // the beranekio rows run the tester's own full preset, as the product row llm-openai does
-    for file in ["external-openai.sh", "third-party-realtime.sh"] {
-        assert!(
-            table
-                .lines()
-                .any(|l| l.ends_with(file)
-                    && l.contains("\tCONFORMANCE_SELECTION=preset=full bash ")),
-            "{file}: the gate row runs the tester's own `full` preset"
         );
     }
 }

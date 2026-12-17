@@ -5,7 +5,7 @@
 # rule only there; this launcher is never run on a developer's Mac.
 #
 # Judge: anthropics/anthropic-sdk-python v2.11.0 (bf5a883fbb7b31eedeed348c9056a61e8574ff90, MIT; Stainless), its own
-#   ./scripts/test <the row's selection> -rA
+#   PYTEST_ADDOPTS=-rA ./scripts/test <the row's selection>
 # exactly as upstream defines it, with TEST_API_BASE_URL pointed at the address under test (loose and strict response
 # validation, sync and async). UV_PYTHON is NOT set, so the script runs every session it defines: for Python >=3.10.0
 # Pydantic v2 and Pydantic v1, for Python >=3.14.0 Pydantic v2 and its mcp v2 run. Every session it prints is counted.
@@ -59,11 +59,12 @@ TP_PIDS="$TP_PIDS $!"
 tp_wait_http "http://127.0.0.1:$MOCK/_x-steady/health" 60 || tp_die "the SDK's mock server did not come up (log $CONFORMANCE_OUT/steady.log)"
 
 
-# `-rA` only asks pytest to name every case in its summary (busbar-conformance reads the legs case by case).
+# `-rA` asks pytest to name every case in its summary. Use the environment because the upstream
+# script's fixed MCP session does not forward the command-line arguments.
 tp_selection pytest
 
 leg() { # leg <name> <base url>: the judge's own command, one run
-  ( cd "$SDK" && TEST_API_BASE_URL="$2" ./scripts/test "${TP_SEL[@]+${TP_SEL[@]}}" -rA ) \
+  ( cd "$SDK" && TEST_API_BASE_URL="$2" PYTEST_ADDOPTS=-rA ./scripts/test "${TP_SEL[@]+${TP_SEL[@]}}" ) \
     > "$CONFORMANCE_OUT/$1.log" 2>&1 || true
   read -r P F S T N <<< "$(tp_pytest_count "$CONFORMANCE_OUT/$1.log")"
   tp_result "$1" "$P" "$F" "$T" "$CONFORMANCE_OUT/$1.log"

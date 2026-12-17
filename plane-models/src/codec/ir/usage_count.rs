@@ -1,22 +1,59 @@
 //! The one seam every usage/billing count read in this crate goes through.
 
-use crate::codec::wire::{Json, Kind};
+use crate::codec::wire::{with_path, DynJson, Json, Kind};
 use busbar_plugin_sdk::count::Count;
+
+#[inline(never)]
+pub(crate) fn read_count_dyn(v: &dyn DynJson<'_>) -> Option<Count> {
+    let mut parsed = None;
+    v.with_lexeme(&mut |spelled| {
+        parsed = Count::parse(spelled).ok();
+    });
+    parsed.filter(|n| !n.is_negative())
+}
 
 /// Read a count from the number's original decimal spelling (its lexeme), in whichever reading
 /// the value is: the span reader, the plane's tree or the legacy tree.
+#[cfg(test)]
 pub fn read_count<'a, J: Json<'a>>(v: J) -> Option<Count> {
-    v.lexeme(|spelled| Count::parse(spelled).ok())
+    read_count_dyn(&v)
+}
+
+#[inline(never)]
+fn read_count_u64_dyn(v: &dyn DynJson<'_>) -> Option<u64> {
+    let count = read_count_dyn(v)?;
+    (count.micros() % 1_000_000 == 0)
+        .then(|| u64::try_from(count.micros() / 1_000_000).ok())
         .flatten()
-        .filter(|n| !n.is_negative())
 }
 
 /// Legacy integer projection: fractional counts are never truncated or rounded.
 pub fn read_count_u64<'a, J: Json<'a>>(v: J) -> Option<u64> {
-    let count = read_count(v)?;
-    (count.micros() % 1_000_000 == 0)
-        .then(|| u64::try_from(count.micros() / 1_000_000).ok())
-        .flatten()
+    read_count_u64_dyn(&v)
+}
+
+#[inline(never)]
+fn exact_count_opt_dyn(
+    usage: Option<&dyn DynJson<'_>>,
+    field: &'static str,
+) -> Result<Option<Count>, UnreadableCount> {
+    let Some(usage) = usage else {
+        return Ok(None);
+    };
+    let mut result = Ok(None);
+    usage.with_member(field, &mut |v| {
+        if v.kind() == Kind::Null {
+            return;
+        }
+        result = read_count_dyn(v)
+            .filter(|n| n.fits_a_64_bit_column())
+            .map(Some)
+            .ok_or_else(|| UnreadableCount {
+                field,
+                spelling: bounded_spelling_dyn(v),
+            });
+    });
+    result
 }
 
 /// Exact optional usage count; absence is distinct from a present unreadable value.
@@ -24,35 +61,27 @@ pub fn exact_count_opt<'a, J: Json<'a>>(
     usage: Option<J>,
     field: &'static str,
 ) -> Result<Option<Count>, UnreadableCount> {
-    match usage
-        .and_then(|u| u.member(field))
-        .filter(|v| v.kind() != Kind::Null)
-    {
-        None => Ok(None),
-        Some(v) => read_count(v)
-            .filter(|n| n.fits_a_64_bit_column())
-            .map(Some)
-            .ok_or_else(|| UnreadableCount {
-                field,
-                spelling: bounded_spelling(v),
-            }),
-    }
+    exact_count_opt_dyn(usage.as_ref().map(|u| u as &dyn DynJson<'a>), field)
 }
 
-/// A leaf operation's exact count carrier, including explicit ingress refusals.
-pub fn token_usage<'a, J: Json<'a>>(
+#[inline(never)]
+fn token_usage_dyn(
     protocol: &'static str,
-    usage: Option<J>,
+    usage: Option<&dyn DynJson<'_>>,
     fields: &[(&'static str, &'static str)],
 ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     let usage = usage?;
     let mut out = busbar_plugin_sdk::billing::TokenUsage::default();
     let mut exact = std::collections::BTreeMap::new();
     for &(field, class) in fields {
-        match exact_count_opt(Some(usage), field) {
+        match exact_count_opt_dyn(Some(usage), field) {
             Ok(Some(count)) => {
                 exact.insert(class.to_owned(), count);
-                if let Some(whole) = usage.member(field).and_then(read_count_u64) {
+                let mut whole = None;
+                usage.with_member(field, &mut |v| {
+                    whole = read_count_u64_dyn(v);
+                });
+                if let Some(whole) = whole {
                     match class {
                         "input" => out.input = whole,
                         "output" => out.output = whole,
@@ -75,6 +104,19 @@ pub fn token_usage<'a, J: Json<'a>>(
     }
     out.exact_counts = Some(exact);
     Some(out)
+}
+
+/// A leaf operation's exact count carrier, including explicit ingress refusals.
+pub fn token_usage<'a, J: Json<'a>>(
+    protocol: &'static str,
+    usage: Option<J>,
+    fields: &[(&'static str, &'static str)],
+) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+    token_usage_dyn(
+        protocol,
+        usage.as_ref().map(|u| u as &dyn DynJson<'a>),
+        fields,
+    )
 }
 
 /// Serialize a leaf's authoritative exact class count, preserving legacy whole producers.
@@ -244,7 +286,8 @@ fn spelling_string_prefix(s: &str) -> &str {
 /// a string or a name is cut to the budget before it is escaped, a number's lexeme likewise, an
 /// array or object stops at the member that crosses it (each level writes a byte before it goes
 /// down one, so a hostile depth is bounded by the budget too).
-fn spell<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>) {
+#[inline(never)]
+fn spell_dyn(value: &dyn DynJson<'_>, out: &mut Vec<u8>) {
     if out.len() > SPELLING_BUDGET {
         return;
     }
@@ -252,7 +295,7 @@ fn spell<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>) {
         Kind::Null => crate::codec::wire::put_null(out),
         Kind::Bool => crate::codec::wire::put_bool(out, value.as_bool() == Some(true)),
         Kind::Number => {
-            value.lexeme(|spelled| out.extend(spelled.bytes().take(SPELLING_BUDGET + 1)));
+            value.with_lexeme(&mut |spelled| out.extend(spelled.bytes().take(SPELLING_BUDGET + 1)));
         }
         Kind::String => {
             if let Some(text) = value.text() {
@@ -261,21 +304,29 @@ fn spell<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>) {
         }
         Kind::Array => {
             out.push(b'[');
-            for (i, element) in value.elems().enumerate() {
+            let mut i = 0usize;
+            let mut stopped = false;
+            value.for_each_elem_while(&mut |element| {
                 if out.len() > SPELLING_BUDGET {
-                    return;
+                    stopped = true;
+                    return false;
                 }
                 if i > 0 {
                     out.push(b',');
                 }
-                spell(element, out);
+                i += 1;
+                spell_dyn(element, out);
+                true
+            });
+            if stopped {
+                return;
             }
             out.push(b']');
         }
         Kind::Object => {
             out.push(b'{');
             let mut first = true;
-            value.tree_members(|name, member| {
+            value.for_each_tree_member(&mut |name, member| {
                 if out.len() > SPELLING_BUDGET {
                     return;
                 }
@@ -285,7 +336,7 @@ fn spell<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>) {
                 first = false;
                 crate::codec::wire::put_str(out, spelling_string_prefix(&name));
                 out.push(b':');
-                spell(member, out);
+                spell_dyn(member, out);
             });
             out.push(b'}');
         }
@@ -294,9 +345,10 @@ fn spell<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>) {
 
 /// `value` spelled for a refusal, in whichever reading it is: at most [`SPELLING_BUDGET`] bytes,
 /// cut on a character boundary and marked `…` when cut.
-fn bounded_spelling<'a, J: Json<'a>>(value: J) -> String {
+#[inline(never)]
+pub(crate) fn bounded_spelling_dyn(value: &dyn DynJson<'_>) -> String {
     let mut bytes = Vec::with_capacity(SPELLING_BUDGET);
-    spell(value, &mut bytes);
+    spell_dyn(value, &mut bytes);
     let truncated = bytes.len() > SPELLING_BUDGET;
     bytes.truncate(SPELLING_BUDGET);
     let valid = match std::str::from_utf8(&bytes) {
@@ -311,12 +363,17 @@ fn bounded_spelling<'a, J: Json<'a>>(value: J) -> String {
     spelling
 }
 
+#[cfg(test)]
+fn bounded_spelling<'a, J: Json<'a>>(value: J) -> String {
+    bounded_spelling_dyn(&value)
+}
+
 /// The refusal for a usage member present in a shape no count can be read from (a non-object
 /// `usage`), spelled as every other [`UnreadableCount`] is, bounded against a hostile body.
 pub fn unreadable<'a, J: Json<'a>>(field: &'static str, value: J) -> UnreadableCount {
     UnreadableCount {
         field,
-        spelling: bounded_spelling(value),
+        spelling: bounded_spelling_dyn(&value),
     }
 }
 
@@ -456,30 +513,24 @@ pub enum CountRead {
 /// One row of a dialect's usage table.
 pub type UsageCount = (CountSlot, CountRead);
 
-/// The member at `path` under `usage` (`None` when any step is absent).
-fn at<'a, J: Json<'a>>(usage: Option<J>, path: &[&str]) -> Option<J> {
-    path.iter().try_fold(usage?, |v, k| v.member(k))
-}
-
-/// The parent object of the last member of `path`, and that member's name.
-fn parent<'a, J: Json<'a>>(
-    usage: Option<J>,
-    path: &'static [&'static str],
-) -> (Option<J>, &'static str) {
-    match path.split_last() {
-        Some((last, up)) => (at(usage, up), last),
-        None => (None, ""),
-    }
-}
-
 /// One optional counter: absent or `null` is `None`, readable is `Some`, unreadable is the
 /// [`UnreadableCount`] the walk refuses on.
-fn opt<'a, J: Json<'a>>(
-    usage: Option<J>,
+#[inline(never)]
+fn opt_dyn(
+    usage: Option<&dyn DynJson<'_>>,
     path: &'static [&'static str],
 ) -> Result<Option<Count>, UnreadableCount> {
-    let (up, field) = parent(usage, path);
-    exact_count_opt(up, field)
+    let Some(usage) = usage else {
+        return Ok(None);
+    };
+    let Some((&field, up)) = path.split_last() else {
+        return Ok(None);
+    };
+    let mut out = Ok(None);
+    with_path(usage, up, &mut |parent| {
+        out = exact_count_opt_dyn(Some(parent), field);
+    });
+    out
 }
 
 /// One billed leaf-operation usage count that is present and unreadable, refused on its own: warned
@@ -522,6 +573,19 @@ pub fn read_usage<'a, J: Json<'a>>(
     usage: Option<J>,
     table: &[UsageCount],
 ) -> Result<crate::codec::ir::IrUsage, crate::codec::protocol::IrError> {
+    read_usage_dyn(
+        protocol,
+        usage.as_ref().map(|u| u as &dyn DynJson<'a>),
+        table,
+    )
+}
+
+#[inline(never)]
+pub(crate) fn read_usage_dyn(
+    protocol: &'static str,
+    usage: Option<&dyn DynJson<'_>>,
+    table: &[UsageCount],
+) -> Result<crate::codec::ir::IrUsage, crate::codec::protocol::IrError> {
     let refused_counts = std::cell::RefCell::new(Vec::new());
     let kept = |read: Result<Option<Count>, UnreadableCount>| match read {
         Ok(n) => n,
@@ -542,14 +606,14 @@ pub fn read_usage<'a, J: Json<'a>>(
     let mut slots = [None::<Count>; SLOTS];
     let mut invalid = [false; SLOTS];
     for &(slot, read) in table {
-        let Some(read) = unguarded(usage, read) else {
+        let Some(read) = unguarded_dyn(usage, read) else {
             continue;
         };
         let before = refused_counts.borrow().len();
         let s = &mut slots[slot as usize];
         match read {
             CountRead::Prefer(primary, fallback) => {
-                *s = match opt(usage, primary) {
+                *s = match opt_dyn(usage, primary) {
                     Ok(None) => {
                         if usage.is_some() {
                             tracing::warn!(
@@ -558,23 +622,18 @@ pub fn read_usage<'a, J: Json<'a>>(
                                 "billed count absent: the raw count is recorded"
                             );
                         }
-                        let (up, field) = parent(usage, fallback);
-                        kept(exact_count_opt(up, field))
+                        kept(opt_dyn(usage, fallback))
                     }
                     read => kept(read),
                 };
             }
-            // `unguarded` has applied every guard.
+            // `unguarded_dyn` has applied every guard.
             CountRead::IfAbsent(..) => {}
-            CountRead::Zero(path) => {
-                let (up, field) = parent(usage, path);
-                *s = kept(exact_count_opt(up, field));
-            }
-            CountRead::Opt(path) => *s = kept(opt(usage, path)),
-            CountRead::Lenient(path) => *s = recorded_optional(protocol, opt(usage, path)),
+            CountRead::Zero(path) | CountRead::Opt(path) => *s = kept(opt_dyn(usage, path)),
+            CountRead::Lenient(path) => *s = recorded_optional(protocol, opt_dyn(usage, path)),
 
             CountRead::Less(path) => {
-                if let Some(n) = kept(opt(usage, path)) {
+                if let Some(n) = kept(opt_dyn(usage, path)) {
                     *s = Some(
                         s.unwrap_or(Count::ZERO)
                             .checked_sub(n)
@@ -584,7 +643,7 @@ pub fn read_usage<'a, J: Json<'a>>(
                 }
             }
             CountRead::More(path) => {
-                if let Some(n) = kept(opt(usage, path)) {
+                if let Some(n) = kept(opt_dyn(usage, path)) {
                     *s = Some(
                         s.unwrap_or(Count::ZERO)
                             .checked_add(n)
@@ -599,20 +658,23 @@ pub fn read_usage<'a, J: Json<'a>>(
                 count,
             } => {
                 let mut sum: Option<Count> = None;
-                for entry in at(usage, list)
-                    .into_iter()
-                    .flat_map(|entries| entries.elems())
-                {
-                    if !entry.member(key).is_some_and(|k| k.text_is(value)) {
-                        continue;
-                    }
-                    if let Some(n) = kept(exact_count_opt(Some(entry), count)) {
-                        sum = Some(
-                            sum.unwrap_or(Count::ZERO)
-                                .checked_add(n)
-                                .expect("sum of store-bounded usage counts"),
-                        );
-                    }
+                if let Some(usage) = usage {
+                    with_path(usage, list, &mut |entries| {
+                        entries.for_each_elem_while(&mut |entry| {
+                            let mut matches = false;
+                            entry.with_member(key, &mut |k| matches = k.text_is(value));
+                            if matches {
+                                if let Some(n) = kept(exact_count_opt_dyn(Some(entry), count)) {
+                                    sum = Some(
+                                        sum.unwrap_or(Count::ZERO)
+                                            .checked_add(n)
+                                            .expect("sum of store-bounded usage counts"),
+                                    );
+                                }
+                            }
+                            true
+                        });
+                    });
                 }
                 *s = sum;
             }
@@ -622,11 +684,21 @@ pub fn read_usage<'a, J: Json<'a>>(
                 value,
                 count,
             } => {
-                let entry = at(usage, list)
-                    .into_iter()
-                    .flat_map(|entries| entries.elems())
-                    .find(|e| e.member(key).is_some_and(|k| k.text_is(value)));
-                *s = recorded_optional(protocol, exact_count_opt(entry, count));
+                let mut found = Ok(None);
+                if let Some(usage) = usage {
+                    with_path(usage, list, &mut |entries| {
+                        entries.for_each_elem_while(&mut |entry| {
+                            let mut matches = false;
+                            entry.with_member(key, &mut |k| matches = k.text_is(value));
+                            if matches {
+                                found = exact_count_opt_dyn(Some(entry), count);
+                                return false;
+                            }
+                            true
+                        });
+                    });
+                }
+                *s = recorded_optional(protocol, found);
             }
         }
         invalid[slot as usize] |= refused_counts.borrow().len() != before;
@@ -764,19 +836,31 @@ pub fn read_usage<'a, J: Json<'a>>(
 /// `null`, not a count).
 #[must_use]
 pub fn refused_any<'a, J: Json<'a>>(usage: Option<J>, table: &[UsageCount]) -> bool {
-    table.iter().any(|&(_, read)| refuses(usage, read))
+    refused_any_dyn(usage.as_ref().map(|u| u as &dyn DynJson<'a>), table)
+}
+
+#[inline(never)]
+fn refused_any_dyn(usage: Option<&dyn DynJson<'_>>, table: &[UsageCount]) -> bool {
+    table.iter().any(|&(_, read)| refuses_dyn(usage, read))
 }
 
 /// Whether the member at `path` is present and not `null`.
-fn present<'a, J: Json<'a>>(usage: Option<J>, path: &[&str]) -> bool {
-    at(usage, path).is_some_and(|v| v.kind() != Kind::Null)
+fn present_dyn(usage: Option<&dyn DynJson<'_>>, path: &[&str]) -> bool {
+    let Some(usage) = usage else {
+        return false;
+    };
+    let mut found = false;
+    with_path(usage, path, &mut |v| {
+        found = v.kind() != Kind::Null;
+    });
+    found
 }
 
 /// The read a row applies once its [`CountRead::IfAbsent`] guards are taken: `None` when a
 /// present guard skips it.
-fn unguarded<'a, J: Json<'a>>(usage: Option<J>, mut read: CountRead) -> Option<CountRead> {
+fn unguarded_dyn(usage: Option<&dyn DynJson<'_>>, mut read: CountRead) -> Option<CountRead> {
     while let CountRead::IfAbsent(guard, inner) = read {
-        if present(usage, guard) {
+        if present_dyn(usage, guard) {
             return None;
         }
         read = *inner;
@@ -785,28 +869,43 @@ fn unguarded<'a, J: Json<'a>>(usage: Option<J>, mut read: CountRead) -> Option<C
 }
 
 /// Whether one row's read refuses a count of `usage`.
-fn refuses<'a, J: Json<'a>>(usage: Option<J>, read: CountRead) -> bool {
+fn refuses_dyn(usage: Option<&dyn DynJson<'_>>, read: CountRead) -> bool {
     match read {
-        CountRead::Prefer(primary, fallback) => match opt(usage, primary) {
+        CountRead::Prefer(primary, fallback) => match opt_dyn(usage, primary) {
             Err(_) => true,
             Ok(Some(_)) => false,
-            Ok(None) => opt(usage, fallback).is_err(),
+            Ok(None) => opt_dyn(usage, fallback).is_err(),
         },
-        CountRead::IfAbsent(guard, inner) => !present(usage, guard) && refuses(usage, *inner),
+        CountRead::IfAbsent(guard, inner) => {
+            !present_dyn(usage, guard) && refuses_dyn(usage, *inner)
+        }
         CountRead::Zero(path)
         | CountRead::Opt(path)
         | CountRead::Less(path)
-        | CountRead::More(path) => opt(usage, path).is_err(),
+        | CountRead::More(path) => opt_dyn(usage, path).is_err(),
         CountRead::ListSum {
             list,
             key,
             value,
             count,
-        } => at(usage, list)
-            .into_iter()
-            .flat_map(|entries| entries.elems())
-            .filter(|entry| entry.member(key).is_some_and(|k| k.text_is(value)))
-            .any(|entry| exact_count_opt(Some(entry), count).is_err()),
+        } => {
+            let Some(usage) = usage else {
+                return false;
+            };
+            let mut refused = false;
+            with_path(usage, list, &mut |entries| {
+                entries.for_each_elem_while(&mut |entry| {
+                    let mut matches = false;
+                    entry.with_member(key, &mut |k| matches = k.text_is(value));
+                    if matches && exact_count_opt_dyn(Some(entry), count).is_err() {
+                        refused = true;
+                        return false;
+                    }
+                    true
+                });
+            });
+            refused
+        }
         CountRead::Lenient(_) | CountRead::ListFirst { .. } => false,
     }
 }
@@ -821,7 +920,13 @@ pub fn stated_total_note<'a, J: Json<'a>>(
     total: Option<J>,
     ledgered: &mut crate::codec::ir::IrUsage,
 ) -> Option<crate::codec::ir::UsageIdentityNote> {
-    stated_total_note_if(protocol, identity, total, ledgered, true)
+    stated_total_note_if_dyn(
+        protocol,
+        identity,
+        total.as_ref().map(|t| t as &dyn DynJson<'a>),
+        ledgered,
+        true,
+    )
 }
 
 /// Record an explicitly stated total even when an independent count prevents reconciliation.
@@ -833,10 +938,27 @@ pub fn stated_total_note_if<'a, J: Json<'a>>(
     ledgered: &mut crate::codec::ir::IrUsage,
     reconcile: bool,
 ) -> Option<crate::codec::ir::UsageIdentityNote> {
+    stated_total_note_if_dyn(
+        protocol,
+        identity,
+        total.as_ref().map(|t| t as &dyn DynJson<'a>),
+        ledgered,
+        reconcile,
+    )
+}
+
+#[inline(never)]
+pub(crate) fn stated_total_note_if_dyn(
+    protocol: &'static str,
+    identity: &'static str,
+    total: Option<&dyn DynJson<'_>>,
+    ledgered: &mut crate::codec::ir::IrUsage,
+    reconcile: bool,
+) -> Option<crate::codec::ir::UsageIdentityNote> {
     use crate::codec::ir::{OpenAiPromptReport, StatedTokenTotal};
 
     let total = total.filter(|value| value.kind() != Kind::Null);
-    let parsed = total.and_then(read_count);
+    let parsed = total.and_then(read_count_dyn);
     let reconcile = reconcile && ledgered.detail.refused_counts.is_empty();
     ledgered.detail.stated_token_total = match (total.is_some(), parsed) {
         (_, Some(count)) if count.fits_a_64_bit_column() => StatedTokenTotal::Known {

@@ -673,7 +673,26 @@ pub(crate) fn inspect_response_usage(
     body: &[u8],
     observe_ir: impl FnOnce(&IrResponse),
 ) -> Inspection {
-    inspect_response_usage_with(false, host, ingress_protocol, body, observe_ir)
+    inspect_response_usage_inner(false, host, ingress_protocol, body, None, observe_ir)
+}
+
+/// [`inspect_response_usage`] when the caller has already validated `body` with
+/// [`crate::codec::wire::scan::valid_span`], avoiding a second full scan of the response JSON.
+pub(crate) fn inspect_response_usage_validated(
+    host: &dyn crate::codec::cells::CodecHost,
+    ingress_protocol: &str,
+    body: &[u8],
+    validated_span: Option<(usize, usize)>,
+    observe_ir: impl FnOnce(&IrResponse),
+) -> Inspection {
+    inspect_response_usage_inner(
+        false,
+        host,
+        ingress_protocol,
+        body,
+        validated_span,
+        observe_ir,
+    )
 }
 
 /// What [`inspect_response_usage`] found: the far end reported a failure, the tap's usage (or its
@@ -695,6 +714,17 @@ pub(crate) fn inspect_response_usage_with(
     body: &[u8],
     observe_ir: impl FnOnce(&IrResponse),
 ) -> Inspection {
+    inspect_response_usage_inner(dom, host, ingress_protocol, body, None, observe_ir)
+}
+
+fn inspect_response_usage_inner(
+    dom: bool,
+    host: &dyn crate::codec::cells::CodecHost,
+    ingress_protocol: &str,
+    body: &[u8],
+    validated_span: Option<(usize, usize)>,
+    observe_ir: impl FnOnce(&IrResponse),
+) -> Inspection {
     let mut reported_failure = false;
     let mut refused = false;
     let tapped = (|| {
@@ -714,21 +744,21 @@ pub(crate) fn inspect_response_usage_with(
             return Err(UsageTapFault::BadJson);
         }
         if !dom && crate::codec::registry::reads_response_in_place(ingress_protocol) {
-            // The answer read where it lies. `scan::valid` refuses exactly what the tree read refuses
-            // (SR5's differential proof), and over a body it accepts the reader's document check
-            // answers as it does over that tree written back to bytes (the same nesting, both UTF-8,
-            // both one document), and each in-place reader reads an accepted body as its tree read
-            // does (a body it does not read so goes to the tree read), so each outcome below is the
-            // tree read's.
-            if !crate::codec::wire::scan::valid(body) {
+            // The answer read where it lies. `scan::valid_span` refuses exactly what the tree read
+            // refuses (SR5's differential proof), and hands the trimmed `Raw` directly to
+            // `read_response_validated` so the body is validated at most once.
+            let Some((start, end)) =
+                validated_span.or_else(|| crate::codec::wire::scan::valid_span(body))
+            else {
                 crate::codec::diagnostics::diag_debug!(crate::codec::diagnostics::USAGE_TAP_BAD_JSON,
                     protocol = ingress_protocol,
                     error = %crate::codec::json::parse_err_log(body.len()),
                     "usage tap: failed to parse a same-protocol 2xx body as JSON"
                 );
                 return Err(UsageTapFault::BadJson);
-            }
-            return match p.reader().read_response_answer(host, body) {
+            };
+            let doc = crate::codec::wire::Raw::new(&body[start..end]);
+            return match p.reader().read_response_validated(host, body, doc) {
                 Ok(ir) => {
                     observe_ir(&ir);
                     Ok(Some(ir.usage.to_token_usage()))

@@ -9,7 +9,7 @@
 use busbar_plugin_sdk::spans::MAX_JSON_DEPTH;
 use serde_json::Value;
 
-/// The document forms used by the JSON seam: an exact value or validation without a DOM.
+/// The document form used by the legacy JSON seam: an exact `serde_json::Value`.
 ///
 /// `Value` cannot use its ordinary `Deserialize` implementation here: with arbitrary precision,
 /// it interprets literal objects containing serde_json's private number key as numeric tokens.
@@ -23,12 +23,6 @@ impl JsonDocument for Value {
         // serde_json's own recursion limit refuses the 128th nested container; a document that deep
         // (and still within the plane's bound, measured by `parse`) is read with that limit lifted.
         exact::parse(bytes, depth >= SERDE_RECURSION_LIMIT)
-    }
-}
-
-impl JsonDocument for serde::de::IgnoredAny {
-    fn parse_json(bytes: &[u8], _depth: usize) -> Result<Self, serde_json::Error> {
-        serde_json::from_slice(bytes)
     }
 }
 
@@ -226,12 +220,6 @@ mod exact {
             <String as de::Deserialize>::deserialize(d)
         }
     }
-}
-
-/// Parse an SSE payload or other string with the same exact-number and depth guarantees as [`parse`].
-#[inline]
-pub fn parse_str<T: JsonDocument>(s: &str) -> Result<T, serde_json::Error> {
-    parse(s.as_bytes())
 }
 
 /// Serialize a document to body bytes, preserving arbitrary-precision JSON numbers, every object's

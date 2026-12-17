@@ -46,9 +46,9 @@ pub mod breaker {
     /// The far end is down for this credential or account.
     pub const FAULT_HARD: u8 = 2;
     /// The far end throttled the request.
-    pub const FAULT_RATE_LIMIT: u8 = 3;
+    const FAULT_RATE_LIMIT: u8 = 3;
     /// The caller's own fault.
-    pub const FAULT_CALLER: u8 = 4;
+    const FAULT_CALLER: u8 = 4;
 
     /// The reading of `fault`.
     #[must_use]

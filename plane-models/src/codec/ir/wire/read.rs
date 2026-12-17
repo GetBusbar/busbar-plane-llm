@@ -73,8 +73,11 @@ impl<'a> Raw<'a> {
     /// removed. Reads no byte twice and checks nothing again; `None` when there is no value.
     pub(crate) fn checked(bytes: &'a [u8]) -> Option<Self> {
         let start = past_ws(bytes, 0);
-        let end = value_end(bytes, start)?;
-        bytes.get(start..end).map(Raw)
+        let mut end = bytes.len();
+        while end > start && matches!(bytes[end - 1], b' ' | b'\t' | b'\n' | b'\r') {
+            end -= 1;
+        }
+        (start < end).then(|| Raw(&bytes[start..end]))
     }
 
     /// The value's bytes, as spelled.
@@ -154,6 +157,7 @@ impl<'a> Raw<'a> {
 
     /// The lexeme parsed as the type (`str::parse`), which is how the tree read it. `-0` reads as 0
     /// (today's tree reads it so); a lexeme with a fraction or an exponent is no `u64`.
+    #[inline(never)]
     #[must_use]
     pub fn as_u64(self) -> Option<u64> {
         let lexeme = self.num()?.lexeme();
@@ -164,12 +168,14 @@ impl<'a> Raw<'a> {
     }
 
     /// As [`Raw::as_u64`], for an `i64`.
+    #[inline(never)]
     #[must_use]
     pub fn as_i64(self) -> Option<i64> {
         self.num()?.lexeme().parse().ok()
     }
 
     /// As [`Raw::as_u64`], for an `f64`; `None` when it is not finite.
+    #[inline(never)]
     #[must_use]
     pub fn as_f64(self) -> Option<f64> {
         self.num()?
@@ -180,6 +186,7 @@ impl<'a> Raw<'a> {
     }
 
     /// The value of the LAST member named `key` (a tree kept the last). `None` unless an object.
+    #[inline(never)]
     #[must_use]
     pub fn member(self, key: &str) -> Option<Raw<'a>> {
         let mut found = None;
@@ -195,20 +202,12 @@ impl<'a> Raw<'a> {
     #[must_use]
     pub fn pick<const N: usize>(self, keys: [&str; N]) -> [Option<Raw<'a>>; N] {
         let mut found = [None; N];
-        let walked = scan(self.0, 0, |m| {
-            for (slot, key) in found.iter_mut().zip(keys.iter()) {
-                if m.is(key) {
-                    *slot = self.0.get(m.value_start..m.value_end).map(Raw);
-                }
-            }
-        });
-        if walked.is_none() {
-            return [None; N];
-        }
+        pick_into(self.0, &keys, &mut found);
         found
     }
 
     /// [`Raw::member`] along a path (`at(&["usageMetadata", "totalTokenCount"])`).
+    #[inline(never)]
     #[must_use]
     pub fn at(self, path: &[&str]) -> Option<Raw<'a>> {
         let mut at = self;
@@ -239,9 +238,25 @@ impl<'a> Raw<'a> {
     /// Whether two values are one tree value (a string by its characters, an object by its names, the
     /// last of a repeat, and their values, an array by its elements, a number by its mantissa and
     /// exponent). Replaces `a == b` on trees.
+    #[inline(never)]
     #[must_use]
     pub fn same(self, other: Raw<'_>) -> bool {
         same(self.0, other.0)
+    }
+}
+
+/// Non-generic backing pass for [`Raw::pick`] so `scan` is compiled once instead of once per `N`.
+#[inline(never)]
+fn pick_into<'a>(bytes: &'a [u8], keys: &[&str], found: &mut [Option<Raw<'a>>]) {
+    let walked = scan(bytes, 0, |m| {
+        for (slot, key) in found.iter_mut().zip(keys.iter()) {
+            if m.is(key) {
+                *slot = bytes.get(m.value_start..m.value_end).map(Raw);
+            }
+        }
+    });
+    if walked.is_none() {
+        found.fill(None);
     }
 }
 
@@ -268,12 +283,14 @@ impl<'a> Str<'a> {
     }
 
     /// Whether the decoded text equals `want`.
+    #[inline(never)]
     #[must_use]
     pub fn is(self, want: &str) -> bool {
         Unescaped::of(self.0).eq(want.bytes())
     }
 
     /// Whether the decoded text equals `want`, ASCII letters compared without case.
+    #[inline(never)]
     #[must_use]
     pub fn eq_ignore_ascii_case(self, want: &str) -> bool {
         self.decoded()
@@ -311,6 +328,7 @@ impl<'a> Str<'a> {
     }
 
     /// The decoded bytes against `other`.
+    #[inline(never)]
     #[must_use]
     pub fn cmp_str(self, other: &str) -> core::cmp::Ordering {
         Unescaped::of(self.0).cmp(other.bytes())
@@ -318,6 +336,7 @@ impl<'a> Str<'a> {
 
     /// The text as the IR owns it: decoded once, straight from the body into the allocation the IR
     /// keeps. The ONLY way a marked reader makes a `String`.
+    #[inline(never)]
     #[must_use]
     pub fn decode(self) -> String {
         let mut reader = json::Deserializer::from_slice(self.0);
@@ -325,6 +344,7 @@ impl<'a> Str<'a> {
     }
 
     /// The decoded text appended to a buffer the caller owns (an IR field, the op's buffer).
+    #[inline(never)]
     pub fn decode_into(self, text: &mut String) {
         if let Some(plain) = self.plain() {
             text.push_str(plain);
@@ -415,11 +435,121 @@ pub trait Json<'a>: Copy {
 }
 
 /// The text of `text`, borrowed unless it spells an escape.
+#[inline(never)]
 fn text_of(text: Str<'_>) -> Cow<'_, str> {
     match text.plain() {
         Some(plain) => Cow::Borrowed(plain),
         None => Cow::Owned(text.decode()),
     }
+}
+
+/// Object-safe dynamic JSON node over any [`Json<'a>`] implementation. Shared IR readers
+/// (`usage_count`, `drops`, `rerank_wire`, `logprob_wire`, `url_citation_wire`, `gemini::usage`)
+/// delegate to non-generic functions over `&dyn DynJson<'a>` so they compile once instead of
+/// once per tree/span representation (`Raw`, `&json::Value`, `tree values`, `BlockNode`).
+pub trait DynJson<'a> {
+    /// The JSON kind of this node.
+    fn kind(&self) -> Kind;
+    /// A boolean value.
+    fn as_bool(&self) -> Option<bool>;
+    /// An unsigned integer value.
+    fn as_u64(&self) -> Option<u64>;
+    /// A signed integer value.
+    fn as_i64(&self) -> Option<i64>;
+    /// A finite float value.
+    fn as_f64(&self) -> Option<f64>;
+    /// Whether this node is a JSON string equal to `want`.
+    fn text_is(&self, want: &str) -> bool;
+    /// A decoded string borrowed when unescaped.
+    fn text(&self) -> Option<Cow<'a, str>>;
+    /// Invoke `f` on member `key` when present; returns whether the member existed.
+    fn with_member(&self, key: &str, f: &mut dyn FnMut(&dyn DynJson<'a>)) -> bool;
+    /// Invoke `f` on this number's lexeme when this node is a number.
+    fn with_lexeme(&self, f: &mut dyn FnMut(&str)) -> bool;
+    /// Visit array elements while `f` returns `true`.
+    fn for_each_elem_while(&self, f: &mut dyn FnMut(&dyn DynJson<'a>) -> bool);
+    /// Visit object members in wire order; returns whether this node was an object.
+    fn for_each_member(&self, f: &mut dyn FnMut(Cow<'a, str>, &dyn DynJson<'a>)) -> bool;
+    /// Visit object members in tree order; returns whether this node was an object.
+    fn for_each_tree_member(&self, f: &mut dyn FnMut(Cow<'a, str>, &dyn DynJson<'a>)) -> bool;
+}
+
+impl<'a, J: Json<'a>> DynJson<'a> for J {
+    fn kind(&self) -> Kind {
+        Json::kind(*self)
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        Json::as_bool(*self)
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        Json::as_u64(*self)
+    }
+
+    fn as_i64(&self) -> Option<i64> {
+        Json::as_i64(*self)
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        Json::as_f64(*self)
+    }
+
+    fn text_is(&self, want: &str) -> bool {
+        Json::text_is(*self, want)
+    }
+
+    fn text(&self) -> Option<Cow<'a, str>> {
+        Json::text(*self)
+    }
+
+    fn with_member(&self, key: &str, f: &mut dyn FnMut(&dyn DynJson<'a>)) -> bool {
+        match Json::member(*self, key) {
+            Some(child) => {
+                f(&child);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn with_lexeme(&self, f: &mut dyn FnMut(&str)) -> bool {
+        Json::lexeme(*self, |s| f(s)).is_some()
+    }
+
+    fn for_each_elem_while(&self, f: &mut dyn FnMut(&dyn DynJson<'a>) -> bool) {
+        for elem in Json::elems(*self) {
+            if !f(&elem) {
+                break;
+            }
+        }
+    }
+
+    fn for_each_member(&self, f: &mut dyn FnMut(Cow<'a, str>, &dyn DynJson<'a>)) -> bool {
+        Json::members(*self, |key, value| f(key, &value))
+    }
+
+    fn for_each_tree_member(&self, f: &mut dyn FnMut(Cow<'a, str>, &dyn DynJson<'a>)) -> bool {
+        Json::tree_members(*self, |key, value| f(key, &value))
+    }
+}
+
+/// Walk `path` from `node` and invoke `f` on the leaf if every step exists.
+#[inline(never)]
+pub fn with_path<'a>(
+    node: &dyn DynJson<'a>,
+    path: &[&str],
+    f: &mut dyn FnMut(&dyn DynJson<'a>),
+) -> bool {
+    let Some((&head, tail)) = path.split_first() else {
+        f(node);
+        return true;
+    };
+    let mut found = false;
+    node.with_member(head, &mut |child| {
+        found = with_path(child, tail, f);
+    });
+    found
 }
 
 impl<'a> Json<'a> for Raw<'a> {
@@ -666,6 +796,7 @@ impl<'a> Elems<'a> {
 impl<'a> Iterator for Elems<'a> {
     type Item = Raw<'a>;
 
+    #[inline(never)]
     fn next(&mut self) -> Option<Raw<'a>> {
         if self.done {
             return None;

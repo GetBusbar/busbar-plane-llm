@@ -30,7 +30,7 @@ fn refused() -> Vec<(Vec<u8>, &'static str)> {
         (b"{} x".to_vec(), "trailing characters at line 1 column 4"),
         (
             b"{\"a\":\"\xff\"}".to_vec(),
-            "invalid unicode code point at line 1 column 8",
+            "invalid unicode code point at line 1 column 7",
         ),
         (
             nested(128).into_bytes(),

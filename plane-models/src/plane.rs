@@ -23,6 +23,7 @@ pub mod native;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use busbar_plugin_sdk::fail::{fact, refused, Fail};
 use busbar_plugin_sdk::host::HostExt as _;
@@ -40,7 +41,7 @@ use crate::exchange::reply::{
     At, Fault, Piece, Reply, ReplyCtx, Units, Unread, UsageUpdate, Verdict, FAILED_GENERATION,
     MID_STREAM,
 };
-use crate::exchange::shaping::Shaping;
+use crate::exchange::shaping::Lane;
 use crate::exchange::{catalog, handler_of, probe, project, webhook};
 use crate::host::{LogBridge, PlaneHost};
 use crate::ledger;
@@ -84,6 +85,7 @@ pub struct Llm {
     settings: Settings,
     write_back: Option<Vec<u8>>,
     logs: tracing::Dispatch,
+    lanes: lane::LaneCache,
 }
 
 impl std::fmt::Debug for Llm {
@@ -155,16 +157,28 @@ impl Caller {
         Caller { bytes, ends }
     }
 
-    fn fields(&self) -> Vec<(&[u8], &[u8])> {
+    fn with_fields<R>(&self, f: impl FnOnce(crate::codec::protocol::HeadFields<'_>) -> R) -> R {
+        const STACK: usize = 16;
+        if self.ends.len() <= STACK {
+            let mut buf: [(&[u8], &[u8]); STACK] = [(b"", b""); STACK];
+            let mut start = 0;
+            for (slot, &(name_end, end)) in buf.iter_mut().zip(&self.ends) {
+                *slot = (&self.bytes[start..name_end], &self.bytes[name_end..end]);
+                start = end;
+            }
+            return f(&buf[..self.ends.len()]);
+        }
         let mut start = 0;
-        self.ends
+        let fields: Vec<(&[u8], &[u8])> = self
+            .ends
             .iter()
             .map(|&(name_end, end)| {
                 let field = (&self.bytes[start..name_end], &self.bytes[name_end..end]);
                 start = end;
                 field
             })
-            .collect()
+            .collect();
+        f(&fields)
     }
 }
 
@@ -173,10 +187,15 @@ struct Relay {
     arrived: Arrived,
     caller: Caller,
     intent: StreamIntent,
-    /// The current attempt's one-lane tables (set by `upstream`).
-    shaping: Option<Shaping>,
+    /// The current attempt's lane (set by `upstream`).
+    lane: Option<Arc<Lane>>,
+    /// The translation cap snapshotted when the current attempt started.
+    translate_cap: usize,
     /// The current attempt's member.
     member: String,
+    /// Whether the current attempt presented the caller's own upstream credential
+    /// (`Target::flags()` carries `plane::TGT_CALLER_OWNED`, set by core).
+    caller_owned: bool,
     /// The current attempt's dropped controls, audited with the far end's first piece.
     dropped_controls: Vec<String>,
     /// The current attempt's answer.
@@ -219,8 +238,8 @@ struct SavedFailure {
 }
 
 impl Relay {
-    fn lane(&self) -> Option<&crate::exchange::shaping::Lane> {
-        self.shaping.as_ref().and_then(|s| s.lane(&self.member))
+    fn lane(&self) -> Option<&Lane> {
+        self.lane.as_deref()
     }
 }
 
@@ -253,6 +272,7 @@ impl Plugin for Llm {
             settings: settled.settings,
             write_back: settled.write_back,
             logs,
+            lanes: lane::LaneCache::default(),
         })
     }
 
@@ -417,30 +437,33 @@ impl Plane for Llm {
         tracing::dispatcher::with_default(&self.logs, || {
             let host = PlaneHost::new(cx);
             let caller = Caller::of(req);
-            let fields = caller.fields();
-            match what {
+            caller.with_fields(|fields| match what {
                 plane::RENDER_REFUSAL => {
                     let refusal = refusal_of(arg)?;
                     // The head and path first (a caller's SigV4 head reads as Bedrock anywhere), then
                     // the dialect the route itself states its refusals in, then the residual default.
-                    let envelope = arrive::detect(req.path(), &fields)
+                    let envelope = arrive::detect(req.path(), fields)
                         .or_else(|| crate::codec::registry::refusal_protocol(req.route()))
                         .unwrap_or_else(|| envelope_for(req.path()));
-                    let rendered = refuse::core_refusal(
-                        &host,
-                        envelope,
-                        refusal.code,
-                        refusal.status,
-                        refusal.text,
-                        0,
-                    );
+                    let rendered = self
+                        .openai_model_refusal(req, envelope, fields, arg, &refusal)
+                        .unwrap_or_else(|| {
+                            refuse::core_refusal(
+                                &host,
+                                envelope,
+                                refusal.code,
+                                refusal.status,
+                                refusal.text,
+                                0,
+                            )
+                        });
                     put_rendered(out, &rendered)?;
                     Ok(())
                 }
                 plane::RENDER_CATALOG => {
-                    let selected = crate::discovery::selected(req.path(), req.query(), &fields);
+                    let selected = crate::discovery::selected(req.path(), req.query(), fields);
                     if let Err(message) = selected {
-                        let envelope = catalog::dialect(req.path(), &fields)
+                        let envelope = catalog::dialect(req.path(), fields)
                             .map_or(crate::codec::registry::CATALOG_DEFAULT, |dialect| {
                                 dialect.name
                             });
@@ -484,12 +507,12 @@ impl Plane for Llm {
                         put_rendered(out, &rendered)?;
                         return Ok(());
                     }
-                    let listing = catalog::render_listing(&host, req.path(), &fields, &names);
+                    let listing = catalog::render_listing(&host, req.path(), fields, &names);
                     put_rendered(out, &listing)?;
                     Ok(())
                 }
                 _ => Err(Fail::unsupported()),
-            }
+            })
         })
     }
 
@@ -503,7 +526,9 @@ impl Plane for Llm {
     ) -> Result<Session, Fail> {
         tracing::dispatcher::with_default(&self.logs, || {
             let view = target_view(target);
-            let lane = lane::of_target(&view, "", view.member)
+            let lane = self
+                .lanes
+                .get_or_build(&view, "", view.member)
                 .map_err(|why| Fail::refused_because(refused::R_UNSUPPORTED, why.0))?;
             let request = probe::request(&PlaneHost::new(cx), &lane).ok_or_else(|| {
                 Fail::refused_because(
@@ -537,6 +562,36 @@ fn target_view<'a>(target: &Target<'a>) -> TargetView<'a> {
 }
 
 impl Llm {
+    /// Admission refusals arrive without a session. Core lends the original request as a BODY record.
+    fn openai_model_refusal(
+        &self,
+        req: &Req<'_>,
+        envelope: &str,
+        fields: crate::codec::protocol::HeadFields<'_>,
+        arg: &[u8],
+        refusal: &Refusal<'_>,
+    ) -> Option<Rendered> {
+        if refusal.code != refused::R_NOT_FOUND
+            || refusal.status != 404
+            || !refuse::uses_openai_model_error(envelope)
+            || req.method() != "POST"
+        {
+            return None;
+        }
+        let body = Answers::new(arg).find_map(|answer| match answer {
+            Ok(Answer::Body(body)) => Some(body),
+            _ => None,
+        })?;
+        let model = arrive::request_body_model(
+            envelope,
+            req.path(),
+            fields,
+            body,
+            self.settings.default_models.for_route(req.route()),
+        )?;
+        Some(refuse::openai_model_error(&model))
+    }
+
     fn request_in(
         &self,
         cx: Ctx<'_>,
@@ -577,16 +632,15 @@ impl Llm {
     ) -> Result<Session, Fail> {
         let caller = Caller::of(req);
         let target = target_of(req);
-        let arrival = {
-            let fields = caller.fields();
+        let arrival = caller.with_fields(|fields| {
             let door = NoCatalogue {
                 default_model: self.settings.default_models.for_route(req.route()),
             };
             match kept {
-                Some(kept) => arrive::arrive_kept(req.method(), &target, &fields, kept, &door),
-                None => arrive::arrive(req.method(), &target, &fields, body, &door),
+                Some(kept) => arrive::arrive_kept(req.method(), &target, fields, kept, &door),
+                None => arrive::arrive(req.method(), &target, fields, body, &door),
             }
-        };
+        });
         let arrived = match arrival {
             Ok(arrived) => arrived,
             Err(declined) => {
@@ -636,8 +690,10 @@ impl Llm {
                 arrived,
                 caller,
                 intent,
-                shaping: None,
+                lane: None,
+                translate_cap: 0,
                 member: String::new(),
+                caller_owned: false,
                 dropped_controls: Vec::new(),
                 reply: None,
                 far_status: 0,
@@ -751,7 +807,10 @@ impl Llm {
             _ => return decline(out, plane::FC_PROTOCOL, "the request has no upstream"),
         };
         let view = target_view(target);
-        let lane = match lane::of_target(&view, relay.arrived.dialect, &relay.arrived.model) {
+        let lane = match self
+            .lanes
+            .get_or_build(&view, relay.arrived.dialect, &relay.arrived.model)
+        {
             Ok(lane) => lane,
             Err(why) => return decline(out, plane::FC_PROTOCOL, &why.0),
         };
@@ -760,25 +819,62 @@ impl Llm {
         // entry, so no comparison with the path's word can be made by this plane.
         relay.member.clear();
         relay.member.push_str(&lane.provider);
+        relay.caller_owned = target_caller_owned(target.flags());
         relay.reply = None;
         relay.far_status = 0;
         relay.retry_after_s = 0;
         relay.started = Some(cx.services().mono_ns()).filter(|n| *n != 0);
-        let shaping = lane::shaping_of(lane, &self.settings);
-        let built = {
-            let fields = relay.caller.fields();
-            attempt::build(&host, &relay.arrived, &fields, &shaping, "", &relay.member)
-        };
-        let requires_unique_json = shaping
-            .lane(&relay.member)
-            .is_some_and(|l| crate::codec::registry::requires_unique_json(l.dialect));
-        relay.shaping = Some(shaping);
-        let request = match built {
-            Ok(request) => request,
+        let translate_cap = self
+            .settings
+            .request_body_max_bytes
+            .unwrap_or(crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT);
+        let built = attempt::build_for_lane(
+            &host,
+            &relay.arrived,
+            &lane,
+            lane.reasoning,
+            self.settings.default_max_tokens,
+            self.settings.reasoning_budgets,
+            translate_cap,
+        );
+        let requires_unique_json = crate::codec::registry::requires_unique_json(lane.dialect);
+        relay.lane = Some(Arc::clone(&lane));
+        relay.translate_cap = translate_cap;
+        let built = match built {
+            Ok(built) => built,
             Err(refusal) => return self.declined_attempt(&host, relay, &refusal, out),
         };
-        if requires_unique_json && crate::codec::json::validate_unique_json(&request.body).is_err()
-        {
+        if lane.invoke {
+            let request = match relay
+                .caller
+                .with_fields(|fields| built.into_far_request(&lane, fields))
+            {
+                Ok(request) => request,
+                Err(refusal) => return self.declined_attempt(&host, relay, &refusal, out),
+            };
+            if requires_unique_json
+                && crate::codec::json::validate_unique_json(&request.body).is_err()
+            {
+                let refusal = attempt::Answer {
+                    status: 400,
+                    envelope: relay.arrived.dialect,
+                    kind: crate::codec::protocol::KIND_INVALID_REQUEST,
+                    message: "ambiguous or malformed request JSON".into(),
+                    audit: Some("ambiguous or malformed request JSON".into()),
+                };
+                return self.declined_attempt(&host, relay, &refusal, out);
+            }
+            out.method(request.verb)?;
+            out.path(&request.target)?;
+            for (name, value) in &request.fields {
+                out.pair(name, value)?;
+            }
+            out.up_body(&request.body)?;
+            relay.dropped_controls = request.dropped_controls;
+            return Ok(());
+        }
+        if requires_unique_json && crate::codec::json::validate_unique_json(&built.body).is_err() {
+            drop(built);
             let refusal = attempt::Answer {
                 status: 400,
                 envelope: relay.arrived.dialect,
@@ -788,13 +884,13 @@ impl Llm {
             };
             return self.declined_attempt(&host, relay, &refusal, out);
         }
-        out.method(request.verb)?;
-        out.path(&request.target)?;
-        for (name, value) in &request.fields {
-            out.pair(name, value)?;
-        }
-        out.up_body(&request.body)?;
-        relay.dropped_controls = request.dropped_controls;
+        out.method(built.verb)?;
+        out.path(&built.target)?;
+        relay.caller.with_fields(|fields| {
+            built.emit_fields(&lane, fields, |name, value| out.pair(name, value))
+        })?;
+        out.up_body(&built.body)?;
+        relay.dropped_controls = built.dropped_controls;
         Ok(())
     }
 
@@ -832,16 +928,17 @@ impl Llm {
             plane::FROM_UPSTREAM => {
                 let mut remaining = bytes;
                 if flags & plane::P_BODY != 0 && flags & (plane::P_HEAD | plane::P_ERROR) == 0 {
-                    while let Some(split) =
-                        relay.reply.as_ref().zip(relay.shaping.as_ref()).and_then(
-                            |(reply, shaping)| {
-                                reply.gemini_padding_split(
-                                    remaining,
-                                    shaping.translate_cap(),
-                                    flags & plane::P_END != 0,
-                                )
-                            },
-                        )
+                    while let Some(split) = relay
+                        .reply
+                        .as_ref()
+                        .filter(|_| relay.lane.is_some())
+                        .and_then(|reply| {
+                            reply.gemini_padding_split(
+                                remaining,
+                                relay.translate_cap,
+                                flags & plane::P_END != 0,
+                            )
+                        })
                     {
                         let (prefix, suffix) = remaining.split_at(split);
                         self.far_piece(cx, &host, relay, flags & !plane::P_END, prefix, out)?;
@@ -882,19 +979,15 @@ impl Llm {
             }
         }
         // The cap and the lane come from the generation the attempt was written from, not the live settings.
-        let Some((shaping, lane)) = relay
-            .shaping
-            .as_ref()
-            .and_then(|s| s.lane(&relay.member).map(|l| (s, l)))
-        else {
+        let Some(lane) = relay.lane.as_deref() else {
             return decline(out, plane::FC_PROTOCOL, "the far end answered no attempt");
         };
-        let translate_cap = shaping.translate_cap();
+        let translate_cap = relay.translate_cap;
         let ctx = ReplyCtx {
             arrived: &relay.arrived,
             lane,
             intent: relay.intent,
-            caller_owned: false,
+            caller_owned: relay.caller_owned,
             translate_cap,
         };
         if flags & plane::P_HEAD != 0 {
@@ -1268,18 +1361,22 @@ fn exhausted(
         let refusal = refusal_of(bytes)?;
         let rendered = if refusal.code == refused::R_NOT_FOUND {
             let a = &relay.arrived;
-            let shaped = a
-                .path_model
-                .as_ref()
-                .and_then(|p| p.model_not_found_message(&a.model));
-            refuse::render(
-                host,
-                a.dialect,
-                refusal.status,
-                crate::codec::protocol::KIND_NOT_FOUND,
-                &refuse::model_not_found(&a.model, shaped.as_deref()),
-                0,
-            )
+            if refusal.status == 404 && refuse::uses_openai_model_error(a.dialect) {
+                refuse::openai_model_error(&a.model)
+            } else {
+                let shaped = a
+                    .path_model
+                    .as_ref()
+                    .and_then(|p| p.model_not_found_message(&a.model));
+                refuse::render(
+                    host,
+                    a.dialect,
+                    refusal.status,
+                    crate::codec::protocol::KIND_NOT_FOUND,
+                    &refuse::model_not_found(&a.model, shaped.as_deref()),
+                    0,
+                )
+            }
         } else {
             refuse::core_refusal(
                 host,
@@ -1789,6 +1886,12 @@ pub(crate) fn refusal_of(bytes: &[u8]) -> Result<Refusal<'_>, Fail> {
 #[cfg(test)]
 #[path = "tests/plane_tests.rs"]
 mod tests;
+
+/// Whether core marked this attempt as carrying the caller's own upstream credential
+/// (`Target::flags()` has `plane::TGT_CALLER_OWNED` set).
+fn target_caller_owned(flags: u32) -> bool {
+    flags & plane::TGT_CALLER_OWNED != 0
+}
 
 /// Whether core admitted this request as a signed sender, the only caller the OpenAI webhook
 /// receiver serves (every other `PlaneReq.auth` is the one 401): exactly `CALLER_SIGNED`, never a bit

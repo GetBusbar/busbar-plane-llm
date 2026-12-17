@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Shared steps of the third-party judge launchers (third-party-anthropic.sh, third-party-cohere.sh,
-# third-party-open-responses.sh, third-party-realtime.sh, third-party-llm-comply.sh) and of the integration suites
-# (testing/integration/openai-sdk.sh, which ends on tp_exit_by_verdict): they run on the conformance build machine (the conformance-product job),
+# third-party-open-responses.sh, third-party-realtime.sh) and of the integration suites
+# (testing/integration/openai-sdk.sh, which ends on tp_exit_by_verdict; llm-comply.sh and the cohere row, which end on
+# tp_exit_unless_failed): they run on the conformance build machine (the conformance-product job),
 # where a third party's suite runs AS ITS AUTHORS PROVIDE IT. Nothing here edits a judge: a launcher
 # stages the pinned source, boots the binary under test, and gives the judge an address and a key.
 #
 # Env (all launchers): CONFORMANCE_OUT  an empty directory for the evidence and verdict.json
 #                      BUSBAR_BIN       the engine release binary under test (an absolute path)
+#                      BUSBAR_CONFORMANCE_SUBJECT[_SHA256], BUSBAR_CONFORMANCE_SUBJECT_PLUGIN[_SHA256],
+#                      BUSBAR_CONFORMANCE_PLUGINS_DIR (the gate) or BUSBAR_CONFORMANCE_SELF_PACK, BUSBAR_CONFORMANCE_PACK_*,
+#                      BUSBAR_TEST_HARNESS_BIN (the product driver): the engine a launcher boots and its packs (tp_plugins)
 #                      TP_HOME          staged judges (the harness sets it: the staged tools directory)
 #                      TP_PORT_BASE     first of the loopback ports one launcher uses (default 18480)
 #                      CONFORMANCE_SELECTION  the row's selection cell (`select=...`, `deselect=...`, `preset=...`; empty
@@ -84,12 +88,59 @@ tp_wait_http() { # tp_wait_http <url> <seconds> [<container>]: any HTTP status c
   return 1
 }
 
+tp_plugins() { # tp_plugins <engine dir>: the packs the job hands over, staged in <engine dir>/plugins (the container's
+  # /work/plugins). Sets TP_BUSBAR (the binary that admits them) and TP_PLUGINS (config.yaml's `plugins:` block, empty
+  # when no pack is handed over). Core alone (BUSBAR_BIN) links no store, secret module or plane (testing/conformance/
+  # plugins): with plugins enabled it opens a native bootstrap pack only when plugins.fetch pins its exact SHA-256, and a
+  # pinned file already in plugins.dir is used with no network (busbar-release product/subject.rs plugins_block).
+  # Under the gate (busbar-release gate.rs suite_env): the gate's named subject, the engine-green test-harness core, with
+  # the candidate pack and every companion sealed with the job's throwaway first-party key; a subject or candidate that
+  # does not hash to the SHA-256 the gate states boots nothing. Otherwise (the product driver): this repository's own
+  # pack and its companions (BUSBAR_CONFORMANCE_SELF_PACK, BUSBAR_CONFORMANCE_PACK_<REPO>), admitted by the harness build
+  # when one is handed over. Unsigned packs are never allowed: a pack the binary cannot verify is refused at boot.
+  local d="$1/plugins" f v sum packs=()
+  TP_BUSBAR=$BUSBAR_BIN; TP_PLUGINS=""
+  if [ -n "${BUSBAR_CONFORMANCE_SUBJECT:-}" ]; then
+    printf '%s  %s\n%s  %s\n' "${BUSBAR_CONFORMANCE_SUBJECT_SHA256:-}" "$BUSBAR_CONFORMANCE_SUBJECT" \
+      "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256:-}" "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN:-}" | sha256sum -c --quiet > /dev/null 2>&1 \
+      || tp_die "the gate's subject or candidate pack does not hash to the SHA-256 the gate states"
+    TP_BUSBAR=$BUSBAR_CONFORMANCE_SUBJECT
+    packs=("$BUSBAR_CONFORMANCE_SUBJECT_PLUGIN")
+    for f in "${BUSBAR_CONFORMANCE_PLUGINS_DIR:?the gate names a subject but no companion packs}"/*.tar.gz; do
+      if [ -f "$f" ]; then packs+=("$f"); fi
+    done
+  else
+    for v in $(compgen -e); do
+      case $v in BUSBAR_CONFORMANCE_SELF_PACK | BUSBAR_CONFORMANCE_PACK_*) if [ -n "${!v}" ]; then packs+=("${!v}"); fi ;; esac
+    done
+    if [ ${#packs[@]} -gt 0 ] && [ -n "${BUSBAR_TEST_HARNESS_BIN:-}" ]; then TP_BUSBAR=$BUSBAR_TEST_HARNESS_BIN; fi
+  fi
+  [ ${#packs[@]} -gt 0 ] || return 0
+  mkdir -p "$d" && cp "${packs[@]}" "$d/" || tp_die "the packs could not be staged in $d"
+  TP_PLUGINS="plugins:
+  enabled: true
+  dir: \"/work/plugins\"
+  fetch:"
+  for f in "$d"/*.tar.gz; do
+    sum=$(sha256sum "$f" | cut -c1-64) && [ ${#sum} -eq 64 ] || tp_die "$f could not be hashed"
+    TP_PLUGINS="$TP_PLUGINS
+    - { url: \"https://conformance.forge.example/plugins/${f##*/}\", sha256: \"$sum\" }"
+  done
+  TP_PLUGINS="$TP_PLUGINS
+secrets:
+  file: { module: file }
+  env: { module: env }"
+}
+
 tp_engine() { # tp_engine <name> <data port> <admin port> <providers.yaml text> <settings blocks text> [-e VAR=value ...]
   local name=$1 data=$2 admin=$3 providers=$4 blocks=$5; shift 5
   local w="$TP_W/engine-$name" asha envs=() cn="tp-engine-$name-$data"
-  mkdir -p "$w"
+  mkdir -p "$w"; tp_plugins "$w"
   while [ $# -gt 0 ]; do envs+=(-e "$2"); shift 2; done
-  docker run --rm -u "$(id -u):$(id -g)" -v "$BUSBAR_BIN:/busbar:ro" "$TP_ENGINE_IMAGE" /busbar --generate-signing-key > "$w/signing.key" 2> /dev/null
+  # The harness core reads the job's throwaway first-party key from its environment (busbar root/boot.rs); docker passes
+  # the value through by name, never on a command line.
+  if [ -n "${BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY:-}" ]; then envs+=(-e BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY); fi
+  docker run --rm -u "$(id -u):$(id -g)" -v "$TP_BUSBAR:/busbar:ro" "$TP_ENGINE_IMAGE" /busbar --generate-signing-key > "$w/signing.key" 2> /dev/null
   chmod 600 "$w/signing.key"
   [ -s "$w/signing.key" ] || tp_die "the binary generated no signing key"
   TP_ADMIN_TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -108,6 +159,7 @@ listen: "127.0.0.1:$data"
 listen_insecure_transport: { accept: [plaintext], reason: "loopback conformance run" }
 admin_listen: "127.0.0.1:$admin"
 admin_listen_insecure_transport: { accept: [plaintext], reason: "loopback conformance run" }
+$TP_PLUGINS
 store: { module: memory }
 public_url: "http://127.0.0.1:$data"
 identity-providers:
@@ -122,7 +174,7 @@ groups:
     limits: [{ requests: 100000, per: day }]
 $blocks
 EOF
-  local run=(docker run -u "$(id -u):$(id -g)" --network host -v "$BUSBAR_BIN:/busbar:ro" -v "$w:/work" -w /work
+  local run=(docker run -u "$(id -u):$(id -g)" --network host -v "$TP_BUSBAR:/busbar:ro" -v "$w:/work" -w /work
     -e BUSBAR_CONFIG=/work/config.yaml "${envs[@]}")
   "${run[@]}" --rm "$TP_ENGINE_IMAGE" /busbar --version > "$w/version.txt" 2>&1 || true
   # no --validate: it does not open the secret instances a provider key needs; a refused config shows at boot
@@ -186,6 +238,13 @@ tp_exit_by_verdict() { # an integration suite's last step: exit 0 only when its 
   [ "$s" = pass ] || { echo "third-party: ${TP_SUITE:-the suite}: verdict ${s:-missing}" >&2; exit 1; }
 }
 
+tp_exit_unless_failed() { # the last step of an unjudged check that no control leg can ever arm (llm-cohere-sdk, llm-comply):
+  # red on a fail verdict or none; `not-run` there means the subject passed and nothing exists to arm it, which is not red
+  local s
+  s=$(sed -n 's/^{"suite":"[^"]*","status":"\([^"]*\)".*/\1/p' "$CONFORMANCE_OUT/verdict.json" 2> /dev/null || true)
+  case "$s" in pass | not-run) ;; *) echo "third-party: ${TP_SUITE:-the suite}: verdict ${s:-missing}" >&2; exit 1 ;; esac
+}
+
 tp_result() { # tp_result <leg> <passed> <failed> <total> <log>: one line per leg, to stdout and result.tsv
   printf 'JUDGE\t%s\t%s\tpassed=%s\tfailed=%s\ttotal=%s\tlog=%s\n' "$TP_SUITE" "$1" "$2" "$3" "$4" "$5" | tee -a "$CONFORMANCE_OUT/result.tsv"
 }
@@ -196,9 +255,12 @@ tp_registry() { # sources the Artifact Registry helpers (ar_token, ar_npmrc, ...
 }
 
 tp_tester_count() { # tp_tester_count <log>: "<passed> <failed> 0 <total>" from the beranekio tester's own `  [PASS] name` / `  [FAIL] name: why` rows
-  local p f
+  local p f summary
   p=$(grep -cE '^  \[PASS\] ' "$1" || true)
   f=$(grep -cE '^  \[FAIL\] ' "$1" || true)
+  summary=$(sed -nE 's/^([0-9]+) of ([0-9]+) suites passed$/\1 \2/p' "$1")
+  [ "$summary" = "$p $(( p + f ))" ] && [ "$(( p + f ))" -gt 0 ] \
+    || tp_die "the tester's summary is missing, repeated or disagrees with its case rows"
   echo "$p $f 0 $(( p + f ))"
 }
 
@@ -214,13 +276,18 @@ tp_report() { # tp_report <suite name> <version> <commit> <passed> <failed> <ski
   # $CONFORMANCE_OUT/report.json (busbar.conformance.report/1) for `busbar-conformance gate`: the subject's counts as
   # the judge itself printed them (never a tally of this script's), and the state of each control leg. A leg that was
   # not run is `not-run`, never a pass. No baseline: no row here pins an exact failing set for its control.
-  local n
+  local n kind=ours origin=ours
+  # These run the upstream conformance judge as its authors define it. SDK selections,
+  # browser checks and integration checks are ours even when they use upstream inputs.
+  case "$1" in
+    beranekio/openai-compatibility-tester | openresponses/openresponses) kind=conformance; origin=third-party ;;
+  esac
   for n in "$4" "$5" "$6" "$7"; do [[ $n =~ ^[0-9]+$ ]] || tp_die "tp_report: not a count: $n"; done
   case "$1$2$3" in *[\"\\]*) tp_die "tp_report: a quote or backslash in the suite identity" ;; esac
   case "$8" in pass | fail | not-run) ;; *) tp_die "tp_report: control state $8" ;; esac
   case "$9" in graded-red | not-red | not-run) ;; *) tp_die "tp_report: negative control state $9" ;; esac
-  printf '{"schema":"busbar.conformance.report/1","suite":{"name":"%s","version":"%s","commit":"%s"},"passed":%s,"total":%s,"failed":%s,"skipped":%s,"controls":{"control":"%s","negative_control":"%s","baseline":null}}\n' \
-    "$1" "$2" "$3" "$4" "$7" "$5" "$6" "$8" "$9" > "$CONFORMANCE_OUT/report.json"
+  printf '{"schema":"busbar.conformance.report/1","kind":"%s","origin":"%s","suite":{"name":"%s","version":"%s","commit":"%s"},"passed":%s,"total":%s,"failed":%s,"skipped":%s,"controls":{"control":"%s","negative_control":"%s","baseline":null}}\n' \
+    "$kind" "$origin" "$1" "$2" "$3" "$4" "$7" "$5" "$6" "$8" "$9" > "$CONFORMANCE_OUT/report.json"
 }
 
 tp_pytest_count() { # tp_pytest_count <log>: "<passed> <failed+errors> <skipped> <total> <sessions>", summed over EVERY pytest
@@ -264,11 +331,22 @@ TP_BERANEKIO_SHA256=5a9c223879739cd9f1383ca9ba9e509d634ccbb661fef0de8c286f899357
 tp_beranekio() { # builds $TP_HOME/beranekio/{tester,mock} once, one builder at a time: the CI conformance job runs a
   # repository's suites in parallel (busbar-release ci/conformance.yml) and four of them share this build directory.
   # the gate stages the bundle (beranekio-stage.sh) into the instruments directory: nothing to build or lock
-  local d="$TP_HOME/beranekio"
-  if [ -x "$d/tester" ] && [ -x "$d/mock" ] && [ "$(cat "$d/revision" 2> /dev/null)" = "$TP_BERANEKIO_REF" ]; then return 0; fi
+  local d="$TP_HOME/beranekio" manifest="$TP_HOME/beranekio-inputs.json" name digest
   mkdir -p "$TP_HOME"
   if command -v flock > /dev/null; then (flock 8 && tp_beranekio_build) 8> "$TP_HOME/beranekio.lock" || exit 1
   else tp_beranekio_build; fi
+  jq -e --arg uri "https://codeload.github.com/beranekio/openai-compatibility-tester/tar.gz/$TP_BERANEKIO_REF" \
+    --arg digest "$TP_BERANEKIO_SHA256" \
+    '.schema == "busbar.native-conformance-inputs/1" and
+     any(.bundles.beranekio.provenance[]; .uri == $uri and .sha256 == $digest)' "$manifest" > /dev/null \
+    || tp_die "the staged beranekio manifest does not match the pinned source archive"
+  for name in tester mock; do
+    digest=$(sha256sum "$d/$name")
+    digest=${digest%% *}
+    jq -e --arg name "$name" --arg digest "$digest" \
+      '.bundles.beranekio.files[$name].sha256 == $digest' "$manifest" > /dev/null \
+      || tp_die "the staged beranekio $name differs from its manifest"
+  done
 }
 tp_beranekio_build() {
   local d="$TP_HOME/beranekio" a
@@ -282,6 +360,8 @@ tp_beranekio_build() {
     -e GOFLAGS=-mod=readonly -e CGO_ENABLED=0 "${TP_GO_IMAGE:-golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62}" \
     sh -c 'go build -modcacherw -o /b/tester ./cmd/openai-compatibility-tester && go build -modcacherw -o /b/mock ./cmd/mockserver' \
     || tp_die "the tester did not build"
+  OUT="$d" SCRATCH="$d" sh "${P:?the policy checkout}/conformance/instruments/manifest.sh" beranekio \
+    "https://codeload.github.com/beranekio/openai-compatibility-tester/tar.gz/$TP_BERANEKIO_REF" "$TP_BERANEKIO_SHA256"
   echo "$TP_BERANEKIO_REF" > "$d/revision"
 }
 

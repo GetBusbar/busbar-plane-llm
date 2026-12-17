@@ -1,4 +1,5 @@
 use super::*;
+use crate::codec::json::object;
 
 /// One Responses SSE frame: the event name, and its data, whose `type` IS the event name (spelled
 /// once per frame here; `sequence_number` is stamped by `write_response_events`).
@@ -151,7 +152,12 @@ impl ProtocolWriter for ResponsesWriter {
                 };
                 let framed: Vec<Value> = pairs
                     .into_iter()
-                    .map(|(role, text)| json!({ (keys::ROLE): role, (keys::CONTENT): text }))
+                    .map(|(role, text)| {
+                        object(&mut [
+                            (keys::ROLE, Value::from(role.as_str())),
+                            (keys::CONTENT, Value::from(text.as_str())),
+                        ])
+                    })
                     .collect();
                 match legacy::from_contract(&Value::from(framed)) {
                     Some(framed) => {
@@ -389,12 +395,15 @@ impl ResponsesWriter {
 
             if !instructions.is_empty() {
                 if req.system_role == Some(crate::codec::ir::IrSystemRole::Developer) {
-                    input_arr.push(json!({
-                        (keys::ROLE): crate::codec::ir::IrSystemRole::Developer.as_str(),
-                        (keys::CONTENT): instructions
-                    }));
+                    input_arr.push(object(&mut [
+                        (
+                            keys::ROLE,
+                            Value::from(crate::codec::ir::IrSystemRole::Developer.as_str()),
+                        ),
+                        (keys::CONTENT, Value::from(instructions.as_str())),
+                    ]));
                 } else {
-                    out.insert(keys::INSTRUCTIONS, json!(instructions));
+                    out.insert(keys::INSTRUCTIONS, Value::from(instructions.as_str()));
                 }
             }
         }
@@ -425,15 +434,19 @@ impl ResponsesWriter {
                         if !content.is_empty() {
                             let parts = std::mem::take(content);
                             let item = if output {
-                                json!({
-                                    (keys::TYPE): ITEM_TYPE_MESSAGE,
-                                    (keys::ID): synthesize_item_id(host, ITEM_ID_PREFIX_MSG)?,
-                                    (keys::ROLE): keys::ASSISTANT,
-                                    (keys::STATUS): STATUS_COMPLETED,
-                                    (keys::CONTENT): parts,
-                                })
+                                let id = synthesize_item_id(host, ITEM_ID_PREFIX_MSG)?;
+                                object(&mut [
+                                    (keys::TYPE, Value::from(ITEM_TYPE_MESSAGE)),
+                                    (keys::ID, Value::from(id.as_str())),
+                                    (keys::ROLE, Value::from(keys::ASSISTANT)),
+                                    (keys::STATUS, Value::from(STATUS_COMPLETED)),
+                                    (keys::CONTENT, Value::from(parts)),
+                                ])
                             } else {
-                                json!({(keys::ROLE): role_str, (keys::CONTENT): parts})
+                                object(&mut [
+                                    (keys::ROLE, Value::from(role_str)),
+                                    (keys::CONTENT, Value::from(parts)),
+                                ])
                             };
                             input.push(item);
                         }
@@ -450,9 +463,10 @@ impl ResponsesWriter {
                                 ..
                             } if role_str == keys::ASSISTANT => (
                                 true,
-                                json!({
-                                    (keys::TYPE): keys::REFUSAL, (keys::REFUSAL): text
-                                }),
+                                object(&mut [
+                                    (keys::TYPE, Value::from(keys::REFUSAL)),
+                                    (keys::REFUSAL, Value::from(text.as_str())),
+                                ]),
                             ),
                             crate::codec::ir::IrBlock::Text {
                                 text, citations, ..
@@ -462,19 +476,20 @@ impl ResponsesWriter {
                                 annotations.extend(super::file_annotations(citations));
                                 (
                                     true,
-                                    json!({
-                                        (keys::TYPE): CONTENT_TYPE_OUTPUT_TEXT,
-                                        (keys::TEXT): text,
-                                        (keys::ANNOTATIONS): annotations,
-                                        (keys::LOGPROBS): [],
-                                    }),
+                                    object(&mut [
+                                        (keys::TYPE, Value::from(CONTENT_TYPE_OUTPUT_TEXT)),
+                                        (keys::TEXT, Value::from(text.as_str())),
+                                        (keys::ANNOTATIONS, Value::from(annotations)),
+                                        (keys::LOGPROBS, Value::new_array()),
+                                    ]),
                                 )
                             }
                             crate::codec::ir::IrBlock::Text { text, .. } => (
                                 false,
-                                json!({
-                                    (keys::TYPE): CONTENT_TYPE_INPUT_TEXT, (keys::TEXT): text
-                                }),
+                                object(&mut [
+                                    (keys::TYPE, Value::from(CONTENT_TYPE_INPUT_TEXT)),
+                                    (keys::TEXT, Value::from(text.as_str())),
+                                ]),
                             ),
                             crate::codec::ir::IrBlock::Image { source, detail, .. } => {
                                 let Some(part) = input_image_part(source, *detail) else {
@@ -539,15 +554,13 @@ impl ResponsesWriter {
 
                                 if !text.is_empty() || emit_sig.is_some() {
                                     let mut item = Map::new();
-                                    item.insert(keys::TYPE, json!(ITEM_TYPE_REASONING));
-                                    item.insert(
-                                        keys::ID,
-                                        json!(synthesize_item_id(host, ITEM_ID_PREFIX_RS)?),
-                                    );
+                                    let id = synthesize_item_id(host, ITEM_ID_PREFIX_RS)?;
+                                    item.insert(keys::TYPE, Value::from(ITEM_TYPE_REASONING));
+                                    item.insert(keys::ID, Value::from(id.as_str()));
 
                                     super::write_reasoning_text_tree(&mut item, text, *kind);
                                     if let Some(sig) = emit_sig {
-                                        item.insert(ENCRYPTED_CONTENT, json!(sig));
+                                        item.insert(ENCRYPTED_CONTENT, Value::from(sig));
                                     }
                                     flush_content(
                                         &mut content_arr,
@@ -622,17 +635,17 @@ impl ResponsesWriter {
                 continue;
             }
             let mut tool_obj = Map::new();
-            tool_obj.insert(keys::TYPE, json!(keys::FUNCTION));
-            tool_obj.insert(keys::NAME, json!(tool.name));
+            tool_obj.insert(keys::TYPE, Value::from(keys::FUNCTION));
+            tool_obj.insert(keys::NAME, Value::from(tool.name.as_str()));
 
             if let Some(desc) = &tool.description {
-                tool_obj.insert(keys::DESCRIPTION, json!(desc));
+                tool_obj.insert(keys::DESCRIPTION, Value::from(desc.as_str()));
             }
 
             let params = if !tool.input_schema.is_null() {
                 tool.input_schema.to_tree()
             } else {
-                json!({})
+                Value::new_object()
             };
             tool_obj.insert(keys::PARAMETERS, params);
 
@@ -640,7 +653,7 @@ impl ResponsesWriter {
             // caller stated no strictness is written `null`, the far end's own default.
             tool_obj.insert(
                 keys::STRICT,
-                tool.strict.map_or_else(Value::new, |strict| json!(strict)),
+                tool.strict.map_or_else(Value::new, Value::from),
             );
 
             tools_arr.push(Value::from(tool_obj));
@@ -696,20 +709,23 @@ impl ResponsesWriter {
                      cross-protocol seam), so the backend's default parallelism applies"
                 );
             } else {
-                out.insert(keys::PARALLEL_TOOL_CALLS, json!(parallel));
+                out.insert(keys::PARALLEL_TOOL_CALLS, Value::from(parallel));
             }
         }
 
         if let Some(max_tokens) = req.max_tokens {
-            out.insert(INCOMPLETE_REASON_MAX_OUTPUT, json!(max_tokens));
+            out.insert(
+                INCOMPLETE_REASON_MAX_OUTPUT,
+                Value::from(u64::from(max_tokens)),
+            );
         }
 
         if let Some(top_logprobs) = req.top_logprobs {
-            out.insert(keys::TOP_LOGPROBS, json!(top_logprobs));
+            out.insert(keys::TOP_LOGPROBS, Value::from(u64::from(top_logprobs)));
         }
 
         if let Some(user) = &req.user {
-            out.insert(keys::USER, json!(user));
+            out.insert(keys::USER, Value::from(user.as_str()));
         }
 
         if crate::codec::carry::Slot::OutputModalities.carried(req) {
@@ -752,12 +768,15 @@ impl ResponsesWriter {
             }
         }
 
-        out.insert(keys::STREAM, json!(req.stream));
+        out.insert(keys::STREAM, Value::from(req.stream));
 
         if req.reasoning == Some(crate::codec::ir::IrReasoningAsk::Off) {
             if !req.extra.contains_key(keys::REASONING) {
                 if caps.reasoning_none {
-                    out.insert(keys::REASONING, json!({(keys::EFFORT): keys::NONE_WORD}));
+                    out.insert(
+                        keys::REASONING,
+                        object(&mut [(keys::EFFORT, Value::from(keys::NONE_WORD))]),
+                    );
                 } else {
                     crate::codec::drops::writer_drop!(
                         crate::codec::drops::REASONING,
@@ -778,7 +797,7 @@ impl ResponsesWriter {
                     Some(effort) => {
                         out.insert(
                             keys::REASONING,
-                            json!({(keys::EFFORT): effort.as_three_word_str()}),
+                            object(&mut [(keys::EFFORT, Value::from(effort.as_three_word_str()))]),
                         );
                     }
 
@@ -807,7 +826,7 @@ impl ResponsesWriter {
                     .iter()
                     .any(|v| v.as_str() == Some(INCLUDE_OUTPUT_TEXT_LOGPROBS))
                 {
-                    arr.push(json!(INCLUDE_OUTPUT_TEXT_LOGPROBS));
+                    arr.push(Value::from(INCLUDE_OUTPUT_TEXT_LOGPROBS));
                 }
             }
         }
@@ -842,586 +861,622 @@ impl ResponsesWriter {
 
         self.reserve_stream_event(ev)?;
 
-        let frames: Vec<(String, Value)> = match ev {
-            IrStreamEvent::MessageStart {
-                id,
-                created,
-                model,
-                usage,
-                ..
-            } => {
-                let mut resp_obj = Map::new();
+        let frames: Vec<(String, Value)> =
+            match ev {
+                IrStreamEvent::MessageStart {
+                    id,
+                    created,
+                    model,
+                    usage,
+                    ..
+                } => {
+                    let mut resp_obj = Map::new();
 
-                let id = self.opening_response_id(host, opening, id.as_ref())?;
+                    let id = self.opening_response_id(host, opening, id.as_ref())?;
 
-                self.set_response_id(&id);
-                let created_at = created.unwrap_or_else(|| self.default_created_at(host));
+                    self.set_response_id(&id);
+                    let created_at = created.unwrap_or_else(|| self.default_created_at(host));
 
-                self.set_created_at(created_at);
-                resp_obj.insert(keys::ID, Value::from(id.as_str()));
-                resp_obj.insert(keys::OBJECT, json!(OBJ_RESPONSE));
-                resp_obj.insert(keys::CREATED_AT, json!(created_at));
-                resp_obj.insert(keys::STATUS, json!(STATUS_IN_PROGRESS));
+                    self.set_created_at(created_at);
+                    resp_obj.insert(keys::ID, Value::from(id.as_str()));
+                    resp_obj.insert(keys::OBJECT, Value::from(OBJ_RESPONSE));
+                    resp_obj.insert(keys::CREATED_AT, Value::from(created_at));
+                    resp_obj.insert(keys::STATUS, Value::from(STATUS_IN_PROGRESS));
 
-                let model_name = model.as_deref().unwrap_or(DEFAULT_MODEL);
+                    let model_name = model.as_deref().unwrap_or(DEFAULT_MODEL);
 
-                self.set_model(model_name);
-                resp_obj.insert(keys::MODEL, json!(model_name));
+                    self.set_model(model_name);
+                    resp_obj.insert(keys::MODEL, Value::from(model_name));
 
-                resp_obj.insert(keys::OUTPUT, json!([]));
-                resp_obj.insert(keys::ERROR_WORD, Value::new());
-                resp_obj.insert(
-                    keys::USAGE,
-                    usage
-                        .as_ref()
-                        .map(build_responses_usage)
-                        .unwrap_or_else(zero_responses_usage),
-                );
+                    resp_obj.insert(keys::OUTPUT, Value::new_array());
+                    resp_obj.insert(keys::ERROR_WORD, Value::new());
+                    resp_obj.insert(
+                        keys::USAGE,
+                        usage
+                            .as_ref()
+                            .map(build_responses_usage)
+                            .unwrap_or_else(zero_responses_usage),
+                    );
 
-                fill_required_response_members(
-                    &mut resp_obj,
-                    self.carried_request_echo().as_ref(),
-                    None,
-                );
-                vec![event(
-                    EVT_RESPONSE_CREATED,
-                    json!({ (keys::RESPONSE): resp_obj }),
-                )]
-            }
-
-            IrStreamEvent::BlockStart {
-                index,
-                block,
-                refusal,
-            } => match block {
-                crate::codec::ir::IrBlockMeta::Text => {
-                    if !self.open_text_item(*index) {
-                        return Ok(Vec::new());
-                    }
-                    let item_id = self.item_id_for(host, ITEM_ID_PREFIX_MSG, *index)?;
-
-                    if *refusal {
-                        self.mark_refusal(*index);
-                    }
-                    let part = if *refusal {
-                        json!({ (keys::TYPE): keys::REFUSAL, (keys::REFUSAL): "" })
-                    } else {
-                        json!({
-                            (keys::TYPE): CONTENT_TYPE_OUTPUT_TEXT,
-                            (keys::TEXT): "",
-                            (keys::ANNOTATIONS): [],
-                            (keys::LOGPROBS): []
-                        })
-                    };
-                    vec![
-                        event(
-                            EVT_OUTPUT_ITEM_ADDED,
-                            json!({
-                                (OUTPUT_INDEX): index,
-                                (ITEM_ID): item_id,
-                                (ITEM): {
-                                    (keys::TYPE): ITEM_TYPE_MESSAGE,
-                                    (keys::ID): item_id,
-                                    (keys::ROLE): keys::ASSISTANT,
-                                    (keys::STATUS): STATUS_IN_PROGRESS,
-                                    (keys::CONTENT): []
-                                }
-                            }),
-                        ),
-                        event(
-                            EVT_CONTENT_PART_ADDED,
-                            json!({
-                                (OUTPUT_INDEX): index,
-                                (ITEM_ID): item_id,
-                                // Every frame of the item uses the single part's `content_index: 0`.
-                                (CONTENT_INDEX): 0,
-                                // Opens an empty `output_text` part (text arrives via deltas), in the
-                                // closing part's shape: `type`/`text`/`annotations`/`logprobs`, all required.
-                                (PART): part
-                            }),
-                        ),
-                    ]
-                }
-                crate::codec::ir::IrBlockMeta::ToolUse { id, name } => {
-                    if !self.mark_tool_open(*index) {
-                        return Ok(Vec::new());
-                    }
-                    let item_id = self.item_id_for(host, ITEM_ID_PREFIX_FC, *index)?;
-
-                    self.record_tool_meta(*index, id, name);
-                    vec![event(
-                        EVT_OUTPUT_ITEM_ADDED,
-                        json!({
-                            (OUTPUT_INDEX): index,
-                            (ITEM_ID): item_id,
-                            // `arguments` is required on `FunctionToolCall`. Real OpenAI opens the
-                            // item with `"arguments": ""` and fills it via the delta events; omitting
-                            // it fails the schema and makes an SDK concatenate onto `undefined`.
-                            (ITEM): {
-                                (keys::TYPE): ITEM_TYPE_FUNCTION_CALL,
-                                (keys::ID): item_id,
-                                (CALL_ID): id,
-                                (keys::NAME): name,
-                                (keys::ARGUMENTS): ""
-                            }
-                        }),
-                    )]
+                    fill_required_response_members(
+                        &mut resp_obj,
+                        self.carried_request_echo().as_ref(),
+                        None,
+                        host,
+                        true,
+                    );
+                    vec![event(EVT_RESPONSE_CREATED, response_data(resp_obj))]
                 }
 
-                crate::codec::ir::IrBlockMeta::RedactedThinking => Vec::new(),
-                crate::codec::ir::IrBlockMeta::Thinking { kind } => {
-                    if !self.open_reasoning_item(*index) {
-                        return Ok(Vec::new());
-                    }
-                    let item_id = self.item_id_for(host, ITEM_ID_PREFIX_RS, *index)?;
+                IrStreamEvent::BlockStart {
+                    index,
+                    block,
+                    refusal,
+                } => match block {
+                    crate::codec::ir::IrBlockMeta::Text => {
+                        if !self.open_text_item(*index) {
+                            return Ok(Vec::new());
+                        }
+                        let item_id = self.item_id_for(host, ITEM_ID_PREFIX_MSG, *index)?;
 
-                    if *kind == Some(crate::codec::ir::IrThinkingKind::Summary) {
-                        self.mark_summary_reasoning(*index);
+                        if *refusal {
+                            self.mark_refusal(*index);
+                        }
+                        let part = if *refusal {
+                            object(&mut [
+                                (keys::TYPE, Value::from(keys::REFUSAL)),
+                                (keys::REFUSAL, Value::from("")),
+                            ])
+                        } else {
+                            object(&mut [
+                                (keys::TYPE, Value::from(CONTENT_TYPE_OUTPUT_TEXT)),
+                                (keys::TEXT, Value::from("")),
+                                (keys::ANNOTATIONS, Value::new_array()),
+                                (keys::LOGPROBS, Value::new_array()),
+                            ])
+                        };
                         vec![
                             event(
                                 EVT_OUTPUT_ITEM_ADDED,
-                                json!({
-                                    (OUTPUT_INDEX): index,
-                                    (ITEM_ID): item_id,
-                                    (ITEM): {
-                                        (keys::TYPE): ITEM_TYPE_REASONING,
-                                        (keys::ID): item_id,
-                                        (SUMMARY): []
-                                    }
-                                }),
+                                object(&mut [
+                                    (OUTPUT_INDEX, Value::from(*index as u64)),
+                                    (ITEM_ID, Value::from(item_id.as_str())),
+                                    (
+                                        ITEM,
+                                        object(&mut [
+                                            (keys::TYPE, Value::from(ITEM_TYPE_MESSAGE)),
+                                            (keys::ID, Value::from(item_id.as_str())),
+                                            (keys::ROLE, Value::from(keys::ASSISTANT)),
+                                            (keys::STATUS, Value::from(STATUS_IN_PROGRESS)),
+                                            (keys::CONTENT, Value::new_array()),
+                                        ]),
+                                    ),
+                                ]),
                             ),
                             event(
-                                EVT_REASONING_SUMMARY_PART_ADDED,
-                                json!({
-                                    (OUTPUT_INDEX): index,
-                                    (ITEM_ID): item_id,
-                                    (SUMMARY_INDEX): 0,
-                                    (PART): { (keys::TYPE): SUMMARY_TEXT, (keys::TEXT): "" }
-                                }),
+                                EVT_CONTENT_PART_ADDED,
+                                object(&mut [
+                                    (OUTPUT_INDEX, Value::from(*index as u64)),
+                                    (ITEM_ID, Value::from(item_id.as_str())),
+                                    // Every frame of the item uses the single part's `content_index: 0`.
+                                    (CONTENT_INDEX, Value::from(0_u64)),
+                                    // Opens an empty `output_text` part (text arrives via deltas), in the
+                                    // closing part's shape: `type`/`text`/`annotations`/`logprobs`, all required.
+                                    (PART, part),
+                                ]),
                             ),
                         ]
-                    } else {
+                    }
+                    crate::codec::ir::IrBlockMeta::ToolUse { id, name } => {
+                        if !self.mark_tool_open(*index) {
+                            return Ok(Vec::new());
+                        }
+                        let item_id = self.item_id_for(host, ITEM_ID_PREFIX_FC, *index)?;
+
+                        self.record_tool_meta(*index, id, name);
                         vec![event(
                             EVT_OUTPUT_ITEM_ADDED,
-                            json!({
-                                (OUTPUT_INDEX): index,
-                                (ITEM_ID): item_id,
-                                (ITEM): {
-                                    (keys::TYPE): ITEM_TYPE_REASONING,
-                                    (keys::ID): item_id,
-                                    (SUMMARY): [],
-                                    (keys::CONTENT): []
-                                }
-                            }),
+                            object(&mut [
+                                (OUTPUT_INDEX, Value::from(*index as u64)),
+                                (ITEM_ID, Value::from(item_id.as_str())),
+                                // `arguments` is required on `FunctionToolCall`. Real OpenAI opens the
+                                // item with `"arguments": ""` and fills it via the delta events; omitting
+                                // it fails the schema and makes an SDK concatenate onto `undefined`.
+                                (
+                                    ITEM,
+                                    object(&mut [
+                                        (keys::TYPE, Value::from(ITEM_TYPE_FUNCTION_CALL)),
+                                        (keys::ID, Value::from(item_id.as_str())),
+                                        (CALL_ID, Value::from(id.as_str())),
+                                        (keys::NAME, Value::from(name.as_str())),
+                                        (keys::STATUS, Value::from(STATUS_IN_PROGRESS)),
+                                        (keys::ARGUMENTS, Value::from("")),
+                                    ]),
+                                ),
+                            ]),
                         )]
                     }
-                }
-                crate::codec::ir::IrBlockMeta::Image => Vec::new(),
-            },
 
-            IrStreamEvent::BlockDelta { index, delta } => match delta {
-                crate::codec::ir::IrDelta::TextDelta(text)
-                    if !text.is_empty() && self.is_refusal(*index) =>
-                {
-                    self.require_accumulation(self.append_text(*index, text))?;
-                    vec![event(
-                        EVT_REFUSAL_DELTA,
-                        json!({
-                            (OUTPUT_INDEX): index,
-                            (ITEM_ID): self.item_id_for(host, ITEM_ID_PREFIX_MSG, *index)?,
-                            (CONTENT_INDEX): 0,
-                            (keys::DELTA): text
-                        }),
-                    )]
-                }
-                crate::codec::ir::IrDelta::TextDelta(text) if !text.is_empty() => {
-                    self.require_accumulation(self.append_text(*index, text))?;
+                    crate::codec::ir::IrBlockMeta::RedactedThinking => Vec::new(),
+                    crate::codec::ir::IrBlockMeta::Thinking { kind } => {
+                        if !self.open_reasoning_item(*index) {
+                            return Ok(Vec::new());
+                        }
+                        let item_id = self.item_id_for(host, ITEM_ID_PREFIX_RS, *index)?;
 
-                    vec![event(
-                        EVT_OUTPUT_TEXT_DELTA,
-                        json!({
-                            (OUTPUT_INDEX): index,
-                            (ITEM_ID): self.item_id_for(host, ITEM_ID_PREFIX_MSG, *index)?,
-                            (CONTENT_INDEX): 0,
-                            (keys::DELTA): text,
-                            (keys::LOGPROBS): []
-                        }),
-                    )]
-                }
-                crate::codec::ir::IrDelta::InputJsonDelta(json_str) => {
-                    self.require_accumulation(self.append_tool_arguments(*index, json_str))?;
-                    vec![event(
-                        EVT_FUNCTION_CALL_ARGS_DELTA,
-                        json!({
-                            (OUTPUT_INDEX): index,
-                            (ITEM_ID): self.item_id_for(host, ITEM_ID_PREFIX_FC, *index)?,
-                            (keys::DELTA): json_str
-                        }),
-                    )]
-                }
-                &crate::codec::ir::IrDelta::TextDelta(_) => Vec::new(),
-                crate::codec::ir::IrDelta::ThinkingDelta(text) if !text.is_empty() => {
-                    self.require_accumulation(self.append_reasoning(*index, text))?;
-                    let (event, part_key) = if self.is_summary_reasoning(*index) {
-                        (EVT_REASONING_SUMMARY_TEXT_DELTA, SUMMARY_INDEX)
-                    } else {
-                        (EVT_REASONING_TEXT_DELTA, CONTENT_INDEX)
-                    };
-                    vec![(
-                        event.to_string(),
-                        json!({
-                            (keys::TYPE): event,
-                            (OUTPUT_INDEX): index,
-                            (ITEM_ID): self.item_id_for(host, ITEM_ID_PREFIX_RS, *index)?,
-                            part_key: 0,
-                            (keys::DELTA): text
-                        }),
-                    )]
-                }
-
-                crate::codec::ir::IrDelta::SignatureDelta(sig) => {
-                    self.require_accumulation(self.append_reasoning_signature(*index, sig))?;
-                    Vec::new()
-                }
-
-                &crate::codec::ir::IrDelta::ThinkingDelta(_)
-                | crate::codec::ir::IrDelta::RedactedReasoningDelta(_) => Vec::new(),
-
-                crate::codec::ir::IrDelta::MediaDelta(block) => {
-                    drop_response_block(block);
-                    Vec::new()
-                }
-
-                crate::codec::ir::IrDelta::CitationsDelta(cits) => {
-                    self.require_accumulation(self.append_citations(*index, cits))?;
-                    Vec::new()
-                }
-
-                crate::codec::ir::IrDelta::LogprobsDelta(lps) => {
-                    self.require_accumulation(self.append_logprobs(*index, lps))?;
-                    Vec::new()
-                }
-            },
-
-            IrStreamEvent::BlockStop { index } => {
-                self.restore_deferred_text(*index);
-                if self.take_reasoning_open(*index) {
-                    let item_id = self.item_id_for(host, ITEM_ID_PREFIX_RS, *index)?;
-                    let text = self.take_reasoning_accum(*index);
-                    let summary = self.take_summary_reasoning(*index);
-
-                    let mut item_obj = Map::new();
-                    item_obj.insert(keys::TYPE, json!(ITEM_TYPE_REASONING));
-                    item_obj.insert(keys::ID, json!(item_id));
-                    super::write_reasoning_text_tree(
-                        &mut item_obj,
-                        &text,
-                        summary.then_some(crate::codec::ir::IrThinkingKind::Summary),
-                    );
-                    let mut item = Value::from(item_obj);
-
-                    if let Some(sig) = self.take_reasoning_signature(*index) {
-                        if let Some(obj) = item.as_object_mut() {
-                            obj.insert(ENCRYPTED_CONTENT, json!(sig));
+                        if *kind == Some(crate::codec::ir::IrThinkingKind::Summary) {
+                            self.mark_summary_reasoning(*index);
+                            vec![
+                                event(
+                                    EVT_OUTPUT_ITEM_ADDED,
+                                    object(&mut [
+                                        (OUTPUT_INDEX, Value::from(*index as u64)),
+                                        (ITEM_ID, Value::from(item_id.as_str())),
+                                        (
+                                            ITEM,
+                                            object(&mut [
+                                                (keys::TYPE, Value::from(ITEM_TYPE_REASONING)),
+                                                (keys::ID, Value::from(item_id.as_str())),
+                                                (SUMMARY, Value::new_array()),
+                                            ]),
+                                        ),
+                                    ]),
+                                ),
+                                event(
+                                    EVT_REASONING_SUMMARY_PART_ADDED,
+                                    object(&mut [
+                                        (OUTPUT_INDEX, Value::from(*index as u64)),
+                                        (ITEM_ID, Value::from(item_id.as_str())),
+                                        (SUMMARY_INDEX, Value::from(0_u64)),
+                                        (
+                                            PART,
+                                            object(&mut [
+                                                (keys::TYPE, Value::from(SUMMARY_TEXT)),
+                                                (keys::TEXT, Value::from("")),
+                                            ]),
+                                        ),
+                                    ]),
+                                ),
+                            ]
+                        } else {
+                            vec![event(
+                                EVT_OUTPUT_ITEM_ADDED,
+                                object(&mut [
+                                    (OUTPUT_INDEX, Value::from(*index as u64)),
+                                    (ITEM_ID, Value::from(item_id.as_str())),
+                                    (
+                                        ITEM,
+                                        object(&mut [
+                                            (keys::TYPE, Value::from(ITEM_TYPE_REASONING)),
+                                            (keys::ID, Value::from(item_id.as_str())),
+                                            (SUMMARY, Value::new_array()),
+                                            (keys::CONTENT, Value::new_array()),
+                                        ]),
+                                    ),
+                                ]),
+                            )]
                         }
                     }
-                    self.record_output_item(*index, &item)?;
-                    if summary {
+                    crate::codec::ir::IrBlockMeta::Image => Vec::new(),
+                },
+
+                IrStreamEvent::BlockDelta { index, delta } => match delta {
+                    crate::codec::ir::IrDelta::TextDelta(text)
+                        if !text.is_empty() && self.is_refusal(*index) =>
+                    {
+                        self.require_accumulation(self.append_text(*index, text))?;
+                        let item_id = self.item_id_for(host, ITEM_ID_PREFIX_MSG, *index)?;
+                        vec![event(
+                            EVT_REFUSAL_DELTA,
+                            object(&mut [
+                                (OUTPUT_INDEX, Value::from(*index as u64)),
+                                (ITEM_ID, Value::from(item_id.as_str())),
+                                (CONTENT_INDEX, Value::from(0_u64)),
+                                (keys::DELTA, Value::from(text.as_str())),
+                            ]),
+                        )]
+                    }
+                    crate::codec::ir::IrDelta::TextDelta(text) if !text.is_empty() => {
+                        self.require_accumulation(self.append_text(*index, text))?;
+                        let item_id = self.item_id_for(host, ITEM_ID_PREFIX_MSG, *index)?;
+
+                        vec![event(
+                            EVT_OUTPUT_TEXT_DELTA,
+                            object(&mut [
+                                (OUTPUT_INDEX, Value::from(*index as u64)),
+                                (ITEM_ID, Value::from(item_id.as_str())),
+                                (CONTENT_INDEX, Value::from(0_u64)),
+                                (keys::DELTA, Value::from(text.as_str())),
+                                (keys::LOGPROBS, Value::new_array()),
+                            ]),
+                        )]
+                    }
+                    crate::codec::ir::IrDelta::InputJsonDelta(json_str) => {
+                        self.require_accumulation(self.append_tool_arguments(*index, json_str))?;
+                        let item_id = self.item_id_for(host, ITEM_ID_PREFIX_FC, *index)?;
+                        vec![event(
+                            EVT_FUNCTION_CALL_ARGS_DELTA,
+                            object(&mut [
+                                (OUTPUT_INDEX, Value::from(*index as u64)),
+                                (ITEM_ID, Value::from(item_id.as_str())),
+                                (keys::DELTA, Value::from(json_str.as_str())),
+                            ]),
+                        )]
+                    }
+                    &crate::codec::ir::IrDelta::TextDelta(_) => Vec::new(),
+                    crate::codec::ir::IrDelta::ThinkingDelta(text) if !text.is_empty() => {
+                        self.require_accumulation(self.append_reasoning(*index, text))?;
+                        let (event, part_key) = if self.is_summary_reasoning(*index) {
+                            (EVT_REASONING_SUMMARY_TEXT_DELTA, SUMMARY_INDEX)
+                        } else {
+                            (EVT_REASONING_TEXT_DELTA, CONTENT_INDEX)
+                        };
+                        let item_id = self.item_id_for(host, ITEM_ID_PREFIX_RS, *index)?;
+                        vec![(
+                            event.to_string(),
+                            object(&mut [
+                                (keys::TYPE, Value::from(event)),
+                                (OUTPUT_INDEX, Value::from(*index as u64)),
+                                (ITEM_ID, Value::from(item_id.as_str())),
+                                (part_key, Value::from(0_u64)),
+                                (keys::DELTA, Value::from(text.as_str())),
+                            ]),
+                        )]
+                    }
+
+                    crate::codec::ir::IrDelta::SignatureDelta(sig) => {
+                        self.require_accumulation(self.append_reasoning_signature(*index, sig))?;
+                        Vec::new()
+                    }
+
+                    &crate::codec::ir::IrDelta::ThinkingDelta(_)
+                    | crate::codec::ir::IrDelta::RedactedReasoningDelta(_) => Vec::new(),
+
+                    crate::codec::ir::IrDelta::MediaDelta(block) => {
+                        drop_response_block(block);
+                        Vec::new()
+                    }
+
+                    crate::codec::ir::IrDelta::CitationsDelta(cits) => {
+                        self.require_accumulation(self.append_citations(*index, cits))?;
+                        Vec::new()
+                    }
+
+                    crate::codec::ir::IrDelta::LogprobsDelta(lps) => {
+                        self.require_accumulation(self.append_logprobs(*index, lps))?;
+                        Vec::new()
+                    }
+                },
+
+                IrStreamEvent::BlockStop { index } => {
+                    self.restore_deferred_text(*index);
+                    if self.take_reasoning_open(*index) {
+                        let item_id = self.item_id_for(host, ITEM_ID_PREFIX_RS, *index)?;
+                        let text = self.take_reasoning_accum(*index);
+                        let summary = self.take_summary_reasoning(*index);
+
+                        let mut item_obj = Map::new();
+                        item_obj.insert(keys::TYPE, Value::from(ITEM_TYPE_REASONING));
+                        item_obj.insert(keys::ID, Value::from(item_id.as_str()));
+                        super::write_reasoning_text_tree(
+                            &mut item_obj,
+                            &text,
+                            summary.then_some(crate::codec::ir::IrThinkingKind::Summary),
+                        );
+                        if let Some(sig) = self.take_reasoning_signature(*index) {
+                            item_obj.insert(ENCRYPTED_CONTENT, Value::from(sig.as_str()));
+                        }
+                        let item = Value::from(item_obj);
+                        self.record_output_item(*index, &item)?;
+                        if summary {
+                            vec![
+                                event(
+                                    EVT_REASONING_SUMMARY_TEXT_DONE,
+                                    object(&mut [
+                                        (OUTPUT_INDEX, Value::from(*index as u64)),
+                                        (ITEM_ID, Value::from(item_id.as_str())),
+                                        (SUMMARY_INDEX, Value::from(0_u64)),
+                                        (keys::TEXT, Value::from(text.as_str())),
+                                    ]),
+                                ),
+                                event(
+                                    EVT_REASONING_SUMMARY_PART_DONE,
+                                    object(&mut [
+                                        (OUTPUT_INDEX, Value::from(*index as u64)),
+                                        (ITEM_ID, Value::from(item_id.as_str())),
+                                        (SUMMARY_INDEX, Value::from(0_u64)),
+                                        (
+                                            PART,
+                                            object(&mut [
+                                                (keys::TYPE, Value::from(SUMMARY_TEXT)),
+                                                (keys::TEXT, Value::from(text.as_str())),
+                                            ]),
+                                        ),
+                                    ]),
+                                ),
+                                event(
+                                    EVT_OUTPUT_ITEM_DONE,
+                                    object(&mut [
+                                        (OUTPUT_INDEX, Value::from(*index as u64)),
+                                        (ITEM_ID, Value::from(item_id.as_str())),
+                                        (ITEM, item),
+                                    ]),
+                                ),
+                            ]
+                        } else {
+                            vec![
+                                event(
+                                    EVT_REASONING_TEXT_DONE,
+                                    object(&mut [
+                                        (OUTPUT_INDEX, Value::from(*index as u64)),
+                                        (ITEM_ID, Value::from(item_id.as_str())),
+                                        (CONTENT_INDEX, Value::from(0_u64)),
+                                        (keys::TEXT, Value::from(text.as_str())),
+                                    ]),
+                                ),
+                                event(
+                                    EVT_OUTPUT_ITEM_DONE,
+                                    object(&mut [
+                                        (OUTPUT_INDEX, Value::from(*index as u64)),
+                                        (ITEM_ID, Value::from(item_id.as_str())),
+                                        (ITEM, item),
+                                    ]),
+                                ),
+                            ]
+                        }
+                    } else if self.take_tool_open(*index) {
+                        let item_id = self.item_id_for(host, ITEM_ID_PREFIX_FC, *index)?;
+                        let accum = self.take_tool_accum(*index).unwrap_or_default();
+                        let item = object(&mut [
+                            (keys::TYPE, Value::from(ITEM_TYPE_FUNCTION_CALL)),
+                            (keys::ID, Value::from(item_id.as_str())),
+                            (CALL_ID, Value::from(accum.call_id.as_str())),
+                            (keys::NAME, Value::from(accum.name.as_str())),
+                            (keys::STATUS, Value::from(STATUS_COMPLETED)),
+                            (keys::ARGUMENTS, Value::from(accum.arguments.as_str())),
+                        ]);
+
+                        self.record_output_item(*index, &item)?;
                         vec![
                             event(
-                                EVT_REASONING_SUMMARY_TEXT_DONE,
-                                json!({
-                                    (OUTPUT_INDEX): index,
-                                    (ITEM_ID): item_id,
-                                    (SUMMARY_INDEX): 0,
-                                    (keys::TEXT): text,
-                                }),
-                            ),
-                            event(
-                                EVT_REASONING_SUMMARY_PART_DONE,
-                                json!({
-                                    (OUTPUT_INDEX): index,
-                                    (ITEM_ID): item_id,
-                                    (SUMMARY_INDEX): 0,
-                                    (PART): { (keys::TYPE): SUMMARY_TEXT, (keys::TEXT): text },
-                                }),
+                                EVT_FUNCTION_CALL_ARGS_DONE,
+                                object(&mut [
+                                    (OUTPUT_INDEX, Value::from(*index as u64)),
+                                    (ITEM_ID, Value::from(item_id.as_str())),
+                                    (keys::ARGUMENTS, Value::from(accum.arguments.as_str())),
+                                ]),
                             ),
                             event(
                                 EVT_OUTPUT_ITEM_DONE,
-                                json!({
-                                    (OUTPUT_INDEX): index,
-                                    (ITEM_ID): item_id,
-                                    (ITEM): item,
-                                }),
+                                object(&mut [
+                                    (OUTPUT_INDEX, Value::from(*index as u64)),
+                                    (ITEM_ID, Value::from(item_id.as_str())),
+                                    (ITEM, item),
+                                ]),
+                            ),
+                        ]
+                    } else if self.is_refusal(*index) && self.take_text_open(*index) {
+                        self.take_refusal(*index);
+                        let item_id = self.item_id_for(host, ITEM_ID_PREFIX_MSG, *index)?;
+                        let text = self.take_text_accum(*index);
+                        let _ = self.take_citation_accum(*index);
+                        let _ = self.take_logprob_accum(*index);
+                        let part = object(&mut [
+                            (keys::TYPE, Value::from(keys::REFUSAL)),
+                            (keys::REFUSAL, Value::from(text.as_str())),
+                        ]);
+                        let item = object(&mut [
+                            (keys::TYPE, Value::from(ITEM_TYPE_MESSAGE)),
+                            (keys::ID, Value::from(item_id.as_str())),
+                            (keys::ROLE, Value::from(keys::ASSISTANT)),
+                            (keys::STATUS, Value::from(STATUS_COMPLETED)),
+                            (keys::CONTENT, Value::from(vec![part.clone()])),
+                        ]);
+                        self.record_output_item(*index, &item)?;
+                        vec![
+                            event(
+                                EVT_REFUSAL_DONE,
+                                object(&mut [
+                                    (OUTPUT_INDEX, Value::from(*index as u64)),
+                                    (ITEM_ID, Value::from(item_id.as_str())),
+                                    (CONTENT_INDEX, Value::from(0_u64)),
+                                    (keys::REFUSAL, Value::from(text.as_str())),
+                                ]),
+                            ),
+                            event(
+                                EVT_CONTENT_PART_DONE,
+                                object(&mut [
+                                    (OUTPUT_INDEX, Value::from(*index as u64)),
+                                    (ITEM_ID, Value::from(item_id.as_str())),
+                                    (CONTENT_INDEX, Value::from(0_u64)),
+                                    (PART, part),
+                                ]),
+                            ),
+                            event(
+                                EVT_OUTPUT_ITEM_DONE,
+                                object(&mut [
+                                    (OUTPUT_INDEX, Value::from(*index as u64)),
+                                    (ITEM_ID, Value::from(item_id.as_str())),
+                                    (ITEM, item),
+                                ]),
+                            ),
+                        ]
+                    } else if self.take_text_open(*index) {
+                        let item_id = self.item_id_for(host, ITEM_ID_PREFIX_MSG, *index)?;
+                        let text = self.take_text_accum(*index);
+                        let citations = self.take_citation_accum(*index);
+                        let mut annotations = super::wire_url_annotations(&text, 0, &citations);
+                        annotations.extend(super::file_annotations(&citations));
+
+                        let logprobs = self.take_logprob_accum(*index);
+                        let part_logprobs = write_responses_part_logprobs(&logprobs);
+                        let event_logprobs = write_responses_event_logprobs(&logprobs);
+                        // The finalized part, shared by the message item and `content_part.done`.
+                        let part = object(&mut [
+                            (keys::TYPE, Value::from(CONTENT_TYPE_OUTPUT_TEXT)),
+                            (keys::TEXT, Value::from(text.as_str())),
+                            (keys::ANNOTATIONS, Value::from(annotations)),
+                            (keys::LOGPROBS, part_logprobs),
+                        ]);
+                        let item = object(&mut [
+                            (keys::TYPE, Value::from(ITEM_TYPE_MESSAGE)),
+                            (keys::ID, Value::from(item_id.as_str())),
+                            (keys::ROLE, Value::from(keys::ASSISTANT)),
+                            (keys::STATUS, Value::from(STATUS_COMPLETED)),
+                            (keys::CONTENT, Value::from(vec![part.clone()])),
+                        ]);
+
+                        self.record_output_item(*index, &item)?;
+                        vec![
+                            event(
+                                EVT_OUTPUT_TEXT_DONE,
+                                object(&mut [
+                                    (OUTPUT_INDEX, Value::from(*index as u64)),
+                                    (ITEM_ID, Value::from(item_id.as_str())),
+                                    (CONTENT_INDEX, Value::from(0_u64)),
+                                    (keys::TEXT, Value::from(text.as_str())),
+                                    (keys::LOGPROBS, event_logprobs),
+                                ]),
+                            ),
+                            event(
+                                EVT_CONTENT_PART_DONE,
+                                object(&mut [
+                                    (OUTPUT_INDEX, Value::from(*index as u64)),
+                                    (ITEM_ID, Value::from(item_id.as_str())),
+                                    (CONTENT_INDEX, Value::from(0_u64)),
+                                    (PART, part),
+                                ]),
+                            ),
+                            event(
+                                EVT_OUTPUT_ITEM_DONE,
+                                object(&mut [
+                                    (OUTPUT_INDEX, Value::from(*index as u64)),
+                                    (ITEM_ID, Value::from(item_id.as_str())),
+                                    (ITEM, item),
+                                ]),
                             ),
                         ]
                     } else {
-                        vec![
-                            event(
-                                EVT_REASONING_TEXT_DONE,
-                                json!({
-                                    (OUTPUT_INDEX): index,
-                                    (ITEM_ID): item_id,
-                                    (CONTENT_INDEX): 0,
-                                    (keys::TEXT): text,
-                                }),
-                            ),
-                            event(
-                                EVT_OUTPUT_ITEM_DONE,
-                                json!({
-                                    (OUTPUT_INDEX): index,
-                                    (ITEM_ID): item_id,
-                                    (ITEM): item,
-                                }),
-                            ),
-                        ]
+                        Vec::new()
                     }
-                } else if self.take_tool_open(*index) {
-                    let item_id = self.item_id_for(host, ITEM_ID_PREFIX_FC, *index)?;
-                    let accum = self.take_tool_accum(*index).unwrap_or_default();
-                    let item = json!({
-                        (keys::TYPE): ITEM_TYPE_FUNCTION_CALL,
-                        (keys::ID): item_id,
-                        (CALL_ID): accum.call_id,
-                        (keys::NAME): accum.name,
-                        (keys::ARGUMENTS): accum.arguments,
-                    });
-
-                    self.record_output_item(*index, &item)?;
-                    vec![
-                        event(
-                            EVT_FUNCTION_CALL_ARGS_DONE,
-                            json!({
-                                (OUTPUT_INDEX): index,
-                                (ITEM_ID): item_id,
-                                (keys::ARGUMENTS): accum.arguments,
-                            }),
-                        ),
-                        event(
-                            EVT_OUTPUT_ITEM_DONE,
-                            json!({
-                                (OUTPUT_INDEX): index,
-                                (ITEM_ID): item_id,
-                                (ITEM): item,
-                            }),
-                        ),
-                    ]
-                } else if self.is_refusal(*index) && self.take_text_open(*index) {
-                    self.take_refusal(*index);
-                    let item_id = self.item_id_for(host, ITEM_ID_PREFIX_MSG, *index)?;
-                    let text = self.take_text_accum(*index);
-                    let _ = self.take_citation_accum(*index);
-                    let _ = self.take_logprob_accum(*index);
-                    let part = json!({ (keys::TYPE): keys::REFUSAL, (keys::REFUSAL): text });
-                    let item = json!({
-                        (keys::TYPE): ITEM_TYPE_MESSAGE,
-                        (keys::ID): item_id,
-                        (keys::ROLE): keys::ASSISTANT,
-                        (keys::STATUS): STATUS_COMPLETED,
-                        (keys::CONTENT): [part]
-                    });
-                    self.record_output_item(*index, &item)?;
-                    vec![
-                        event(
-                            EVT_REFUSAL_DONE,
-                            json!({
-                                (OUTPUT_INDEX): index,
-                                (ITEM_ID): item_id,
-                                (CONTENT_INDEX): 0,
-                                (keys::REFUSAL): text,
-                            }),
-                        ),
-                        event(
-                            EVT_CONTENT_PART_DONE,
-                            json!({
-                                (OUTPUT_INDEX): index,
-                                (ITEM_ID): item_id,
-                                (CONTENT_INDEX): 0,
-                                (PART): part,
-                            }),
-                        ),
-                        event(
-                            EVT_OUTPUT_ITEM_DONE,
-                            json!({
-                                (OUTPUT_INDEX): index,
-                                (ITEM_ID): item_id,
-                                (ITEM): item,
-                            }),
-                        ),
-                    ]
-                } else if self.take_text_open(*index) {
-                    let item_id = self.item_id_for(host, ITEM_ID_PREFIX_MSG, *index)?;
-                    let text = self.take_text_accum(*index);
-                    let citations = self.take_citation_accum(*index);
-                    let mut annotations = super::wire_url_annotations(&text, 0, &citations);
-                    annotations.extend(super::file_annotations(&citations));
-
-                    let logprobs = self.take_logprob_accum(*index);
-                    let part_logprobs = write_responses_part_logprobs(&logprobs);
-                    let event_logprobs = write_responses_event_logprobs(&logprobs);
-                    let item = json!({
-                        (keys::TYPE): ITEM_TYPE_MESSAGE,
-                        (keys::ID): item_id,
-                        (keys::ROLE): keys::ASSISTANT,
-                        (keys::STATUS): STATUS_COMPLETED,
-                        (keys::CONTENT): [
-                            {
-                                (keys::TYPE): CONTENT_TYPE_OUTPUT_TEXT,
-                                (keys::TEXT): text,
-                                (keys::ANNOTATIONS): annotations,
-                                (keys::LOGPROBS): part_logprobs,
-                            }
-                        ]
-                    });
-
-                    self.record_output_item(*index, &item)?;
-                    vec![
-                        event(
-                            EVT_OUTPUT_TEXT_DONE,
-                            json!({
-                                (OUTPUT_INDEX): index,
-                                (ITEM_ID): item_id,
-                                (CONTENT_INDEX): 0,
-                                (keys::TEXT): text,
-                                (keys::LOGPROBS): event_logprobs,
-                            }),
-                        ),
-                        event(
-                            EVT_CONTENT_PART_DONE,
-                            json!({
-                                (OUTPUT_INDEX): index,
-                                (ITEM_ID): item_id,
-                                (CONTENT_INDEX): 0,
-                                // The finalized part, same shape as the message item's content part.
-                                (PART): {
-                                    (keys::TYPE): CONTENT_TYPE_OUTPUT_TEXT,
-                                    (keys::TEXT): text,
-                                    (keys::ANNOTATIONS): annotations,
-                                    (keys::LOGPROBS): part_logprobs,
-                                }
-                            }),
-                        ),
-                        event(
-                            EVT_OUTPUT_ITEM_DONE,
-                            json!({
-                                (OUTPUT_INDEX): index,
-                                (ITEM_ID): item_id,
-                                (ITEM): item,
-                            }),
-                        ),
-                    ]
-                } else {
-                    Vec::new()
-                }
-            }
-
-            IrStreamEvent::MessageDelta {
-                stop_reason: Some(stop_reason),
-                usage,
-                stop_sequence: _,
-                stop_detail: _,
-            } => {
-                if self.failed.load(Ordering::Relaxed) {
-                    return Ok(Vec::new());
                 }
 
-                let generation_failed = *stop_reason == crate::codec::ir::IrStopReason::Error;
-                let status = write_responses_status(*stop_reason);
+                IrStreamEvent::MessageDelta {
+                    stop_reason: Some(stop_reason),
+                    usage,
+                    stop_sequence: _,
+                    stop_detail: _,
+                } => {
+                    if self.failed.load(Ordering::Relaxed) {
+                        return Ok(Vec::new());
+                    }
 
-                let mut resp_obj = Map::new();
+                    let generation_failed = *stop_reason == crate::codec::ir::IrStopReason::Error;
+                    let status = write_responses_status(*stop_reason);
 
-                let response_id = self.carried_or_mint_response_id(host)?;
-                resp_obj.insert(keys::ID, json!(response_id));
-                resp_obj.insert(keys::OBJECT, json!(OBJ_RESPONSE));
+                    let mut resp_obj = Map::new();
 
-                resp_obj.insert(keys::CREATED_AT, json!(self.carried_created_at(host)));
-                resp_obj.insert(keys::STATUS, json!(status));
+                    let response_id = self.carried_or_mint_response_id(host)?;
+                    resp_obj.insert(keys::ID, Value::from(response_id.as_str()));
+                    resp_obj.insert(keys::OBJECT, Value::from(OBJ_RESPONSE));
 
-                resp_obj.insert(keys::MODEL, Value::from(self.carried_model().as_str()));
+                    resp_obj.insert(keys::CREATED_AT, Value::from(self.carried_created_at(host)));
+                    resp_obj.insert(keys::STATUS, Value::from(status));
 
-                if status == STATUS_INCOMPLETE {
-                    let reason = write_responses_incomplete_reason(*stop_reason);
-                    let mut incomplete_details = Map::new();
-                    incomplete_details.insert(keys::REASON, json!(reason));
-                    resp_obj.insert(INCOMPLETE_DETAILS, Value::from(incomplete_details));
-                }
+                    resp_obj.insert(keys::MODEL, Value::from(self.carried_model().as_str()));
 
-                resp_obj.insert(keys::USAGE, build_responses_usage(usage));
+                    if status == STATUS_INCOMPLETE {
+                        let reason = write_responses_incomplete_reason(*stop_reason);
+                        let mut incomplete_details = Map::new();
+                        incomplete_details.insert(keys::REASON, Value::from(reason));
+                        resp_obj.insert(INCOMPLETE_DETAILS, Value::from(incomplete_details));
+                    }
 
-                resp_obj.insert(keys::OUTPUT, Value::from(self.drain_output_items()));
-                if generation_failed {
-                    self.failed.store(true, Ordering::Relaxed);
-                    resp_obj.insert(keys::ERROR_WORD,
-                        json!({ (keys::CODE): ERR_TYPE_SERVER_ERROR, (keys::MESSAGE): keys::ERROR_WORD }),
-                    );
-                } else {
-                    resp_obj.insert(keys::ERROR_WORD, Value::new());
-                }
+                    resp_obj.insert(keys::USAGE, build_responses_usage(usage));
 
-                if let Some(tier) =
-                    usage.detail.service_tier.as_deref().and_then(|t| {
+                    resp_obj.insert(keys::OUTPUT, Value::from(self.drain_output_items()));
+                    if generation_failed {
+                        self.failed.store(true, Ordering::Relaxed);
+                        resp_obj.insert(
+                            keys::ERROR_WORD,
+                            object(&mut [
+                                (keys::CODE, Value::from(ERR_TYPE_SERVER_ERROR)),
+                                (keys::MESSAGE, Value::from(keys::ERROR_WORD)),
+                            ]),
+                        );
+                    } else {
+                        resp_obj.insert(keys::ERROR_WORD, Value::new());
+                    }
+
+                    if let Some(tier) = usage.detail.service_tier.as_deref().and_then(|t| {
                         crate::codec::carry::word_out(super::map::WORDS_SERVED_TIER, t)
-                    })
-                {
-                    resp_obj.insert(keys::SERVICE_TIER, json!(tier));
+                    }) {
+                        resp_obj.insert(keys::SERVICE_TIER, Value::from(tier));
+                    }
+
+                    fill_required_response_members(
+                        &mut resp_obj,
+                        self.carried_request_echo().as_ref(),
+                        None,
+                        host,
+                        true,
+                    );
+
+                    let event_name = match status {
+                        STATUS_FAILED => EVT_RESPONSE_FAILED,
+                        STATUS_INCOMPLETE => EVT_RESPONSE_INCOMPLETE,
+                        _ => EVT_RESPONSE_COMPLETED,
+                    };
+                    vec![event(event_name, response_data(resp_obj))]
                 }
 
-                fill_required_response_members(
-                    &mut resp_obj,
-                    self.carried_request_echo().as_ref(),
-                    None,
-                );
+                IrStreamEvent::MessageDelta {
+                    stop_reason: None, ..
+                }
+                | IrStreamEvent::MessageStop => Vec::new(),
 
-                let event_name = match status {
-                    STATUS_FAILED => EVT_RESPONSE_FAILED,
-                    STATUS_INCOMPLETE => EVT_RESPONSE_INCOMPLETE,
-                    _ => EVT_RESPONSE_COMPLETED,
-                };
-                vec![event(event_name, response_data(resp_obj))]
-            }
+                IrStreamEvent::Error(err) => {
+                    let message = err.provider_signal.as_deref().unwrap_or(keys::ERROR_WORD);
 
-            IrStreamEvent::MessageDelta {
-                stop_reason: None, ..
-            }
-            | IrStreamEvent::MessageStop => Vec::new(),
+                    let code = responses_error_code(err);
 
-            IrStreamEvent::Error(err) => {
-                let message = err.provider_signal.as_deref().unwrap_or(keys::ERROR_WORD);
+                    let response_id = self.carried_or_mint_response_id(host)?;
+                    let mut resp_obj = Map::new();
+                    resp_obj.insert(keys::ID, Value::from(response_id.as_str()));
+                    resp_obj.insert(keys::OBJECT, Value::from(OBJ_RESPONSE));
 
-                let code = responses_error_code(err);
+                    resp_obj.insert(keys::CREATED_AT, Value::from(self.carried_created_at(host)));
 
-                let response_id = self.carried_or_mint_response_id(host)?;
-                let mut resp_obj = Map::new();
-                resp_obj.insert(keys::ID, Value::from(response_id.as_str()));
-                resp_obj.insert(keys::OBJECT, json!(OBJ_RESPONSE));
+                    resp_obj.insert(keys::MODEL, Value::from(self.carried_model().as_str()));
+                    resp_obj.insert(keys::STATUS, Value::from(STATUS_FAILED));
 
-                resp_obj.insert(keys::CREATED_AT, json!(self.carried_created_at(host)));
+                    resp_obj.insert(keys::OUTPUT, Value::new_array());
+                    resp_obj.insert(
+                        keys::ERROR_WORD,
+                        object(&mut [
+                            (keys::CODE, Value::from(code)),
+                            (keys::MESSAGE, Value::from(message)),
+                        ]),
+                    );
+                    fill_required_response_members(
+                        &mut resp_obj,
+                        self.carried_request_echo().as_ref(),
+                        None,
+                        host,
+                        message != crate::codec::framework::STREAM_ABORT_DETAIL,
+                    );
 
-                resp_obj.insert(keys::MODEL, Value::from(self.carried_model().as_str()));
-                resp_obj.insert(keys::STATUS, json!(STATUS_FAILED));
-
-                resp_obj.insert(keys::OUTPUT, json!([]));
-                resp_obj.insert(
-                    keys::ERROR_WORD,
-                    json!({ (keys::CODE): code, (keys::MESSAGE): message }),
-                );
-                fill_required_response_members(
-                    &mut resp_obj,
-                    self.carried_request_echo().as_ref(),
-                    None,
-                );
-
-                self.failed.store(true, Ordering::Relaxed);
-                vec![event(EVT_RESPONSE_FAILED, response_data(resp_obj))]
-            }
-        };
+                    self.failed.store(true, Ordering::Relaxed);
+                    vec![event(EVT_RESPONSE_FAILED, response_data(resp_obj))]
+                }
+            };
 
         Ok(frames
             .into_iter()
             .map(|(event_name, mut data)| {
                 self.compact_output_index(&event_name, &mut data);
                 if let Some(obj) = data.as_object_mut() {
-                    obj.insert("sequence_number", json!(self.next_sequence_number()));
+                    obj.insert("sequence_number", Value::from(self.next_sequence_number()));
                 }
                 (event_name, data)
             })
@@ -1465,13 +1520,20 @@ impl ResponsesWriter {
                     if text.is_empty() {
                         continue;
                     }
-                    output_arr.push(json!({
-                        (keys::TYPE): ITEM_TYPE_MESSAGE,
-                        (keys::ID): synthesize_item_id(host, ITEM_ID_PREFIX_MSG)?,
-                        (keys::ROLE): keys::ASSISTANT,
-                        (keys::STATUS): STATUS_COMPLETED,
-                        (keys::CONTENT): [{ (keys::TYPE): keys::REFUSAL, (keys::REFUSAL): text }]
-                    }));
+                    let id = synthesize_item_id(host, ITEM_ID_PREFIX_MSG)?;
+                    output_arr.push(object(&mut [
+                        (keys::TYPE, Value::from(ITEM_TYPE_MESSAGE)),
+                        (keys::ID, Value::from(id.as_str())),
+                        (keys::ROLE, Value::from(keys::ASSISTANT)),
+                        (keys::STATUS, Value::from(STATUS_COMPLETED)),
+                        (
+                            keys::CONTENT,
+                            Value::from(vec![object(&mut [
+                                (keys::TYPE, Value::from(keys::REFUSAL)),
+                                (keys::REFUSAL, Value::from(text.as_str())),
+                            ])]),
+                        ),
+                    ]));
                 }
                 crate::codec::ir::IrBlock::Text {
                     text, citations, ..
@@ -1484,18 +1546,22 @@ impl ResponsesWriter {
                     let logprobs =
                         write_responses_part_logprobs(pending_logprobs.take().unwrap_or(&[]));
 
-                    output_arr.push(json!({
-                        (keys::TYPE): ITEM_TYPE_MESSAGE,
-                        (keys::ID): synthesize_item_id(host, ITEM_ID_PREFIX_MSG)?,
-                        (keys::ROLE): keys::ASSISTANT,
-                        (keys::STATUS): STATUS_COMPLETED,
-                        (keys::CONTENT): [{
-                            (keys::TYPE): CONTENT_TYPE_OUTPUT_TEXT,
-                            (keys::TEXT): text,
-                            (keys::ANNOTATIONS): annotations,
-                            (keys::LOGPROBS): logprobs
-                        }]
-                    }));
+                    let id = synthesize_item_id(host, ITEM_ID_PREFIX_MSG)?;
+                    output_arr.push(object(&mut [
+                        (keys::TYPE, Value::from(ITEM_TYPE_MESSAGE)),
+                        (keys::ID, Value::from(id.as_str())),
+                        (keys::ROLE, Value::from(keys::ASSISTANT)),
+                        (keys::STATUS, Value::from(STATUS_COMPLETED)),
+                        (
+                            keys::CONTENT,
+                            Value::from(vec![object(&mut [
+                                (keys::TYPE, Value::from(CONTENT_TYPE_OUTPUT_TEXT)),
+                                (keys::TEXT, Value::from(text.as_str())),
+                                (keys::ANNOTATIONS, Value::from(annotations)),
+                                (keys::LOGPROBS, logprobs),
+                            ])]),
+                        ),
+                    ]));
                 }
                 crate::codec::ir::IrBlock::ToolUse {
                     id, name, input, ..
@@ -1503,7 +1569,17 @@ impl ResponsesWriter {
                     // Native function_call items carry an item `id` (`fc_…`) distinct from
                     // `call_id`, as the streaming `done` emits; the IR has none, so synthesize one.
                     let item_id = synthesize_item_id(host, ITEM_ID_PREFIX_FC)?;
-                    output_arr.push(function_call_item(Some(item_id.as_str()), id, name, input));
+                    let item_status = if status == STATUS_COMPLETED {
+                        STATUS_COMPLETED
+                    } else {
+                        STATUS_INCOMPLETE
+                    };
+                    output_arr.push(function_call_item(
+                        Some((item_id.as_str(), item_status)),
+                        id,
+                        name,
+                        input,
+                    ));
                 }
 
                 crate::codec::ir::IrBlock::Thinking {
@@ -1522,15 +1598,13 @@ impl ResponsesWriter {
                         continue;
                     }
                     let mut item = Map::new();
-                    item.insert(keys::TYPE, json!(ITEM_TYPE_REASONING));
-                    item.insert(
-                        keys::ID,
-                        json!(synthesize_item_id(host, ITEM_ID_PREFIX_RS)?),
-                    );
+                    let id = synthesize_item_id(host, ITEM_ID_PREFIX_RS)?;
+                    item.insert(keys::TYPE, Value::from(ITEM_TYPE_REASONING));
+                    item.insert(keys::ID, Value::from(id.as_str()));
 
                     super::write_reasoning_text_tree(&mut item, text, *kind);
                     if let Some(sig) = emit_sig {
-                        item.insert(ENCRYPTED_CONTENT, json!(sig));
+                        item.insert(ENCRYPTED_CONTENT, Value::from(sig));
                     }
                     output_arr.push(Value::from(item));
                 }
@@ -1564,14 +1638,14 @@ impl ResponsesWriter {
         let created_at = resp
             .created
             .unwrap_or_else(|| self.default_created_at(host));
-        obj.insert(keys::ID, json!(id));
-        obj.insert(keys::OBJECT, json!(OBJ_RESPONSE));
-        obj.insert(keys::CREATED_AT, json!(created_at));
-        obj.insert(keys::STATUS, json!(status));
+        obj.insert(keys::ID, Value::from(id.as_str()));
+        obj.insert(keys::OBJECT, Value::from(OBJ_RESPONSE));
+        obj.insert(keys::CREATED_AT, Value::from(created_at));
+        obj.insert(keys::STATUS, Value::from(status));
 
         obj.insert(
             keys::MODEL,
-            json!(resp.model.as_deref().unwrap_or(DEFAULT_MODEL)),
+            Value::from(resp.model.as_deref().unwrap_or(DEFAULT_MODEL)),
         );
         obj.insert(keys::OUTPUT, Value::from(output_arr));
 
@@ -1584,13 +1658,16 @@ impl ResponsesWriter {
             .as_deref()
             .and_then(|t| crate::codec::carry::word_out(super::map::WORDS_SERVED_TIER, t))
         {
-            obj.insert(keys::SERVICE_TIER, json!(tier));
+            obj.insert(keys::SERVICE_TIER, Value::from(tier));
         }
 
         obj.insert(
             keys::ERROR_WORD,
             if status == STATUS_FAILED {
-                json!({ (keys::CODE): ERR_TYPE_SERVER_ERROR, (keys::MESSAGE): keys::ERROR_WORD })
+                object(&mut [
+                    (keys::CODE, Value::from(ERR_TYPE_SERVER_ERROR)),
+                    (keys::MESSAGE, Value::from(keys::ERROR_WORD)),
+                ])
             } else {
                 Value::new()
             },
@@ -1602,13 +1679,13 @@ impl ResponsesWriter {
                 .map(write_responses_incomplete_reason)
                 .unwrap_or(INCOMPLETE_REASON_OTHER);
             let mut incomplete_details = Map::new();
-            incomplete_details.insert(keys::REASON, json!(reason));
+            incomplete_details.insert(keys::REASON, Value::from(reason));
             obj.insert(INCOMPLETE_DETAILS, Value::from(incomplete_details));
         }
 
         // A whole body keeps the spec default for a sampling member nobody stated.
         let echo = resp.request_echo.as_ref().and_then(legacy::to_contract);
-        fill_required_response_members(&mut obj, echo.as_ref(), Some(1.0));
+        fill_required_response_members(&mut obj, echo.as_ref(), Some(1.0), host, true);
 
         Ok(Value::from(obj))
     }
@@ -1648,14 +1725,18 @@ impl ResponsesWriter {
             other => other,
         };
 
-        json!({
-            (keys::ERROR_WORD): {
-                (keys::MESSAGE): message,
-                (keys::TYPE): error_type,
-                (keys::CODE): bearer_error_code(error_type),
-                "param": Value::new(),
-            }
-        })
+        object(&mut [(
+            keys::ERROR_WORD,
+            object(&mut [
+                (keys::MESSAGE, Value::from(message)),
+                (keys::TYPE, Value::from(error_type)),
+                (
+                    keys::CODE,
+                    legacy::to_contract(&bearer_error_code(error_type)).unwrap_or_default(),
+                ),
+                ("param", Value::new()),
+            ]),
+        )])
     }
 }
 
@@ -1670,7 +1751,7 @@ fn input_image_part(
     // far end's own default.
     let detail = detail.unwrap_or(crate::codec::ir::IrImageDetail::Auto);
     if let Some(obj) = part.as_object_mut() {
-        obj.insert(keys::DETAIL, json!(detail.as_str()));
+        obj.insert(keys::DETAIL, Value::from(detail.as_str()));
     }
     Some(part)
 }
@@ -1678,7 +1759,10 @@ fn input_image_part(
 /// The source half of [`input_image_part`].
 fn input_image_source_part(source: &crate::codec::ir::IrImageSource) -> Option<Value> {
     if let Some(id) = super::super::url_citation_wire::files_api_id(source) {
-        return Some(json!({ (keys::TYPE): INPUT_IMAGE, (keys::FILE_ID): id }));
+        return Some(object(&mut [
+            (keys::TYPE, Value::from(INPUT_IMAGE)),
+            (keys::FILE_ID, Value::from(id)),
+        ]));
     }
     match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
@@ -1686,7 +1770,12 @@ fn input_image_source_part(source: &crate::codec::ir::IrImageSource) -> Option<V
                 .tree()
                 .get(keys::FILE_ID)
                 .and_then(|i| i.as_str())
-                .map(|id| json!({ (keys::TYPE): INPUT_IMAGE, (keys::FILE_ID): id }))
+                .map(|id| {
+                    object(&mut [
+                        (keys::TYPE, Value::from(INPUT_IMAGE)),
+                        (keys::FILE_ID, Value::from(id)),
+                    ])
+                })
         }
 
         crate::codec::ir::IrImageSource::Vendor { .. } => {
@@ -1700,8 +1789,12 @@ fn input_image_source_part(source: &crate::codec::ir::IrImageSource) -> Option<V
             None
         }
 
-        url_or_b64 => super::super::ir_encode::image_url_from_ir(url_or_b64)
-            .map(|image_url| json!({ (keys::TYPE): INPUT_IMAGE, (keys::IMAGE_URL): image_url })),
+        url_or_b64 => super::super::ir_encode::image_url_from_ir(url_or_b64).map(|image_url| {
+            object(&mut [
+                (keys::TYPE, Value::from(INPUT_IMAGE)),
+                (keys::IMAGE_URL, Value::from(image_url.as_str())),
+            ])
+        }),
     }
 }
 
@@ -1723,29 +1816,27 @@ fn input_file_part(
         return None;
     }
     let mut part = Map::new();
-    part.insert(keys::TYPE, json!(INPUT_FILE));
+    part.insert(keys::TYPE, Value::from(INPUT_FILE));
     match source {
         crate::codec::ir::IrImageSource::Base64 { media_type, data } => {
-            part.insert(
-                keys::FILE_DATA,
-                json!(format!("data:{media_type};base64,{data}")),
-            );
+            let file_data = format!("data:{media_type};base64,{data}");
+            part.insert(keys::FILE_DATA, Value::from(file_data.as_str()));
         }
         crate::codec::ir::IrImageSource::Url(url)
         | crate::codec::ir::IrImageSource::UrlWithMime { url, .. } => {
-            part.insert(FILE_URL, json!(url));
+            part.insert(FILE_URL, Value::from(url.as_str()));
         }
 
         crate::codec::ir::IrImageSource::Vendor { .. }
             if super::super::url_citation_wire::files_api_id(source).is_some() =>
         {
             let id = super::super::url_citation_wire::files_api_id(source)?;
-            part.insert(keys::FILE_ID, json!(id));
+            part.insert(keys::FILE_ID, Value::from(id));
         }
 
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
             let id = value.tree().get(keys::FILE_ID).and_then(|i| i.as_str())?;
-            part.insert(keys::FILE_ID, json!(id));
+            part.insert(keys::FILE_ID, Value::from(id));
         }
         crate::codec::ir::IrImageSource::Vendor { vendor, .. } => {
             crate::codec::drops::writer_drop!(
@@ -1758,7 +1849,7 @@ fn input_file_part(
         }
     }
     if let Some(n) = name {
-        part.insert(keys::FILENAME, json!(n));
+        part.insert(keys::FILENAME, Value::from(n));
     }
     Some(Value::from(part))
 }
@@ -1790,11 +1881,11 @@ fn function_call_output_item(
     let children = origin
         .map(|origin| origin.children.as_slice())
         .unwrap_or_default();
-    json!({
-        (keys::TYPE): FUNCTION_CALL_OUTPUT,
-        (CALL_ID): tool_use_id,
-        (keys::OUTPUT): function_call_output_value(content, children)
-    })
+    object(&mut [
+        (keys::TYPE, Value::from(FUNCTION_CALL_OUTPUT)),
+        (CALL_ID, Value::from(tool_use_id)),
+        (keys::OUTPUT, function_call_output_value(content, children)),
+    ])
 }
 
 /// A `ToolResult`'s content as the `function_call_output.output` value (RSP-10): a string, or an
@@ -1817,7 +1908,8 @@ fn function_call_output_value(
         )
     });
     if !has_attachment {
-        return json!(content.iter().filter_map(text_of).collect::<String>());
+        let joined: String = content.iter().filter_map(text_of).collect();
+        return Value::from(joined.as_str());
     }
     let mut parts: Vec<Value> = Vec::new();
     for (block_index, block) in content.iter().enumerate() {
@@ -1837,14 +1929,16 @@ fn function_call_output_value(
             )),
             other => {
                 if let Some(text) = text_of(other) {
-                    parts
-                        .push(json!({ (keys::TYPE): CONTENT_TYPE_INPUT_TEXT, (keys::TEXT): text }));
+                    parts.push(object(&mut [
+                        (keys::TYPE, Value::from(CONTENT_TYPE_INPUT_TEXT)),
+                        (keys::TEXT, Value::from(text.as_str())),
+                    ]));
                 }
             }
         }
     }
     if parts.is_empty() {
-        return json!("");
+        return Value::from("");
     }
     Value::from(parts)
 }
@@ -1860,12 +1954,11 @@ fn drop_response_block(block: &crate::codec::ir::IrBlock) {
     );
 }
 
-/// A `function_call` item (`{"arguments":..,"call_id":..,"id":..,"name":..,"type":..}`; `id` only
-/// on an output item), written on the wire with its arguments through
+/// A `function_call` item, with an item ID and status on output. Arguments are written through
 /// [`crate::codec::dialect::write_tool_arguments`] and read back as a tree for this writer, which
 /// still builds one. At F4 the writer opens the item in its own `Obj` and this goes.
 fn function_call_item(
-    item_id: Option<&str>,
+    output: Option<(&str, &str)>,
     call_id: &str,
     name: &str,
     input: &crate::codec::json::RawJson,
@@ -1874,15 +1967,19 @@ fn function_call_item(
     let mut obj = crate::codec::wire::Obj::open(&mut bytes);
     crate::codec::dialect::write_tool_arguments(&mut obj, keys::ARGUMENTS, input);
     obj.str(CALL_ID, call_id);
-    if let Some(item_id) = item_id {
+    if let Some((item_id, _)) = output {
         obj.str(keys::ID, item_id);
     }
     obj.str(keys::NAME, name);
+    // Members go in key order: `status` sorts after `name` and before `type`.
+    if let Some((_, status)) = output {
+        obj.str(keys::STATUS, status);
+    }
     obj.str(keys::TYPE, ITEM_TYPE_FUNCTION_CALL);
     obj.close();
     crate::codec::json::parse::<Value>(&bytes).unwrap_or_else(|_| {
         // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
-        json!({})
+        Value::new_object()
     })
 }
 

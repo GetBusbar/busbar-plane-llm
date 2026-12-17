@@ -12,3 +12,7 @@ busbar-secret-env
 busbar-transport-http
 # browser preflight and reply headers on keyed chat routes
 busbar-auth-cors
+# identity-providers admin-tokens for minting caller keys in third-party/integration suites
+busbar-auth-admin-tokens
+# realtime voice / client_secrets stream routes in openai-sdk and realtime suites
+busbar-plane-streaming

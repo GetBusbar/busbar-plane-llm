@@ -235,3 +235,26 @@ fn key_names_read_as_serde_json_reads_them() {
         }
     }
 }
+
+/// An oversized `error` or `status` member remains sticky in `error_oversized` even when a
+/// subsequent top-level member (e.g. `usage`) resets per-member `oversized`.
+#[test]
+fn oversized_error_or_status_before_usage_stays_refused() {
+    let pad = "x".repeat(128);
+    for body in [
+        format!(r#"{{"error":{{"message":"{pad}"}},"usage":{{"input_tokens":7}}}}"#),
+        format!(r#"{{"status":"{pad}","usage":{{"input_tokens":7}}}}"#),
+    ] {
+        let mut reader = RootUsage::new(32);
+        reader.feed(body.as_bytes());
+        assert!(reader.error_oversized);
+        assert!(reader.finish().is_none());
+        // Even if a subsequent member cleared per-member `oversized` and completion succeeded,
+        // `error_oversized` alone must still refuse `finish()`.
+        reader.bad = false;
+        reader.done = true;
+        reader.oversized = false;
+        reader.name = Some("usage".into());
+        assert!(reader.finish().is_none());
+    }
+}

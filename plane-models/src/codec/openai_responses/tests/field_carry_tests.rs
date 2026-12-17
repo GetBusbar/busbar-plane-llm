@@ -613,8 +613,8 @@ fn responses_response_request_echo_members_mirror_the_client_request_buffered() 
     );
     assert_eq!(
         out["tools"],
-        serde_json::json!([{"type": "function", "name": "lookup", "parameters": {}}]),
-        "tools must echo the client's value: {out}"
+        serde_json::json!([{"type": "function", "name": "lookup", "parameters": {}, "description": null, "strict": null}]),
+        "tools preserve the client's values and supply required nullable members: {out}"
     );
 }
 

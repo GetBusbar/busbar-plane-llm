@@ -41,7 +41,7 @@ pub mod stage;
 mod write;
 
 pub use canon::{respell, Canon, Scratch};
-pub use read::{document, Json, Kind, Raw, Str};
+pub use read::{document, with_path, DynJson, Json, Kind, Raw, Str};
 pub use write::{
     put_bool, put_null, put_num, put_str, put_str_iter, put_str_parts, Arr, Clash, NumOut, Obj,
 };

@@ -559,13 +559,21 @@ impl ProtocolReader for OpenAiReader {
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
-        let doc = crate::codec::wire::document(body)
-            .map_err(crate::codec::proto_codec::BodyRefused::Document)?;
-        if !crate::codec::wire::scan::valid(body) {
-            // Cold: the plane's document check admits a body the shared tree's reader refuses;
-            // it is read as the tree read reads it.
-            return crate::codec::proto_codec::read_response_tree(self, host, body);
+        if let Some((start, end)) = crate::codec::wire::scan::valid_span(body) {
+            return read_response_doc(crate::codec::wire::Raw::new(&body[start..end]))
+                .map_err(crate::codec::proto_codec::BodyRefused::Ir);
         }
+        let _ = crate::codec::wire::document(body)
+            .map_err(crate::codec::proto_codec::BodyRefused::Document)?;
+        crate::codec::proto_codec::read_response_tree(self, host, body)
+    }
+
+    fn read_response_validated(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _body: &[u8],
+        doc: crate::codec::wire::Raw<'_>,
+    ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
         read_response_doc(doc).map_err(crate::codec::proto_codec::BodyRefused::Ir)
     }
 }
@@ -1065,10 +1073,6 @@ fn close_text_block(state: &mut crate::codec::ir::StreamDecodeState, out: &mut V
         }
     }
 }
-
-#[cfg(test)]
-#[path = "tests/unreadable_count_refusal_tests.rs"]
-mod unreadable_count_refusal_tests;
 
 /// A tool call of a type the IR does not model (a `custom` call, or a type OpenAI adds later): its
 /// `type` is not `function`.

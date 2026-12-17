@@ -469,14 +469,28 @@ pub fn read_embeddings_response(
                         VectorData::Base64(cell.as_str().ok_or_else(malformed)?.to_string())
                     }
 
-                    _ => VectorData::Int(
+                    EncFmt::Uint8 | EncFmt::Ubinary => VectorData::Int(
                         cell.as_array()
                             .ok_or_else(malformed)?
                             .iter()
                             .map(|value| {
                                 value
                                     .as_i64()
-                                    .and_then(|number| i32::try_from(number).ok())
+                                    .and_then(|number| u8::try_from(number).ok())
+                                    .map(i32::from)
+                                    .ok_or_else(malformed)
+                            })
+                            .collect::<Result<Vec<_>, _>>()?,
+                    ),
+                    EncFmt::Int8 | EncFmt::Binary => VectorData::Int(
+                        cell.as_array()
+                            .ok_or_else(malformed)?
+                            .iter()
+                            .map(|value| {
+                                value
+                                    .as_i64()
+                                    .and_then(|number| i8::try_from(number).ok())
+                                    .map(i32::from)
                                     .ok_or_else(malformed)
                             })
                             .collect::<Result<Vec<_>, _>>()?,

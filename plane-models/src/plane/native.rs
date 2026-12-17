@@ -375,8 +375,117 @@ enum WorkText<'a> {
 
 /// WORK(op) with its nested texts and, for WORK_OPEN, the run's lifetime in seconds (nested
 /// WK_LIFETIME, U32Rec).
+/// Object-safe sink for native sessions: collapses `Out` and `Staged` callers onto one compiled
+/// body instead of monomorphizing the 15 session handlers twice at `opt-level = 3`.
+trait NativeSink {
+    fn sink_body(&mut self, bytes: &[u8]) -> Result<(), Full>;
+    fn sink_body_parts(&mut self, parts: &[&[u8]]) -> Result<(), Full>;
+    fn sink_end(&mut self) -> Result<(), Full>;
+    fn sink_ledger_unread(&mut self, reason: u8) -> Result<(), Full>;
+    fn sink_staged(&mut self, staged: &Staged) -> Result<(), Full>;
+    fn sink_work(&mut self, check: u32, op: u32, tail: &Staged) -> Result<(), Full>;
+    fn sink_rendered(&mut self, rendered: &Rendered) -> Result<(), Full>;
+    fn sink_respond(&mut self, status: u16, fields: &[(String, Vec<u8>)]) -> Result<(), Full>;
+    fn sink_audit(&mut self, verdict: u32, action: &str, parts: &[&str]) -> Result<(), Full>;
+    fn sink_fee(&mut self, fee: bool) -> Result<(), Full>;
+}
+
+impl<T: Sink> NativeSink for T {
+    fn sink_body(&mut self, bytes: &[u8]) -> Result<(), Full> {
+        Sink::body(self, bytes)
+    }
+
+    fn sink_body_parts(&mut self, parts: &[&[u8]]) -> Result<(), Full> {
+        Sink::body_parts(self, parts)
+    }
+
+    fn sink_end(&mut self) -> Result<(), Full> {
+        Sink::end(self)
+    }
+
+    fn sink_ledger_unread(&mut self, reason: u8) -> Result<(), Full> {
+        Sink::ledger_unread(self, reason)
+    }
+
+    fn sink_staged(&mut self, staged: &Staged) -> Result<(), Full> {
+        Sink::staged(self, staged)
+    }
+
+    fn sink_work(&mut self, check: u32, op: u32, tail: &Staged) -> Result<(), Full> {
+        Sink::work(self, check, op, tail)
+    }
+
+    fn sink_rendered(&mut self, rendered: &Rendered) -> Result<(), Full> {
+        put_rendered(self, rendered)
+    }
+
+    fn sink_respond(&mut self, status: u16, fields: &[(String, Vec<u8>)]) -> Result<(), Full> {
+        put_respond(self, status, fields)
+    }
+
+    fn sink_audit(&mut self, verdict: u32, action: &str, parts: &[&str]) -> Result<(), Full> {
+        put_audit(self, verdict, action, parts)
+    }
+
+    fn sink_fee(&mut self, fee: bool) -> Result<(), Full> {
+        super::put_usage_rows(self, &[], fee)
+    }
+}
+
+impl dyn NativeSink + '_ {
+    #[inline(never)]
+    fn body(&mut self, bytes: &[u8]) -> Result<(), Full> {
+        self.sink_body(bytes)
+    }
+
+    #[inline(never)]
+    fn body_parts(&mut self, parts: &[&[u8]]) -> Result<(), Full> {
+        self.sink_body_parts(parts)
+    }
+
+    #[inline(never)]
+    fn end(&mut self) -> Result<(), Full> {
+        self.sink_end()
+    }
+
+    #[inline(never)]
+    fn ledger_unread(&mut self, reason: u8) -> Result<(), Full> {
+        self.sink_ledger_unread(reason)
+    }
+
+    #[inline(never)]
+    fn staged(&mut self, staged: &Staged) -> Result<(), Full> {
+        self.sink_staged(staged)
+    }
+
+    #[inline(never)]
+    fn work(&mut self, check: u32, op: u32, tail: &Staged) -> Result<(), Full> {
+        self.sink_work(check, op, tail)
+    }
+
+    #[inline(never)]
+    fn rendered(&mut self, rendered: &Rendered) -> Result<(), Full> {
+        self.sink_rendered(rendered)
+    }
+
+    #[inline(never)]
+    fn respond(&mut self, status: u16, fields: &[(String, Vec<u8>)]) -> Result<(), Full> {
+        self.sink_respond(status, fields)
+    }
+
+    #[inline(never)]
+    fn audit(&mut self, verdict: u32, action: &str, parts: &[&str]) -> Result<(), Full> {
+        self.sink_audit(verdict, action, parts)
+    }
+
+    #[inline(never)]
+    fn fee(&mut self, fee: bool) -> Result<(), Full> {
+        self.sink_fee(fee)
+    }
+}
+
 fn put_work(
-    out: &mut impl Sink,
+    out: &mut dyn NativeSink,
     op: u32,
     texts: &[WorkText<'_>],
     lifetime_s: Option<u32>,
@@ -406,7 +515,7 @@ fn put_work(
 /// the statement, for the session to keep while its answer is held.
 fn put_run_usage(
     h: Ctx<'_>,
-    out: &mut impl Sink,
+    out: &mut dyn NativeSink,
     run: &str,
     rows: &[Observation],
     evidence: &[u8],
@@ -462,7 +571,7 @@ fn run_statement(
 /// The one hand-off of a staged statement (LEDGER rows and their RUN_USAGE, or an empty final and its
 /// unread mark) to an answer: ONE append, room for every record checked first, so a writer that fills
 /// between two records takes none of them (a LEDGER row never leaves without its RUN_USAGE).
-fn put_statement(out: &mut impl Sink, staged: &Staged) -> Result<(), Fail> {
+fn put_statement(out: &mut dyn NativeSink, staged: &Staged) -> Result<(), Fail> {
     out.staged(staged)?;
     Ok(())
 }
@@ -471,7 +580,7 @@ fn put_statement(out: &mut impl Sink, staged: &Staged) -> Result<(), Fail> {
 /// snapshot the plane read whose usage it cannot state, or a create whose provider never named its run,
 /// settled at zero beside it): never an estimate, never a zero stated as if read. LU_TRUNCATED is not
 /// this plane's to state for a run: a cut answer of a named run leaves the run readable later.
-fn put_unread(out: &mut impl Sink) -> Result<(), Fail> {
+fn put_unread(out: &mut dyn NativeSink) -> Result<(), Fail> {
     out.ledger_unread(crate::ledger::LU_UNREADABLE)?;
     Ok(())
 }
@@ -801,8 +910,8 @@ impl Native {
     }
 
     /// Answer the client now and end the session's work.
-    fn answer(&mut self, out: &mut impl Sink, rendered: &Rendered) -> Result<(), Fail> {
-        put_rendered(out, rendered)?;
+    fn answer(&mut self, out: &mut dyn NativeSink, rendered: &Rendered) -> Result<(), Fail> {
+        out.rendered(rendered)?;
         self.stage = Stage::Done;
         Ok(())
     }
@@ -1322,7 +1431,7 @@ impl Native {
         h: Ctx<'_>,
         flags: u32,
         bytes: &[u8],
-        out: &mut impl Sink,
+        out: &mut dyn NativeSink,
     ) -> Result<(), Fail> {
         if flags & plane::P_HEAD != 0 {
             let head = super::head_of(bytes)?;
@@ -1373,7 +1482,7 @@ impl Native {
     }
 
     /// A buffered answer, complete.
-    fn whole(&mut self, h: Ctx<'_>, out: &mut impl Sink) -> Result<(), Fail> {
+    fn whole(&mut self, h: Ctx<'_>, out: &mut dyn NativeSink) -> Result<(), Fail> {
         let body = std::mem::take(&mut self.response);
         let rendered = Rendered {
             status: self.status,
@@ -1415,8 +1524,7 @@ impl Native {
                 })
                 .filter(|id| interactions::valid_id(id));
             let Some(id) = id else {
-                put_audit(
-                    out,
+                out.audit(
                     plane::AUDIT_DEGRADED,
                     USAGE_UNRESOLVED,
                     &["provider response names no interaction id"],
@@ -1471,7 +1579,7 @@ impl Native {
     fn settle_usage(
         &mut self,
         h: Ctx<'_>,
-        out: &mut impl Sink,
+        out: &mut dyn NativeSink,
         status: u16,
         body: &[u8],
         profile: bool,
@@ -1505,8 +1613,7 @@ impl Native {
             Normalized::Pending(NOT_TERMINAL) => Ok(()),
             Normalized::Final { .. } | Normalized::Pending(_) => put_unread(out),
             Normalized::Unattributed | Normalized::RetrievalFailed => {
-                put_audit(
-                    out,
+                out.audit(
                     plane::AUDIT_DEGRADED,
                     USAGE_UNRESOLVED,
                     &["provider response names no run of this caller"],
@@ -1534,14 +1641,19 @@ impl Native {
     /// never the run's usage (core keeps it on this unit beside a RUN_USAGE). Called where the answer
     /// opens, once per answer; a held answer that never leaves (a failed publication) takes it along:
     /// the fee is dropped with it, never forwarded (only the run's statement is, [`Self::statement`]).
-    fn put_fee(&self, out: &mut impl Sink, status: u16) -> Result<(), Full> {
-        super::put_usage_rows(out, &[], super::fee_incurred(self.bills, status))
+    fn put_fee(&self, out: &mut dyn NativeSink, status: u16) -> Result<(), Full> {
+        out.fee(super::fee_incurred(self.bills, status))
     }
 
     /// A create the provider definitely refused (a 4xx other than 408) started no paid run: its own run
     /// is closed once, with no usage (an empty final), so core settles the work and bills nothing beyond
     /// the create. Never for an ambiguous answer: the receipt would make the zero final.
-    fn release(&mut self, h: Ctx<'_>, out: &mut impl Sink, evidence: &[u8]) -> Result<(), Fail> {
+    fn release(
+        &mut self,
+        h: Ctx<'_>,
+        out: &mut dyn NativeSink,
+        evidence: &[u8],
+    ) -> Result<(), Fail> {
         if let Some(reference) = self.work_ref.take() {
             self.statement = Some(put_run_usage(h, out, &reference, &[], evidence)?);
         }
@@ -1554,7 +1666,12 @@ impl Native {
     /// one statement (an empty RUN_USAGE plus LEDGER_UNREAD), never a zero as if read. A run the
     /// provider named (its id bound, published or not) stays open for a later read or core's
     /// ceiling. Anything but a create states nothing here.
-    fn abandon(&mut self, h: Ctx<'_>, out: &mut impl Sink, evidence: &[u8]) -> Result<(), Fail> {
+    fn abandon(
+        &mut self,
+        h: Ctx<'_>,
+        out: &mut dyn NativeSink,
+        evidence: &[u8],
+    ) -> Result<(), Fail> {
         if self.create.is_none() || self.record.as_ref().is_some_and(|r| !r.id.is_empty()) {
             return Ok(());
         }
@@ -1571,7 +1688,12 @@ impl Native {
     /// The far end failed mid-answer: accounting stays unresolved (a named run stays open for a later
     /// read or core's ceiling, [`Self::abandon`] settles an unnamed one); the client reads the failure in
     /// its stream, or a 503.
-    fn interrupted(&mut self, h: Ctx<'_>, out: &mut impl Sink, message: &str) -> Result<(), Fail> {
+    fn interrupted(
+        &mut self,
+        h: Ctx<'_>,
+        out: &mut dyn NativeSink,
+        message: &str,
+    ) -> Result<(), Fail> {
         let head_sent = self.stream.as_ref().is_some_and(|s| s.head_sent);
         self.failed(h, out, message, head_sent)
     }
@@ -1580,11 +1702,11 @@ impl Native {
     fn failed(
         &mut self,
         h: Ctx<'_>,
-        out: &mut impl Sink,
+        out: &mut dyn NativeSink,
         message: &str,
         head_sent: bool,
     ) -> Result<(), Fail> {
-        put_audit(out, plane::AUDIT_DEGRADED, USAGE_UNRESOLVED, &[message])?;
+        out.audit(plane::AUDIT_DEGRADED, USAGE_UNRESOLVED, &[message])?;
         self.abandon(h, out, &[])?;
         self.stream = None;
         if head_sent {
@@ -1649,7 +1771,7 @@ impl Native {
         h: Ctx<'_>,
         body: &[u8],
         last: bool,
-        out: &mut impl Sink,
+        out: &mut dyn NativeSink,
     ) -> Result<(), Fail> {
         let Some(mut state) = self.stream.take() else {
             return Ok(());
@@ -1671,7 +1793,7 @@ impl Native {
         state: &mut StreamState,
         body: &[u8],
         last: bool,
-        out: &mut impl Sink,
+        out: &mut dyn NativeSink,
     ) -> Result<(), &'static str> {
         if !state.head_sent && state.prelude.is_empty() && !body.is_empty() {
             let event_stream = self.fields.iter().any(|(name, value)| {
@@ -1725,7 +1847,8 @@ impl Native {
         let prelude = std::mem::take(&mut state.prelude);
         let has_output = !prelude.is_empty() || !output.is_empty();
         if !state.head_sent && (has_output || last) {
-            put_respond(out, self.status, &self.fields).map_err(|_| "answer does not fit")?;
+            out.respond(self.status, &self.fields)
+                .map_err(|_| "answer does not fit")?;
             state.head_sent = true;
             // The client's answer opened (once: the head is written once): the request fee.
             self.put_fee(out, self.status)
@@ -1748,8 +1871,7 @@ impl Native {
                 "native stream ended without authoritative completion",
                 &mut tail,
             );
-            put_audit(
-                out,
+            out.audit(
                 plane::AUDIT_DEGRADED,
                 USAGE_UNRESOLVED,
                 &["stream does not establish supported complete final usage evidence"],

@@ -1,5 +1,6 @@
 use super::*;
 use crate::codec::ir::IrDelta;
+use crate::codec::json::object;
 use crate::codec::keys;
 use crate::codec::wire::{Obj, Scratch};
 
@@ -355,7 +356,10 @@ impl BedrockWriter {
         match ev {
             IrStreamEvent::MessageStart { .. } => {
                 self.begin_stream();
-                Some((ET_MESSAGE_START, json!({ (keys::ROLE): keys::ASSISTANT })))
+                Some((
+                    ET_MESSAGE_START,
+                    object(&mut [(keys::ROLE, Value::from(keys::ASSISTANT))]),
+                ))
             }
 
             IrStreamEvent::BlockStart {
@@ -367,10 +371,19 @@ impl BedrockWriter {
                     let index = self.mark_block_open(*index);
                     Some((
                         ET_CONTENT_BLOCK_START,
-                        json!({
-                            (super::CONTENT_BLOCK_INDEX): index,
-                            (keys::START): { (super::TOOL_USE_CAMEL): { (super::TOOL_USE_ID): id, (keys::NAME): name } }
-                        }),
+                        object(&mut [
+                            (super::CONTENT_BLOCK_INDEX, Value::from(index as u64)),
+                            (
+                                keys::START,
+                                object(&mut [(
+                                    super::TOOL_USE_CAMEL,
+                                    object(&mut [
+                                        (super::TOOL_USE_ID, Value::from(id.as_str())),
+                                        (keys::NAME, Value::from(name.as_str())),
+                                    ]),
+                                )]),
+                            ),
+                        ]),
                     ))
                 }
 
@@ -390,16 +403,21 @@ impl BedrockWriter {
                     {
                         return None;
                     }
-                    IrDelta::TextDelta(text) => json!({ (keys::TEXT): text }),
-                    IrDelta::InputJsonDelta(input) => {
-                        json!({ (super::TOOL_USE_CAMEL): { (keys::INPUT): input } })
+                    IrDelta::TextDelta(text) => {
+                        object(&mut [(keys::TEXT, Value::from(text.as_str()))])
                     }
-                    IrDelta::ThinkingDelta(text) => {
-                        json!({ (super::REASONING_CONTENT): { (keys::TEXT): text } })
-                    }
-                    IrDelta::SignatureDelta(sig) => {
-                        json!({ (super::REASONING_CONTENT): { (keys::SIGNATURE): sig } })
-                    }
+                    IrDelta::InputJsonDelta(input) => object(&mut [(
+                        super::TOOL_USE_CAMEL,
+                        object(&mut [(keys::INPUT, Value::from(input.as_str()))]),
+                    )]),
+                    IrDelta::ThinkingDelta(text) => object(&mut [(
+                        super::REASONING_CONTENT,
+                        object(&mut [(keys::TEXT, Value::from(text.as_str()))]),
+                    )]),
+                    IrDelta::SignatureDelta(sig) => object(&mut [(
+                        super::REASONING_CONTENT,
+                        object(&mut [(keys::SIGNATURE, Value::from(sig.as_str()))]),
+                    )]),
                     IrDelta::MediaDelta(block) => {
                         crate::codec::drops::writer_drop!(
                             crate::codec::drops::block(block.kind_name()),
@@ -409,9 +427,10 @@ impl BedrockWriter {
                         );
                         return None;
                     }
-                    IrDelta::RedactedReasoningDelta(redacted) => {
-                        json!({ (super::REASONING_CONTENT): { (super::REDACTED_CONTENT): redacted } })
-                    }
+                    IrDelta::RedactedReasoningDelta(redacted) => object(&mut [(
+                        super::REASONING_CONTENT,
+                        object(&mut [(super::REDACTED_CONTENT, Value::from(redacted.as_str()))]),
+                    )]),
                     // Each citation is its own frame, written straight from its projection
                     // (`write_citation_frame`), never as a tree.
                     IrDelta::CitationsDelta(_) => return None,
@@ -425,10 +444,10 @@ impl BedrockWriter {
                 };
                 Some((
                     ET_CONTENT_BLOCK_DELTA,
-                    json!({
-                        (super::CONTENT_BLOCK_INDEX): index,
-                        (keys::DELTA): payload
-                    }),
+                    object(&mut [
+                        (super::CONTENT_BLOCK_INDEX, Value::from(index as u64)),
+                        (keys::DELTA, payload),
+                    ]),
                 ))
             }
 
@@ -436,7 +455,10 @@ impl BedrockWriter {
                 if self.take_block_open(*index) {
                     Some((
                         ET_CONTENT_BLOCK_STOP,
-                        json!({ (super::CONTENT_BLOCK_INDEX): self.wire_index(*index) }),
+                        object(&mut [(
+                            super::CONTENT_BLOCK_INDEX,
+                            Value::from(self.wire_index(*index) as u64),
+                        )]),
                     ))
                 } else {
                     None
@@ -451,9 +473,10 @@ impl BedrockWriter {
             } => match stop_reason {
                 Some(reason) => Some((
                     ET_MESSAGE_STOP,
-                    json!({
-                        (super::STOP_REASON): stop_reason_reverse_detailed(*reason, stop_detail.as_ref())
-                    }),
+                    object(&mut [(
+                        super::STOP_REASON,
+                        Value::from(stop_reason_reverse_detailed(*reason, stop_detail.as_ref())),
+                    )]),
                 )),
                 None => {
                     let mut usage_obj = Map::new();
@@ -475,13 +498,12 @@ impl BedrockWriter {
                         ),
                     );
                     write_cache_usage(&mut usage_obj, usage);
-                    let mut metadata = json!({ (keys::USAGE): usage_obj });
-                    if let (Some(tier), Some(obj)) =
-                        (super::served_tier_member(usage), metadata.as_object_mut())
-                    {
-                        obj.insert(super::SERVICE_TIER_CAMEL, tier);
+                    let mut metadata = Map::new();
+                    metadata.insert(keys::USAGE, Value::from(usage_obj));
+                    if let Some(tier) = super::served_tier_member(usage) {
+                        metadata.insert(super::SERVICE_TIER_CAMEL, tier);
                     }
-                    Some((ET_METADATA, metadata))
+                    Some((ET_METADATA, Value::from(metadata)))
                 }
             },
 
@@ -493,7 +515,10 @@ impl BedrockWriter {
             IrStreamEvent::Error(err) => {
                 self.finish_stream();
                 let (exception_name, message) = bedrock_stream_exception_for(err);
-                Some((exception_name, json!({ (keys::MESSAGE): message })))
+                Some((
+                    exception_name,
+                    object(&mut [(keys::MESSAGE, Value::from(message))]),
+                ))
             }
         }
     }
@@ -764,7 +789,7 @@ impl BedrockWriter {
                     ..
                 } = block
                 {
-                    text_arr.push(json!({ (keys::TEXT): text }));
+                    text_arr.push(object(&mut [(keys::TEXT, Value::from(text.as_str()))]));
 
                     if let Some(cc) = cache_control.as_ref().filter(|_| emit_inline_system_cache) {
                         text_arr.push(bedrock_cache_point(cc));
@@ -887,21 +912,33 @@ impl BedrockWriter {
                                 }
                             }
                             if cits.is_empty() {
-                                content_arr.push(json!({ (keys::TEXT): text }));
+                                content_arr
+                                    .push(object(&mut [(keys::TEXT, Value::from(text.as_str()))]));
                             } else {
-                                content_arr.push(json!({
-                                    (super::CITATIONS_CONTENT): {
-                                        (keys::CONTENT): [{ (keys::TEXT): text }],
-                                        (keys::CITATIONS): cits
-                                    }
-                                }));
+                                let mut text_content = busbar_plugin_sdk::json::Array::new();
+                                text_content
+                                    .push(object(&mut [(keys::TEXT, Value::from(text.as_str()))]));
+                                content_arr.push(object(&mut [(
+                                    super::CITATIONS_CONTENT,
+                                    object(&mut [
+                                        (keys::CONTENT, Value::from(text_content)),
+                                        (keys::CITATIONS, Value::from(cits)),
+                                    ]),
+                                )]));
                             }
                         }
                     }
                     crate::codec::ir::IrBlock::ToolUse {
                         id, name, input, ..
                     } => {
-                        content_arr.push(json!({(super::TOOL_USE_CAMEL): {(super::TOOL_USE_ID): id, (keys::NAME): name, (keys::INPUT): input.to_tree()}}));
+                        content_arr.push(object(&mut [(
+                            super::TOOL_USE_CAMEL,
+                            object(&mut [
+                                (super::TOOL_USE_ID, Value::from(id.as_str())),
+                                (keys::NAME, Value::from(name.as_str())),
+                                (keys::INPUT, input.to_tree()),
+                            ]),
+                        )]));
                     }
                     crate::codec::ir::IrBlock::ToolResult {
                         tool_use_id,
@@ -918,7 +955,10 @@ impl BedrockWriter {
                                     if let Some(sr) = b.as_search_result() {
                                         inner_content.push(super::write_bedrock_search_result(&sr));
                                     } else {
-                                        inner_content.push(json!({ (keys::TEXT): text }));
+                                        inner_content.push(object(&mut [(
+                                            keys::TEXT,
+                                            Value::from(text.as_str()),
+                                        )]));
                                     }
                                 }
 
@@ -932,29 +972,41 @@ impl BedrockWriter {
                                     );
                                 }
                                 crate::codec::ir::IrBlock::Json(value) => {
-                                    inner_content
-                                        .push(json!({ (keys::JSON): super::plane_tree(value) }));
+                                    inner_content.push(object(&mut [(
+                                        keys::JSON,
+                                        super::plane_tree(value),
+                                    )]));
                                 }
                                 crate::codec::ir::IrBlock::Image { source, .. } => {
                                     if let Some(image_block) = bedrock_image_block(source) {
-                                        inner_content.push(json!({ (keys::IMAGE): image_block }));
+                                        inner_content
+                                            .push(object(&mut [(keys::IMAGE, image_block)]));
                                     }
                                 }
                                 crate::codec::ir::IrBlock::ToolUse {
                                     id, name, input, ..
                                 } => {
-                                    inner_content.push(json!({
-                                        (keys::JSON): { (super::TOOL_USE_ID): id, (keys::NAME): name, (keys::INPUT): input.to_tree() }
-                                    }));
+                                    inner_content.push(object(&mut [(
+                                        keys::JSON,
+                                        object(&mut [
+                                            (super::TOOL_USE_ID, Value::from(id.as_str())),
+                                            (keys::NAME, Value::from(name.as_str())),
+                                            (keys::INPUT, input.to_tree()),
+                                        ]),
+                                    )]));
                                 }
                                 crate::codec::ir::IrBlock::ToolResult {
                                     tool_use_id,
                                     is_error,
                                     ..
                                 } => {
-                                    inner_content.push(json!({
-                                        (keys::JSON): { (super::TOOL_USE_ID): tool_use_id, "isError": is_error }
-                                    }));
+                                    inner_content.push(object(&mut [(
+                                        keys::JSON,
+                                        object(&mut [
+                                            (super::TOOL_USE_ID, Value::from(tool_use_id.as_str())),
+                                            ("isError", Value::from(*is_error)),
+                                        ]),
+                                    )]));
                                 }
 
                                 crate::codec::ir::IrBlock::Thinking { .. } => {
@@ -992,11 +1044,18 @@ impl BedrockWriter {
                         } else {
                             "success"
                         };
-                        content_arr.push(json!({(super::TOOL_RESULT): {(super::TOOL_USE_ID): tool_use_id, (keys::CONTENT): inner_content, (keys::STATUS): status_str}}));
+                        content_arr.push(object(&mut [(
+                            super::TOOL_RESULT,
+                            object(&mut [
+                                (super::TOOL_USE_ID, Value::from(tool_use_id.as_str())),
+                                (keys::CONTENT, Value::from(inner_content)),
+                                (keys::STATUS, Value::from(status_str)),
+                            ]),
+                        )]));
                     }
                     crate::codec::ir::IrBlock::Image { source, .. } => {
                         if let Some(image_block) = bedrock_image_block(source) {
-                            content_arr.push(json!({ (keys::IMAGE): image_block }));
+                            content_arr.push(object(&mut [(keys::IMAGE, image_block)]));
                         }
                     }
                     crate::codec::ir::IrBlock::Thinking {
@@ -1079,10 +1138,10 @@ impl BedrockWriter {
             }
 
             if content_arr.is_empty() {
-                content_arr.push(json!({ (keys::TEXT): "" }));
+                content_arr.push(object(&mut [(keys::TEXT, Value::from(""))]));
             }
             let mut msg_obj = Map::new();
-            msg_obj.insert(keys::ROLE, json!(role_str));
+            msg_obj.insert(keys::ROLE, Value::from(role_str));
             msg_obj.insert(keys::CONTENT, Value::from(content_arr));
             msgs_arr.push(Value::from(msg_obj));
         }
@@ -1108,7 +1167,7 @@ impl BedrockWriter {
             .and_then(Value::into_object)
             .unwrap_or_default();
         if let Some(max_tokens) = req.max_tokens {
-            inference_config.insert(super::MAX_TOKENS_CAMEL, json!(max_tokens));
+            inference_config.insert(super::MAX_TOKENS_CAMEL, Value::from(u64::from(max_tokens)));
         }
 
         out.insert(super::INFERENCE_CONFIG, Value::from(inference_config));
@@ -1187,19 +1246,22 @@ impl BedrockWriter {
                 .as_ref()
                 .is_none_or(|allowed| allowed.contains(&t.name))
         };
+        if req.allowed_tools.is_some() || !req.tools.is_empty() {
+            tool_config.remove(&keys::TOOLS);
+        }
         let mut sent_tools = req.tools.iter().filter(is_sent).peekable();
         if sent_tools.peek().is_some() {
             let mut tools_arr = busbar_plugin_sdk::json::Array::new();
             for tool in sent_tools {
                 let mut tool_spec = Map::new();
-                tool_spec.insert(keys::NAME, json!(tool.name));
+                tool_spec.insert(keys::NAME, Value::from(tool.name.as_str()));
 
                 if let Some(desc) = &tool.description {
-                    tool_spec.insert(keys::DESCRIPTION, json!(desc));
+                    tool_spec.insert(keys::DESCRIPTION, Value::from(desc.as_str()));
                 }
 
                 if let Some(strict) = tool.strict {
-                    tool_spec.insert(keys::STRICT, json!(strict));
+                    tool_spec.insert(keys::STRICT, Value::from(strict));
                 }
 
                 let mut input_schema = Map::new();
@@ -1274,7 +1336,7 @@ impl BedrockWriter {
             } else {
                 super::TOP_K
             };
-            additional_fields.insert(key, json!(top_k));
+            additional_fields.insert(key, Value::from(u64::from(top_k)));
         }
         if !additional_fields.is_empty() {
             out.insert(

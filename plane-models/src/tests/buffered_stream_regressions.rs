@@ -207,11 +207,16 @@ fn synthesized_responses_stream_echoes_the_original_request_members() {
             "top_p",
             "metadata",
             "parallel_tool_calls",
-            "tools",
             "tool_choice",
         ] {
             assert_eq!(frame["response"][key], request[key], "{kind}.{key}");
         }
+        assert_eq!(
+            frame["response"]["tools"],
+            json!([{"type": "function", "name": "weather", "parameters": {"type": "object"},
+                "description": null, "strict": null}]),
+            "{kind}.tools"
+        );
     }
 }
 

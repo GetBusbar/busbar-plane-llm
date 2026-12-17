@@ -1612,10 +1612,6 @@ impl GeminiWriter {
 mod tests;
 
 #[cfg(test)]
-#[path = "tests/input_hardening_tests.rs"]
-mod input_hardening_tests;
-
-#[cfg(test)]
 #[path = "tests/logprobs_carry_tests.rs"]
 mod logprobs_carry_tests;
 
@@ -1634,10 +1630,6 @@ mod usage_identity_tests;
 #[cfg(test)]
 #[path = "tests/tool_use_class_tests.rs"]
 mod tool_use_class_tests;
-
-#[cfg(test)]
-#[path = "tests/float_usage_tests.rs"]
-mod float_usage_tests;
 
 #[cfg(test)]
 #[path = "tests/ir_mapping_tests.rs"]

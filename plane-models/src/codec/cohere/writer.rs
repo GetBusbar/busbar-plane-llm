@@ -1,4 +1,5 @@
 use super::*;
+use crate::codec::json::object;
 
 impl ProtocolWriter for CohereWriter {
     fn set_translate_cap(&self, cap: usize) {
@@ -124,10 +125,8 @@ impl ProtocolWriter for CohereWriter {
         _kind: &str,
         message: &str,
     ) -> serde_json::Value {
-        legacy::from_contract(&json!({
-            (keys::MESSAGE): message,
-        }))
-        .unwrap_or_default()
+        legacy::from_contract(&object(&mut [(keys::MESSAGE, Value::from(message))]))
+            .unwrap_or_default()
     }
 
     fn write_request_into(
@@ -175,7 +174,7 @@ impl ProtocolWriter for CohereWriter {
         message: &str,
         out: &mut Vec<u8>,
     ) {
-        crate::codec::json::write_into(out, &json!({ (keys::MESSAGE): message }));
+        crate::codec::json::write_into(out, &object(&mut [(keys::MESSAGE, Value::from(message))]));
     }
 
     fn encoding_failure_into(&self, host: &dyn crate::codec::cells::CodecHost, out: &mut Vec<u8>) {
@@ -231,7 +230,10 @@ impl CohereWriter {
             .collect::<Vec<_>>()
             .join("\n");
         if !system_text.is_empty() {
-            messages_arr.push(json!({ (keys::ROLE): keys::SYSTEM, (keys::CONTENT): system_text }));
+            messages_arr.push(object(&mut [
+                (keys::ROLE, Value::from(keys::SYSTEM)),
+                (keys::CONTENT, Value::from(system_text.as_str())),
+            ]));
         }
 
         let mut documents: Vec<Value> = Vec::new();
@@ -267,7 +269,10 @@ impl CohereWriter {
 
                 match b {
                     crate::codec::ir::IrBlock::Text { text, .. } => {
-                        parts.push(json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }));
+                        parts.push(object(&mut [
+                            (keys::TYPE, Value::from(keys::TEXT)),
+                            (keys::TEXT, Value::from(text.as_str())),
+                        ]));
                     }
 
                     crate::codec::ir::IrBlock::Thinking {
@@ -279,9 +284,10 @@ impl CohereWriter {
                             tool_plan.push_str(text);
                         } else {
                             has_thinking = true;
-                            parts.push(
-                                json!({ (keys::TYPE): keys::THINKING, (keys::THINKING): text }),
-                            );
+                            parts.push(object(&mut [
+                                (keys::TYPE, Value::from(keys::THINKING)),
+                                (keys::THINKING, Value::from(text.as_str())),
+                            ]));
                         }
                     }
 
@@ -301,14 +307,15 @@ impl CohereWriter {
                             Some(url) => {
                                 has_image = true;
                                 let mut image_url = Map::new();
-                                image_url.insert(keys::URL, json!(url));
+                                image_url.insert(keys::URL, Value::from(url.as_str()));
 
                                 if let Some(d) = detail {
-                                    image_url.insert(keys::DETAIL, json!(d.as_str()));
+                                    image_url.insert(keys::DETAIL, Value::from(d.as_str()));
                                 }
-                                parts.push(json!({
-                                    (keys::TYPE): keys::IMAGE_URL, (keys::IMAGE_URL): image_url
-                                }));
+                                parts.push(object(&mut [
+                                    (keys::TYPE, Value::from(keys::IMAGE_URL)),
+                                    (keys::IMAGE_URL, Value::from(image_url)),
+                                ]));
                             }
                             None => crate::codec::drops::writer_drop!(
                                 crate::codec::drops::IMAGE,
@@ -361,7 +368,7 @@ impl CohereWriter {
             // A user message still requires content when its document moved to `documents`.
             let content_val = content_val.or_else(|| {
                 (msg.role == crate::codec::ir::IrRole::User && documents.len() > documents_before)
-                    .then(|| json!([]))
+                    .then(Value::new_array)
             });
 
             let has_tool_result = msg
@@ -383,7 +390,7 @@ impl CohereWriter {
                     } = block
                     {
                         let mut tool_result_obj = Map::new();
-                        tool_result_obj.insert(keys::ROLE, json!(keys::TOOL));
+                        tool_result_obj.insert(keys::ROLE, Value::from(keys::TOOL));
                         tool_result_obj
                             .insert(keys::TOOL_CALL_ID, Value::from(tool_use_id.as_str()));
                         let mut text_run = String::new();
@@ -424,15 +431,16 @@ impl CohereWriter {
                                     };
                                     if let Some(document) = document {
                                         if !text_run.is_empty() {
-                                            parts.push(json!({
-                                                (keys::TYPE): keys::TEXT,
-                                                (keys::TEXT): std::mem::take(&mut text_run)
-                                            }));
+                                            let flushed = std::mem::take(&mut text_run);
+                                            parts.push(object(&mut [
+                                                (keys::TYPE, Value::from(keys::TEXT)),
+                                                (keys::TEXT, Value::from(flushed.as_str())),
+                                            ]));
                                         }
-                                        parts.push(json!({
-                                            (keys::TYPE): keys::DOCUMENT,
-                                            (keys::DOCUMENT): document
-                                        }));
+                                        parts.push(object(&mut [
+                                            (keys::TYPE, Value::from(keys::DOCUMENT)),
+                                            (keys::DOCUMENT, document),
+                                        ]));
                                     } else {
                                         let kind = kind.as_str();
                                         crate::codec::drops::writer_drop!(
@@ -459,9 +467,10 @@ impl CohereWriter {
                             Value::from(text_run.as_str())
                         } else {
                             if !text_run.is_empty() {
-                                parts.push(
-                                    json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text_run }),
-                                );
+                                parts.push(object(&mut [
+                                    (keys::TYPE, Value::from(keys::TEXT)),
+                                    (keys::TEXT, Value::from(text_run.as_str())),
+                                ]));
                             }
                             Value::from(parts)
                         };
@@ -473,13 +482,13 @@ impl CohereWriter {
                 if carrier_is_user {
                     if let Some(user_content) = content_val {
                         let mut user_obj = Map::new();
-                        user_obj.insert(keys::ROLE, json!(keys::USER));
+                        user_obj.insert(keys::ROLE, Value::from(keys::USER));
                         user_obj.insert(keys::CONTENT, user_content);
                         messages_arr.push(Value::from(user_obj));
                     }
                 } else if !emitted_tool_result && !text_blocks.is_empty() {
                     let mut tool_obj = Map::new();
-                    tool_obj.insert(keys::ROLE, json!(keys::TOOL));
+                    tool_obj.insert(keys::ROLE, Value::from(keys::TOOL));
                     tool_obj.insert(
                         keys::CONTENT,
                         Value::from(
@@ -497,13 +506,13 @@ impl CohereWriter {
             }
 
             let mut msg_obj = Map::new();
-            msg_obj.insert(keys::ROLE, json!(role_str));
+            msg_obj.insert(keys::ROLE, Value::from(role_str));
             if let Some(content_val) = content_val {
                 msg_obj.insert(keys::CONTENT, content_val);
             }
 
             if !tool_plan.is_empty() {
-                msg_obj.insert(TOOL_PLAN, json!(tool_plan));
+                msg_obj.insert(TOOL_PLAN, Value::from(tool_plan.as_str()));
             }
 
             let msg_citations = write_cohere_citations(&msg.content);
@@ -521,7 +530,14 @@ impl CohereWriter {
                         id, name, input, ..
                     } = block
                     {
-                        tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): crate::codec::dialect::function_call_value(name, input) }));
+                        tool_calls_arr.push(object(&mut [
+                            (keys::ID, Value::from(id.as_str())),
+                            (keys::TYPE, Value::from(keys::FUNCTION)),
+                            (
+                                keys::FUNCTION,
+                                crate::codec::dialect::function_call_value(name, input),
+                            ),
+                        ]));
                     }
                 }
                 if !tool_calls_arr.is_empty() {
@@ -545,7 +561,7 @@ impl CohereWriter {
         let strict: Vec<Option<bool>> = tools.iter().map(|t| t.strict).collect();
         match strict.first() {
             Some(Some(first)) if strict.iter().all(|s| *s == Some(*first)) => {
-                out.insert(STRICT_TOOLS, json!(first));
+                out.insert(STRICT_TOOLS, Value::from(*first));
             }
             _ => super::super::ir_encode::warn_dropped_tool_strict(
                 tools.iter().copied(),
@@ -556,18 +572,18 @@ impl CohereWriter {
             let mut tools_arr: Vec<Value> = Vec::new();
             for tool in &tools {
                 let mut func_obj = Map::new();
-                func_obj.insert(keys::NAME, json!(tool.name));
+                func_obj.insert(keys::NAME, Value::from(tool.name.as_str()));
                 if let Some(desc) = &tool.description {
-                    func_obj.insert(keys::DESCRIPTION, json!(desc));
+                    func_obj.insert(keys::DESCRIPTION, Value::from(desc.as_str()));
                 }
                 let params = if !tool.input_schema.is_null() {
                     tool.input_schema.to_tree()
                 } else {
-                    json!({})
+                    Value::new_object()
                 };
                 func_obj.insert(keys::PARAMETERS, params);
                 let mut tool_obj = Map::new();
-                tool_obj.insert(keys::TYPE, json!(keys::FUNCTION));
+                tool_obj.insert(keys::TYPE, Value::from(keys::FUNCTION));
                 tool_obj.insert(keys::FUNCTION, Value::from(func_obj));
                 tools_arr.push(Value::from(tool_obj));
             }
@@ -601,7 +617,7 @@ impl CohereWriter {
                     crate::codec::ir::IrToolChoice::Auto => None,
                 };
                 if let Some(s) = v {
-                    out.insert(keys::TOOL_CHOICE, json!(s));
+                    out.insert(keys::TOOL_CHOICE, Value::from(s));
                 }
             }
         }
@@ -628,7 +644,7 @@ impl CohereWriter {
         );
 
         if let Some(max_tokens) = req.max_tokens {
-            out.insert(keys::MAX_TOKENS, json!(max_tokens));
+            out.insert(keys::MAX_TOKENS, Value::from(u64::from(max_tokens)));
         }
 
         // The carry table writes into the shared serde map: it fills its own, which joins `out` here
@@ -647,7 +663,7 @@ impl CohereWriter {
         }
 
         if let Some(logprobs) = req.logprobs {
-            out.insert(keys::LOGPROBS, json!(logprobs));
+            out.insert(keys::LOGPROBS, Value::from(logprobs));
         }
 
         if let Some(response_format) = &req.response_format {
@@ -658,7 +674,7 @@ impl CohereWriter {
         }
 
         if req.stream {
-            out.insert(keys::STREAM, json!(true));
+            out.insert(keys::STREAM, Value::from(true));
         }
 
         if let Some(ask) = req.reasoning {
@@ -716,11 +732,17 @@ impl CohereWriter {
                 };
                 Some((
                     "".to_string(),
-                    json!({
-                        (keys::ID): id,
-                        (keys::TYPE): ET_MESSAGE_START,
-                        (keys::DELTA): { (keys::MESSAGE): { (keys::ROLE): cohere_role } }
-                    }),
+                    object(&mut [
+                        (keys::ID, Value::from(id.as_str())),
+                        (keys::TYPE, Value::from(ET_MESSAGE_START)),
+                        (
+                            keys::DELTA,
+                            object(&mut [(
+                                keys::MESSAGE,
+                                object(&mut [(keys::ROLE, Value::from(cohere_role))]),
+                            )]),
+                        ),
+                    ]),
                 ))
             }
 
@@ -733,15 +755,23 @@ impl CohereWriter {
                     let index = self.mark_text_open(*index);
                     Some((
                         "".to_string(),
-                        json!({
-                            (keys::TYPE): ET_CONTENT_START,
-                            (keys::INDEX): index,
-                            (keys::DELTA): {
-                                (keys::MESSAGE): {
-                                    (keys::CONTENT): { (keys::TYPE): keys::TEXT, (keys::TEXT): "" }
-                                }
-                            }
-                        }),
+                        object(&mut [
+                            (keys::TYPE, Value::from(ET_CONTENT_START)),
+                            (keys::INDEX, Value::from(index as u64)),
+                            (
+                                keys::DELTA,
+                                object(&mut [(
+                                    keys::MESSAGE,
+                                    object(&mut [(
+                                        keys::CONTENT,
+                                        object(&mut [
+                                            (keys::TYPE, Value::from(keys::TEXT)),
+                                            (keys::TEXT, Value::from("")),
+                                        ]),
+                                    )]),
+                                )]),
+                            ),
+                        ]),
                     ))
                 }
 
@@ -749,19 +779,30 @@ impl CohereWriter {
                     let index = self.mark_tool_open(*index);
                     Some((
                         "".to_string(),
-                        json!({
-                            (keys::TYPE): ET_TOOL_CALL_START,
-                            (keys::INDEX): index,
-                            (keys::DELTA): {
-                                (keys::MESSAGE): {
-                                    (keys::TOOL_CALLS): {
-                                        (keys::ID): id,
-                                        (keys::TYPE): keys::FUNCTION,
-                                        (keys::FUNCTION): { (keys::NAME): name, (keys::ARGUMENTS): "" }
-                                    }
-                                }
-                            }
-                        }),
+                        object(&mut [
+                            (keys::TYPE, Value::from(ET_TOOL_CALL_START)),
+                            (keys::INDEX, Value::from(index as u64)),
+                            (
+                                keys::DELTA,
+                                object(&mut [(
+                                    keys::MESSAGE,
+                                    object(&mut [(
+                                        keys::TOOL_CALLS,
+                                        object(&mut [
+                                            (keys::ID, Value::from(id.as_str())),
+                                            (keys::TYPE, Value::from(keys::FUNCTION)),
+                                            (
+                                                keys::FUNCTION,
+                                                object(&mut [
+                                                    (keys::NAME, Value::from(name.as_str())),
+                                                    (keys::ARGUMENTS, Value::from("")),
+                                                ]),
+                                            ),
+                                        ]),
+                                    )]),
+                                )]),
+                            ),
+                        ]),
                     ))
                 }
 
@@ -769,15 +810,23 @@ impl CohereWriter {
                     let index = self.mark_text_open(*index);
                     Some((
                         "".to_string(),
-                        json!({
-                            (keys::TYPE): ET_CONTENT_START,
-                            (keys::INDEX): index,
-                            (keys::DELTA): {
-                                (keys::MESSAGE): {
-                                    (keys::CONTENT): { (keys::TYPE): keys::THINKING, (keys::THINKING): "" }
-                                }
-                            }
-                        }),
+                        object(&mut [
+                            (keys::TYPE, Value::from(ET_CONTENT_START)),
+                            (keys::INDEX, Value::from(index as u64)),
+                            (
+                                keys::DELTA,
+                                object(&mut [(
+                                    keys::MESSAGE,
+                                    object(&mut [(
+                                        keys::CONTENT,
+                                        object(&mut [
+                                            (keys::TYPE, Value::from(keys::THINKING)),
+                                            (keys::THINKING, Value::from("")),
+                                        ]),
+                                    )]),
+                                )]),
+                            ),
+                        ]),
                     ))
                 }
 
@@ -794,33 +843,62 @@ impl CohereWriter {
                 match delta {
                     crate::codec::ir::IrDelta::TextDelta(text) => Some((
                         "".to_string(),
-                        json!({
-                            (keys::TYPE): ET_CONTENT_DELTA,
-                            (keys::INDEX): index,
-                            (keys::DELTA): { (keys::MESSAGE): { (keys::CONTENT): { (keys::TEXT): text } } }
-                        }),
+                        object(&mut [
+                            (keys::TYPE, Value::from(ET_CONTENT_DELTA)),
+                            (keys::INDEX, Value::from(index as u64)),
+                            (
+                                keys::DELTA,
+                                object(&mut [(
+                                    keys::MESSAGE,
+                                    object(&mut [(
+                                        keys::CONTENT,
+                                        object(&mut [(keys::TEXT, Value::from(text.as_str()))]),
+                                    )]),
+                                )]),
+                            ),
+                        ]),
                     )),
 
                     crate::codec::ir::IrDelta::InputJsonDelta(args) => Some((
                         "".to_string(),
-                        json!({
-                            (keys::TYPE): ET_TOOL_CALL_DELTA,
-                            (keys::INDEX): index,
-                            (keys::DELTA): {
-                                (keys::MESSAGE): {
-                                    (keys::TOOL_CALLS): { (keys::FUNCTION): { (keys::ARGUMENTS): args } }
-                                }
-                            }
-                        }),
+                        object(&mut [
+                            (keys::TYPE, Value::from(ET_TOOL_CALL_DELTA)),
+                            (keys::INDEX, Value::from(index as u64)),
+                            (
+                                keys::DELTA,
+                                object(&mut [(
+                                    keys::MESSAGE,
+                                    object(&mut [(
+                                        keys::TOOL_CALLS,
+                                        object(&mut [(
+                                            keys::FUNCTION,
+                                            object(&mut [(
+                                                keys::ARGUMENTS,
+                                                Value::from(args.as_str()),
+                                            )]),
+                                        )]),
+                                    )]),
+                                )]),
+                            ),
+                        ]),
                     )),
 
                     crate::codec::ir::IrDelta::ThinkingDelta(text) => Some((
                         "".to_string(),
-                        json!({
-                            (keys::TYPE): ET_CONTENT_DELTA,
-                            (keys::INDEX): index,
-                            (keys::DELTA): { (keys::MESSAGE): { (keys::CONTENT): { (keys::THINKING): text } } }
-                        }),
+                        object(&mut [
+                            (keys::TYPE, Value::from(ET_CONTENT_DELTA)),
+                            (keys::INDEX, Value::from(index as u64)),
+                            (
+                                keys::DELTA,
+                                object(&mut [(
+                                    keys::MESSAGE,
+                                    object(&mut [(
+                                        keys::CONTENT,
+                                        object(&mut [(keys::THINKING, Value::from(text.as_str()))]),
+                                    )]),
+                                )]),
+                            ),
+                        ]),
                     )),
 
                     crate::codec::ir::IrDelta::SignatureDelta(_)
@@ -852,15 +930,17 @@ impl CohereWriter {
                         };
                         Some((
                             "".to_string(),
-                            json!({
-                                (keys::TYPE): ET_CITATION_START,
-                                (keys::INDEX): index,
-                                (keys::DELTA): {
-                                    (keys::MESSAGE): {
-                                        (keys::CITATIONS): citation
-                                    }
-                                }
-                            }),
+                            object(&mut [
+                                (keys::TYPE, Value::from(ET_CITATION_START)),
+                                (keys::INDEX, Value::from(index as u64)),
+                                (
+                                    keys::DELTA,
+                                    object(&mut [(
+                                        keys::MESSAGE,
+                                        object(&mut [(keys::CITATIONS, citation)]),
+                                    )]),
+                                ),
+                            ]),
                         ))
                     }
                     crate::codec::ir::IrDelta::CitationsDelta(_) => None,
@@ -875,12 +955,18 @@ impl CohereWriter {
                 if self.take_tool_open(*index) {
                     Some((
                         "".to_string(),
-                        json!({ (keys::TYPE): ET_TOOL_CALL_END, (keys::INDEX): wire_index }),
+                        object(&mut [
+                            (keys::TYPE, Value::from(ET_TOOL_CALL_END)),
+                            (keys::INDEX, Value::from(wire_index as u64)),
+                        ]),
                     ))
                 } else if self.take_text_open(*index) {
                     Some((
                         "".to_string(),
-                        json!({ (keys::TYPE): ET_CONTENT_END, (keys::INDEX): wire_index }),
+                        object(&mut [
+                            (keys::TYPE, Value::from(ET_CONTENT_END)),
+                            (keys::INDEX, Value::from(wire_index as u64)),
+                        ]),
                     ))
                 } else {
                     None
@@ -897,32 +983,41 @@ impl CohereWriter {
                     .map(write_cohere_stop_reason)
                     .unwrap_or(COHERE_FINISH_COMPLETE);
 
-                let mut usage_obj = json!({
-                    (keys::TOKENS): {
-                        (keys::INPUT_TOKENS): wire_total(usage, &["input", "cache_read", "cache_write"], cohere_prompt_tokens(usage)),
-                        (keys::OUTPUT_TOKENS): wire_count(usage, "output", usage.output_tokens)
-                    }
-                });
+                let mut usage_obj = Map::new();
+                usage_obj.insert(
+                    keys::TOKENS,
+                    object(&mut [
+                        (
+                            keys::INPUT_TOKENS,
+                            wire_total(
+                                usage,
+                                &["input", "cache_read", "cache_write"],
+                                cohere_prompt_tokens(usage),
+                            ),
+                        ),
+                        (
+                            keys::OUTPUT_TOKENS,
+                            wire_count(usage, "output", usage.output_tokens),
+                        ),
+                    ]),
+                );
 
-                if let (Some(cached), Some(uo)) = (
-                    usage.cache_read_input_tokens.filter(|n| *n > 0),
-                    usage_obj.as_object_mut(),
-                ) {
-                    uo.insert(keys::CACHED_TOKENS, json!(cached));
+                if let Some(cached) = usage.cache_read_input_tokens.filter(|n| *n > 0) {
+                    usage_obj.insert(keys::CACHED_TOKENS, Value::from(cached));
                 }
 
                 let mut billed_units = Map::new();
                 if let Some(v) = usage.detail.billed_input_tokens {
-                    billed_units.insert(keys::INPUT_TOKENS, json!(v));
+                    billed_units.insert(keys::INPUT_TOKENS, Value::from(v));
                 }
                 if let Some(v) = usage.detail.billed_output_tokens {
-                    billed_units.insert(keys::OUTPUT_TOKENS, json!(v));
+                    billed_units.insert(keys::OUTPUT_TOKENS, Value::from(v));
                 }
                 if let Some(su) = usage.detail.search_units {
-                    billed_units.insert(keys::SEARCH_UNITS, json!(su));
+                    billed_units.insert(keys::SEARCH_UNITS, Value::from(su));
                 }
                 if let Some(v) = usage.detail.billed_classifications {
-                    billed_units.insert(CLASSIFICATIONS, json!(v));
+                    billed_units.insert(CLASSIFICATIONS, Value::from(v));
                 }
                 if let Some(exact) = &usage.detail.exact_counts {
                     for class in ["search_units", "classifications"] {
@@ -932,19 +1027,20 @@ impl CohereWriter {
                     }
                 }
                 if !billed_units.is_empty() {
-                    if let Some(uo) = usage_obj.as_object_mut() {
-                        uo.insert(keys::BILLED_UNITS, Value::from(billed_units));
-                    }
+                    usage_obj.insert(keys::BILLED_UNITS, Value::from(billed_units));
                 }
                 Some((
                     "".to_string(),
-                    json!({
-                        (keys::TYPE): ET_MESSAGE_END,
-                        (keys::DELTA): {
-                            (keys::FINISH_REASON): cohere_finish_reason,
-                            (keys::USAGE): usage_obj
-                        }
-                    }),
+                    object(&mut [
+                        (keys::TYPE, Value::from(ET_MESSAGE_END)),
+                        (
+                            keys::DELTA,
+                            object(&mut [
+                                (keys::FINISH_REASON, Value::from(cohere_finish_reason)),
+                                (keys::USAGE, Value::from(usage_obj)),
+                            ]),
+                        ),
+                    ]),
                 ))
             }
 
@@ -965,15 +1061,25 @@ impl CohereWriter {
                 }
                 Some((
                     "".to_string(),
-                    json!({
-                        (keys::TYPE): ET_MESSAGE_END,
-                        (keys::DELTA): {
-                            (keys::FINISH_REASON): finish_reason,
-                            (keys::USAGE): {
-                                (keys::TOKENS): { (keys::INPUT_TOKENS): 0, (keys::OUTPUT_TOKENS): 0 }
-                            }
-                        }
-                    }),
+                    object(&mut [
+                        (keys::TYPE, Value::from(ET_MESSAGE_END)),
+                        (
+                            keys::DELTA,
+                            object(&mut [
+                                (keys::FINISH_REASON, Value::from(finish_reason)),
+                                (
+                                    keys::USAGE,
+                                    object(&mut [(
+                                        keys::TOKENS,
+                                        object(&mut [
+                                            (keys::INPUT_TOKENS, Value::from(0_u64)),
+                                            (keys::OUTPUT_TOKENS, Value::from(0_u64)),
+                                        ]),
+                                    )]),
+                                ),
+                            ]),
+                        ),
+                    ]),
                 ))
             }
         }
@@ -1015,7 +1121,10 @@ impl CohereWriter {
                     frames.push(start);
                     frames.push((
                         "".to_string(),
-                        json!({ (keys::TYPE): ET_CITATION_END, (keys::INDEX): citation_index }),
+                        object(&mut [
+                            (keys::TYPE, Value::from(ET_CITATION_END)),
+                            (keys::INDEX, citation_index),
+                        ]),
                     ));
                 }
             }
@@ -1108,12 +1217,22 @@ impl CohereWriter {
 
             match block {
                 crate::codec::ir::IrBlock::Text { text, .. } => {
-                    content_arr.push(json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }));
+                    content_arr.push(object(&mut [
+                        (keys::TYPE, Value::from(keys::TEXT)),
+                        (keys::TEXT, Value::from(text.as_str())),
+                    ]));
                 }
                 crate::codec::ir::IrBlock::ToolUse {
                     id, name, input, ..
                 } => {
-                    tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): crate::codec::dialect::function_call_value(name, input) }));
+                    tool_calls_arr.push(object(&mut [
+                        (keys::ID, Value::from(id.as_str())),
+                        (keys::TYPE, Value::from(keys::FUNCTION)),
+                        (
+                            keys::FUNCTION,
+                            crate::codec::dialect::function_call_value(name, input),
+                        ),
+                    ]));
                 }
 
                 crate::codec::ir::IrBlock::Thinking {
@@ -1122,8 +1241,10 @@ impl CohereWriter {
                     ..
                 } => {
                     if !text.is_empty() {
-                        content_arr
-                            .push(json!({ (keys::TYPE): keys::THINKING, (keys::THINKING): text }));
+                        content_arr.push(object(&mut [
+                            (keys::TYPE, Value::from(keys::THINKING)),
+                            (keys::THINKING, Value::from(text.as_str())),
+                        ]));
                     }
                 }
                 crate::codec::ir::IrBlock::Thinking { .. } => {}
@@ -1174,12 +1295,12 @@ impl CohereWriter {
         out.insert(keys::ID, Value::from(id.as_str()));
 
         if let Some(ref model) = resp.model {
-            out.insert(keys::MODEL, json!(model));
+            out.insert(keys::MODEL, Value::from(model.as_str()));
         }
-        out.insert(keys::FINISH_REASON, json!(cohere_finish_reason));
+        out.insert(keys::FINISH_REASON, Value::from(cohere_finish_reason));
 
         let mut message_obj = Map::new();
-        message_obj.insert(keys::ROLE, json!(keys::ASSISTANT));
+        message_obj.insert(keys::ROLE, Value::from(keys::ASSISTANT));
         message_obj.insert(keys::CONTENT, Value::from(content_arr));
 
         let citations_arr = write_cohere_citations(&resp.content);
@@ -1195,21 +1316,21 @@ impl CohereWriter {
         usage_map.insert(keys::TOKENS, Value::from(tokens_map));
 
         if let Some(cached) = resp.usage.cache_read_input_tokens.filter(|n| *n > 0) {
-            usage_map.insert(keys::CACHED_TOKENS, json!(cached));
+            usage_map.insert(keys::CACHED_TOKENS, Value::from(cached));
         }
 
         let mut billed_units = Map::new();
         if let Some(v) = resp.usage.detail.billed_input_tokens {
-            billed_units.insert(keys::INPUT_TOKENS, json!(v));
+            billed_units.insert(keys::INPUT_TOKENS, Value::from(v));
         }
         if let Some(v) = resp.usage.detail.billed_output_tokens {
-            billed_units.insert(keys::OUTPUT_TOKENS, json!(v));
+            billed_units.insert(keys::OUTPUT_TOKENS, Value::from(v));
         }
         if let Some(su) = resp.usage.detail.search_units {
-            billed_units.insert(keys::SEARCH_UNITS, json!(su));
+            billed_units.insert(keys::SEARCH_UNITS, Value::from(su));
         }
         if let Some(v) = resp.usage.detail.billed_classifications {
-            billed_units.insert(CLASSIFICATIONS, json!(v));
+            billed_units.insert(CLASSIFICATIONS, Value::from(v));
         }
         if let Some(exact) = &resp.usage.detail.exact_counts {
             for class in ["search_units", "classifications"] {

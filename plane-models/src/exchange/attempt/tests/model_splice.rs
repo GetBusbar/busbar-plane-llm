@@ -39,11 +39,11 @@ fn the_model_splice_matches_the_general_edit() {
     for model in [&br#""gpt-4o""#[..], br#""m\"q""#] {
         for body in &bodies {
             let general = general(body.as_bytes(), model);
-            let fast = splice_model_only(body.as_bytes(), model);
+            let fast = splice_model_only(body.as_bytes(), model, None);
             if let Some(fast) = fast {
                 assert_eq!(fast, general, "{body}");
             }
         }
     }
-    assert!(splice_model_only(br#"{"model":"p"}"#, br#""gpt-4o""#).is_some());
+    assert!(splice_model_only(br#"{"model":"p"}"#, br#""gpt-4o""#, None).is_some());
 }

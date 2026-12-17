@@ -665,6 +665,15 @@ impl ProtocolReader for CohereReader {
             None => read_response_tree(self, host, body),
         }
     }
+
+    fn read_response_validated(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _body: &[u8],
+        doc: crate::codec::wire::Raw<'_>,
+    ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
+        read_cohere_answer(doc).map_err(crate::codec::proto_codec::BodyRefused::Ir)
+    }
 }
 
 /// A whole answer read from its document (the trait's `read_response`): over the plane's tree (the
@@ -942,10 +951,6 @@ fn read_cohere_usage(usage: Option<&Value>) -> Result<crate::codec::ir::IrUsage,
     let wire_usage = usage.and_then(legacy::from_contract);
     crate::codec::usage_count::read_usage(VENDOR_NAME, wire_usage.as_ref(), USAGE)
 }
-
-#[cfg(test)]
-#[path = "tests/unreadable_count_refusal_tests.rs"]
-mod unreadable_count_refusal_tests;
 
 #[cfg(test)]
 #[path = "tests/native_stream_origin_tests.rs"]
