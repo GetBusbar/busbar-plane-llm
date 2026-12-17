@@ -425,3 +425,57 @@ fn an_in_flight_snapshot_is_not_terminal_before_any_other_judgement() {
         }
     }
 }
+
+/// `body` padded with trailing JSON whitespace to exactly `len` bytes.
+fn padded(body: &[u8], len: usize) -> Vec<u8> {
+    let mut padded = body.to_vec();
+    padded.resize(len, b' ');
+    padded
+}
+
+#[test]
+fn a_create_body_is_buffered_up_to_exactly_one_mib() {
+    let create = br#"{"model":"gemini-pinned","input":"hi","background":true,"store":true}"#;
+    let at = padded(create, MAX_BODY);
+    assert_ne!(arrive(&at).err(), Some("oversized create request"));
+    let over = padded(create, MAX_BODY + 1);
+    assert_eq!(arrive(&over).err(), Some("oversized create request"));
+}
+
+#[test]
+fn run_evidence_is_buffered_up_to_exactly_one_mib() {
+    let body = serde_json::to_vec(&body()).unwrap();
+    let read = |len| {
+        normalize(
+            &binding(),
+            Evidence {
+                known_id: Some("interaction-a"),
+                http_status: 200,
+                body: &padded(&body, len),
+                evidence_ref: b"protected/ref",
+            },
+        )
+    };
+    assert_ne!(
+        read(MAX_BODY),
+        Normalized::Pending("oversized interaction evidence")
+    );
+    assert_eq!(
+        read(MAX_BODY + 1),
+        Normalized::Pending("oversized interaction evidence")
+    );
+}
+
+#[test]
+fn a_final_snapshot_is_buffered_up_to_exactly_one_mib() {
+    let body = serde_json::to_vec(&body()).unwrap();
+    let profile = super::super::final_text_profile;
+    assert_ne!(
+        profile(&padded(&body, MAX_BODY)).err(),
+        Some("oversized native final snapshot")
+    );
+    assert_eq!(
+        profile(&padded(&body, MAX_BODY + 1)).err(),
+        Some("oversized native final snapshot")
+    );
+}

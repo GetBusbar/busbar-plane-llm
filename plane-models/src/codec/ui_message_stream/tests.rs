@@ -153,3 +153,28 @@ fn over_limit_tool_arguments_emit_one_native_error() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn a_reopened_tool_part_releases_what_it_held_from_the_limit() {
+    let protocol = proto_codec::protocol_for(NAME).unwrap();
+    let writer = protocol.writer();
+    writer.set_translate_cap(4);
+    let start = IrStreamEvent::BlockStart {
+        index: 0,
+        block: IrBlockMeta::ToolUse {
+            id: "c".into(),
+            name: "weather".into(),
+        },
+        refusal: false,
+    };
+    let delta = IrStreamEvent::BlockDelta {
+        index: 0,
+        delta: IrDelta::InputJsonDelta("123".into()),
+    };
+    for _ in 0..3 {
+        writer.try_write_response_events(HOST, &start).unwrap();
+        writer
+            .try_write_response_events(HOST, &delta)
+            .expect("only the reopened part's input is held");
+    }
+}

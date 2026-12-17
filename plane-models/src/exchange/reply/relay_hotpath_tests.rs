@@ -139,3 +139,37 @@ fn a_deferred_answer_past_its_cap_is_released_without_a_second_copy() {
     assert_eq!(end.failed, plain.failed);
     assert_eq!(end.open_units, plain.open_units);
 }
+
+#[test]
+fn a_whole_body_is_complete_only_once_its_root_closes() {
+    let mut depth = super::RootDepth::default();
+    for piece in [&b" {\"a\":{\"s\":\"}]\\\"{\"}"[..], b",\"b\":[1,{}]", b"}"] {
+        assert!(
+            !depth.may_be_complete(),
+            "{}",
+            String::from_utf8_lossy(piece)
+        );
+        depth.feed(piece);
+    }
+    assert!(depth.may_be_complete());
+    depth.feed(b" \r\n");
+    assert!(
+        depth.may_be_complete(),
+        "trailing whitespace keeps one document"
+    );
+    depth.feed(b"{}");
+    assert!(
+        !depth.may_be_complete(),
+        "a second value is never one document"
+    );
+
+    for broken in [&b"}{}"[..], b"1", b"\"s\"", b"{}x"] {
+        let mut depth = super::RootDepth::default();
+        depth.feed(broken);
+        assert!(
+            !depth.may_be_complete(),
+            "{}",
+            String::from_utf8_lossy(broken)
+        );
+    }
+}

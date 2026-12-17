@@ -5493,6 +5493,24 @@ mod rehomed_metering {
         )
     }
 
+    /// The input count is refused, not stated as zero: one refusal names `field` and no exact input
+    /// count stands beside it.
+    fn assert_input_refused(units: &crate::exchange::reply::Units, field: &str) {
+        assert!(
+            units.refused_counts.iter().any(|r| r.contains(field)),
+            "{:?}",
+            units.refused_counts
+        );
+        assert!(
+            units
+                .exact_counts
+                .as_ref()
+                .is_none_or(|counts| !counts.contains_key("input")),
+            "{:?}",
+            units.exact_counts
+        );
+    }
+
     /// REHOMES `crates/busbar-llm/src/engine/tests/unreadable_usage_floor_tests.rs::buffered_relay_refused_usage_bills_the_floor_not_zero`
     #[test]
     fn buffered_relay_refused_usage_bills_only_the_readable_counts() {
@@ -5512,6 +5530,7 @@ mod rehomed_metering {
             (0, 9),
             "v1.5.5's figure: the readable count, nothing else"
         );
+        assert_input_refused(&read.end().units, "input_tokens");
     }
 
     /// REHOMES `crates/busbar-llm/src/engine/tests/unreadable_usage_floor_tests.rs::stream_refused_usage_bills_the_floor_not_zero`
@@ -5538,6 +5557,7 @@ mod rehomed_metering {
             (0, 9),
             "v1.5.5's figure: the readable count, nothing else"
         );
+        assert_input_refused(&read.end().units, "prompt_tokens");
     }
 
     #[test]
