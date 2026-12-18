@@ -70,6 +70,10 @@ fn the_schema_and_open_agree_on_every_shape() {
         (r#"{"format":5,"default_models":{}}"#, true),
         (r#"{"format":5,"default_models":null}"#, true),
         (
+            r#"{"format":5,"default_models":{"moderations":null,"images_generations":null,"responses":null}}"#,
+            true,
+        ),
+        (
             r#"{"format":5,"models":{"m":{"provider":"p"}},"default_models":{"chat":"m"}}"#,
             false,
         ),

@@ -6039,3 +6039,31 @@ fn responses_only_applies_snapshots_from_accepted_terminals() {
             .any(|reason| reason == "Responses hosted-tool quantity is malformed or inconsistent"));
     }
 }
+
+/// Wave C Lens 12: an Anthropic stream that ends cleanly at EOF after text deltas but before
+/// `message_stop` must abort and emit an error event when translated to OpenAI Chat instead of
+/// closing cleanly as a successful completion.
+#[test]
+fn incomplete_anthropic_stream_aborts_instead_of_closing_cleanly_as_openai_chat() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("openai", "anthropic").expect("openai<-anthropic translator");
+    let mut raw = Vec::new();
+    for frame in [
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"claude-x\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+    ] {
+        raw.extend(t.feed(host, frame.as_bytes()));
+    }
+    let tail = t.finish(host);
+    let tail_text = String::from_utf8_lossy(&tail);
+    assert!(
+        t.aborted(),
+        "missing Anthropic message_stop must abort OpenAI Chat translation"
+    );
+    assert!(
+        tail_text.contains("\"error\""),
+        "aborted OpenAI Chat tail must emit an error event; got: {tail_text}"
+    );
+    assert!(!t.source_ended());
+}

@@ -86,6 +86,33 @@ fn tool_finish_is_valid_agui_and_includes_normalized_usage() {
 }
 
 #[test]
+fn gemini_tool_prompt_tokens_are_included_in_ag_ui_input_and_total() {
+    let body: Value = serde_json::from_str(include_str!(
+        "../tests/proto/golden/vendor/resp_g2g_vertex_grounding.json"
+    ))
+    .unwrap();
+    let mut response = proto_codec::protocol_for("gemini")
+        .unwrap()
+        .reader()
+        .read_response(HOST, &body)
+        .unwrap();
+    response.request_echo = Some(serde_json::from_str(include_str!("run.json")).unwrap());
+    let bytes =
+        proto_stream::StreamTranslate::synthesize_from_response(HOST, NAME, &response, 65536)
+            .unwrap();
+    let finish: Value = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str::<Value>(data).unwrap())
+        .find(|event| event["type"] == "RUN_FINISHED")
+        .unwrap();
+    assert_eq!(finish["usage"][0]["inputTokens"], 50);
+    assert_eq!(finish["usage"][0]["outputTokens"], 172);
+    assert_eq!(finish["usage"][0]["totalTokens"], 222);
+}
+
+#[test]
 fn malformed_known_fields_refuse_and_unknown_material_is_audited() {
     let mut body = json!({"threadId":"t","runId":"r","messages":[],"extraMinorField":1});
     let (result, paths) = drops::scope(
@@ -191,4 +218,63 @@ fn tool_starts_past_the_stream_block_limit_refuse() {
         error.provider_signal.as_deref(),
         Some("tool calls exceeded the stream block limit")
     );
+}
+
+/// Text around a tool call is two text blocks, so two AG-UI messages: each TEXT_MESSAGE_START names
+/// its own messageId, each content and end event names its own block's, and the tool call's parent
+/// is the text message before it (a shared id made a client applier push a duplicate message).
+#[test]
+fn each_text_block_is_its_own_message() {
+    let response = IrResponse {
+        request_echo: Some(json!({"threadId":"t","runId":"r","messages":[]})),
+        content: vec![
+            IrBlock::text("Looking."),
+            IrBlock::ToolUse {
+                id: "call".into(),
+                name: "weather".into(),
+                input: crate::codec::ir::json::RawJson::empty_object(),
+                thought_signature: None,
+                cache_control: None,
+            },
+            IrBlock::text("Done."),
+        ],
+        stop_reason: Some(IrStopReason::EndTurn),
+        ..Default::default()
+    };
+    let bytes =
+        proto_stream::StreamTranslate::synthesize_from_response(HOST, NAME, &response, 8192)
+            .unwrap();
+    let events: Vec<Value> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let ids = |kind: &str| -> Vec<Value> {
+        events
+            .iter()
+            .filter(|e| e["type"] == kind)
+            .map(|e| e["messageId"].clone())
+            .collect()
+    };
+    let starts = ids("TEXT_MESSAGE_START");
+    assert_eq!(starts.len(), 2, "{events:?}");
+    assert_ne!(starts[0], starts[1], "each text message has its own id");
+    assert_eq!(ids("TEXT_MESSAGE_END"), starts);
+    let content = ids("TEXT_MESSAGE_CONTENT");
+    assert!(!content.is_empty() && content.iter().all(|id| starts.contains(id)));
+    let text_of = |id: &Value| -> String {
+        events
+            .iter()
+            .filter(|e| e["type"] == "TEXT_MESSAGE_CONTENT" && e["messageId"] == *id)
+            .filter_map(|e| e["delta"].as_str())
+            .collect()
+    };
+    assert_eq!(text_of(&starts[0]), "Looking.");
+    assert_eq!(text_of(&starts[1]), "Done.");
+    let call = events
+        .iter()
+        .find(|e| e["type"] == "TOOL_CALL_START")
+        .unwrap();
+    assert_eq!(call["parentMessageId"], starts[0]);
 }

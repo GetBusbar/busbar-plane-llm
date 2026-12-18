@@ -28,6 +28,7 @@ fn target_native_embedding_roles_take_precedence() {
         task_type: Some("RETRIEVAL_QUERY".into()),
         origin: EmbeddingsOrigin::Gemini {
             mixed_task_types: false,
+            mixed_dimensions: false,
         },
         ..Default::default()
     };

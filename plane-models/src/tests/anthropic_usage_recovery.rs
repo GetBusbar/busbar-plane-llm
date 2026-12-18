@@ -143,6 +143,7 @@ fn json_frames(bytes: &[u8]) -> Vec<Value> {
 
 #[test]
 fn a_recovered_start_backfills_the_next_real_terminal_event() {
+    let stop = frame("message_stop", &json!({"type":"message_stop"}));
     for ingress in ["openai", "gemini"] {
         let mut translated = stream(ingress);
         translated.feed(&Host, &frame("message_start", &start(None, json!({
@@ -160,7 +161,9 @@ fn a_recovered_start_backfills_the_next_real_terminal_event() {
                 }),
             ),
         );
+        output.extend(translated.feed(&Host, &stop));
         output.extend(translated.finish(&Host));
+        assert!(!translated.aborted(), "{ingress}");
         assert_eq!(counts(&translated), Some((5000, 812)), "{ingress}");
         let usage = translated.usage().unwrap();
         assert_eq!(usage.cache_read_input_tokens, Some(42));
@@ -183,7 +186,9 @@ fn a_recovered_start_backfills_the_next_real_terminal_event() {
                 }),
             ),
         );
+        expected.extend(ordinary.feed(&Host, &stop));
         expected.extend(ordinary.finish(&Host));
+        assert!(!ordinary.aborted(), "{ingress}");
         let key = if ingress == "openai" {
             "usage"
         } else {

@@ -293,10 +293,13 @@ fn a_terminal_flush_entropy_failure_marks_the_real_relay_end_failed() {
         reported_model: "",
     };
 
-    let delta = b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n";
+    let terminal = concat!(
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
     let host = CountRefusals(AtomicUsize::new(0));
     let mut relay = Relay::new(ctx);
-    let _ = relay.feed(&host, delta);
+    let _ = relay.feed(&host, terminal.as_bytes());
     assert_eq!(
         host.0.load(Ordering::Relaxed),
         0,
@@ -310,7 +313,7 @@ fn a_terminal_flush_entropy_failure_marks_the_real_relay_end_failed() {
     assert!(bytes.contains("error"), "{bytes}");
     assert!(!bytes.contains("response.completed"), "{bytes}");
     let mut control = Relay::new(ctx);
-    let _ = control.feed(&Fixed, delta);
+    let _ = control.feed(&Fixed, terminal.as_bytes());
     let control = control.end(&Fixed);
     assert!(!control.failed);
     assert!(end.usage.is_some());

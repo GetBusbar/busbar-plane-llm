@@ -14,7 +14,7 @@
 
 use serde_json::{json, Value};
 
-use crate::exchange::attempt::upstream_path;
+use crate::exchange::attempt::{upstream_path, wire_path};
 use crate::migrate::settle;
 use crate::plane::lane::{of_target, Params, TargetView};
 use crate::sdk::operation::OpVerb;
@@ -209,6 +209,67 @@ fn a_shipped_entry_with_path_composes_the_1_5_5_url() {
         assert!(
             of_target(&view, "openai", "m").is_err(),
             "{bad}: a path not beginning with / is never dialled"
+        );
+    }
+}
+
+/// A member that names no model sends the caller's own, percent-decoded on arrival. Spliced into a
+/// path that names the model (Gemini `models/{model}:verb`, Vertex `{path_base}/{model}:rawPredict`),
+/// it stays the model: `?` cannot start a caller-written query and a `..` segment cannot climb out of
+/// the base to another resource on the operator's credential. A nested resource's `/` is kept.
+#[test]
+fn a_callers_model_cannot_leave_its_place_in_the_upstream_path() {
+    let vertex_gemini = "/v1/projects/p/locations/l/publishers/google/models";
+    let vertex_anthropic = "/v1/projects/p/locations/l/publishers/anthropic/models";
+    let provider_gemini = format!(r#"{{"path_base":"{vertex_gemini}"}}"#);
+    let provider_anthropic = format!(r#"{{"path_base":"{vertex_anthropic}"}}"#);
+    for (protocol, provider, base, verb) in [
+        ("gemini", "", "/v1beta/models", ":generateContent"),
+        (
+            "gemini",
+            provider_gemini.as_str(),
+            vertex_gemini,
+            ":generateContent",
+        ),
+        (
+            "anthropic",
+            provider_anthropic.as_str(),
+            vertex_anthropic,
+            ":rawPredict",
+        ),
+    ] {
+        let view = TargetView {
+            protocol,
+            member: "",
+            base_path: "",
+            upstream: "u",
+            provider,
+            params: Params::default(),
+        };
+        let lane = of_target(&view, protocol, "../cachedContents?").expect("served");
+        let path = upstream_path(&lane, OpVerb::CHAT, false).expect("a path");
+        assert_eq!(
+            path,
+            format!("{base}/%2E%2E/cachedContents%3F{verb}"),
+            "{protocol} {base}"
+        );
+        let wire = wire_path(path);
+        assert!(!wire.contains('?'), "{wire}: no query is written");
+        assert!(
+            !wire.split('/').any(|s| s == "." || s == ".."),
+            "{wire}: no dot-segment"
+        );
+        assert!(
+            wire.starts_with(base) && wire.ends_with(&verb[1..]),
+            "{wire}"
+        );
+
+        let nested = "group:predict/models/topic:preview";
+        let lane = of_target(&view, protocol, nested).expect("served");
+        assert_eq!(
+            upstream_path(&lane, OpVerb::CHAT, false).expect("a path"),
+            format!("{base}/{nested}{verb}"),
+            "{protocol}: a nested resource keeps its segments"
         );
     }
 }

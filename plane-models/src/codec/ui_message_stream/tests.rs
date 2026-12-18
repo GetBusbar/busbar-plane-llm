@@ -29,6 +29,32 @@ fn completed_tool_history_replays_with_its_id_and_signature() {
 }
 
 #[test]
+fn step_boundaries_replay_tool_results_before_the_next_assistant_turn() {
+    let body = json!({"messages":[{"id":"a","role":"assistant","parts":[
+        {"type":"step-start"},
+        {"type":"tool-first","toolCallId":"a","state":"output-available","input":{},"output":1},
+        {"type":"step-start"},
+        {"type":"dynamic-tool","toolName":"second","toolCallId":"b","state":"output-error",
+         "input":{},"errorText":"failed"},
+        {"type":"step-start"},
+        {"type":"text","text":"done"}
+    ]}]});
+    let messages = reader::read(&body).unwrap().messages;
+    assert_eq!(messages.len(), 5);
+    for (step, id) in [(0, "a"), (2, "b")] {
+        assert_eq!(messages[step].role, IrRole::Assistant);
+        assert!(
+            matches!(&messages[step].content[..], [IrBlock::ToolUse { id: call, .. }] if call == id)
+        );
+        assert_eq!(messages[step + 1].role, IrRole::Tool);
+        assert!(
+            matches!(&messages[step + 1].content[..], [IrBlock::ToolResult { tool_use_id, .. }] if tool_use_id == id)
+        );
+    }
+    assert_eq!(messages[4].content, [IrBlock::text("done")]);
+}
+
+#[test]
 fn fragmented_provider_stream_continues_last_message_and_audits_usage() {
     let body: Value = serde_json::from_str(include_str!("chat.json")).unwrap();
     let mut t = proto_stream::StreamTranslate::new(NAME, "openai").unwrap();

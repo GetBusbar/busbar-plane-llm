@@ -27,17 +27,15 @@ fn path_model_extracts_the_segment_before_the_last_colon() {
 }
 
 #[test]
-fn nested_model_resources_use_the_final_action() {
+fn nested_model_resources_are_rejected_even_with_a_valid_final_action() {
     let h = GeminiRequestHandler;
     let model = "group:predict/models/topic:preview";
     for version in ["v1", "v1beta"] {
-        let target = format!("/{version}/models/{model}:streamGenerateContent");
-        assert_eq!(h.path_model(&target), Some(model));
-        assert_eq!(h.resolve_operation(&target, b"{}"), Some(OpVerb::CHAT));
-
-        let target = format!("/{version}/models/{model}:predictLongRunning");
-        assert_eq!(h.path_model(&target), Some(model));
-        assert_eq!(h.resolve_operation(&target, b"{}"), None);
+        for action in ["streamGenerateContent", "predictLongRunning"] {
+            let target = format!("/{version}/models/{model}:{action}");
+            assert_eq!(h.path_model(&target), None, "{target}");
+            assert_eq!(h.resolve_operation(&target, b"{}"), None, "{target}");
+        }
     }
 }
 
@@ -533,6 +531,21 @@ fn embeddings_write_response_emits_the_float_vector() {
 }
 
 #[test]
+fn batch_embeddings_restore_request_order() {
+    let mut response =
+        read_embeddings_response(br#"{"embeddings":[{"values":[0.25]},{"values":[0.5]}]}"#)
+            .unwrap();
+    response.embeddings.reverse();
+    response.batch_count = Some(2);
+    let written = write_embeddings_response(&response);
+    let value: Value = serde_json::from_slice(&written.bytes).unwrap();
+    assert_eq!(
+        value,
+        json!({"embeddings":[{"values":[0.25]},{"values":[0.5]}]})
+    );
+}
+
+#[test]
 fn batch_embeddings_refuse_unmatched_or_non_float_results() {
     let first = json!({"index": 0, "embedding": [0.25]});
     for (case, data) in [
@@ -562,7 +575,7 @@ fn batch_embeddings_refuse_unmatched_or_non_float_results() {
         let mut response =
             super::super::super::leaf_codec::embeddings_read_response("openai", wire.as_bytes())
                 .expect("the OpenAI reader can represent these results");
-        response.gemini_batch_count = Some(2);
+        response.batch_count = Some(2);
         let answer = write_embeddings_response(&response);
         assert!(answer.bytes.is_empty(), "{case}: expected a write refusal");
     }

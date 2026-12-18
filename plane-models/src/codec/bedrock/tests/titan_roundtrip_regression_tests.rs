@@ -267,7 +267,7 @@ fn invoke_writers_write_the_tree_bytes() {
 
     for dimensions in [None, Some(256)] {
         let req = EmbeddingsReq {
-            input: EmbInput::Text(vec!["héllo".to_string(), "b".to_string()]),
+            input: EmbInput::Text(vec!["héllo".to_string()]),
             dimensions,
             ..Default::default()
         };
