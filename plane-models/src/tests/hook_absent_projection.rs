@@ -85,6 +85,19 @@ fn complete_projection_requires_all_normalized_prompt_content_to_be_text() {
 }
 
 #[test]
+fn responses_projection_is_incomplete_when_normalization_omits_reasoning() {
+    let view = chat_view(
+        "responses",
+        json!({"model":"gpt-4o","input":[
+            {"role":"user","content":"hello"},
+            {"type":"reasoning","id":"rs_1","summary":[]}
+        ]}),
+    );
+    assert_eq!(view.turns, vec![("user".to_owned(), "hello".to_owned())]);
+    assert!(!view.text_complete);
+}
+
+#[test]
 fn complete_projection_never_uses_raw_fallback_or_remote_history() {
     use crate::common::tree::json;
     assert!(!chat_view("openai", json!({"messages":"malformed"})).text_complete);

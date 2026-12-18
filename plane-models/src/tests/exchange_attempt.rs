@@ -1057,7 +1057,13 @@ fn a_wire_model_that_would_leave_its_path_segment_is_refused() {
         &h,
         r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#,
     );
-    for wire in ["../tunedModels?", "a/b", "x#y", ".."] {
+    let invalid = "invalid model identifier for upstream URL path";
+    for (wire, detail) in [
+        ("../tunedModels?", invalid),
+        ("a/b", DETAIL_MODEL_NOT_A_PATH_SEGMENT),
+        ("x#y", invalid),
+        ("..", invalid),
+    ] {
         let s = one_lane("gemini", "m", Some(wire), &[]);
         let refused = build(HOST, &a, &h, &s, "p", "m").expect_err(wire);
         assert_eq!(
@@ -1065,7 +1071,7 @@ fn a_wire_model_that_would_leave_its_path_segment_is_refused() {
             (400, "gemini"),
             "{wire}"
         );
-        assert_eq!(refused.message, DETAIL_MODEL_NOT_A_PATH_SEGMENT, "{wire}");
+        assert_eq!(refused.message, detail, "{wire}");
     }
     let base = [("path_base", "/v1/projects/x/publishers/anthropic/models")];
     let s = one_lane("anthropic", "m", Some("../../google/models/g"), &base);
@@ -1560,6 +1566,83 @@ fn multi_input_embeddings_use_gemini_batch_and_preserve_positions() {
 }
 
 #[test]
+fn translated_gemini_batches_obey_the_limit_in_the_callers_dialect() {
+    let h = head(&[("content-type", "application/json")]);
+    for (path, body) in [
+        ("/v1/embeddings", r#"{"model":"emb","input":["a","b"]}"#),
+        ("/v2/embed", r#"{"model":"emb","texts":["a","b"]}"#),
+    ] {
+        let a = arrived(path, &h, body);
+        let mut s = one_lane("gemini", "emb", Some(r#"wire"model"#), &[]);
+        let batch = build(HOST, &a, &h, &s, "p", "emb").expect("batch");
+        let size = batch.body.len();
+        assert!(body.len() < size - 1);
+        s.request_body_max_bytes = Some(size - 1);
+        let refusal = build(HOST, &a, &h, &s, "p", "emb").expect_err("expanded batch");
+        assert_eq!(refusal.status, 413);
+        assert_eq!(refusal.kind, crate::codec::protocol::KIND_REQUEST_TOO_LARGE);
+        assert_eq!(refusal.envelope, a.dialect);
+
+        s.request_body_max_bytes = Some(size);
+        let exact = build(HOST, &a, &h, &s, "p", "emb").expect("batch fits at the cap");
+        assert_eq!(exact.body, batch.body);
+    }
+}
+
+#[test]
+fn single_embedding_inputs_refuse_extra_gemini_vectors() {
+    let h = head(&[("content-type", "application/json")]);
+    for (path, body) in [
+        ("/v1/embeddings", r#"{"model":"emb","input":"alpha"}"#),
+        ("/v1/embeddings", r#"{"model":"emb","input":["alpha"]}"#),
+        ("/model/emb/invoke", r#"{"inputText":"alpha"}"#),
+    ] {
+        let a = arrived(path, &h, body);
+        let ctx = whole_ctx(&a, "gemini", "emb");
+        let extra = whole::translate(
+            HOST,
+            &ctx,
+            200,
+            br#"{"embeddings":[{"values":[1]},{"values":[2]}]}"#,
+        );
+        assert_eq!(extra.end, WholeEnd::NotTranslatable, "{body}");
+        let one = whole::translate(HOST, &ctx, 200, br#"{"embedding":{"values":[1]}}"#);
+        assert_eq!(one.end, WholeEnd::Delivered, "{body}");
+    }
+}
+
+#[test]
+fn gemini_scalar_and_one_item_batch_keep_distinct_response_shapes() {
+    let h = head(&[("content-type", "application/json")]);
+    for (path, body, expected) in [
+        (
+            "/v1beta/models/emb:embedContent",
+            r#"{"content":{"parts":[{"text":"alpha"}]}}"#,
+            json!({"embedding":{"values":[1.0]}}),
+        ),
+        (
+            "/v1beta/models/emb:batchEmbedContents",
+            r#"{"requests":[{"model":"models/emb","content":{"parts":[{"text":"alpha"}]}}]}"#,
+            json!({"embeddings":[{"values":[1.0]}]}),
+        ),
+    ] {
+        let a = arrived(path, &h, body);
+        let ctx = whole_ctx(&a, "openai", "emb");
+        let extra = whole::translate(
+            HOST,
+            &ctx,
+            200,
+            br#"{"data":[{"embedding":[1]},{"embedding":[2]}]}"#,
+        );
+        assert_eq!(extra.end, WholeEnd::NotTranslatable, "{path}");
+        let one = whole::translate(HOST, &ctx, 200, br#"{"data":[{"embedding":[1]}]}"#);
+        assert_eq!(one.end, WholeEnd::Delivered, "{path}");
+        let reply: Value = tree::read(&one.answer.body);
+        assert_eq!(reply, expected, "{path}");
+    }
+}
+
+#[test]
 fn titan_refuses_multi_input_embeddings_before_dispatch() {
     let h = head(&[("content-type", "application/json")]);
     let s = one_lane("bedrock", "emb", None, &[]);
@@ -1591,17 +1674,50 @@ fn gemini_batch_dimensions_must_agree_for_batch_wide_targets() {
     assert!(build(HOST, &a, &h, &native, "p", "emb").is_ok());
     for target in ["openai", "cohere"] {
         let s = one_lane(target, "emb", None, &[]);
-        let refusal = build(HOST, &a, &h, &s, "p", "emb").expect_err("mixed dimensions");
-        assert_eq!(refusal.status, 400);
-        assert!(refusal.message.contains("dimensionality"));
-        let same = arrived(path, &h, &body.replace("512", "256"));
-        let r = build(HOST, &same, &h, &s, "p", "emb").expect("uniform dimensions");
         let key = if target == "openai" {
             "dimensions"
         } else {
             "output_dimension"
         };
-        assert_eq!(far_json(&r)[key], 256);
+        let decimals = body.replace("256", "256.0").replace("512", "512.0");
+        for mixed in [body, decimals.as_str()] {
+            let a = arrived(path, &h, mixed);
+            let refusal = build(HOST, &a, &h, &s, "p", "emb").expect_err("mixed dimensions");
+            assert_eq!(refusal.status, 400);
+            assert!(refusal.message.contains("dimensionality"));
+        }
+        for value in ["256", "256.0", "2.56e2"] {
+            let same = arrived(path, &h, &body.replace("512", value));
+            let r = build(HOST, &same, &h, &s, "p", "emb").expect("uniform dimensions");
+            assert_eq!(far_json(&r)[key], 256);
+        }
+    }
+}
+
+#[test]
+fn gemini_batch_never_treats_unreadable_dimensions_as_absent() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("openai", "emb", None, &[]);
+    let body = r#"{"requests":[
+        {"model":"models/emb","content":{"parts":[{"text":"a"}]}},
+        {"model":"models/emb","content":{"parts":[{"text":"b"}]},
+         "embedContentConfig":{"outputDimensionality":VALUE}}
+    ]}"#;
+    for value in [
+        "256.5",
+        "256.00000000000001",
+        "-1",
+        "4294967296",
+        "null",
+        r#""bad""#,
+    ] {
+        let a = arrived(
+            "/v1beta/models/emb:batchEmbedContents",
+            &h,
+            &body.replace("VALUE", value),
+        );
+        let refusal = build(HOST, &a, &h, &s, "p", "emb").expect_err(value);
+        assert_eq!(refusal.status, 400, "{value}");
     }
 }
 
@@ -1643,6 +1759,17 @@ fn single_voice_and_rerank_targets_refuse_unrepresentable_controls() {
                     "speakerVoiceConfigs":[
                         {"speaker":"A","voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Kore"}}},
                         {"speaker":"B","voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Puck"}}}
+                    ]}}}}"#,
+            "openai",
+            "single voice",
+        ),
+        (
+            "/v1beta/models/m:generateContent",
+            r#"{"contents":[{"parts":[{"text":"A: hello. B: hi."}]}],"generation_config":{
+                "response_modalities":["AUDIO"],"speech_config":{"multi_speaker_voice_config":{
+                    "speaker_voice_configs":[
+                        {"speaker":"A","voice_config":{"prebuilt_voice_config":{"voice_name":"Kore"}}},
+                        {"speaker":"B","voice_config":{"prebuilt_voice_config":{"voice_name":"Puck"}}}
                     ]}}}}"#,
             "openai",
             "single voice",
@@ -2781,8 +2908,9 @@ fn relay_request_rejects_nested_duplicate_keys_and_gemini_recognizes_snake_case_
     assert_eq!(err.status, 400);
 
     let h = head(&[("content-type", "application/json")]);
-    let snake_audio =
-        br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generation_config":{"response_modalities":["AUDIO"]}}"#;
+    let snake_audio = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],
+        "generation_config":{"response_modalities":["AUDIO"],
+        "speech_config":{"voice_config":{"prebuilt_voice_config":{"voice_name":"alloy"}}}}}"#;
     let a = arrive(
         "POST",
         "/v1beta/models/gemini-2.5-flash:generateContent",
@@ -2792,4 +2920,6 @@ fn relay_request_rejects_nested_duplicate_keys_and_gemini_recognizes_snake_case_
     )
     .expect("gemini snake_case audio arrives");
     assert_eq!(a.operation, crate::sdk::operation::OpVerb::SPEECH);
+    let r = build(HOST, &a, &h, &shaping(), "p", "gpt").expect("single voice");
+    assert_eq!(far_json(&r)["voice"], "alloy");
 }
