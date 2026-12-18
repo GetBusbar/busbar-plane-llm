@@ -695,24 +695,42 @@ fn write_batch_embeddings(items: &[EmbeddingItem], expected: usize, out: &mut Ve
     if items.len() != expected {
         return false;
     }
-    let mut ordered = vec![None; expected];
-    for item in items {
-        let Some(slot) = ordered.get_mut(item.index) else {
-            return false;
-        };
-        let Some(values) = float_values(item) else {
-            return false;
-        };
-        if slot.replace(values).is_some() {
-            return false;
+    let in_order = items
+        .iter()
+        .enumerate()
+        .all(|(i, item)| item.index == i && float_values(item).is_some());
+    if !in_order {
+        for target in 0..expected {
+            let mut seen = false;
+            for item in items {
+                if item.index == target {
+                    if float_values(item).is_none() || seen {
+                        return false;
+                    }
+                    seen = true;
+                }
+            }
+            if !seen {
+                return false;
+            }
         }
     }
     let mut body = Obj::open(out);
     if let Some(mut embeddings) = body.arr(FIELD_EMBEDDINGS) {
-        for values in ordered.into_iter().flatten() {
-            let mut embedding = embeddings.obj();
-            write_values(&mut embedding, values);
-            embedding.close();
+        for target in 0..expected {
+            let values = if in_order {
+                items.get(target).and_then(float_values)
+            } else {
+                items
+                    .iter()
+                    .find(|item| item.index == target)
+                    .and_then(float_values)
+            };
+            if let Some(values) = values {
+                let mut embedding = embeddings.obj();
+                write_values(&mut embedding, values);
+                embedding.close();
+            }
         }
         embeddings.close();
     }
@@ -958,9 +976,25 @@ pub fn read_transcription_response(
     })
 }
 
+/// Gemini accepts both the JSON and proto field names at each level.
+fn aliased_at<'a>(value: Raw<'a>, path: &[[&str; 2]]) -> Option<Raw<'a>> {
+    path.iter().try_fold(value, |at, &names| {
+        let [camel, snake] = at.pick(names);
+        camel.or(snake)
+    })
+}
+
 /// A prebuilt voice name under `config` (`voiceConfig.prebuiltVoiceConfig.voiceName`).
 fn prebuilt_voice(config: Raw<'_>) -> Option<Str<'_>> {
-    leaf_at(config, &["voiceConfig", "prebuiltVoiceConfig", "voiceName"]).and_then(Raw::str)
+    aliased_at(
+        config,
+        &[
+            ["voiceConfig", "voice_config"],
+            ["prebuiltVoiceConfig", "prebuilt_voice_config"],
+            ["voiceName", "voice_name"],
+        ],
+    )?
+    .str()
 }
 
 /// Wire to concrete `SpeechReq`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
@@ -984,15 +1018,28 @@ pub fn read_speech_request(
             "speech requires a text part".into(),
         ));
     }
-    let speech = leaf_at(wire, &[FIELD_GENERATION_CONFIG, "speechConfig"]);
+    let speech = aliased_at(
+        wire,
+        &[
+            [FIELD_GENERATION_CONFIG, "generation_config"],
+            ["speechConfig", "speech_config"],
+        ],
+    );
     request.timbre = speech
         .and_then(prebuilt_voice)
         .map(Str::decode)
         .unwrap_or_default();
 
     for config in speech
-        .and_then(|speech| leaf_at(speech, &["multiSpeakerVoiceConfig", "speakerVoiceConfigs"]))
-        .filter(|configs| configs.is_array())
+        .and_then(|speech| {
+            aliased_at(
+                speech,
+                &[
+                    ["multiSpeakerVoiceConfig", "multi_speaker_voice_config"],
+                    ["speakerVoiceConfigs", "speaker_voice_configs"],
+                ],
+            )
+        })
         .into_iter()
         .flat_map(Raw::elems)
     {
@@ -1281,13 +1328,23 @@ fn embedding_task_type(request: Raw<'_>) -> Option<Str<'_>> {
         .filter(|role| !role.is("TASK_TYPE_UNSPECIFIED"))
 }
 
-fn embedding_dimensions(request: Raw<'_>) -> Option<u32> {
-    request
-        .member("embedContentConfig")
-        .and_then(|config| config.member(FIELD_OUTPUT_DIMENSIONALITY))
-        .or_else(|| request.member(FIELD_OUTPUT_DIMENSIONALITY))
-        .and_then(Raw::as_u64)
+fn embedding_dimensions(request: Raw<'_>) -> Result<Option<u32>, IngressReject> {
+    let names = [FIELD_OUTPUT_DIMENSIONALITY, "output_dimensionality"];
+    let Some(value) = aliased_at(
+        request,
+        &[["embedContentConfig", "embed_content_config"], names],
+    )
+    .or_else(|| aliased_at(request, &[names])) else {
+        return Ok(None);
+    };
+    crate::codec::usage_count::read_count_u64(value)
         .and_then(|d| u32::try_from(d).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            IngressReject::BadRequest(
+                "outputDimensionality must be an unsigned 32-bit integer".into(),
+            )
+        })
 }
 
 /// Whether two task types name the same task (or both none).
@@ -1321,12 +1378,12 @@ pub fn read_embeddings_request(
         Some(requests) => {
             let first = requests.elems().next().unwrap_or(wire);
             let task = embedding_task_type(first);
-            let dimensions = embedding_dimensions(first);
+            read.dimensions = embedding_dimensions(first)?;
             let mut mixed_tasks = false;
             let mut mixed_dimensions = false;
             for request in requests.elems() {
                 mixed_tasks |= !same_task_type(embedding_task_type(request), task);
-                mixed_dimensions |= embedding_dimensions(request) != dimensions;
+                mixed_dimensions |= embedding_dimensions(request)? != read.dimensions;
                 push_joined_text(leaf_at(request, &[keys::CONTENT, FIELD_PARTS]), texts);
             }
             if texts.is_empty() || texts.iter().any(String::is_empty) {
@@ -1337,6 +1394,7 @@ pub fn read_embeddings_request(
             (first, mixed_tasks, mixed_dimensions)
         }
         None => {
+            read.dimensions = embedding_dimensions(wire)?;
             push_joined_text(leaf_at(wire, &[keys::CONTENT, FIELD_PARTS]), texts);
             if texts.iter().any(String::is_empty) {
                 return Err(IngressReject::BadRequest(
@@ -1355,7 +1413,6 @@ pub fn read_embeddings_request(
         .member(keys::TITLE)
         .and_then(Raw::str)
         .map(Str::decode);
-    read.dimensions = embedding_dimensions(options);
     read.encoding_formats.push(EncFmt::Float);
     Ok(read)
 }
@@ -1392,25 +1449,28 @@ pub fn read_embeddings_response(
     Ok(answer)
 }
 
-fn read_embedding(item: Raw<'_>, index: usize) -> Result<EmbeddingItem, CodecError> {
+fn read_embedding(raw: Raw<'_>, index: usize) -> Result<EmbeddingItem, CodecError> {
     let malformed = || CodecError::Malformed("invalid Gemini embedding values".into());
-    let values = item
+    let values = raw
         .member(FIELD_VALUES)
         .filter(|values| values.is_array())
         .ok_or_else(malformed)?;
-    let mut coordinates = Vec::new();
-    for value in values.elems() {
-        let coordinate = value.as_f64().ok_or_else(malformed)? as f32;
-        if !coordinate.is_finite() {
-            return Err(malformed());
-        }
-        coordinates.push(coordinate);
-    }
-    Ok(EmbeddingItem {
+    let mut item = EmbeddingItem {
         index,
-        vectors: [(EncFmt::Float, VectorData::Float(coordinates))].into(),
         ..Default::default()
-    })
+    };
+    item.vectors
+        .insert(EncFmt::Float, VectorData::Float(Vec::new()));
+    if let Some(VectorData::Float(coordinates)) = item.vectors.get_mut(&EncFmt::Float) {
+        for value in values.elems() {
+            let coordinate = value.as_f64().ok_or_else(malformed)? as f32;
+            if !coordinate.is_finite() {
+                return Err(malformed());
+            }
+            coordinates.push(coordinate);
+        }
+    }
+    Ok(item)
 }
 
 /// Count usage independently of vector decoding so a refused vector still reports provider work.

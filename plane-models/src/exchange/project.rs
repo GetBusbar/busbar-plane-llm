@@ -98,7 +98,7 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
                             .request_blocks
                             .iter()
                             .all(|g| g.unmodelled(value).is_empty())
-                        && !has_unmodelled_responses_input(arrived.dialect, value);
+                        && !has_non_text_responses_input(arrived.dialect, value);
                     (
                         Box::new(request.facts_snapshot()) as Box<dyn IrFacts + Send + Sync>,
                         complete,
@@ -119,11 +119,9 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
         .map_err(|_| Unreadable)
 }
 
-/// Whether a Responses request carries any `input[]` item outside the item types and roles
-/// normalized into IR (for example `item_reference`, `custom_tool_call_output`,
-/// `local_shell_call_output`, `shell_call_output`, `computer_call_output`, or
-/// `mcp_approval_response`). Such items are relayed verbatim and must mark `text_complete = false`.
-fn has_unmodelled_responses_input(dialect: &str, value: Raw<'_>) -> bool {
+/// Check the wire items as well as the normalized blocks. Structured items such as reasoning
+/// with an empty summary can disappear entirely during normalization.
+fn has_non_text_responses_input(dialect: &str, value: Raw<'_>) -> bool {
     if dialect != PROTO_RESPONSES {
         return false;
     }
@@ -138,27 +136,17 @@ fn has_unmodelled_responses_input(dialect: &str, value: Raw<'_>) -> bool {
             return true;
         }
         let [ty, role] = item.pick(["type", "role"]);
-        match ty {
-            Some(ty) => match ty.str() {
-                Some(t) if t.is("message") => !role.and_then(Raw::str).is_some_and(|r| {
-                    r.is("user") || r.is("assistant") || r.is("system") || r.is("developer")
-                }),
-                Some(t)
-                    if t.is("input_text")
-                        || t.is("input_image")
-                        || t.is("output_text")
-                        || t.is("function_call")
-                        || t.is("function_call_output")
-                        || t.is("reasoning") =>
-                {
-                    false
-                }
-                _ => true,
-            },
-            None => !role.and_then(Raw::str).is_some_and(|r| {
-                r.is("user") || r.is("assistant") || r.is("system") || r.is("developer")
-            }),
+        if let Some(ty) = ty {
+            let Some(ty) = ty.str() else {
+                return true;
+            };
+            if !ty.is("message") {
+                return !ty.is("input_text") && !ty.is("output_text");
+            }
         }
+        !role.and_then(Raw::str).is_some_and(|r| {
+            r.is("user") || r.is("assistant") || r.is("system") || r.is("developer")
+        })
     })
 }
 

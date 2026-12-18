@@ -506,13 +506,15 @@ fn batch_member<'a>(
     Ok(object.and(value))
 }
 
-fn gemini_batch_over_cap() -> Answer {
+fn gemini_batch_over_cap(ingress: &'static str) -> Answer {
     Answer {
-        audit: Some(Cow::Borrowed(
-            "Gemini batch model rewrite exceeds the request body limit",
-        )),
+        audit: Some(Cow::Borrowed(if ingress == PROTO_GEMINI {
+            "Gemini batch model rewrite exceeds the request body limit"
+        } else {
+            "Gemini batch translation exceeds the request body limit"
+        })),
         ..answer(
-            PROTO_GEMINI,
+            ingress,
             413,
             KIND_REQUEST_TOO_LARGE,
             "request body exceeds the maximum allowed size",
@@ -564,7 +566,7 @@ fn relay_gemini_batch_models(
             cuts.push(start..start + model.len());
             removed = removed
                 .checked_add(model.len())
-                .ok_or_else(gemini_batch_over_cap)?;
+                .ok_or_else(|| gemini_batch_over_cap(PROTO_GEMINI))?;
         }
     }
     if cuts.is_empty() {
@@ -581,7 +583,7 @@ fn relay_gemini_batch_models(
         .zip(replacement.len().checked_mul(cuts.len()))
         .and_then(|(kept, inserted)| kept.checked_add(inserted))
         .filter(|size| *size <= cap)
-        .ok_or_else(gemini_batch_over_cap)?;
+        .ok_or_else(|| gemini_batch_over_cap(PROTO_GEMINI))?;
     let mut out = Vec::new();
     out.try_reserve_exact(size)
         .map_err(|_| internal(PROTO_GEMINI))?;
@@ -2053,6 +2055,9 @@ pub(crate) fn build_for_lane<'a>(
         arrived.scan_index(),
     );
     let (mut translated, dropped_controls) = (t.outcome?, t.dropped_controls);
+    if t.gemini_batch && translated.bytes.len() > translate_cap {
+        return Err(gemini_batch_over_cap(ingress));
+    }
     if relays_gemini_batch(arrived, lane) {
         relay_gemini_batch_models(
             &mut translated,

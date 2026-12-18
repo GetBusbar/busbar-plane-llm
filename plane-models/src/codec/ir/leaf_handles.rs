@@ -150,17 +150,29 @@ macro_rules! leaf_handles {
                 PROTO_COHERE => "texts",
                 _ => return,
             };
-            self.0.batch_count = request.raw().member(key)
-                .filter(|inputs| inputs.is_array())
-                .map(|inputs| inputs.elems().count());
+            self.0.batch_count = request.raw().member(key).and_then(|inputs| {
+                if inputs.is_array() {
+                    Some(inputs.elems().count())
+                } else if protocol == PROTO_OPENAI && inputs.is_string() {
+                    Some(1)
+                } else {
+                    None
+                }
+            });
         }
     };
     (@response_echo $other:ident) => {};
     // CreateEmbeddingResponse requires `model`: a far end whose answer names none (Bedrock Titan,
     // Cohere, Gemini) is answered under the name the caller sent, as a chat answer is.
     (@response_fill EmbeddingsRespHandle) => {
-        fn prepare_for_ingress(&mut self, _protocol: &str, _now_epoch: u64) -> Result<(), &'static str> {
-            if self.0.batch_count.is_some_and(|n| n != self.0.embeddings.len()) {
+        fn prepare_for_ingress(&mut self, protocol: &str, _now_epoch: u64) -> Result<(), &'static str> {
+            use crate::codec::registry::{PROTO_BEDROCK, PROTO_GEMINI};
+            // Keep Gemini's scalar response distinct from a one-item batch on the wire.
+            let expected = match (protocol, self.0.batch_count) {
+                (PROTO_GEMINI | PROTO_BEDROCK, None) => Some(1),
+                (_, count) => count,
+            };
+            if expected.is_some_and(|n| n != self.0.embeddings.len()) {
                 return Err("embedding count does not match request");
             }
             Ok(())
