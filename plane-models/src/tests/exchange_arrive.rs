@@ -504,13 +504,21 @@ fn gemini_arrival_requires_an_exact_supported_action() {
 }
 
 #[test]
-fn gemini_arrival_preserves_nested_model_resources() {
-    let model = "group:predict/models/topic:preview";
+fn gemini_arrival_requires_a_single_model_segment() {
+    let model = "topic-preview";
     let body = br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#;
     for version in ["v1", "v1beta"] {
-        let target = format!(
-            "/{version}/models/group:predict/models/topic%3Apreview:streamGenerateContent?alt=sse"
-        );
+        for nested in ["group/topic", "group:predict/models/topic%3Apreview"] {
+            let target = format!("/{version}/models/{nested}:streamGenerateContent?alt=sse");
+            let d = no(&target, &json(), body);
+            assert_eq!(
+                (d.why, d.status, d.envelope),
+                (Decline::PathNotFound, 404, "gemini")
+            );
+            assert!(d.message.contains("Invalid resource path"));
+        }
+
+        let target = format!("/{version}/models/topic%2Dpreview:streamGenerateContent?alt=sse");
         let arrived = ok(&target, &json(), body);
         assert_eq!(
             (arrived.dialect, arrived.operation),
@@ -622,17 +630,17 @@ fn the_ambiguous_stable_prefix_reads_openai_and_the_beta_prefix_reads_gemini() {
     }
 }
 
-/// Rehomes `crates/busbar-llm/src/engine/tests/ingress_integration_tests.rs::test_gemini_model_with_colon_splits_on_last_colon`.
 #[test]
-fn a_gemini_model_with_a_colon_splits_on_the_last_colon() {
-    let a = ok(
-        "/v1beta/models/tunedModels/abc:1:generateContent",
-        &json(),
-        br#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#,
-    );
-    assert_eq!(a.model, "tunedModels/abc:1");
-    let s = openai_lane("tunedModels/abc:1");
-    assert!(build(HOST, &a, &json(), &s, "p", "tunedModels/abc:1").is_ok());
+fn a_gemini_model_with_an_extra_colon_is_rejected() {
+    for model in ["abc:1", "tunedModels/abc:1"] {
+        let target = format!("/v1beta/models/{model}:generateContent");
+        let d = no(&target, &json(), br#"{"contents":[]}"#);
+        assert_eq!(
+            (d.why, d.status, d.envelope),
+            (Decline::PathNotFound, 404, "gemini")
+        );
+        assert!(d.message.contains("Invalid resource path"));
+    }
 }
 
 /// Rehomes `crates/busbar-llm/src/engine/tests/ingress_integration_tests.rs::test_percent_decode_colon`.

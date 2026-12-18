@@ -179,10 +179,15 @@ pub fn of_target(
         .unwrap_or(target.base_path)
         .trim_end_matches('/');
     for (key, value) in [("path", path.as_deref()), ("path_base", Some(base))] {
-        if value.is_some_and(|v| !v.is_empty() && !v.starts_with('/')) {
+        if value.is_some_and(|v| {
+            !v.is_empty()
+                && (!v.starts_with('/')
+                    || v.starts_with("//")
+                    || v.bytes().any(|b| b <= 0x1f || b == 0x7f))
+        }) {
             return Err(Unservable(format!(
-                "the member's `{key}` does not begin with `/`; it is appended to the destination \
-                 verbatim, so it is never dialled"
+                "the member's `{key}` does not begin with a safe single `/`; it is appended to \
+                 the destination verbatim, so it is never dialled"
             )));
         }
     }

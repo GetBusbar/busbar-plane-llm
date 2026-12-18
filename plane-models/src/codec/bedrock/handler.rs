@@ -383,16 +383,9 @@ leaf_op! {
 /// IR to Titan embeddings request wire ([`BedrockEmbeddings::write_request`]).
 pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     let EmbInput::Text(v) = &r.input;
-    if v.len() > 1 {
-        crate::codec::drops::writer_drop!(
-            crate::codec::drops::member(keys::INPUT),
-            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-            [dropped = v.len() - 1,],
-            "Titan embeddings takes one input; embedding only the first of a \
-             multi-input request (the rest are not sent)"
-        );
-    }
-    let text = v.first().map_or("", String::as_str);
+    let [text] = v.as_slice() else {
+        return Bytes::new();
+    };
     let body = TitanEmbeddingsRequest {
         dimensions: r.dimensions,
         input_text: text,

@@ -293,3 +293,89 @@ fn a_final_that_fails_while_being_stated_states_no_usage_row() {
         );
     }
 }
+
+/// Account-scoped response headers (`Set-Cookie`, `X-RateLimit-*`) must be stripped from native
+/// Interactions answers, matching the standard lane's `wire::governed_response` policy.
+#[test]
+fn native_response_header_filter_strips_account_scoped_headers() {
+    let kept = filter_native_response_headers(&[
+        ("content-type", b"application/json"),
+        ("set-cookie", b"sid=operator-secret; HttpOnly"),
+        ("x-ratelimit-remaining-tokens", b"999999"),
+        ("x-request-id", b"req-42"),
+        ("content-length", b"123"),
+    ]);
+    let names: Vec<&str> = kept.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["content-type", "x-request-id"]);
+}
+
+/// A buffered Interactions retrieval whose upstream returns a snapshot for a different interaction
+/// ID must be refused before emitting the upstream body, while preserving unresolved accounting.
+#[test]
+fn buffered_interaction_identity_mismatch_refuses_delivery_and_marks_unread() {
+    use busbar_plugin_sdk::host::HostFns;
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    let mut session = Native {
+        op: Operation::Get {
+            id: "interaction-1".to_owned(),
+            stream: false,
+            last_event_id: None,
+        },
+        create: None,
+        body: bytes::Bytes::new(),
+        recovery: false,
+        stage: Stage::Forwarded,
+        caller: Vec::new(),
+        found: None,
+        record: Some(record()),
+        publication: None,
+        change: None,
+        finalize: false,
+        work_ref: None,
+        status: 200,
+        fields: vec![("content-type".to_owned(), b"application/json".to_vec())],
+        response: br#"{"id":"other-tenant-interaction","status":"completed","outputs":[{"type":"text","text":"SECRET_OTHER_TENANT"}],"usage":{"total_input_tokens":5,"total_output_tokens":5}}"#.to_vec(),
+        stream: None,
+        refused: None,
+        judged: None,
+        bills: true,
+        statement: None,
+    };
+    let mut out = Staged::new();
+    session.whole(Ctx::new(&HOST), &mut out).expect("handled");
+    let raw = out.as_bytes();
+    assert!(
+        !raw.windows(b"SECRET_OTHER_TENANT".len())
+            .any(|w| w == b"SECRET_OTHER_TENANT"),
+        "wrong interaction content must never be delivered to caller"
+    );
+    let mut saw_unread = false;
+    let mut saw_503 = false;
+    for rec in Records::new(raw) {
+        let rec = rec.unwrap();
+        if rec.tag == busbar_plugin_sdk::records::tag::LEDGER_UNREAD {
+            saw_unread = true;
+        }
+        if rec.tag == tag::RESPOND {
+            let (resp, _) = rec.pod_tail::<plane::Respond>().unwrap();
+            if resp.status == 503 {
+                saw_503 = true;
+            }
+        }
+    }
+    assert!(saw_unread, "unresolved accounting must emit LEDGER_UNREAD");
+    assert!(saw_503, "identity mismatch must answer 503 unavailable");
+}

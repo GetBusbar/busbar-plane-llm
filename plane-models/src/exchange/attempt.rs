@@ -224,7 +224,7 @@ fn build_path_base_members(far: &ProtocolDecl) -> Vec<(String, Option<Vec<u8>>)>
 /// the prompt and tool flag the hooks screen and estimate (`messages`, `input`, `instructions`,
 /// gemini's `contents` and `systemInstruction`, `tools`); and the lane-pinned cache controls
 /// (`prompt_cache_options`, `prompt_cache_retention`).
-const DECIDED: [&str; 19] = [
+const DECIDED: [&str; 23] = [
     "model",
     "stream",
     "stream_options",
@@ -232,6 +232,7 @@ const DECIDED: [&str; 19] = [
     "max_completion_tokens",
     "max_output_tokens",
     "generationConfig",
+    "generation_config",
     "inferenceConfig",
     "user",
     "metadata",
@@ -241,14 +242,18 @@ const DECIDED: [&str; 19] = [
     "instructions",
     "contents",
     "systemInstruction",
+    "system_instruction",
     "tools",
+    "toolConfig",
+    "functions",
     "prompt_cache_options",
     "prompt_cache_retention",
 ];
 
 /// The decided members inside a decided object: `(object, member, path)`. The usage opt-in a
-/// streamed request is metered by, gemini's and bedrock's output caps, and the end user.
-const DECIDED_NESTED: [(&str, &str, &str); 4] = [
+/// streamed request is metered by, gemini's and bedrock's output caps, prompt cache tariff
+/// controls, and the end user.
+const DECIDED_NESTED: [(&str, &str, &str); 14] = [
     (
         "stream_options",
         "include_usage",
@@ -259,8 +264,50 @@ const DECIDED_NESTED: [(&str, &str, &str); 4] = [
         "maxOutputTokens",
         "generationConfig.maxOutputTokens",
     ),
+    (
+        "generationConfig",
+        "max_output_tokens",
+        "generationConfig.max_output_tokens",
+    ),
+    (
+        "generationConfig",
+        "responseModalities",
+        "generationConfig.responseModalities",
+    ),
+    (
+        "generationConfig",
+        "response_modalities",
+        "generationConfig.response_modalities",
+    ),
+    (
+        "generation_config",
+        "maxOutputTokens",
+        "generation_config.maxOutputTokens",
+    ),
+    (
+        "generation_config",
+        "max_output_tokens",
+        "generation_config.max_output_tokens",
+    ),
+    (
+        "generation_config",
+        "responseModalities",
+        "generation_config.responseModalities",
+    ),
+    (
+        "generation_config",
+        "response_modalities",
+        "generation_config.response_modalities",
+    ),
     ("inferenceConfig", "maxTokens", "inferenceConfig.maxTokens"),
     ("metadata", "user_id", "metadata.user_id"),
+    ("prompt_cache_options", "ttl", "prompt_cache_options.ttl"),
+    ("prompt_cache_options", "mode", "prompt_cache_options.mode"),
+    (
+        "prompt_cache_options",
+        "prewarm",
+        "prompt_cache_options.prewarm",
+    ),
 ];
 
 /// The position in `names` of a raw JSON key's decoded name: the key's bytes compared as written
@@ -284,17 +331,21 @@ fn name_index(m: &spans::RawMember<'_>, names: &[&str]) -> Option<usize> {
 
 /// The path of the decided member the decided object `object` (its value at `at`) names twice.
 fn nested_shadow(b: &[u8], object: &str, at: usize) -> Option<&'static str> {
-    let (_, member, path) = DECIDED_NESTED.iter().find(|(o, _, _)| *o == object)?;
     if b.get(at) != Some(&b'{') {
         return None;
     }
-    let mut seen = 0u32;
-    spans::scan(b, at, |m| {
-        if m.is(member) {
-            seen = seen.saturating_add(1);
+    for (_, member, path) in DECIDED_NESTED.iter().filter(|(o, _, _)| *o == object) {
+        let mut seen = 0u32;
+        spans::scan(b, at, |m| {
+            if m.is(member) {
+                seen = seen.saturating_add(1);
+            }
+        });
+        if seen > 1 {
+            return Some(*path);
         }
-    });
-    (seen > 1).then_some(*path)
+    }
+    None
 }
 
 /// What the relay's one scan of a body's top-level members shows.
@@ -455,13 +506,15 @@ fn batch_member<'a>(
     Ok(object.and(value))
 }
 
-fn gemini_batch_over_cap() -> Answer {
+fn gemini_batch_over_cap(ingress: &'static str) -> Answer {
     Answer {
-        audit: Some(Cow::Borrowed(
-            "Gemini batch model rewrite exceeds the request body limit",
-        )),
+        audit: Some(Cow::Borrowed(if ingress == PROTO_GEMINI {
+            "Gemini batch model rewrite exceeds the request body limit"
+        } else {
+            "Gemini batch translation exceeds the request body limit"
+        })),
         ..answer(
-            PROTO_GEMINI,
+            ingress,
             413,
             KIND_REQUEST_TOO_LARGE,
             "request body exceeds the maximum allowed size",
@@ -513,7 +566,7 @@ fn relay_gemini_batch_models(
             cuts.push(start..start + model.len());
             removed = removed
                 .checked_add(model.len())
-                .ok_or_else(gemini_batch_over_cap)?;
+                .ok_or_else(|| gemini_batch_over_cap(PROTO_GEMINI))?;
         }
     }
     if cuts.is_empty() {
@@ -530,7 +583,7 @@ fn relay_gemini_batch_models(
         .zip(replacement.len().checked_mul(cuts.len()))
         .and_then(|(kept, inserted)| kept.checked_add(inserted))
         .filter(|size| *size <= cap)
-        .ok_or_else(gemini_batch_over_cap)?;
+        .ok_or_else(|| gemini_batch_over_cap(PROTO_GEMINI))?;
     let mut out = Vec::new();
     out.try_reserve_exact(size)
         .map_err(|_| internal(PROTO_GEMINI))?;
@@ -632,6 +685,17 @@ fn relay_request_indexed<'a>(
     };
     if let Some(path) = scan.shadowed {
         return Err(shadowed_decision(far.name, path));
+    }
+    if scan.object && crate::codec::json::validate_unique_json(hop_bytes).is_err() {
+        return Err(Answer {
+            audit: Some(Cow::Borrowed("ambiguous or malformed request JSON")),
+            ..answer(
+                far.name,
+                400,
+                KIND_INVALID_REQUEST,
+                "ambiguous or malformed request JSON",
+            )
+        });
     }
     if !far.has_model_in_url && lane.path_base.is_none() && scan.needs_no_splice() {
         return Ok(unchanged);
@@ -795,6 +859,8 @@ pub struct Translation<'a> {
     pub dropped_controls: Vec<String>,
     /// The operation asks for audio translation into English, which selects a distinct OpenAI path.
     pub audio_translation: bool,
+    /// The Gemini writer produced a batch whose model is named in each item.
+    pub gemini_batch: bool,
 }
 
 fn static_name(name: &str) -> &'static str {
@@ -858,6 +924,7 @@ fn translate_request_indexed<'a>(
         crossed: false,
         dropped_controls: Vec::new(),
         audio_translation,
+        gemini_batch: false,
     };
     t.outcome = translate_into(
         host,
@@ -1042,9 +1109,12 @@ fn translate_into<'a>(
         }
     };
     crate::codec::json::legacy::strip_router_shim_keys(&mut body, egress);
+    t.gemini_batch = egress == PROTO_GEMINI
+        && operation == OpVerb::EMBEDDINGS
+        && body.get(crate::codec::keys::REQUESTS).is_some();
     let far_dialect = far.and_then(|d| d.dialect());
     if let Some(dc) = far_dialect.as_ref() {
-        if egress_shape.names_model {
+        if egress_shape.names_model && !t.gemini_batch {
             dc.rewrite_model_if_needed(&mut body, lane.wire_model);
         }
         if egress_shape.path_base {
@@ -1095,12 +1165,45 @@ pub(super) fn bedrock_wire_path(lane: &Lane, operation: OpVerb, stream: bool) ->
     if lane.path.is_some() || !(lane.invoke || lane.dialect == PROTO_BEDROCK) {
         return None;
     }
-    upstream_path_for(
-        lane,
-        operation,
-        stream,
-        &encode_uri_component(lane.wire_model()),
-    )
+    let model = lane.wire_model();
+    if model.is_empty()
+        || model == "."
+        || model == ".."
+        || model.bytes().any(|b| b <= 0x1f || b == 0x7f)
+    {
+        return None;
+    }
+    upstream_path_for(lane, operation, stream, &encode_uri_component(model))
+}
+
+/// Reject model identifiers that could perform path traversal or query/fragment injection when
+/// interpolated into a URL-path dialect (Gemini or Bedrock).
+fn validate_path_model(lane: &Lane) -> Result<(), &'static str> {
+    if lane.path.is_some() {
+        return Ok(());
+    }
+    let model = lane.wire_model();
+    if lane.invoke || lane.dialect == PROTO_BEDROCK {
+        if model.is_empty()
+            || model == "."
+            || model == ".."
+            || model.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        {
+            return Err("invalid model identifier for upstream URL path");
+        }
+    } else if lane.dialect == PROTO_GEMINI
+        && (model.is_empty()
+            || model
+                .bytes()
+                .any(|b| b <= 0x1f || b == 0x7f || matches!(b, b'?' | b'#' | b'\\' | b':'))
+            || model
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            || (lane.upstream_model.is_none() && model.contains('/')))
+    {
+        return Err("invalid model identifier for upstream URL path");
+    }
+    Ok(())
 }
 
 /// The message a wire model that cannot be written as one path segment is answered with.
@@ -1123,11 +1226,12 @@ pub(crate) fn caller_operation_path(
     lane: &Lane,
     path: String,
     audio_translation: bool,
+    translated_gemini_batch: bool,
 ) -> String {
     if lane.path.is_some() {
         return path;
     }
-    if relays_gemini_batch(arrived, lane) {
+    if translated_gemini_batch || relays_gemini_batch(arrived, lane) {
         return match path.rsplit_once(':') {
             Some((base, EMBED_CONTENT_ACTION)) => {
                 format!("{base}:{BATCH_EMBED_CONTENTS_ACTION}")
@@ -1255,10 +1359,17 @@ pub fn governed(name: &str) -> bool {
 }
 
 /// Whether busbar governs the request query parameter `name` for a caller of `dialect` (its
-/// credential parameters, declared as data in the dialect table).
+/// credential and system parameters, declared as data in the dialect table). Leading `$` prefixes
+/// (Google API system parameter aliases such as `$fields` / `$alt`) are stripped and compared
+/// ASCII case-insensitively.
 #[must_use]
 pub fn governed_query(dialect: &str, name: &str) -> bool {
-    crate::dialect::dialect(dialect).is_some_and(|d| d.governed_query.contains(&name))
+    let normalized = name.trim_start_matches('$');
+    crate::dialect::dialect(dialect).is_some_and(|d| {
+        d.governed_query
+            .iter()
+            .any(|g| normalized.eq_ignore_ascii_case(g))
+    })
 }
 
 /// Decode query names for policy comparisons; the forwarded pair retains its original bytes.
@@ -1303,7 +1414,11 @@ pub fn with_caller_query(dialect: &str, target: &str, caller_query: &str) -> Opt
         .filter(|p| !p.is_empty())
         .filter(|p| {
             let k = key(p);
-            !governed_query(dialect, &k) && !own.contains(&k)
+            let k_norm = k.trim_start_matches('$');
+            !governed_query(dialect, &k)
+                && !own
+                    .iter()
+                    .any(|o| o.trim_start_matches('$').eq_ignore_ascii_case(k_norm))
         })
         .collect();
     if added.is_empty() {
@@ -1940,6 +2055,9 @@ pub(crate) fn build_for_lane<'a>(
         arrived.scan_index(),
     );
     let (mut translated, dropped_controls) = (t.outcome?, t.dropped_controls);
+    if t.gemini_batch && translated.bytes.len() > translate_cap {
+        return Err(gemini_batch_over_cap(ingress));
+    }
     if relays_gemini_batch(arrived, lane) {
         relay_gemini_batch_models(
             &mut translated,
@@ -1955,6 +2073,9 @@ pub(crate) fn build_for_lane<'a>(
         Cow::Owned(bytes) => bytes.into(),
     };
     let body = inject_stream_usage(ingress, lane, &intent, body_is_json, body)?;
+    if let Err(detail) = validate_path_model(lane) {
+        return Err(answer(ingress, 400, KIND_INVALID_REQUEST, detail));
+    }
     let mut target =
         if let Some(path) = bedrock_wire_path(lane, arrived.operation, intent.wants_stream) {
             path
@@ -1974,6 +2095,7 @@ pub(crate) fn build_for_lane<'a>(
                 lane,
                 path,
                 t.audio_translation,
+                t.gemini_batch,
             ))
         };
     if ingress == lane.dialect {
@@ -2066,7 +2188,7 @@ const INCLUDE_USAGE: &str = "include_usage";
 /// absent or null.
 pub fn try_inject_stream_include_usage(payload: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
     let Some(top) = spans::members(&payload, 0) else {
-        return Ok(payload);
+        return Err(payload);
     };
     let value: Cow<'_, [u8]> = match top.last(STREAM_OPTIONS) {
         None => Cow::Borrowed(br#"{"include_usage":true}"#),
@@ -2077,17 +2199,23 @@ pub fn try_inject_stream_include_usage(payload: Vec<u8>) -> Result<Vec<u8>, Vec<
             let Some(inner) = spans::members(&payload[..m.value_end], m.value_start) else {
                 return Err(payload);
             };
+            if inner
+                .last(INCLUDE_USAGE)
+                .is_some_and(|inc| payload[inc.value_start..inc.value_end].trim_ascii() == b"true")
+            {
+                return Ok(payload);
+            }
             let set = [Edit::Set(INCLUDE_USAGE, Cow::Borrowed(b"true"))];
             match spans::apply(&payload[..m.value_end], &inner, &set) {
                 Some(edited) => Cow::Owned(edited[m.value_start..].to_vec()),
-                None => Cow::Borrowed(&payload[m.value_start..m.value_end]),
+                None => return Err(payload),
             }
         }
     };
     let set = [Edit::Set(STREAM_OPTIONS, value)];
     let out = spans::apply(&payload, &top, &set);
     drop(set);
-    Ok(out.unwrap_or(payload))
+    out.ok_or(payload)
 }
 
 #[cfg(test)]

@@ -107,7 +107,7 @@ impl RequestHandler for AnthropicRequestHandler {
                 };
                 out.push_str(base);
                 out.push('/');
-                out.push_str(ctx.model);
+                crate::codec::framework::push_model_path(out, ctx.model);
                 out.push(':');
                 out.push_str(verb);
             }

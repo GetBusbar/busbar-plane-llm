@@ -520,6 +520,17 @@ fn transcription_egress_refuses_audio_carrying_the_live_boundary() {
 }
 
 #[test]
+fn embedding_indices_default_only_when_absent() {
+    let answer = read_embeddings_response(br#"{"data":[{"embedding":[1]},{"embedding":[2]}]}"#)
+        .expect("positional indices");
+    assert_eq!(answer.embeddings[1].index, 1);
+    for index in [json!(-1), json!(0.5), json!("0"), json!(null), json!(true)] {
+        let body = json!({"data":[{"embedding":[1],"index":index}]});
+        assert!(read_embeddings_response(body.to_string().as_bytes()).is_err());
+    }
+}
+
+#[test]
 fn embeddings_taps_usage_and_extract_usage_reads_prompt_tokens() {
     assert!(OpenAiEmbeddings.taps_usage());
     let body = br#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":7,"total_tokens":7}}"#;

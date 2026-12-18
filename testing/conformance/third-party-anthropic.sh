@@ -66,9 +66,17 @@ tp_selection pytest
 leg() { # leg <name> <base url>: the judge's own command, one run
   ( cd "$SDK" && TEST_API_BASE_URL="$2" PYTEST_ADDOPTS=-rA ./scripts/test "${TP_SEL[@]+${TP_SEL[@]}}" ) \
     > "$CONFORMANCE_OUT/$1.log" 2>&1 || true
-  read -r P F S T N <<< "$(tp_pytest_count "$CONFORMANCE_OUT/$1.log")"
-  tp_result "$1" "$P" "$F" "$T" "$CONFORMANCE_OUT/$1.log"
-  eval "$1_P=$P $1_F=$F $1_S=$S $1_T=$T $1_N=$N"
+  local passed failed skipped total sessions
+  read -r passed failed skipped total sessions <<< "$(tp_pytest_count "$CONFORMANCE_OUT/$1.log")"
+  tp_result "$1" "$passed" "$failed" "$total" "$CONFORMANCE_OUT/$1.log"
+  case "$1" in
+    control) control_P=$passed control_F=$failed control_T=$total ;;
+    negative)
+      negative_state=$(tp_negative_state "$passed" "$failed" "$total" "$sessions")
+      negative_summary="$passed passed, $failed failed in $sessions sessions"
+      ;;
+    subject) subject_P=$passed subject_F=$failed subject_S=$skipped subject_T=$total ;;
+  esac
 }
 
 leg control "http://127.0.0.1:$MOCK"
@@ -126,14 +134,14 @@ leg subject "http://127.0.0.1:$PROXY"
 # the gate's report: pytest's own counts of the subject's run and the state of both controls
 tp_report anthropics/anthropic-sdk-python v2.11.0 bf5a883fbb7b31eedeed348c9056a61e8574ff90 \
   "$subject_P" "$subject_F" "$subject_S" "$subject_T" \
-  "$(tp_control_state "$control_P" "$control_F" "$control_T")" "$(tp_negative_state "$negative_P" "$negative_F" "$negative_T")"
+  "$(tp_control_state "$control_P" "$control_F" "$control_T")" "$negative_state"
 docker logs "tp-engine-anthropic-$DATA" > "$CONFORMANCE_OUT/engine.log" 2>&1 || true
 if grep -rqF "$KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "the caller key appears in a log"; fi
 
 if [ "$control_F" -ne 0 ] || [ "$control_P" -eq 0 ]; then
   tp_verdict fail true "the control (the judge against its own mock) did not pass: $control_P passed $control_F failed"
-elif [ "$negative_P" -ne 0 ]; then
-  tp_verdict fail true "the negative control (a peer answering 404) was not red: $negative_P passed"
+elif [ "$negative_state" != graded-red ]; then
+  tp_verdict fail true "the negative control was not red: $negative_summary"
 elif [ "$subject_F" -ne 0 ] || [ "$subject_S" -ne 0 ] || [ "$subject_T" -ne "$control_T" ]; then
   tp_verdict fail true "subject $subject_P of $subject_T passed ($subject_F failed, $subject_S skipped), control $control_P of $control_T"
 else

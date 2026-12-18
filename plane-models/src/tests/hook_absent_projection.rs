@@ -85,6 +85,19 @@ fn complete_projection_requires_all_normalized_prompt_content_to_be_text() {
 }
 
 #[test]
+fn responses_projection_is_incomplete_when_normalization_omits_reasoning() {
+    let view = chat_view(
+        "responses",
+        json!({"model":"gpt-4o","input":[
+            {"role":"user","content":"hello"},
+            {"type":"reasoning","id":"rs_1","summary":[]}
+        ]}),
+    );
+    assert_eq!(view.turns, vec![("user".to_owned(), "hello".to_owned())]);
+    assert!(!view.text_complete);
+}
+
+#[test]
 fn complete_projection_never_uses_raw_fallback_or_remote_history() {
     use crate::common::tree::json;
     assert!(!chat_view("openai", json!({"messages":"malformed"})).text_complete);
@@ -110,5 +123,42 @@ fn bedrock_tool_counts_follow_converse_declarations_in_typed_and_raw_views() {
         let view = chat_view("bedrock", request);
         assert_eq!(view.tool_count, 3);
         assert!(!view.text_complete);
+    }
+}
+
+/// L17-05: Plain-text OpenAI Responses requests with `model` present report `text_complete = true`,
+/// while unmodeled `input[]` item types (`item_reference`, `custom_tool_call_output`,
+/// `shell_call_output`, `computer_call_output`, `mcp_approval_response`) force `text_complete = false`.
+#[test]
+fn responses_projection_marks_plain_text_complete_and_unmodeled_input_items_incomplete() {
+    assert!(
+        chat_view("responses", json!({"model": "gpt-4o", "input": "hello"})).text_complete,
+        "plain string input with model must be text_complete"
+    );
+    assert!(
+        chat_view(
+            "responses",
+            json!({"model": "gpt-4o", "input": [{"role": "user", "content": "hello"}]})
+        )
+        .text_complete,
+        "plain role message with model must be text_complete"
+    );
+
+    for unmodeled_item in [
+        json!({"type": "item_reference", "id": "msg_123"}),
+        json!({"type": "custom_tool_call_output", "call_id": "c1", "output": "secret"}),
+        json!({"type": "local_shell_call_output", "call_id": "c1", "output": "secret"}),
+        json!({"type": "shell_call_output", "call_id": "c1", "output": "secret"}),
+        json!({"type": "computer_call_output", "call_id": "c1", "output": "secret"}),
+        json!({"type": "mcp_approval_response", "approval_request_id": "a1", "approve": true}),
+    ] {
+        assert!(
+            !chat_view(
+                "responses",
+                json!({"model": "gpt-4o", "input": [unmodeled_item]})
+            )
+            .text_complete,
+            "unmodeled Responses input item must mark text_complete = false"
+        );
     }
 }

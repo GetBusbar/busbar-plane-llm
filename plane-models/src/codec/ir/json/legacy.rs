@@ -276,7 +276,7 @@ pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, serd
 }
 
 /// The contract's tree of a plane document. Core's IR-handle seam (`EgressWire::Json`,
-/// `TranslatedResponse::Json`, `IrHandle::apply_request_echo`) carries the facade's
+/// `TranslatedResponse::Json`) carries the facade's
 /// `busbar_plugin_sdk::json::Value`; this plane's codecs build serde_json trees until
 /// busbar-plane-llm#13 moves them onto the facade. The document crosses as its own bytes, so
 /// every number keeps its lexeme and every object its key order. `None`: it does not serialize, or

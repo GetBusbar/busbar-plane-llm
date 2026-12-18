@@ -1624,7 +1624,10 @@ impl StreamTranslate {
             self.abort();
         }
 
-        if self.ingress.writer().requires_terminal_event()
+        if (self.ingress.writer().requires_terminal_event()
+            || (!self.same_proto
+                && self.egress.name_static() == super::proto_codec::PROTO_ANTHROPIC
+                && !self.source_ended))
             && !self.message_stopped
             && !self.pending_stop
         {

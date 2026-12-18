@@ -24,6 +24,8 @@ pub(super) struct Stream {
     started: bool,
     terminal: bool,
     blocks: BTreeMap<usize, IrBlockMeta>,
+    /// The messageId of the run's latest text message, a later tool call's parent.
+    text: Option<String>,
     pending: Vec<ToolCallId>,
     usage: Option<TokenUsage>,
     reason: Option<IrStopReason>,
@@ -60,7 +62,18 @@ fn usage(ir: &IrUsage, model: Option<&str>) -> Option<TokenUsage> {
     u.cached_input_tokens = count(ir, "cache_read", ir.cache_read_input_tokens);
     u.cache_write_input_tokens = count(ir, "cache_write", ir.cache_creation_input_tokens);
     u.input_tokens = count(ir, "input", Some(ir.input_tokens)).and_then(|n| {
-        safe(n + u.cached_input_tokens.unwrap_or(0) + u.cache_write_input_tokens.unwrap_or(0))
+        let class = open_class::TOOL_USE_PROMPT_TOKENS_CLASS;
+        if ir.detail.token_count_refusals.tool_use {
+            return None;
+        }
+        let tool = if ir.has_exact_count(class) || ir.detail.tool_use_prompt_tokens.is_some() {
+            count(ir, class, ir.detail.tool_use_prompt_tokens)?
+        } else {
+            0
+        };
+        safe(
+            n + u.cached_input_tokens.unwrap_or(0) + u.cache_write_input_tokens.unwrap_or(0) + tool,
+        )
     });
     u.output_tokens = count(ir, "output", Some(ir.output_tokens));
     u.total_tokens = u
@@ -76,6 +89,11 @@ fn usage(ir: &IrUsage, model: Option<&str>) -> Option<TokenUsage> {
         }
     });
     Some(u)
+}
+
+/// The AG-UI messageId of the text block at `index` of run `run`.
+fn text_id(run: &str, index: usize) -> String {
+    format!("{run}-assistant-{index}")
 }
 
 impl Stream {
@@ -103,12 +121,18 @@ impl Stream {
                 self.usage = reported.as_ref().and_then(|u| usage(u, model.as_deref()));
             }
             IrStreamEvent::BlockStart { index, block, .. } => {
-                let text = format!("{}-assistant", self.run);
                 let reasoning = format!("{}-reasoning-{index}", self.run);
                 match block {
-                    IrBlockMeta::Text => events.push(Event::TextMessageStart(
-                        TextMessageStart::new(text).with_role(TextMessageRole::Assistant),
-                    )),
+                    IrBlockMeta::Text => {
+                        // Each text block is its own message: a run of several (citations split
+                        // text; text sits around a tool or server-tool block) never repeats an id.
+                        let text = text_id(&self.run, *index);
+                        events.push(Event::TextMessageStart(
+                            TextMessageStart::new(text.as_str())
+                                .with_role(TextMessageRole::Assistant),
+                        ));
+                        self.text = Some(text);
+                    }
                     IrBlockMeta::Thinking { .. } | IrBlockMeta::RedactedThinking => {
                         events.push(Event::ReasoningStart(ReasoningStart::new(
                             reasoning.as_str(),
@@ -120,10 +144,11 @@ impl Stream {
                     }
                     IrBlockMeta::ToolUse { id, name } => {
                         self.pending.push(ToolCallId::new(id.as_str()));
-                        events.push(Event::ToolCallStart(
-                            ToolCallStart::new(id.as_str(), name.as_str())
-                                .with_parent_message_id(text),
-                        ));
+                        let mut start = ToolCallStart::new(id.as_str(), name.as_str());
+                        if let Some(parent) = &self.text {
+                            start = start.with_parent_message_id(parent.as_str());
+                        }
+                        events.push(Event::ToolCallStart(start));
                     }
                     IrBlockMeta::Image => (),
                 }
@@ -134,7 +159,7 @@ impl Stream {
                 match delta {
                     IrDelta::TextDelta(s) if !s.is_empty() => {
                         events.push(Event::TextMessageContent(TextMessageContent::new(
-                            format!("{}-assistant", self.run),
+                            text_id(&self.run, *index),
                             s.as_str(),
                         )))
                     }
@@ -183,7 +208,7 @@ impl Stream {
             }
             IrStreamEvent::BlockStop { index } => match self.blocks.remove(index) {
                 Some(IrBlockMeta::Text) => events.push(Event::TextMessageEnd(TextMessageEnd::new(
-                    format!("{}-assistant", self.run),
+                    text_id(&self.run, *index),
                 ))),
                 Some(IrBlockMeta::Thinking { .. } | IrBlockMeta::RedactedThinking) => {
                     let id = format!("{}-reasoning-{index}", self.run);
