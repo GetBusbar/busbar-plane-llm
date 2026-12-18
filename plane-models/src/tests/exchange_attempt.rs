@@ -1049,6 +1049,49 @@ fn a_native_bedrock_invoke_encodes_the_model_as_one_path_segment() {
     );
 }
 
+#[test]
+fn a_wire_model_that_would_leave_its_path_segment_is_refused() {
+    let h = head(&[("content-type", "application/json")]);
+    let a = arrived(
+        "/v1beta/models/m:generateContent",
+        &h,
+        r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#,
+    );
+    for wire in ["../tunedModels?", "a/b", "x#y", ".."] {
+        let s = one_lane("gemini", "m", Some(wire), &[]);
+        let refused = build(HOST, &a, &h, &s, "p", "m").expect_err(wire);
+        assert_eq!(
+            (refused.status, refused.envelope),
+            (400, "gemini"),
+            "{wire}"
+        );
+        assert_eq!(refused.message, DETAIL_MODEL_NOT_A_PATH_SEGMENT, "{wire}");
+    }
+    let base = [("path_base", "/v1/projects/x/publishers/anthropic/models")];
+    let s = one_lane("anthropic", "m", Some("../../google/models/g"), &base);
+    let h = head(&[("content-type", "application/json")]);
+    let a = arrived(
+        "/v1/messages",
+        &h,
+        r#"{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    let refused = build(HOST, &a, &h, &s, "p", "m").expect_err("vertex escape");
+    assert_eq!(refused.status, 400);
+}
+
+#[test]
+fn a_wire_model_with_a_slash_still_goes_out_where_the_path_does_not_name_it() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("openai", "m", Some("meta-llama/llama-3"), &[]);
+    let a = arrived(
+        "/v1/chat/completions",
+        &h,
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    let r = build(HOST, &a, &h, &s, "p", "m").expect("body-model far end");
+    assert_eq!(r.target, "/v1/chat/completions");
+}
+
 /// Rehomes `crates/busbar-llm/src/engine/tests/egress_target_tests.rs::egress_targets_honor_azure_path_override_with_query`.
 #[test]
 fn a_provider_path_with_a_query_is_the_target_verbatim() {

@@ -9,7 +9,7 @@ use serde::Deserialize;
 /// The caller must persist this validation outcome with the protected evidence before
 /// submitting its final manifest, rather than reconstructing success from redacted text.
 pub fn final_text_profile(body: &[u8]) -> Result<(), &'static str> {
-    if body.len() > 1024 * 1024 {
+    if body.len() > super::interactions::MAX_BODY {
         return Err("oversized native final snapshot");
     }
     let root =

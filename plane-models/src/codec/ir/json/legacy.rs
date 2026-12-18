@@ -293,6 +293,60 @@ pub fn from_contract(value: &busbar_plugin_sdk::json::Value) -> Option<Value> {
     parse(&busbar_plugin_sdk::json::to_vec(value).ok()?).ok()
 }
 
+/// The bytes `to_vec(&from_contract(value)?)` writes, written straight off the contract's tree: each
+/// number is read back from the lexeme the contract writes for it, as [`parse`] reads it, so a
+/// document that needs no edit skips the round trip through a second tree.
+///
+/// # Errors
+/// A number whose written lexeme does not read back.
+pub fn contract_to_vec(
+    value: &busbar_plugin_sdk::json::Value,
+) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&ContractKeyOrdered(value))
+}
+
+/// [`KeyOrdered`] over the contract's tree.
+struct ContractKeyOrdered<'a>(&'a busbar_plugin_sdk::json::Value);
+
+impl serde::Serialize for ContractKeyOrdered<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _};
+        use serde::ser::{Error as _, SerializeMap};
+        let value = self.0;
+        if let Some(members) = value.as_object() {
+            let mut sorted: Vec<(&str, &busbar_plugin_sdk::json::Value)> = members.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            let mut map = serializer.serialize_map(Some(sorted.len()))?;
+            for (key, member) in sorted {
+                map.serialize_entry(key, &ContractKeyOrdered(member))?;
+            }
+            return map.end();
+        }
+        if let Some(items) = value.as_array() {
+            return serializer.collect_seq(items.iter().map(ContractKeyOrdered));
+        }
+        if let Some(text) = value.as_str() {
+            return serializer.serialize_str(text);
+        }
+        if let Some(flag) = value.as_bool() {
+            return serializer.serialize_bool(flag);
+        }
+        if !value.is_number() {
+            return serializer.serialize_unit();
+        }
+        if let Some(raw) = value.as_raw_number() {
+            let number = raw.as_str().parse::<serde_json::Number>();
+            return number.map_err(S::Error::custom)?.serialize(serializer);
+        }
+        // A non-finite float the contract writes as `null` reads back as `null`.
+        let written = busbar_plugin_sdk::json::to_string(value).map_err(S::Error::custom)?;
+        match written.parse::<serde_json::Number>() {
+            Ok(number) => number.serialize(serializer),
+            Err(_) => serializer.serialize_unit(),
+        }
+    }
+}
+
 /// A document written with every object's members in key order, whatever order its map holds them
 /// in. 1.5.5 wrote every body this plane serializes so: its `serde_json` maps were key-ordered.
 /// `serde_json`'s `preserve_order` feature turns every map in the build into an insertion-ordered
@@ -486,5 +540,25 @@ impl From<Value> for crate::codec::json::RawJson {
 impl PartialEq<Value> for crate::codec::json::RawJson {
     fn eq(&self, other: &Value) -> bool {
         tree(self.canon().raw()) == *other
+    }
+}
+
+#[cfg(test)]
+mod contract_to_vec_tests {
+    use super::{contract_to_vec, from_contract, to_vec};
+
+    #[test]
+    fn the_contract_is_written_as_its_round_trip_through_a_second_tree_writes_it() {
+        let body = br#"{"z":[1.50,-0.0,1e5,12345678901234567890123],"a":{"y":"\u00e9\n","b":null},"m":true}"#;
+        let contract = busbar_plugin_sdk::json::parse_value(body).expect("reads");
+        let round_trip = from_contract(&contract)
+            .and_then(|tree| to_vec(&tree).ok())
+            .expect("bridges");
+        assert_eq!(contract_to_vec(&contract).expect("writes"), round_trip);
+        assert_eq!(
+            round_trip,
+            r#"{"a":{"b":null,"y":"é\n"},"m":true,"z":[1.50,-0.0,1e+5,12345678901234567890123]}"#
+                .as_bytes()
+        );
     }
 }

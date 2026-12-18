@@ -1103,6 +1103,19 @@ pub(super) fn bedrock_wire_path(lane: &Lane, operation: OpVerb, stream: bool) ->
     )
 }
 
+/// The message a wire model that cannot be written as one path segment is answered with.
+pub const DETAIL_MODEL_NOT_A_PATH_SEGMENT: &str =
+    "The model name cannot be written into the provider's request path.";
+
+/// Whether the generated `path` writes the wire model where it could leave its own segment: a `/`
+/// opens another (`..` climbs one), a `?` or `#` ends the path, and `.` or `..` is a segment itself.
+fn model_leaves_its_segment(lane: &Lane, operation: OpVerb, stream: bool, path: &str) -> bool {
+    let model = lane.wire_model();
+    let hostile =
+        matches!(model, "." | "..") || model.bytes().any(|b| matches!(b, b'/' | b'?' | b'#'));
+    hostile && upstream_path_for(lane, operation, stream, "").as_deref() != Some(path)
+}
+
 /// Select the generated endpoint for Gemini batch embeddings or OpenAI English audio translation.
 /// A fixed provider path takes precedence over either operation variant.
 pub(crate) fn caller_operation_path(
@@ -1948,6 +1961,14 @@ pub(crate) fn build_for_lane<'a>(
         } else {
             let path = upstream_path(lane, arrived.operation, intent.wants_stream)
                 .ok_or_else(|| internal(ingress))?;
+            if model_leaves_its_segment(lane, arrived.operation, intent.wants_stream, &path) {
+                return Err(answer(
+                    ingress,
+                    400,
+                    KIND_INVALID_REQUEST,
+                    DETAIL_MODEL_NOT_A_PATH_SEGMENT,
+                ));
+            }
             wire_path(caller_operation_path(
                 arrived,
                 lane,

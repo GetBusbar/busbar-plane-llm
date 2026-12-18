@@ -394,6 +394,18 @@ fn a_member_written_in_the_one_member_shape_reads_as_its_model() {
             3105,
             "pool 'smart' member 0 names no model",
         ),
+        (
+            json!({"models": {"claude": {"provider": "anthropic"}},
+                   "smart": {"members": [{"name": "claude", "reasoning": "yes"}]}}),
+            3105,
+            "pool 'smart' member 'claude' reasoning must be a boolean",
+        ),
+        (
+            json!({"models": {"claude": {"provider": "anthropic"}},
+                   "smart": {"members": [{"model": "claude", "reasoning": 1}]}}),
+            3105,
+            "pool 'smart' member 'claude' reasoning must be a boolean",
+        ),
     ];
     for (block, number, text) in cases {
         let refused = refusal_of(block.clone());

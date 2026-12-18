@@ -166,3 +166,29 @@ fn live_tool_signature_and_identity_survive_provider_translation() {
         call["toolCallId"]
     );
 }
+
+#[test]
+fn tool_starts_past_the_stream_block_limit_refuse() {
+    let protocol = proto_codec::protocol_for(NAME).unwrap();
+    let writer = protocol.writer();
+    let start = IrStreamEvent::BlockStart {
+        index: 0,
+        block: IrBlockMeta::ToolUse {
+            id: "c".into(),
+            name: "weather".into(),
+        },
+        refusal: false,
+    };
+    for _ in 0..MAX_STREAM_BLOCKS {
+        writer
+            .try_write_response_events(HOST, &start)
+            .expect("within the limit");
+    }
+    let error = writer
+        .try_write_response_events(HOST, &start)
+        .expect_err("one tool start past the limit");
+    assert_eq!(
+        error.provider_signal.as_deref(),
+        Some("tool calls exceeded the stream block limit")
+    );
+}

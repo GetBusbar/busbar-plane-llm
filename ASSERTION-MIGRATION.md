@@ -1,5 +1,15 @@
 # LLM ordinary-test migration
 
+## Current state (8dcc6eb3)
+
+The sections below are a historical record. Commit `8dcc6eb3` removed the busbar dev-dependency and
+archived the plugin-crate suites that admitted the dropped-in cdylib (`source_proofs.rs`,
+`conformance.rs`, `both_ways.rs`, `migrate.rs` and others); none of them exists at this pin. The
+plugin crate's own tests (`caller_owned.rs`, `conformance_launchers.rs`, `conformance_report.rs`,
+`wire_golden.rs`) drive the statically linked `PLUGIN` and read no `BUSBAR_PLUGIN_CDYLIB`. The
+built dropped-in image is exercised only by `busbar-plugin-conformance` in CI, from
+`testing/conformance/cases.toml`.
+
 ## Native source proof recovery (2026-11-17)
 
 `plane-models-plugin/tests/source_proofs.rs` executes the plane-owned sources under
@@ -107,9 +117,9 @@ converted to an explicit event snapshot/iterator.
 
 ## Actual-door conformance
 
-`plane-models-plugin/tests/conformance.rs` now calls the actual LLM linked door and actual freshly
-built dropped cdylib directly. BUSBAR_PLUGIN_CDYLIB must be an absolute existing artifact; absence
-fails. Existing both_ways.rs and migrate.rs remain, including their artifact contract.
+`plane-models-plugin/tests/conformance.rs` called the actual LLM linked door and actual freshly
+built dropped cdylib directly, requiring BUSBAR_PLUGIN_CDYLIB as an absolute existing artifact,
+beside both_ways.rs and migrate.rs. All three were archived by `8dcc6eb3` (see Current state).
 
 The pinned macro's actual LLM operations become inline first-crossing assertions, including
 facts, invalid/valid validation, unopened arrival, open, READY, double-open refusal, hydrate/start,

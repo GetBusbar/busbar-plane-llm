@@ -223,7 +223,10 @@ impl ClientStream for Stream {
                     }
                     IrBlockMeta::Image => return Ok(frames),
                 };
-                self.parts.insert(*index, part);
+                // A start that reopens an open tool part releases what that part held.
+                if let Some(Part::Tool { args, .. }) = self.parts.insert(*index, part) {
+                    self.retained -= args.len();
+                }
             }
             IrStreamEvent::BlockDelta { index, delta } => self.delta(*index, delta, &mut frames)?,
             IrStreamEvent::BlockStop { index } => self.close(*index, &mut frames),
