@@ -54,7 +54,7 @@ impl ProtocolWriter for GeminiWriter {
     fn write_upstream_path(&self, model: &str, stream: bool, out: &mut String) {
         out.push_str(GEMINI_PATH_BASE);
         out.push('/');
-        out.push_str(model);
+        crate::codec::framework::push_model_path(out, model);
         if stream {
             let (key, value) = super::STREAM_QUERY;
             out.push_str(":streamGenerateContent?");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Gemini `RequestHandler` + cells. Embeddings via `models/{id}:embedContent`.
+//! Gemini `RequestHandler` + cells. Single and batched embeddings.
 
 use super::{
     COUNT_LABEL, FIELD_ASPECT_RATIO, FIELD_BYTES_BASE64_ENCODED, FIELD_CACHED_CONTENT_TOKEN_COUNT,
@@ -70,7 +70,7 @@ impl RequestHandler for GeminiRequestHandler {
     fn write_upstream_path(&self, ctx: &EgressCtx, out: &mut String) {
         out.push_str(ctx.path_base.unwrap_or("/v1beta/models"));
         out.push('/');
-        out.push_str(ctx.model);
+        crate::codec::framework::push_model_path(out, ctx.model);
         out.push(':');
         if let Some(action) = crate::codec::framework::path_of(ACTIONS, ctx.operation) {
             out.push_str(action);
@@ -103,13 +103,20 @@ impl RequestHandler for GeminiRequestHandler {
         }
 
         if let Ok(request) = wire::document(body) {
-            let audio_out = request
-                .at(&[FIELD_GENERATION_CONFIG, FIELD_RESPONSE_MODALITIES])
-                .is_some_and(|modalities| {
-                    modalities
-                        .elems()
-                        .any(|value| value.str().is_some_and(|mode| mode.is(GEMINI_AUDIO)))
-                });
+            let [gen_camel, gen_snake] =
+                request.pick([FIELD_GENERATION_CONFIG, "generation_config"]);
+            let audio_out = [gen_camel, gen_snake].into_iter().flatten().any(|cfg| {
+                let [mod_camel, mod_snake] =
+                    cfg.pick([FIELD_RESPONSE_MODALITIES, "response_modalities"]);
+                [mod_camel, mod_snake]
+                    .into_iter()
+                    .flatten()
+                    .any(|modalities| {
+                        modalities
+                            .elems()
+                            .any(|value| value.str().is_some_and(|mode| mode.is(GEMINI_AUDIO)))
+                    })
+            });
             if audio_out {
                 return Some(OpVerb::SPEECH);
             }
@@ -132,7 +139,15 @@ pub(crate) fn model_and_action(path: &str) -> Result<(&str, &str), &str> {
     let (_, resource) = path.split_once("/models/").ok_or("")?;
     resource
         .rsplit_once(':')
-        .filter(|(model, action)| !model.is_empty() && !action.is_empty())
+        .filter(|(model, action)| {
+            !model.is_empty()
+                && !action.is_empty()
+                && *model != "."
+                && *model != ".."
+                && !model.bytes().any(|b| {
+                    b <= 0x1f || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'\\' | b':')
+                })
+        })
         .ok_or(resource)
 }
 
@@ -583,7 +598,7 @@ fn is_gcs_bucket_reference(bucket: &str) -> bool {
                 .all(|byte| byte.is_ascii_digit() || byte == b'.'))
 }
 
-/// Gemini embeddings (`models/{id}:embedContent`). Single content in, `embedding.values` out.
+/// Gemini embeddings via `:embedContent` or `:batchEmbedContents`.
 struct GeminiEmbeddings;
 
 leaf_op! {
@@ -615,26 +630,26 @@ leaf_op! {
     }
 }
 
-/// IR to Gemini `:embedContent` request wire (the embeddings `OperationHandler::write_request`).
+/// Gemini accepts one content per request, including each member of a batch.
 pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
-    wire::stage::request_bytes(|out| embeddings_request_into(r, out))
+    wire::stage::request_bytes(|out| {
+        let EmbInput::Text(texts) = &r.input;
+        let mut body = Obj::open(out);
+        if let [text] = texts.as_slice() {
+            write_embed_content(&mut body, r, text, false);
+        } else if let Some(mut requests) = body.arr(FIELD_REQUESTS) {
+            for text in texts {
+                let mut item = requests.obj();
+                write_embed_content(&mut item, r, text, true);
+                item.close();
+            }
+            requests.close();
+        }
+        body.close();
+    })
 }
 
-/// [`write_embeddings_request`]'s body, written onto `out`.
-fn embeddings_request_into(r: &EmbeddingsReq, out: &mut Vec<u8>) {
-    let EmbInput::Text(v) = &r.input;
-    if v.len() > 1 {
-        crate::codec::drops::writer_drop!(
-            crate::codec::drops::member(keys::INPUT),
-            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-            [dropped = v.len() - 1,],
-            "Gemini :embedContent takes one input; embedding only the first of a \
-             multi-input request (the rest are not sent)"
-        );
-    }
-    let text = v.first().map_or("", String::as_str);
-
-    let mut body = Obj::open(out);
+fn write_embed_content(body: &mut Obj<'_, '_>, r: &EmbeddingsReq, text: &str, batch: bool) {
     if let Some(mut content) = body.obj(keys::CONTENT) {
         if let Some(mut parts) = content.arr(FIELD_PARTS) {
             let mut part = parts.obj();
@@ -643,6 +658,11 @@ fn embeddings_request_into(r: &EmbeddingsReq, out: &mut Vec<u8>) {
             parts.close();
         }
         content.close();
+    }
+    if batch {
+        if let Some(slot) = body.key(keys::MODEL) {
+            put_str_parts(slot, &["models/", &r.model]);
+        }
     }
     if let Some(d) = r.dimensions {
         body.u64(FIELD_OUTPUT_DIMENSIONALITY, u64::from(d));
@@ -653,7 +673,6 @@ fn embeddings_request_into(r: &EmbeddingsReq, out: &mut Vec<u8>) {
     if let Some(t) = &r.title {
         body.str(keys::TITLE, t);
     }
-    body.close();
 }
 
 fn float_values(item: &EmbeddingItem) -> Option<&[f32]> {
@@ -676,22 +695,21 @@ fn write_batch_embeddings(items: &[EmbeddingItem], expected: usize, out: &mut Ve
     if items.len() != expected {
         return false;
     }
+    let mut ordered = vec![None; expected];
+    for item in items {
+        let Some(slot) = ordered.get_mut(item.index) else {
+            return false;
+        };
+        let Some(values) = float_values(item) else {
+            return false;
+        };
+        if slot.replace(values).is_some() {
+            return false;
+        }
+    }
     let mut body = Obj::open(out);
     if let Some(mut embeddings) = body.arr(FIELD_EMBEDDINGS) {
-        for position in 0..expected {
-            let mut found = None;
-            for item in items.iter().filter(|item| item.index == position) {
-                if found.is_some() {
-                    return false;
-                }
-                let Some(values) = float_values(item) else {
-                    return false;
-                };
-                found = Some(values);
-            }
-            let Some(values) = found else {
-                return false;
-            };
+        for values in ordered.into_iter().flatten() {
             let mut embedding = embeddings.obj();
             write_values(&mut embedding, values);
             embedding.close();
@@ -714,7 +732,7 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
 /// [`write_embeddings_response`]'s body, written onto `out`; `false` (no answer) when the
 /// embeddings are not the vectors the caller's request asked for.
 fn embeddings_response_into(r: &EmbeddingsResp, out: &mut Vec<u8>) -> bool {
-    if let Some(expected) = r.gemini_batch_count {
+    if let Some(expected) = r.batch_count {
         if !write_batch_embeddings(&r.embeddings, expected, out) {
             return false;
         }
@@ -1060,6 +1078,15 @@ fn speech_pcm_format(mime: &str) -> Option<(&'static str, PcmParams)> {
 /// The speech format a Gemini caller reads, in the IR's (OpenAI's) words.
 const GEMINI_SPEECH_FORMAT: &str = "pcm";
 
+/// Gemini requests always negotiate PCM with the binary speech provider. Headerless
+/// samples can resemble a container signature, so the negotiated format takes precedence.
+pub(crate) fn prepare_speech_response(response: &mut SpeechResp) {
+    if let Some(audio) = &mut response.audio {
+        DEFAULT_SPEECH_MIME.clone_into(&mut audio.mime_type);
+        audio.pcm = speech_pcm_format(DEFAULT_SPEECH_MIME).map(|(_, params)| params);
+    }
+}
+
 /// Wire to concrete `SpeechResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_speech_response(
     wire: &[u8],
@@ -1254,6 +1281,15 @@ fn embedding_task_type(request: Raw<'_>) -> Option<Str<'_>> {
         .filter(|role| !role.is("TASK_TYPE_UNSPECIFIED"))
 }
 
+fn embedding_dimensions(request: Raw<'_>) -> Option<u32> {
+    request
+        .member("embedContentConfig")
+        .and_then(|config| config.member(FIELD_OUTPUT_DIMENSIONALITY))
+        .or_else(|| request.member(FIELD_OUTPUT_DIMENSIONALITY))
+        .and_then(Raw::as_u64)
+        .and_then(|d| u32::try_from(d).ok())
+}
+
 /// Whether two task types name the same task (or both none).
 fn same_task_type(a: Option<Str<'_>>, b: Option<Str<'_>>) -> bool {
     match (a, b) {
@@ -1277,13 +1313,20 @@ pub fn read_embeddings_request(
     let mut read = crate::codec::ir::embeddings::EmbeddingsReq::default();
     let EmbInput::Text(texts) = &mut read.input;
     // `:batchEmbedContents` carries `requests[]`, each an `EmbedContentRequest`; `:embedContent` is
-    // one. Read the first request's options and check whether one task type can cover the batch.
-    let (options, mixed_task_types) = match wire
+    // one. A translated batch may have only one task type or dimension setting.
+    let (options, mixed_task_types, mixed_dimensions) = match wire
         .member(FIELD_REQUESTS)
         .filter(|requests| requests.is_array())
     {
         Some(requests) => {
+            let first = requests.elems().next().unwrap_or(wire);
+            let task = embedding_task_type(first);
+            let dimensions = embedding_dimensions(first);
+            let mut mixed_tasks = false;
+            let mut mixed_dimensions = false;
             for request in requests.elems() {
+                mixed_tasks |= !same_task_type(embedding_task_type(request), task);
+                mixed_dimensions |= embedding_dimensions(request) != dimensions;
                 push_joined_text(leaf_at(request, &[keys::CONTENT, FIELD_PARTS]), texts);
             }
             if texts.is_empty() || texts.iter().any(String::is_empty) {
@@ -1291,13 +1334,7 @@ pub fn read_embeddings_request(
                     "batchEmbedContents requires `requests[].content.parts[].text`".into(),
                 ));
             }
-            let first = requests.elems().next().unwrap_or(wire);
-            let first_task_type = embedding_task_type(first);
-            let mixed = requests
-                .elems()
-                .skip(1)
-                .any(|request| !same_task_type(embedding_task_type(request), first_task_type));
-            (first, mixed)
+            (first, mixed_tasks, mixed_dimensions)
         }
         None => {
             push_joined_text(leaf_at(wire, &[keys::CONTENT, FIELD_PARTS]), texts);
@@ -1306,19 +1343,19 @@ pub fn read_embeddings_request(
                     "embedContent requires `content.parts[].text`".into(),
                 ));
             }
-            (wire, false)
+            (wire, false, false)
         }
     };
     read.task_type = embedding_task_type(options).map(Str::decode);
-    read.origin = EmbeddingsOrigin::Gemini { mixed_task_types };
+    read.origin = EmbeddingsOrigin::Gemini {
+        mixed_task_types,
+        mixed_dimensions,
+    };
     read.title = options
         .member(keys::TITLE)
         .and_then(Raw::str)
         .map(Str::decode);
-    read.dimensions = options
-        .member(FIELD_OUTPUT_DIMENSIONALITY)
-        .and_then(Raw::as_u64)
-        .and_then(|d| u32::try_from(d).ok());
+    read.dimensions = embedding_dimensions(options);
     read.encoding_formats.push(EncFmt::Float);
     Ok(read)
 }
@@ -1332,30 +1369,48 @@ pub fn read_embeddings_response(
         "invalid Gemini embeddings answer",
         CodecError::Malformed,
     )?;
-    // Read straight into the answer the IR keeps: the one item and its float vector.
     let mut answer = EmbeddingsResp::default();
-    answer.embeddings.push(EmbeddingItem::default());
-    let malformed = || CodecError::Malformed("invalid Gemini embedding values".into());
-    let values = v
-        .member(keys::EMBEDDING)
-        .and_then(|e| e.member(FIELD_VALUES))
-        .filter(|values| values.is_array())
-        .ok_or_else(malformed)?;
-    let mut vector = VectorData::Float(Vec::new());
-    if let VectorData::Float(coordinates) = &mut vector {
-        for value in values.elems() {
-            let coordinate = value.as_f64().ok_or_else(malformed)? as f32;
-            if !coordinate.is_finite() {
-                return Err(malformed());
+    match v.pick([keys::EMBEDDING, FIELD_EMBEDDINGS]) {
+        [Some(item), None] => answer.embeddings.push(read_embedding(item, 0)?),
+        [None, Some(items)] if items.is_array() => {
+            for (index, item) in items.elems().enumerate() {
+                answer.embeddings.push(read_embedding(item, index)?);
             }
-            coordinates.push(coordinate);
+            if answer.embeddings.is_empty() {
+                return Err(CodecError::Malformed(
+                    "empty Gemini embeddings batch".into(),
+                ));
+            }
         }
-    }
-    if let Some(item) = answer.embeddings.last_mut() {
-        item.vectors.insert(EncFmt::Float, vector);
+        _ => {
+            return Err(CodecError::Malformed(
+                "invalid Gemini embeddings answer".into(),
+            ))
+        }
     }
     answer.usage = read_embeddings_usage(v);
     Ok(answer)
+}
+
+fn read_embedding(item: Raw<'_>, index: usize) -> Result<EmbeddingItem, CodecError> {
+    let malformed = || CodecError::Malformed("invalid Gemini embedding values".into());
+    let values = item
+        .member(FIELD_VALUES)
+        .filter(|values| values.is_array())
+        .ok_or_else(malformed)?;
+    let mut coordinates = Vec::new();
+    for value in values.elems() {
+        let coordinate = value.as_f64().ok_or_else(malformed)? as f32;
+        if !coordinate.is_finite() {
+            return Err(malformed());
+        }
+        coordinates.push(coordinate);
+    }
+    Ok(EmbeddingItem {
+        index,
+        vectors: [(EncFmt::Float, VectorData::Float(coordinates))].into(),
+        ..Default::default()
+    })
 }
 
 /// Count usage independently of vector decoding so a refused vector still reports provider work.

@@ -102,23 +102,12 @@ pub mod handle_impl {
             Ok(())
         }
 
-        /// Capture the ORIGINAL ingress request body — called once (when the caller has a
-        fn apply_request_echo(&mut self, _ingress_request_body: &busbar_plugin_sdk::json::Value) {}
-
-        /// [`Self::apply_request_echo`] over the caller's checked document (A2 request-body read
-        /// seam). The default bridges over the document's shared tree, written into the contract's
-        /// tree as the caller's request was before; a handle that reads the document where it lies
-        /// overrides it.
+        /// Read any request fields needed to render the answer. Most responses need none.
         fn apply_request_echo_doc(
             &mut self,
-            ingress_request_body: crate::codec::proto_codec::Doc<'_>,
+            _ingress_protocol: &str,
+            _request: crate::codec::proto_codec::Doc<'_>,
         ) {
-            if let Some(body) = ingress_request_body
-                .tree()
-                .and_then(crate::codec::json::legacy::to_contract)
-            {
-                self.apply_request_echo(&body);
-            }
         }
 
         /// Re-emit a buffered response as the `ingress_protocol` dialect's native STREAM bytes (an

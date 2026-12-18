@@ -30,6 +30,33 @@ pub fn path_of(paths: &'static [(OpVerb, &'static str)], op: OpVerb) -> Option<&
         .map(|(_, path)| *path)
 }
 
+/// Append a model name to an egress path whose base it must stay under (Gemini's
+/// `models/{model}:verb`, Vertex's `{path_base}/{model}:rawPredict`). The name is often the
+/// caller's own, percent-decoded on arrival, so the bytes that would leave the model's place are
+/// escaped: `?` and `#` (which would end the path and start a caller-written query or fragment),
+/// and a whole `.` or `..` segment (which would climb out of the base once the far end normalises
+/// dot-segments). The `/` between a nested resource's segments is kept.
+pub fn push_model_path(out: &mut String, model: &str) {
+    for (i, segment) in model.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        match segment {
+            "." => out.push_str("%2E"),
+            ".." => out.push_str("%2E%2E"),
+            _ => {
+                for c in segment.chars() {
+                    match c {
+                        '?' => out.push_str("%3F"),
+                        '#' => out.push_str("%23"),
+                        _ => out.push(c),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Audio payload with exactly one representation, enforced. `B64` is the lossless common
 /// denominator across upstreams; `Bytes` is a raw binary response body.
 #[derive(Debug, Clone, PartialEq)]

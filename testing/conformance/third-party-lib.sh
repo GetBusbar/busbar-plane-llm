@@ -76,13 +76,15 @@ tp_wait_http() { # tp_wait_http <url> <seconds> [<container>]: any HTTP status c
   # With <container>, a container that is no longer running (it exited, or --rm removed it) fails at once: waiting out
   # the timeout for a listener that cannot come up only burns the job (plane-llm 38522: every suite waited 60 s on an
   # engine that had refused its config and exited).
-  local i st
-  for i in $(seq 1 "$2"); do
+  local deadline=$((SECONDS + $2)) remaining st
+  while (( (remaining = deadline - SECONDS) > 0 )); do
     if [ -n "${3:-}" ]; then
-      st=$(docker inspect -f "{{.State.Running}}" "$3" 2> /dev/null || true)
+      st=$(timeout "$remaining" docker inspect -f "{{.State.Running}}" "$3" 2> /dev/null || true)
       [ "$st" = true ] || { echo "third-party: container $3 is not running (${st:-gone}); not waiting for $1" >&2; return 1; }
     fi
-    [ "$(curl -s -o /dev/null -w '%{http_code}' "$1" || true)" != 000 ] && return 0
+    (( SECONDS < deadline )) || break
+    if curl -s --connect-timeout 1 --max-time 1 -o /dev/null "$1"; then return 0; fi
+    (( SECONDS < deadline )) || break
     sleep 1
   done
   return 1
@@ -268,8 +270,12 @@ tp_control_state() { # tp_control_state <passed> <failed> <total> of the control
   if [ "$1" -gt 0 ] && [ "$2" -eq 0 ] && [ "$3" -gt 0 ]; then echo pass; else echo fail; fi
 }
 
-tp_negative_state() { # tp_negative_state <passed> <failed> <total> of the negative-control leg: graded-red | not-red (a peer answering 404 passes nothing)
-  if [ "$1" -eq 0 ] && [ "$2" -gt 0 ] && [ "$3" -gt 0 ]; then echo graded-red; else echo not-red; fi
+tp_negative_state() { # tp_negative_state <passed> <failed> <total> [<pytest sessions>]
+  if [ "$1" -eq 0 ] && [ "$2" -gt 0 ] && [ "$3" -gt 0 ] && [ "${4-1}" -gt 0 ]; then
+    echo graded-red
+  else
+    echo not-red
+  fi
 }
 
 tp_report() { # tp_report <suite name> <version> <commit> <passed> <failed> <skipped> <total> <control pass|fail|not-run> <negative graded-red|not-red|not-run>

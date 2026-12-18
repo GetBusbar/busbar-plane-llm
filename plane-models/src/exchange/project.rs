@@ -19,7 +19,9 @@
 )]
 
 use crate::codec::proto_codec::RewriteOutcome;
-use crate::codec::registry::{MAX_COMPLETION_TOKENS_SENTINEL, PROTO_BEDROCK, PROTO_OPENAI};
+use crate::codec::registry::{
+    MAX_COMPLETION_TOKENS_SENTINEL, PROTO_BEDROCK, PROTO_OPENAI, PROTO_RESPONSES,
+};
 use crate::codec::wire::Raw;
 use crate::sdk::ir::facts::{ContentItem, IrFacts, Shape, Slot};
 use crate::sdk::operation::OpVerb;
@@ -78,9 +80,10 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
                     let complete = request.tools.is_empty()
                         && request.hosted_tools.is_empty()
                         && request.extra.keys().all(|key| {
-                            arrived.dialect == PROTO_OPENAI
+                            (arrived.dialect == PROTO_OPENAI
                                 && key == MAX_COMPLETION_TOKENS_SENTINEL
-                                && value.member(key).is_none()
+                                && value.member(key).is_none())
+                                || (arrived.dialect == PROTO_RESPONSES && key == "model")
                         })
                         && request
                             .system
@@ -94,7 +97,8 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
                             .grammar()
                             .request_blocks
                             .iter()
-                            .all(|g| g.unmodelled(value).is_empty());
+                            .all(|g| g.unmodelled(value).is_empty())
+                        && !has_unmodelled_responses_input(arrived.dialect, value);
                     (
                         Box::new(request.facts_snapshot()) as Box<dyn IrFacts + Send + Sync>,
                         complete,
@@ -113,6 +117,49 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
     };
     read.map(|facts| Some((facts, false)))
         .map_err(|_| Unreadable)
+}
+
+/// Whether a Responses request carries any `input[]` item outside the item types and roles
+/// normalized into IR (for example `item_reference`, `custom_tool_call_output`,
+/// `local_shell_call_output`, `shell_call_output`, `computer_call_output`, or
+/// `mcp_approval_response`). Such items are relayed verbatim and must mark `text_complete = false`.
+fn has_unmodelled_responses_input(dialect: &str, value: Raw<'_>) -> bool {
+    if dialect != PROTO_RESPONSES {
+        return false;
+    }
+    let Some(input) = value.member("input") else {
+        return false;
+    };
+    if !input.is_array() {
+        return false;
+    }
+    input.elems().any(|item| {
+        if !item.is_object() {
+            return true;
+        }
+        let [ty, role] = item.pick(["type", "role"]);
+        match ty {
+            Some(ty) => match ty.str() {
+                Some(t) if t.is("message") => !role.and_then(Raw::str).is_some_and(|r| {
+                    r.is("user") || r.is("assistant") || r.is("system") || r.is("developer")
+                }),
+                Some(t)
+                    if t.is("input_text")
+                        || t.is("input_image")
+                        || t.is("output_text")
+                        || t.is("function_call")
+                        || t.is("function_call_output")
+                        || t.is("reasoning") =>
+                {
+                    false
+                }
+                _ => true,
+            },
+            None => !role.and_then(Raw::str).is_some_and(|r| {
+                r.is("user") || r.is("assistant") || r.is("system") || r.is("developer")
+            }),
+        }
+    })
 }
 
 /// Append one borrowed piece to its final prompt string. An empty first piece still counts

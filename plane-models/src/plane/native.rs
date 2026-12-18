@@ -1436,16 +1436,7 @@ impl Native {
         if flags & plane::P_HEAD != 0 {
             let head = super::head_of(bytes)?;
             self.status = head.status;
-            self.fields = head
-                .fields
-                .iter()
-                .filter(|(n, _)| {
-                    !n.eq_ignore_ascii_case("content-length")
-                        && !n.eq_ignore_ascii_case("transfer-encoding")
-                        && !n.eq_ignore_ascii_case("connection")
-                })
-                .map(|(n, v)| ((*n).to_owned(), v.to_vec()))
-                .collect();
+            self.fields = filter_native_response_headers(&head.fields);
             if !(200..300).contains(&self.status) {
                 // A provider error is the provider's own answer, read whole.
                 self.stream = None;
@@ -1503,6 +1494,21 @@ impl Native {
                 }
             }
             return self.answer(out, &rendered);
+        }
+        let mismatch = self.create.is_none()
+            && !matches!(self.op, Operation::Delete { .. })
+            && self
+                .record
+                .as_ref()
+                .map(|r| r.id.as_str())
+                .filter(|id| !id.is_empty())
+                .zip(response_interaction_id(&rendered.body))
+                .is_some_and(|(expected, returned)| {
+                    returned != expected || !interactions::valid_id(&returned)
+                });
+        if mismatch {
+            put_unread(out)?;
+            return self.interrupted(h, out, "provider response interaction identity mismatch");
         }
         // The client's answer opens under this success status: the request fee, once, in this answer.
         self.put_fee(out, rendered.status)?;
@@ -1900,6 +1906,33 @@ impl Native {
     pub fn end(self, _h: Ctx<'_>, _out: &mut Out<'_, '_>) -> Result<(), Fail> {
         Ok(())
     }
+}
+
+fn filter_native_response_headers(fields: &[(&str, &[u8])]) -> Vec<(String, Vec<u8>)> {
+    fields
+        .iter()
+        .filter(|(n, _)| {
+            !n.eq_ignore_ascii_case("content-length")
+                && !n.eq_ignore_ascii_case("transfer-encoding")
+                && !n.eq_ignore_ascii_case("connection")
+                && !crate::exchange::reply::wire::governed_response(
+                    crate::codec::registry::INTERACTIONS_DIALECT,
+                    n,
+                )
+        })
+        .map(|(n, v)| ((*n).to_owned(), v.to_vec()))
+        .collect()
+}
+
+fn response_interaction_id(body: &[u8]) -> Option<String> {
+    let root = crate::codec::wire::document(body).ok()?;
+    let [event_type, interaction, id] = root.pick(["event_type", "interaction", "id"]);
+    let target = if event_type.is_some() {
+        interaction.and_then(|obj| obj.member("id"))
+    } else {
+        id
+    };
+    target.and_then(|v| v.str()).map(|s| s.decode())
 }
 
 fn append(target: &mut Vec<u8>, bytes: &[u8]) -> Result<(), &'static str> {

@@ -247,7 +247,7 @@ pub trait TranslateCodec: OperationHandler {
                 let usage = ir.billing();
                 ir.fill_response_model_if_absent(lane_model);
                 if let Some(doc) = ingress_request_body {
-                    ir.apply_request_echo_doc(doc);
+                    ir.apply_request_echo_doc(ingress_protocol, doc);
                 }
                 if !same_protocol && ir.prepare_for_ingress(ingress_protocol, now).is_err() {
                     return Ok((usage, TranslatedResponse::Untranslatable));
@@ -301,7 +301,7 @@ pub(crate) fn write_response_ir(
     let usage = ir.billing();
     ir.fill_response_model_if_absent(lane_model);
     if let Some(doc) = ingress_request_body {
-        ir.apply_request_echo_doc(doc);
+        ir.apply_request_echo_doc(ingress_protocol, doc);
     }
     ir.apply_translate_cap(translate_cap);
     if !same_protocol && ir.prepare_for_ingress(ingress_protocol, now).is_err() {

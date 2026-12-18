@@ -500,8 +500,12 @@ impl IrHandle for ChatRespHandle {
         Ok(())
     }
 
-    fn apply_request_echo(&mut self, ingress_request_body: &busbar_plugin_sdk::json::Value) {
-        self.0.request_echo = crate::codec::json::legacy::from_contract(ingress_request_body);
+    fn apply_request_echo_doc(
+        &mut self,
+        _ingress_protocol: &str,
+        request: crate::codec::proto_codec::Doc<'_>,
+    ) {
+        self.0.request_echo = request.tree().cloned();
     }
     /// Fill-only: names `model` (the name the caller sent, on a cross-protocol answer) when the far
     /// end's answer named none or an empty one. A model the far end reports is never overwritten.

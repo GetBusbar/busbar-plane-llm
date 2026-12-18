@@ -132,7 +132,10 @@ pub(crate) use bedrock::gemini_stream::GeminiStream as BedrockGeminiStream;
 pub(crate) use bedrock::redacted_stream::{RedactedStream, RedactedStreamError};
 pub(crate) const BEDROCK_METADATA_EVENT: &str = bedrock::ET_METADATA;
 pub(crate) use cohere::CohereStreamCitations;
-pub(crate) use gemini::handler::{BATCH_EMBED_CONTENTS_ACTION, EMBED_CONTENT_ACTION};
+pub(crate) use gemini::handler::{
+    prepare_speech_response as prepare_gemini_speech, BATCH_EMBED_CONTENTS_ACTION,
+    EMBED_CONTENT_ACTION,
+};
 pub(crate) use gemini::{
     observe_native_stream_usage, prepare_validated_tool_choice, stream_field, StreamFailure,
     StreamField, StreamUsage,

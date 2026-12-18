@@ -47,6 +47,7 @@ pub enum EmbeddingsOrigin {
     Other,
     Gemini {
         mixed_task_types: bool,
+        mixed_dimensions: bool,
     },
     Cohere {
         invalid_encoding: bool,
@@ -157,9 +158,8 @@ pub struct EmbeddingsResp {
     pub object_kind: Option<String>,
     pub embeddings: Vec<EmbeddingItem>,
     pub input_echo: Option<Vec<String>>,
-    /// Original Gemini `:batchEmbedContents` request count. The response must contain one
-    /// embedding per request, in request order.
-    pub gemini_batch_count: Option<usize>,
+    /// Caller batch size. Each input must receive one embedding in request order.
+    pub batch_count: Option<usize>,
     pub usage: Option<TokenUsage>,
     /// The source's stated token total, independent of its itemized prompt.
     pub stated_token_total: crate::codec::ir::StatedTokenTotal,

@@ -105,6 +105,22 @@ fn tool(
     Ok(())
 }
 
+fn flush_step(
+    ir: &mut IrRequest,
+    role: IrRole,
+    blocks: &mut Vec<IrBlock>,
+    results: &mut Vec<IrBlock>,
+) {
+    for (role, content) in [(role, blocks), (IrRole::Tool, results)] {
+        if !content.is_empty() {
+            ir.messages.push(IrMessage {
+                role,
+                content: std::mem::take(content),
+            });
+        }
+    }
+}
+
 pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
     let obj = body
         .as_object()
@@ -220,7 +236,11 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
                 ty if role == IrRole::Assistant && ty.starts_with("tool-") => {
                     tool(part, &ty[5..], &mut blocks, &mut results)?
                 }
-                "step-start" => (),
+                "step-start" => {
+                    if role == IrRole::Assistant {
+                        flush_step(&mut ir, role, &mut blocks, &mut results);
+                    }
+                }
                 ty if ty.starts_with("source-") || ty.starts_with("data-") => {
                     dropped(format!("messages[].parts[].{ty}"))
                 }
@@ -229,17 +249,8 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
         }
         if role == IrRole::System {
             fold(&mut ir, IrSystemRole::System, blocks);
-        } else if !blocks.is_empty() {
-            ir.messages.push(IrMessage {
-                role,
-                content: blocks,
-            });
-        }
-        if !results.is_empty() {
-            ir.messages.push(IrMessage {
-                role: IrRole::Tool,
-                content: results,
-            });
+        } else {
+            flush_step(&mut ir, role, &mut blocks, &mut results);
         }
     }
     Ok(ir)

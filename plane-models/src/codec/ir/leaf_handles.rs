@@ -115,10 +115,16 @@ macro_rules! leaf_handles {
         }
     };
     (@response_echo TranscriptionRespHandle) => {
-        fn apply_request_echo(&mut self, request: &busbar_plugin_sdk::json::Value) {
-            use busbar_plugin_sdk::json::JsonValueTrait as _;
-            if let Some(format) = request.get("response_format").and_then(|f| f.as_str()) {
-                format.clone_into(self.0.response_format.get_or_insert_with(String::new));
+        fn apply_request_echo_doc(
+            &mut self,
+            _protocol: &str,
+            request: crate::codec::proto_codec::Doc<'_>,
+        ) {
+            if let Some(format) = request.raw()
+                .member(crate::codec::keys::RESPONSE_FORMAT)
+                .and_then(|f| f.str())
+            {
+                self.0.response_format = Some(format.decode());
             }
         }
     };
@@ -132,18 +138,33 @@ macro_rules! leaf_handles {
         None
     };
     (@response_echo EmbeddingsRespHandle) => {
-        fn apply_request_echo(&mut self, request: &busbar_plugin_sdk::json::Value) {
-            use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _};
-            self.0.gemini_batch_count = request
-                .get(crate::codec::keys::REQUESTS)
-                .and_then(|r| r.as_array())
-                .map(|requests| requests.len());
+        fn apply_request_echo_doc(
+            &mut self,
+            protocol: &str,
+            request: crate::codec::proto_codec::Doc<'_>,
+        ) {
+            use crate::codec::registry::{PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI};
+            let key = match protocol {
+                PROTO_GEMINI => crate::codec::keys::REQUESTS,
+                PROTO_OPENAI => crate::codec::keys::INPUT,
+                PROTO_COHERE => "texts",
+                _ => return,
+            };
+            self.0.batch_count = request.raw().member(key)
+                .filter(|inputs| inputs.is_array())
+                .map(|inputs| inputs.elems().count());
         }
     };
     (@response_echo $other:ident) => {};
     // CreateEmbeddingResponse requires `model`: a far end whose answer names none (Bedrock Titan,
     // Cohere, Gemini) is answered under the name the caller sent, as a chat answer is.
     (@response_fill EmbeddingsRespHandle) => {
+        fn prepare_for_ingress(&mut self, _protocol: &str, _now_epoch: u64) -> Result<(), &'static str> {
+            if self.0.batch_count.is_some_and(|n| n != self.0.embeddings.len()) {
+                return Err("embedding count does not match request");
+            }
+            Ok(())
+        }
         fn fill_response_model_if_absent(&mut self, model: &str) {
             if !model.is_empty() && self.0.model.as_deref().is_none_or(str::is_empty) {
                 self.0.model = Some(model.to_string());
@@ -156,6 +177,14 @@ macro_rules! leaf_handles {
         fn prepare_for_ingress(&mut self, _ingress_protocol: &str, now_epoch: u64) -> Result<(), &'static str> {
             if self.0.created.is_none() {
                 self.0.created = Some(now_epoch);
+            }
+            Ok(())
+        }
+    };
+    (@response_fill SpeechRespHandle) => {
+        fn prepare_for_ingress(&mut self, protocol: &str, _now_epoch: u64) -> Result<(), &'static str> {
+            if protocol == crate::codec::registry::PROTO_GEMINI {
+                crate::codec::registry::prepare_gemini_speech(&mut self.0);
             }
             Ok(())
         }
@@ -186,7 +215,28 @@ macro_rules! leaf_handles {
             transcription_refusal(&self.0, target).map_or(Ok(()), Err)
         }
     };
+    (@representable SpeechReqHandle) => {
+        fn egress_representable(&self, target: &str) -> Result<(), String> {
+            if target == crate::codec::registry::PROTO_OPENAI && !self.0.speakers.is_empty() {
+                return Err("OpenAI speech accepts only a single voice".into());
+            }
+            Ok(())
+        }
+    };
+    (@representable RerankReqHandle) => {
+        fn egress_representable(&self, target: &str) -> Result<(), String> {
+            if target == crate::codec::registry::PROTO_BEDROCK && self.0.max_tokens_per_doc.is_some() {
+                return Err("Bedrock rerank cannot represent max_tokens_per_doc".into());
+            }
+            Ok(())
+        }
+    };
     (@representable $other:ident) => {};
+    (@prepare_model EmbeddingsReqHandle, $ir:expr, $proto:ident, $model:ident) => {
+        if $proto == crate::codec::registry::PROTO_GEMINI {
+            $model.clone_into(&mut $ir.model);
+        }
+    };
     (@prepare_model TranscriptionReqHandle, $ir:expr, $proto:ident, $model:ident) => {
         // OpenAI transcription writes multipart, whose model cannot be stamped as JSON later.
         if crate::codec::registry::multipart_transcription($proto) {
@@ -242,10 +292,24 @@ macro_rules! leaf_handles {
 fn embeddings_representable(request: &EmbeddingsReq, target: &str) -> Result<(), String> {
     use crate::codec::registry::{PROTO_BEDROCK, PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI};
 
+    let super::embeddings::EmbInput::Text(texts) = &request.input;
+    if target == PROTO_BEDROCK && texts.len() != 1 {
+        return Err("Bedrock Titan embeddings require exactly one input".into());
+    }
     match (request.origin, target) {
         (
             EmbeddingsOrigin::Gemini {
+                mixed_dimensions: true,
+                ..
+            },
+            PROTO_OPENAI | PROTO_COHERE,
+        ) => Err(format!(
+            "{target} accepts one output dimensionality for the entire Gemini embeddings batch"
+        )),
+        (
+            EmbeddingsOrigin::Gemini {
                 mixed_task_types: true,
+                ..
             },
             PROTO_COHERE,
         ) => Err("Cohere accepts one input_type for the entire Gemini embeddings batch".into()),

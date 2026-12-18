@@ -561,6 +561,14 @@ leaf_op! {
     OpenAiSpeech: super::VENDOR_NAME,
     SpeechReqHandle = read_speech_request,
     SpeechRespHandle = read_speech_response;
+    // PCM samples that happen to parse as JSON must still reach the caller byte for byte.
+    fn read_response_doc(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
+    ) -> Result<Box<dyn crate::sdk::ir::handle::IrHandle>, CodecError> {
+        self.read_response(host, answer.bytes())
+    }
 }
 
 /// The OpenAI speech (TTS) request, borrowed from the IR (members in the wire's key order).
@@ -1379,10 +1387,15 @@ pub fn read_embeddings_response(
         .iter()
         .enumerate()
         .map(|(idx, d)| {
-            let index = d
-                .get(keys::INDEX)
-                .and_then(Value::as_u64)
-                .unwrap_or(idx as u64) as usize;
+            let index = match d.get(keys::INDEX) {
+                None => idx,
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        CodecError::Malformed("invalid OpenAI embedding index".into())
+                    })?,
+            };
             let mut item = EmbeddingItem {
                 index,
                 ..Default::default()
