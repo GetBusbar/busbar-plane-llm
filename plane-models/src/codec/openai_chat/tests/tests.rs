@@ -3815,6 +3815,48 @@ fn suppress_same_proto_frame_fires_without_object_field() {
     );
 }
 
+#[test]
+fn same_proto_prefilter_parity_for_plain_and_escaped_chunks() {
+    use super::super::proto_codec::{ProtocolReader as _, StreamFraming as _};
+
+    let framing = OpenAiStreamFraming::default();
+    let plain = br#"{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}"#;
+    assert!(reader::chat_frame_is_plain(plain));
+    assert!(!OpenAiReader.same_proto_reads("", plain));
+    assert_eq!(framing.same_proto_edit(plain), SameProtoEdit::Keep);
+
+    let plain_usage_null = br#"{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason": null}],"usage" : null}"#;
+    assert!(reader::chat_frame_is_plain(plain_usage_null));
+    assert!(!OpenAiReader.same_proto_reads("", plain_usage_null));
+    assert_eq!(
+        framing.same_proto_edit(plain_usage_null),
+        SameProtoEdit::StripUsage
+    );
+
+    let finish = br#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+    assert!(!reader::chat_frame_is_plain(finish));
+    assert!(OpenAiReader.same_proto_reads("", finish));
+    assert_eq!(framing.same_proto_edit(finish), SameProtoEdit::Keep);
+
+    let usage_trailer = br#"{"id":"c1","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
+    assert!(!reader::chat_frame_is_plain(usage_trailer));
+    assert!(OpenAiReader.same_proto_reads("", usage_trailer));
+    assert_eq!(framing.same_proto_edit(usage_trailer), SameProtoEdit::Drop);
+
+    let err_chunk = br#"{"error":{"message":"boom","type":"server_error"}}"#;
+    assert!(!reader::chat_frame_is_plain(err_chunk));
+    assert!(OpenAiReader.same_proto_reads("", err_chunk));
+
+    let escaped_usage = br#"{"choices":[],"\u0075sage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+    assert!(!reader::chat_frame_is_plain(escaped_usage));
+    assert!(OpenAiReader.same_proto_reads("", escaped_usage));
+    assert_eq!(framing.same_proto_edit(escaped_usage), SameProtoEdit::Drop);
+
+    let escaped_finish = br#"{"choices":[{"index":0,"delta":{},"finish_\u0072eason":"length"}]}"#;
+    assert!(!reader::chat_frame_is_plain(escaped_finish));
+    assert!(OpenAiReader.same_proto_reads("", escaped_finish));
+}
+
 /// 0-based streaming tool_calls index (unit): `remap_tool_call_index` rewrites the
 /// writer's raw IR-block index onto a 0-based per-call ordinal.
 #[test]
