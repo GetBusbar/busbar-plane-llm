@@ -959,7 +959,7 @@ impl Relay {
             let usage = self.streamed_usage(host);
             if let Some((reason, keep_usage)) = self
                 .translate
-                .as_mut()
+                .as_deref_mut()
                 .and_then(StreamTranslate::terminal_fault_for_cut)
             {
                 return Cut {
@@ -1187,7 +1187,7 @@ impl Relay {
             && self.ingress == PROTO_GEMINI
             && self
                 .root_usage
-                .as_ref()
+                .as_deref()
                 .is_some_and(root_usage::RootUsage::ambiguous_gemini_usage)
     }
 
@@ -1199,7 +1199,7 @@ impl Relay {
             || self.nonstream_buf_truncated
             || !self
                 .root_usage
-                .as_ref()
+                .as_deref()
                 .is_some_and(root_usage::RootUsage::stopped)
         {
             return false;
@@ -1406,7 +1406,7 @@ impl Relay {
         if self.image_usage
             && self
                 .root_usage
-                .as_ref()
+                .as_deref()
                 .is_some_and(root_usage::RootUsage::usage_metadata_seen)
         {
             crate::codec::registry::note_unbilled_image_metadata(self.ingress);
