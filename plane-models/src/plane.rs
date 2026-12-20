@@ -1614,15 +1614,12 @@ fn collect_usage_rows(units: &Units) -> (UsageRows, bool) {
     // stated with LEDGER_UNREAD, never as an estimate or a floor.
     let mut rows = UsageRows::new();
     if let Some(exact) = &units.exact_counts {
-        let classes = TOKEN_CLASSES.iter().copied().chain(
-            crate::codec::ir::open_class::OPEN_CLASSES
-                .iter()
-                .map(|(name, _)| *name),
-        );
-        for class in classes {
+        let mut matched = 0usize;
+        for &class in &TOKEN_CLASSES {
             let Some(count) = exact.get(class) else {
                 continue;
             };
+            matched += 1;
             match u64::try_from(count.micros()) {
                 Ok(total_micros) if count.fits_a_64_bit_column() => {
                     rows.push(UsageRow {
@@ -1633,6 +1630,25 @@ fn collect_usage_rows(units: &Units) -> (UsageRows, bool) {
                 _ => {
                     refused = true;
                     tracing::warn!(class, "usage count REFUSED at declared store range");
+                }
+            }
+        }
+        if matched < exact.len() {
+            for &(class, _) in crate::codec::ir::open_class::OPEN_CLASSES {
+                let Some(count) = exact.get(class) else {
+                    continue;
+                };
+                match u64::try_from(count.micros()) {
+                    Ok(total_micros) if count.fits_a_64_bit_column() => {
+                        rows.push(UsageRow {
+                            class,
+                            total_micros,
+                        });
+                    }
+                    _ => {
+                        refused = true;
+                        tracing::warn!(class, "usage count REFUSED at declared store range");
+                    }
                 }
             }
         }
@@ -1666,16 +1682,25 @@ fn collect_usage_rows(units: &Units) -> (UsageRows, bool) {
 /// Whether `units` yields at least one valid LEDGER row without allocating.
 fn units_have_any_row(units: &Units) -> bool {
     if let Some(exact) = &units.exact_counts {
-        let mut classes = TOKEN_CLASSES.iter().copied().chain(
-            crate::codec::ir::open_class::OPEN_CLASSES
+        let mut matched = 0usize;
+        for &class in &TOKEN_CLASSES {
+            if let Some(c) = exact.get(class) {
+                matched += 1;
+                if u64::try_from(c.micros()).is_ok() && c.fits_a_64_bit_column() {
+                    return true;
+                }
+            }
+        }
+        if matched < exact.len() {
+            return crate::codec::ir::open_class::OPEN_CLASSES
                 .iter()
-                .map(|(name, _)| *name),
-        );
-        return classes.any(|class| {
-            exact
-                .get(class)
-                .is_some_and(|c| u64::try_from(c.micros()).is_ok() && c.fits_a_64_bit_column())
-        });
+                .any(|&(class, _)| {
+                    exact.get(class).is_some_and(|c| {
+                        u64::try_from(c.micros()).is_ok() && c.fits_a_64_bit_column()
+                    })
+                });
+        }
+        return false;
     }
     let tokens = [
         units.tokens_in,

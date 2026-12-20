@@ -132,7 +132,7 @@ pub struct Relay {
     openai_embeddings: bool,
     meter: bool,
     translate_cap: usize,
-    translate: Option<StreamTranslate>,
+    translate: Option<Box<StreamTranslate>>,
     json_array: Option<Box<dyn ArrayStreamFramer>>,
     nonstream_buf: Vec<u8>,
     nonstream_buf_truncated: bool,
@@ -144,16 +144,16 @@ pub struct Relay {
     root_depth: RootDepth,
     defer_nonstream: bool,
     root_usage_enabled: bool,
-    root_usage: Option<root_usage::RootUsage>,
+    root_usage: Option<Box<root_usage::RootUsage>>,
     probe_gemini_array: bool,
     native_array: Option<Box<GeminiArray>>,
     stop_scan_enabled: bool,
-    stop_scan: Option<StopKeyScanner>,
+    stop_scan: Option<Box<StopKeyScanner>>,
     upstream_failed: bool,
     first_byte: bool,
     /// The translator's usage as [`Relay::streamed_usage_update`] last reported it, so a piece that
     /// moved no count re-derives nothing.
-    reported_usage: Option<crate::codec::ir::IrUsage>,
+    reported_usage: Option<Box<crate::codec::ir::IrUsage>>,
 }
 
 impl std::fmt::Debug for Relay {
@@ -284,7 +284,7 @@ impl Relay {
         // needs them. Unmetered whole answers do not buffer `nonstream_buf`, so `stop_scan` runs
         // eagerly there.
         let stop_scan = if !root_usage_enabled {
-            stop_key.and_then(StopKeyScanner::new)
+            stop_key.and_then(StopKeyScanner::new).map(Box::new)
         } else {
             None
         };
@@ -302,7 +302,7 @@ impl Relay {
             openai_embeddings: false,
             meter,
             translate_cap,
-            translate,
+            translate: translate.map(Box::new),
             json_array,
             nonstream_buf: Vec::new(),
             nonstream_buf_truncated: false,
@@ -336,9 +336,9 @@ impl Relay {
         if self.root_usage.is_none() {
             let mut scan = self.new_root_usage();
             scan.feed(&self.nonstream_buf);
-            self.root_usage = Some(scan);
+            self.root_usage = Some(Box::new(scan));
         }
-        self.root_usage.as_mut()
+        self.root_usage.as_deref_mut()
     }
 
     fn ensure_stop_scan(&mut self) -> Option<&mut StopKeyScanner> {
@@ -351,9 +351,9 @@ impl Relay {
                     .flatten()
                     .and_then(StopKeyScanner::new)?;
             scan.feed(&self.nonstream_buf);
-            self.stop_scan = Some(scan);
+            self.stop_scan = Some(Box::new(scan));
         }
-        self.stop_scan.as_mut()
+        self.stop_scan.as_deref_mut()
     }
 
     /// Hand the stream's translator the request id the caller's head states, so a terminal error
@@ -852,7 +852,7 @@ impl Relay {
                 (Some(Billing::Tokens(tokens)), recovered) => {
                     let projected = || {
                         self.root_usage
-                            .as_ref()
+                            .as_deref()
                             .and_then(root_usage::RootUsage::finish)
                             .is_some_and(|root| self.reports_usage(&root))
                     };
@@ -1088,7 +1088,7 @@ impl Relay {
             return None;
         }
         self.root_usage
-            .as_ref()
+            .as_deref()
             .and_then(root_usage::RootUsage::finish)
             .and_then(|body| {
                 if self.image_op_reads_usage() || self.openai_embeddings {
@@ -1125,10 +1125,10 @@ impl Relay {
         } else {
             return self.streamed_usage_nonstream(host);
         };
-        if now == self.reported_usage.as_ref() {
+        if now == self.reported_usage.as_deref() {
             return None;
         }
-        self.reported_usage = now.cloned();
+        self.reported_usage = now.cloned().map(Box::new);
         now.map(crate::codec::ir::IrUsage::to_token_usage)
     }
 
