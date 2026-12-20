@@ -671,26 +671,31 @@ fn counted_answer_dom() {
 /// SR5 ASK-1: a dialect whose reader reads the answer where it lies
 /// ([`crate::codec::registry::reads_response_in_place`]: every chat dialect) is read so, with no
 /// shared tree and no copy of the answer; any other dialect reads it through the shared tree.
+#[cfg(test)]
 pub(crate) fn inspect_response_usage(
     host: &dyn crate::codec::cells::CodecHost,
     ingress_protocol: &str,
     body: &[u8],
     observe_ir: impl FnOnce(&IrResponse),
 ) -> Inspection {
-    inspect_response_usage_inner(false, host, ingress_protocol, body, None, observe_ir)
+    inspect_response_usage_inner(false, true, host, ingress_protocol, body, None, observe_ir)
 }
 
-/// [`inspect_response_usage`] when the caller has already validated `body` with
+/// Validate a chat response when the caller has already validated `body` with
 /// [`crate::codec::wire::scan::valid_span`], avoiding a second full scan of the response JSON.
+/// When `needs_ir` is `false`, dialects with a specialized single-pass usage extractor skip
+/// decoding the full [`IrResponse`] while preserving exact validation and billing parity.
 pub(crate) fn inspect_response_usage_validated(
     host: &dyn crate::codec::cells::CodecHost,
     ingress_protocol: &str,
     body: &[u8],
     validated_span: Option<(usize, usize)>,
+    needs_ir: bool,
     observe_ir: impl FnOnce(&IrResponse),
 ) -> Inspection {
     inspect_response_usage_inner(
         false,
+        needs_ir,
         host,
         ingress_protocol,
         body,
@@ -699,15 +704,15 @@ pub(crate) fn inspect_response_usage_validated(
     )
 }
 
-/// What [`inspect_response_usage`] found: the far end reported a failure, the tap's usage (or its
-/// fault), and the dialect's reader refused the body.
+/// What [`inspect_response_usage_validated`] found: the far end reported a failure, the tap's
+/// usage (or its fault), and the dialect's reader refused the body.
 pub(crate) type Inspection = (
     bool,
     Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault>,
     bool,
 );
 
-/// [`inspect_response_usage`], or with `dom` the tree read every dialect took before SR5 ASK-1: the
+/// [`inspect_response_usage_validated`], or with `dom` the tree read every dialect took before SR5 ASK-1: the
 /// whole answer parsed into the shared tree and handed to the dialect's tree reader (which, for a
 /// reader that reads documents, writes it back to bytes). Production passes `false`; `true` is the
 /// reference the differential fuzz (`fuzzing::usage_dom`) and its seeded test compare against.
@@ -718,17 +723,27 @@ pub(crate) fn inspect_response_usage_with(
     body: &[u8],
     observe_ir: impl FnOnce(&IrResponse),
 ) -> Inspection {
-    inspect_response_usage_inner(dom, host, ingress_protocol, body, None, observe_ir)
+    inspect_response_usage_inner(dom, true, host, ingress_protocol, body, None, observe_ir)
 }
 
 fn inspect_response_usage_inner(
     dom: bool,
+    needs_ir: bool,
     host: &dyn crate::codec::cells::CodecHost,
     ingress_protocol: &str,
     body: &[u8],
     validated_span: Option<(usize, usize)>,
     observe_ir: impl FnOnce(&IrResponse),
 ) -> Inspection {
+    if !dom && !needs_ir {
+        if let Some(fast) = crate::codec::registry::inspect_response_usage_fast(
+            ingress_protocol,
+            body,
+            validated_span,
+        ) {
+            return fast;
+        }
+    }
     let mut reported_failure = false;
     let mut refused = false;
     let tapped = (|| {
@@ -873,7 +888,7 @@ impl OperationHandler for ChatOperation {
         body: &[u8],
     ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
-        inspect_response_usage(host, ingress_protocol, body, |_| {}).1
+        inspect_response_usage_validated(host, ingress_protocol, body, None, false, |_| {}).1
     }
 
     fn recover_response_billing(

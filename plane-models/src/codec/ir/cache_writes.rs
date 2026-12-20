@@ -14,8 +14,8 @@ use crate::codec::ir::{
     IrUsage, OpenAiCacheEvidence, OpenAiCacheRead, OpenAiCacheWrites, OpenAiPromptRefusalScope,
     OpenAiPromptReport,
 };
+use crate::codec::wire::{Json, Kind};
 use busbar_plugin_sdk::count::Count;
-use serde_json::Value;
 
 /// Where one OpenAI dialect spells its cache slices, and how its refusals name it.
 pub(crate) struct CacheWriteSlices {
@@ -34,18 +34,22 @@ const TTL_PROOF_REFUSAL: &str =
 const OVER_TOTAL_REFUSAL: &str = "OpenAI cached + cache-write tokens exceed the prompt total";
 const PARTITION_REFUSAL: &str = "OpenAI cache write partition is missing, invalid, or inconsistent";
 
-pub(crate) fn normalize(slices: &CacheWriteSlices, wire: Option<&Value>, usage: &mut IrUsage) {
+pub(crate) fn normalize<'a, J: Json<'a>>(
+    slices: &CacheWriteSlices,
+    wire: Option<J>,
+    usage: &mut IrUsage,
+) {
     use OpenAiPromptRefusalScope as Scope;
 
     let total = exact_count_opt(wire, slices.total);
     usage.detail.openai_prompt = match &total {
         Ok(Some(count)) => OpenAiPromptReport::Inclusive(Some(*count)),
         Err(_) => OpenAiPromptReport::Inclusive(None),
-        Ok(None) if wire.is_some_and(Value::is_object) => OpenAiPromptReport::Sparse,
+        Ok(None) if wire.is_some_and(|v| v.kind() == Kind::Object) => OpenAiPromptReport::Sparse,
         Ok(None) => return,
     };
-    let details = wire.and_then(|v| v.get(slices.details));
-    let split = details.and_then(|d| d.get("cache_write_tokens_details"));
+    let details = wire.and_then(|v| v.member(slices.details));
+    let split = details.and_then(|d| d.member("cache_write_tokens_details"));
     let reads = exact_count_opt(details, "cached_tokens");
     let writes = exact_count_opt(details, "cache_write_tokens");
     let ttl_30m = exact_count_opt(split, "ttl_30m_tokens");
@@ -72,7 +76,8 @@ pub(crate) fn normalize(slices: &CacheWriteSlices, wire: Option<&Value>, usage: 
     let writes = if let Some(split) = split {
         match (writes, ttl_30m, ttl_12h) {
             (Ok(Some(aggregate)), Ok(Some(ttl_30m)), Ok(Some(ttl_12h)))
-                if split.is_object() && ttl_30m.checked_add(ttl_12h).ok() == Some(aggregate) =>
+                if split.kind() == Kind::Object
+                    && ttl_30m.checked_add(ttl_12h).ok() == Some(aggregate) =>
             {
                 OpenAiCacheWrites::Ttl {
                     aggregate,

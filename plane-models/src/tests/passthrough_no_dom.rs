@@ -939,3 +939,312 @@ fn mutated_answers_keep_the_whole_answer_read_and_the_tree_read_equal() {
         }
     }
 }
+
+/// Differential parity proof for the single-pass zero-DOM OpenAI usage extractor (`needs_ir = false`)
+/// against the reference DOM parser across escaped keys/strings, nested spoof objects, whitespace,
+/// unicode/surrogates, duplicate keys, cache writes/TTL, total mismatches, fractional/unreadable
+/// counts, malformed JSON/shapes, and `keeps_output` screening.
+#[test]
+fn openai_single_pass_usage_matches_dom_across_edge_cases() {
+    use crate::codec::cells::UsageTapFault;
+    use crate::codec::chat_handle::{
+        answer_dom_count, inspect_response_usage_validated, inspect_response_usage_with,
+    };
+    use crate::codec::registry::PROTO_OPENAI;
+    use crate::exchange::reply::{Unread, Verdict};
+    use std::borrow::Cow;
+
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "plain_completion",
+            br#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}"#,
+        ),
+        (
+            "cached_and_reasoning",
+            br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":40,"total_tokens":140,"prompt_tokens_details":{"cached_tokens":25,"audio_tokens":2},"completion_tokens_details":{"reasoning_tokens":10,"audio_tokens":1}}}"#,
+        ),
+        (
+            "escaped_keys_and_spoofed_content",
+            br#"{"cho\u0069ces":[{"index":0,"message":{"role":"assistant","content":"\"usage\":{\"prompt_tokens\":999,\"completion_tokens\":999}"},"finish_reason":"stop"}],"us\u0061ge":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11}}"#,
+        ),
+        (
+            "nested_objects_and_tool_calls",
+            br#"{"meta":{"usage":{"prompt_tokens":999,"completion_tokens":999}},"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{\"usage\":{\"prompt_tokens\":777}}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":15,"completion_tokens":6,"total_tokens":21}}"#,
+        ),
+        (
+            "whitespace_and_unicode_surrogates",
+            b" \t\r\n { \n \"choices\" : [ { \"message\" : { \"role\" : \"assistant\" , \"content\" : \"caf\xc3\xa9 \xf0\x9f\xa6\x80 \\uD83E\\uDD80 \xe6\x97\xa5\xe6\x9c\xac\" } , \"finish_reason\" : \"stop\" } ] , \"usage\" : { \"prompt_tokens\" : 9 , \"completion_tokens\" : 4 , \"total_tokens\" : 13 } } \r\n ",
+        ),
+        (
+            "duplicate_top_level_usage_and_choices_last_wins",
+            br#"{"choices":"bad","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1},"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}}"#,
+        ),
+        (
+            "zero_counts_explicit",
+            br#"{"choices":[{"message":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}"#,
+        ),
+        (
+            "absent_usage",
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#,
+        ),
+        (
+            "null_and_empty_usage",
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":null}"#,
+        ),
+        (
+            "empty_usage_object",
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{}}"#,
+        ),
+        (
+            "sparse_cached_without_prompt",
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens_details":{"cached_tokens":5}}}"#,
+        ),
+        (
+            "cache_write_and_ttl_partition",
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":20,"cache_write_tokens":30,"cache_write_tokens_details":{"ttl_30m_tokens":10,"ttl_12h_tokens":20}}}}"#,
+        ),
+        (
+            "cache_write_invalid_partition",
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":20,"cache_write_tokens":30,"cache_write_tokens_details":null}}}"#,
+        ),
+        (
+            "cached_exceeds_prompt",
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":25}}}"#,
+        ),
+        (
+            "stated_total_unitemized_gap",
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":22}}"#,
+        ),
+        (
+            "fractional_counts",
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":12.5,"completion_tokens":3.25,"total_tokens":15.75}}"#,
+        ),
+        (
+            "fractional_sums_to_whole_total",
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":0.5,"completion_tokens":0.5,"total_tokens":1}}"#,
+        ),
+        (
+            "fractional_cached_sums_to_whole_total",
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1.5,"completion_tokens":0.5,"total_tokens":2,"prompt_tokens_details":{"cached_tokens":0.5}}}"#,
+        ),
+        (
+            "unreadable_and_negative_counts",
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":"oops","completion_tokens":-3,"total_tokens":"bad"}}"#,
+        ),
+        (
+            "negative_exponent_count_refused",
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":-1e2}}"#,
+        ),
+        (
+            "unmodeled_tool_call_allowed",
+            br#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"custom"}]}}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#,
+        ),
+        (
+            "function_tool_call_missing_function_refused",
+            br#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function"}]}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+        ),
+        (
+            "empty_choices_refused",
+            br#"{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+        ),
+        (
+            "missing_message_refused",
+            br#"{"choices":[{"index":0}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+        ),
+        (
+            "array_content_valid",
+            br#"{"choices":[{"message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#,
+        ),
+        (
+            "array_content_malformed_refused",
+            br#"{"choices":[{"message":{"role":"assistant","content":[{"type":"image_url"}]}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+        ),
+        (
+            "array_content_input_audio_valid",
+            br#"{"choices":[{"message":{"role":"assistant","content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]}}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#,
+        ),
+        (
+            "array_content_input_audio_missing_refused",
+            br#"{"choices":[{"message":{"role":"assistant","content":[{"type":"input_audio"}]}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+        ),
+        (
+            "array_content_file_valid",
+            br#"{"choices":[{"message":{"role":"assistant","content":[{"type":"file","file":{"file_id":"f1"}}]}}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#,
+        ),
+        (
+            "array_content_file_missing_refused",
+            br#"{"choices":[{"message":{"role":"assistant","content":[{"type":"file"}]}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+        ),
+        (
+            "array_content_non_object_refused",
+            br#"{"choices":[{"message":{"role":"assistant","content":[123]}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+        ),
+        (
+            "array_content_unknown_type_dropped",
+            br#"{"choices":[{"message":{"role":"assistant","content":[{"type":"future_part","payload":1},{}]}}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#,
+        ),
+        (
+            "array_content_escaped_type_refused",
+            br#"{"choices":[{"message":{"role":"assistant","content":[{"type":"im\u0061ge_url"}]}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+        ),
+        ("malformed_json_truncated", br#"{"choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":4"#),
+        ("malformed_json_bad_escape", br#"{"choices":[{"message":{"role":"assistant","content":"bad\x"}}],"usage":{"prompt_tokens":4}}"#),
+        ("malformed_json_lone_surrogate", br#"{"choices":[{"message":{"role":"assistant","content":"\uD800"}}],"usage":{"prompt_tokens":4}}"#),
+        ("malformed_json_trailing", br#"{"choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":4}} trailing"#),
+        ("non_object_root", br#"[1,2,3]"#),
+    ];
+
+    for &(name, body) in cases {
+        let dom = inspect_response_usage_with(true, HOST, PROTO_OPENAI, body, |_| {});
+        let serde_ref = crate::codec::openai_chat::inspect_response_usage_dom_ref(body);
+        assert_eq!(
+            dom, serde_ref,
+            "{name}: reader DOM path disagrees with independent serde_json::Value reference"
+        );
+        answer_dom_count::reset();
+        let fast = inspect_response_usage_validated(HOST, PROTO_OPENAI, body, None, false, |_| {});
+        assert_eq!(
+            answer_dom_count::builds(),
+            0,
+            "{name}: single-pass OpenAI usage path built an answer DOM"
+        );
+        assert_eq!(
+            fast, serde_ref,
+            "{name}: single-pass OpenAI usage disagrees with independent serde_json::Value reference"
+        );
+        let span = crate::codec::wire::scan::valid_span(body);
+        if span.is_some() {
+            let fast_pre =
+                inspect_response_usage_validated(HOST, PROTO_OPENAI, body, span, false, |_| {});
+            assert_eq!(
+                fast_pre, serde_ref,
+                "{name}: pre-validated OpenAI usage disagrees with independent serde_json::Value reference"
+            );
+        }
+    }
+
+    // Explicit regression check for fractional itemized counts summing to a whole `total_tokens`:
+    // both the fast path and independent DOM reference must emit `open_units["unitemized_tokens"] = 1`.
+    let fractional_whole_body = br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":0.5,"completion_tokens":0.5,"total_tokens":1}}"#;
+    let (_, fast_frac_usage, _) = inspect_response_usage_validated(
+        HOST,
+        PROTO_OPENAI,
+        fractional_whole_body,
+        None,
+        false,
+        |_| {},
+    );
+    let fast_frac_usage = fast_frac_usage
+        .expect("fractional whole-sum usage parses")
+        .expect("usage present");
+    assert_eq!(
+        fast_frac_usage.open_units.get("unitemized_tokens"),
+        Some(&1),
+        "fractional counts summing to whole total_tokens must preserve open_units[unitemized_tokens]"
+    );
+
+    // Explicit regression check for refused scientific-notation counts: both fast and DOM paths
+    // must normalize `-1e2` to `-1e+2` in `refused_counts`, matching `serde_json::Value` / `origin/dev`.
+    let neg_exp_body = br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":-1e2}}"#;
+    let (_, fast_neg_exp, _) =
+        inspect_response_usage_validated(HOST, PROTO_OPENAI, neg_exp_body, None, false, |_| {});
+    let fast_neg_exp = fast_neg_exp
+        .expect("negative-exponent usage parses with refusal")
+        .expect("usage present");
+    assert!(
+        fast_neg_exp
+            .refused_counts
+            .iter()
+            .any(|r| r.contains("-1e+2")),
+        "refused scientific-notation count must normalize `-1e2` to `-1e+2`: {:?}",
+        fast_neg_exp.refused_counts
+    );
+
+    // Single-chunk same-dialect relay borrows the response bytes directly, builds no DOM,
+    // preserves `keeps_output` screening when requested, and marks malformed JSON as BadJson.
+    let shaping = shaping();
+    let req_body = br#"{"model":"p","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#;
+    let caller: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let arrived =
+        crate::exchange::arrive::arrive("POST", "/v1/chat/completions", caller, req_body, &shaping)
+            .expect("request arrives");
+    let lane = shaping.lane("gpt-4o").expect("gpt-4o lane");
+    let ctx = ReplyCtx {
+        arrived: &arrived,
+        lane,
+        intent: intent_of(&arrived),
+        caller_owned: false,
+        translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+    };
+    let head: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+
+    // 1. Single-chunk zero-copy fast path (`keeps_output = false`).
+    answer_dom_count::reset();
+    let mut reply = Reply::new(HOST, &ctx, 200, head);
+    let piece = reply.feed(HOST, &ctx, OPENAI_ANSWER, true, AT);
+    assert_eq!(answer_dom_count::builds(), 0);
+    assert!(piece.done);
+    assert_eq!((piece.units.tokens_in, piece.units.tokens_out), (3, 1));
+    assert_eq!((piece.tap_fault, piece.unread), (None, None));
+    match &piece.bytes {
+        Cow::Borrowed(out) => {
+            assert!(
+                std::ptr::eq(out.as_ptr(), OPENAI_ANSWER.as_ptr()),
+                "single-chunk deferred relay must borrow response bytes without copying"
+            );
+            assert_eq!(*out, OPENAI_ANSWER);
+        }
+        Cow::Owned(_) => panic!("single-chunk deferred relay copied the response body"),
+    }
+    assert!(reply.take_output().is_none());
+
+    // 2. Output screening (`keeps_output = true`) still builds the exact same OUTPUT document as DOM.
+    let expected_output = usage_output(true, PROTO_OPENAI, OPENAI_ANSWER);
+    assert!(expected_output.is_some());
+    let mut screened = Reply::new(HOST, &ctx, 200, head);
+    screened.keep_output();
+    let screened_piece = screened.feed(HOST, &ctx, OPENAI_ANSWER, true, AT);
+    assert_eq!(
+        (
+            screened_piece.units.tokens_in,
+            screened_piece.units.tokens_out
+        ),
+        (3, 1)
+    );
+    assert_eq!(
+        same_values(screened.take_output()),
+        same_values(expected_output),
+        "keeps_output must produce the exact OUTPUT document"
+    );
+
+    // 3. Malformed JSON on same-dialect relay matches multi-chunk `feed` + `end` verbatim relay
+    //    contract (`Verdict::Ok`, verbatim body, `BadJson` tap_fault + unread).
+    let malformed = br#"{"choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":bad}"#;
+    let mut bad_reply = Reply::new(HOST, &ctx, 200, head);
+    let bad_piece = bad_reply.feed(HOST, &ctx, malformed, true, AT);
+    let mut bad_multi = Reply::new(HOST, &ctx, 200, head);
+    let mid = malformed.len() / 2;
+    let first_piece = bad_multi.feed(HOST, &ctx, &malformed[..mid], false, AT);
+    assert!(first_piece.bytes.is_empty());
+    let multi_piece = bad_multi.feed(HOST, &ctx, &malformed[mid..], true, AT);
+    assert_eq!(bad_piece.verdict, Verdict::Ok);
+    assert_eq!(bad_piece.verdict, multi_piece.verdict);
+    assert_eq!(bad_piece.bytes.as_ref(), malformed.as_slice());
+    assert_eq!(bad_piece.bytes.as_ref(), multi_piece.bytes.as_ref());
+    assert_eq!(bad_piece.tap_fault, Some(UsageTapFault::BadJson));
+    assert_eq!(bad_piece.tap_fault, multi_piece.tap_fault);
+    assert_eq!(bad_piece.unread, Some(Unread::BadJson));
+    assert_eq!(bad_piece.unread, multi_piece.unread);
+    assert_eq!(
+        (bad_piece.units.tokens_in, bad_piece.units.tokens_out),
+        (0, 0)
+    );
+
+    // 4. Cut transfer on whole-body synthesis returns 502 without forwarding malformed bytes.
+    let mut stream_ctx = ctx;
+    stream_ctx.intent.wants_stream = true;
+    let mut cut_reply = Reply::new(HOST, &stream_ctx, 200, head);
+    let _ = cut_reply.feed(HOST, &stream_ctx, br#"{"choices":["#, false, AT);
+    let cut_piece = cut_reply.cut(HOST, &stream_ctx, true);
+    assert_eq!(cut_piece.head.as_ref().map(|h| h.status), Some(502));
+}

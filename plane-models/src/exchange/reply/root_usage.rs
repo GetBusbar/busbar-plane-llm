@@ -27,6 +27,7 @@ enum Frame {
 #[derive(Clone, Copy, PartialEq)]
 enum Projection {
     General,
+    OpenAi,
     ToolItem,
     GeminiFrame,
     GeminiCandidate,
@@ -48,6 +49,7 @@ impl Projection {
                     | "inputTextTokenCount"
                     | "tool_usage"
             ),
+            Self::OpenAi => matches!(name, "usage" | "status" | "error"),
             Self::ToolItem => matches!(
                 name,
                 "id" | "type" | "status" | "container_id" | "environment"
@@ -187,6 +189,13 @@ impl RootUsage {
             item_string: false,
             item_fields: [false; 3],
             item_key: None,
+        }
+    }
+
+    pub(super) fn openai(cap: usize) -> Self {
+        Self {
+            projection: Projection::OpenAi,
+            ..Self::new(cap)
         }
     }
 
@@ -494,7 +503,12 @@ impl RootUsage {
                                 .filter(|name| self.projection.keeps(name))
                                 .map(std::borrow::Cow::into_owned);
                             if let Some(name) = &self.name {
-                                if !self.seen.insert(name.clone()) {
+                                // `Projection::OpenAi` tracks repeated `usage` via `usage_seen`
+                                // and removes overwritten `error`/`status` entries directly, so it
+                                // never needs heap-allocated `BTreeSet<String>` tracking.
+                                if self.projection != Projection::OpenAi
+                                    && !self.seen.insert(name.clone())
+                                {
                                     self.ambiguous.insert(name.clone());
                                 }
                                 self.values.remove(name);

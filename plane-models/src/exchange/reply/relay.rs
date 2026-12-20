@@ -321,12 +321,20 @@ impl Relay {
         }
     }
 
+    fn new_root_usage(&self) -> root_usage::RootUsage {
+        if self.ingress == PROTO_OPENAI {
+            root_usage::RootUsage::openai(self.translate_cap)
+        } else {
+            root_usage::RootUsage::new(self.translate_cap)
+        }
+    }
+
     fn ensure_root_usage(&mut self) -> Option<&mut root_usage::RootUsage> {
         if !self.root_usage_enabled {
             return None;
         }
         if self.root_usage.is_none() {
-            let mut scan = root_usage::RootUsage::new(self.translate_cap);
+            let mut scan = self.new_root_usage();
             scan.feed(&self.nonstream_buf);
             self.root_usage = Some(scan);
         }
@@ -497,6 +505,220 @@ impl Relay {
         (Fed::Bytes(Cow::Borrowed(chunk)), truncated_now)
     }
 
+    /// FEED the final far-end piece and END the relay cleanly in one step.
+    ///
+    /// When a same-dialect whole answer arrives in one piece within `translate_cap`, inspects the
+    /// borrowed slice in place with zero body copies and returns it borrowed. Preserves the exact
+    /// same-dialect verbatim relay contract of [`Self::feed`] + [`Self::end`]: malformed JSON is
+    /// surfaced via `tap_fault`/`unread` (`BadJson`) while the far end's bytes still relay with
+    /// `stream_fault: None` (502 rejection applies only to cross-dialect/streaming whole-body
+    /// synthesis or pre-commit transport cuts).
+    pub(super) fn feed_end<'a>(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        chunk: &'a [u8],
+    ) -> (Fed<'a>, End) {
+        let single_whole = !self.probe_gemini_array
+            && self.native_array.is_none()
+            && self.translate.is_none()
+            && self.json_array.is_none()
+            && !self.far_is_stream
+            && self.root_usage_enabled
+            && self.root_usage.is_none()
+            && self.stop_scan.is_none()
+            && !self.nonstream_buf_truncated
+            && self.nonstream_buf.is_empty()
+            && chunk.len() <= self.translate_cap;
+        if !single_whole {
+            let (fed, _) = self.feed(host, chunk);
+            let end = self.end(host);
+            return (fed, end);
+        }
+        self.first_byte = true;
+        self.defer_nonstream = false;
+        let fed = if chunk.is_empty() {
+            Fed::Nothing
+        } else {
+            Fed::Bytes(Cow::Borrowed(chunk))
+        };
+        let generation_failed = if self.stop_scan_enabled && !chunk.is_empty() {
+            let mut scan =
+                crate::codec::proto_codec::with_reader(self.ingress, |r| r.stop_reason_key())
+                    .flatten()
+                    .and_then(StopKeyScanner::new);
+            if let Some(s) = scan.as_mut() {
+                s.feed(chunk);
+            }
+            scan.as_ref().and_then(|s| s.token()).and_then(|token| {
+                crate::codec::proto_codec::with_reader(self.ingress, |r| {
+                    r.stop_reason_of_token(token)
+                })
+                .flatten()
+            }) == Some(crate::codec::ir::IrStopReason::Error)
+        } else {
+            false
+        };
+        if self.chat_usage && self.ingress == PROTO_GEMINI && !chunk.is_empty() {
+            let mut scan = self.new_root_usage();
+            scan.feed(chunk);
+            let ambiguous = scan.ambiguous_gemini_usage()
+                || (scan.stopped() && self.ambiguous_retained_gemini_usage_in(chunk));
+            if ambiguous {
+                return (
+                    fed,
+                    End {
+                        output: None,
+                        bytes: Vec::new(),
+                        stream_fault: None,
+                        generation_failed,
+                        failed: generation_failed,
+                        usage: None,
+                        open_units: BTreeMap::new(),
+                        dropped: Vec::new(),
+                        tap_fault: Some(UsageTapFault::BadJson),
+                        unread: Some(super::Unread::BadJson),
+                    },
+                );
+            }
+        }
+        let inspected = if chunk.is_empty() {
+            WholeInspection {
+                unread: Some(super::Unread::Absent),
+                ..Default::default()
+            }
+        } else {
+            self.inspect_whole_buf(host, chunk, None)
+        };
+        (
+            fed,
+            End {
+                output: inspected.output,
+                bytes: Vec::new(),
+                stream_fault: None,
+                generation_failed,
+                failed: generation_failed,
+                usage: inspected.usage,
+                open_units: wire::open_units_of(&inspected.open_billing),
+                dropped: Vec::new(),
+                tap_fault: inspected.tap_fault,
+                unread: inspected.unread,
+            },
+        )
+    }
+
+    /// Inspect a complete, untruncated same-dialect non-stream response body for usage, output
+    /// screening, and unread/fault status.
+    fn inspect_whole_buf(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        buf: &[u8],
+        validated_span: Option<(usize, usize)>,
+    ) -> WholeInspection {
+        let mut out = WholeInspection::default();
+        if self.chat_usage {
+            let (failed, tapped, refused) =
+                crate::codec::chat_handle::inspect_response_usage_validated(
+                    host,
+                    self.ingress,
+                    buf,
+                    validated_span,
+                    self.keeps_output,
+                    |ir| {
+                        if self.keeps_output {
+                            out.output = super::output::document(ir);
+                        }
+                    },
+                );
+            if !failed {
+                out.tap_fault = tapped.as_ref().err().copied();
+                // A body the tap could not read bills only what the dialect's own scan finds
+                // the far end reported in the bytes in hand: never a floor.
+                let usage = tapped
+                    .ok()
+                    .flatten()
+                    .or_else(|| wire::reported_usage(self.ingress, buf));
+                // A faulted tap (designer 1A, l7) or a body its reader refused (l8) never takes the
+                // block-present excuse: what it gives was recovered, never read.
+                let recovered = refused || out.tap_fault.is_some();
+                if usage_unread(usage.as_ref(), recovered, || self.reports_usage(buf)) {
+                    // A body that ends before its value does was cut before its usage arrived.
+                    out.unread = Some(if cut_short(buf) {
+                        super::Unread::Truncated
+                    } else if refused {
+                        out.tap_fault
+                            .map_or(super::Unread::Decode, super::Unread::from)
+                    } else {
+                        out.tap_fault
+                            .map_or(super::Unread::Absent, super::Unread::from)
+                    });
+                }
+                out.usage = usage;
+            }
+        } else if !far_reported_failure(host, self.ingress, buf) {
+            let tapped = self.handler.extract_usage(host, self.ingress, buf);
+            out.tap_fault = tapped.as_ref().err().copied();
+            // Whether the tap READ the answer's usage: any usage given below otherwise was recovered.
+            let read_by_tap = matches!(tapped, Ok(Some(_)));
+            let mut refused_body = false;
+            let usage = tapped.ok().flatten().or_else(|| {
+                match self.handler.read_response(host, buf) {
+                    // Designer 1A, l9: the operation reader's Tokens billing is the unit's usage
+                    // under the same rule (rows read stand; reading nothing is marked below), never
+                    // parked where `open_units_of` drops it.
+                    Ok(read) => match read.billing() {
+                        Some(Billing::Tokens(tokens)) => Some(tokens),
+                        billing => {
+                            out.open_billing = billing;
+                            None
+                        }
+                    },
+
+                    Err(_) if self.image_usage => {
+                        // The op reader refused the body: the tap's decode fault, whether
+                        // or not the op's own tap read it (an Imagen tap reads nothing).
+                        out.tap_fault.get_or_insert(UsageTapFault::Decode);
+                        match self.handler.recover_response_billing(host, buf) {
+                            Some(Billing::Tokens(tokens)) => Some(tokens),
+                            billing => {
+                                out.open_billing = billing;
+                                None
+                            }
+                        }
+                    }
+                    // The op reader refused the body: only what the far end reported in the
+                    // bytes in hand, never a floor.
+                    Err(_) => {
+                        refused_body = true;
+                        self.prefix_usage(buf)
+                    }
+                }
+            });
+            // A complete answer the operation read that carries no usage and no open billing is unread
+            // too (designer 1A, l4: an embeddings or audio answer without usage): never a silent zero.
+            // So is one whose usage the tap did not read (a faulted tap, a refused body) and whose
+            // recovered usage reads nothing (designer 1A, l8).
+            let recovered_nothing = |usage: &TokenUsage| !read_by_tap && reads_nothing(usage);
+            let bills_nothing = match (&usage, &out.open_billing) {
+                (Some(usage), _) => recovered_nothing(usage),
+                (None, None) => true,
+                (None, Some(Billing::Tokens(usage))) => recovered_nothing(usage),
+                (None, Some(_)) => false,
+            };
+            if bills_nothing {
+                out.unread = Some(if refused_body && cut_short(buf) {
+                    super::Unread::Truncated
+                } else if refused_body || out.tap_fault.is_some() {
+                    out.tap_fault
+                        .map_or(super::Unread::Decode, super::Unread::from)
+                } else {
+                    super::Unread::Absent
+                });
+            }
+            out.usage = usage;
+        }
+        out
+    }
+
     /// END the relay cleanly: the far end's body is complete.
     pub fn end(&mut self, host: &dyn crate::codec::cells::CodecHost) -> End {
         if let Some(array) = &self.native_array {
@@ -530,9 +752,10 @@ impl Relay {
             .as_mut()
             .map(|t| t.finish(host))
             .unwrap_or_default();
-        if self.defer_nonstream {
+        let defer = std::mem::take(&mut self.defer_nonstream);
+        let move_deferred_buf = defer && tail.is_empty() && self.json_array.is_none();
+        if defer && !move_deferred_buf {
             tail.extend_from_slice(&self.nonstream_buf);
-            self.defer_nonstream = false;
         }
         let translate_aborted = self.translate.as_ref().is_some_and(|t| t.aborted());
         let encoding_failed = self
@@ -556,7 +779,7 @@ impl Relay {
                 } else {
                     None
                 });
-        let bytes = if let Some(framer) = self.json_array.as_mut() {
+        let mut bytes = if let Some(framer) = self.json_array.as_mut() {
             let mut wrapped = Vec::new();
             if !translate_aborted {
                 framer.feed(&tail, &mut wrapped);
@@ -656,107 +879,15 @@ impl Relay {
                 .take()
                 .and_then(|(len, s, e)| (len == self.nonstream_buf.len()).then_some((s, e)));
             let buf = std::mem::take(&mut self.nonstream_buf);
-            if self.chat_usage {
-                let (failed, tapped, refused) =
-                    crate::codec::chat_handle::inspect_response_usage_validated(
-                        host,
-                        self.ingress,
-                        &buf,
-                        validated_span,
-                        |ir| {
-                            if self.keeps_output {
-                                output = super::output::document(ir);
-                            }
-                        },
-                    );
-                if failed {
-                    None
-                } else {
-                    tap_fault = tapped.as_ref().err().copied();
-                    // A body the tap could not read bills only what the dialect's own scan finds
-                    // the far end reported in the bytes in hand: never a floor.
-                    let usage = tapped
-                        .ok()
-                        .flatten()
-                        .or_else(|| wire::reported_usage(self.ingress, &buf));
-                    // A faulted tap (designer 1A, l7) or a body its reader refused (l8) never takes the
-                    // block-present excuse: what it gives was recovered, never read.
-                    let recovered = refused || tap_fault.is_some();
-                    if usage_unread(usage.as_ref(), recovered, || self.reports_usage(&buf)) {
-                        // A body that ends before its value does was cut before its usage arrived.
-                        unread = Some(if cut_short(&buf) {
-                            super::Unread::Truncated
-                        } else if refused {
-                            tap_fault.map_or(super::Unread::Decode, super::Unread::from)
-                        } else {
-                            tap_fault.map_or(super::Unread::Absent, super::Unread::from)
-                        });
-                    }
-                    usage
-                }
-            } else if far_reported_failure(host, self.ingress, &buf) {
-                None
-            } else {
-                let tapped = self.handler.extract_usage(host, self.ingress, &buf);
-                tap_fault = tapped.as_ref().err().copied();
-                // Whether the tap READ the answer's usage: any usage given below otherwise was recovered.
-                let read_by_tap = matches!(tapped, Ok(Some(_)));
-                let mut refused_body = false;
-                let usage = tapped.ok().flatten().or_else(|| {
-                    match self.handler.read_response(host, &buf) {
-                        // Designer 1A, l9: the operation reader's Tokens billing is the unit's usage
-                        // under the same rule (rows read stand; reading nothing is marked below), never
-                        // parked where `open_units_of` drops it.
-                        Ok(read) => match read.billing() {
-                            Some(Billing::Tokens(tokens)) => Some(tokens),
-                            billing => {
-                                open_billing = billing;
-                                None
-                            }
-                        },
-
-                        Err(_) if self.image_usage => {
-                            // The op reader refused the body: the tap's decode fault, whether
-                            // or not the op's own tap read it (an Imagen tap reads nothing).
-                            tap_fault.get_or_insert(UsageTapFault::Decode);
-                            match self.handler.recover_response_billing(host, &buf) {
-                                Some(Billing::Tokens(tokens)) => Some(tokens),
-                                billing => {
-                                    open_billing = billing;
-                                    None
-                                }
-                            }
-                        }
-                        // The op reader refused the body: only what the far end reported in the
-                        // bytes in hand, never a floor.
-                        Err(_) => {
-                            refused_body = true;
-                            self.prefix_usage(&buf)
-                        }
-                    }
-                });
-                // A complete answer the operation read that carries no usage and no open billing is unread
-                // too (designer 1A, l4: an embeddings or audio answer without usage): never a silent zero.
-                // So is one whose usage the tap did not read (a faulted tap, a refused body) and whose
-                // recovered usage reads nothing (designer 1A, l8).
-                let recovered_nothing = |usage: &TokenUsage| !read_by_tap && reads_nothing(usage);
-                let bills_nothing = match (&usage, &open_billing) {
-                    (Some(usage), _) => recovered_nothing(usage),
-                    (None, None) => true,
-                    (None, Some(Billing::Tokens(usage))) => recovered_nothing(usage),
-                    (None, Some(_)) => false,
-                };
-                if bills_nothing {
-                    unread = Some(if refused_body && cut_short(&buf) {
-                        super::Unread::Truncated
-                    } else if refused_body || tap_fault.is_some() {
-                        tap_fault.map_or(super::Unread::Decode, super::Unread::from)
-                    } else {
-                        super::Unread::Absent
-                    });
-                }
-                usage
+            let inspected = self.inspect_whole_buf(host, &buf, validated_span);
+            open_billing = inspected.open_billing;
+            tap_fault = inspected.tap_fault;
+            output = inspected.output;
+            unread = inspected.unread;
+            if move_deferred_buf {
+                bytes = buf;
             }
+            inspected.usage
         } else if !self.far_is_stream && self.handler.taps_usage() {
             // An empty 2xx body of an operation whose answer carries its usage: no usage arrived (designer
             // 1A, l4). Never a silent zero.
@@ -765,6 +896,9 @@ impl Relay {
         } else {
             None
         };
+        if move_deferred_buf && bytes.is_empty() && !self.nonstream_buf.is_empty() {
+            bytes = std::mem::take(&mut self.nonstream_buf);
+        }
         let failed = self
             .translate
             .as_ref()
@@ -1074,7 +1208,11 @@ impl Relay {
     }
 
     fn ambiguous_retained_gemini_usage_body(&self) -> bool {
-        let Ok(doc) = crate::codec::wire::document(&self.nonstream_buf) else {
+        self.ambiguous_retained_gemini_usage_in(&self.nonstream_buf)
+    }
+
+    fn ambiguous_retained_gemini_usage_in(&self, body: &[u8]) -> bool {
+        let Ok(doc) = crate::codec::wire::document(body) else {
             return false;
         };
         let mut seen = false;
@@ -1121,7 +1259,14 @@ impl Relay {
     ) -> (Option<Billing>, bool) {
         if self.chat_usage {
             let (failed, tapped, refused) =
-                crate::codec::chat_handle::inspect_response_usage(host, self.ingress, buf, |_| {});
+                crate::codec::chat_handle::inspect_response_usage_validated(
+                    host,
+                    self.ingress,
+                    buf,
+                    None,
+                    false,
+                    |_| {},
+                );
             if failed {
                 return (None, false);
             }
@@ -1192,7 +1337,7 @@ impl Relay {
             && self.root_usage_enabled
             && !self.nonstream_buf.is_empty())
         .then(|| {
-            let mut scan = root_usage::RootUsage::new(self.translate_cap);
+            let mut scan = self.new_root_usage();
             scan.feed(&self.nonstream_buf);
             scan
         });
@@ -1267,6 +1412,16 @@ impl Relay {
             crate::codec::registry::note_unbilled_image_metadata(self.ingress);
         }
     }
+}
+
+/// Result of inspecting a complete, untruncated same-dialect non-stream response body.
+#[derive(Default)]
+struct WholeInspection {
+    usage: Option<TokenUsage>,
+    open_billing: Option<Billing>,
+    tap_fault: Option<UsageTapFault>,
+    output: Option<Vec<u8>>,
+    unread: Option<super::Unread>,
 }
 
 /// The far end reported the failure itself: the whole body reads, in its dialect's own reader, as a
