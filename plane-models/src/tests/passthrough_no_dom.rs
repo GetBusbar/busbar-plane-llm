@@ -1248,3 +1248,196 @@ fn openai_single_pass_usage_matches_dom_across_edge_cases() {
     let cut_piece = cut_reply.cut(HOST, &stream_ctx, true);
     assert_eq!(cut_piece.head.as_ref().map(|h| h.status), Some(502));
 }
+
+#[test]
+fn thread_local_stage_wipes_and_caps_at_64kib_including_on_panic() {
+    use crate::codec::wire::stage::{stage_capacity, with_stage, SCRATCH_KEEP_BYTES};
+
+    // Within 64 KiB: capacity is retained, cleared, and wiped before reuse.
+    with_stage(|out| out.extend_from_slice(&[b'A'; 1024]));
+    let small_cap = stage_capacity();
+    assert!(small_cap >= 1024 && small_cap <= SCRATCH_KEEP_BYTES);
+    with_stage(|out| assert!(out.is_empty()));
+
+    // Over 64 KiB: allocation is wiped and dropped rather than retained by the thread.
+    with_stage(|out| out.resize(SCRATCH_KEEP_BYTES + 4096, b'B'));
+    assert_eq!(stage_capacity(), 0);
+
+    // Unwind/panic: RAII guard still wipes, drops oversized capacity, and restores TLS cleanly.
+    let panicked = std::panic::catch_unwind(|| {
+        with_stage(|out| {
+            out.resize(SCRATCH_KEEP_BYTES + 4096, b'C');
+            panic!("simulated writer panic");
+        });
+    });
+    assert!(panicked.is_err());
+    assert_eq!(stage_capacity(), 0);
+    with_stage(|out| {
+        assert!(out.is_empty());
+        out.extend_from_slice(b"ok");
+    });
+    assert!(stage_capacity() <= SCRATCH_KEEP_BYTES);
+}
+
+#[test]
+fn thread_local_bridge_wipes_and_caps_at_64kib() {
+    use crate::codec::proto_codec::{bridge_capacity, read_bridge_answer, AnswerDoc, TreeCell};
+    use crate::codec::wire::stage::SCRATCH_KEEP_BYTES;
+
+    let big_payload = "x".repeat(SCRATCH_KEEP_BYTES + 8192);
+    let body = format!(r#"{{"text":"{big_payload}"}}"#);
+    let cell = TreeCell::new();
+    let answer = AnswerDoc::read(body.as_bytes(), &cell).expect("valid answer doc");
+    let seen = read_bridge_answer(answer, |bytes| bytes.len()).expect("bridge read");
+    assert!(seen > SCRATCH_KEEP_BYTES);
+    assert_eq!(
+        bridge_capacity(),
+        0,
+        "oversized BRIDGE scratch must be dropped after wiping"
+    );
+
+    let small_cell = TreeCell::new();
+    let small = AnswerDoc::read(br#"{"text":"hi"}"#, &small_cell).expect("valid small doc");
+    let small_len = read_bridge_answer(small, |bytes| bytes.len()).expect("small bridge read");
+    assert!(small_len > 0);
+    assert!(bridge_capacity() <= SCRATCH_KEEP_BYTES);
+}
+
+#[test]
+fn thread_local_openai_chat_request_stage_wipes_and_caps_at_64kib() {
+    use crate::codec::egress_prep::LaneCaps;
+    use crate::codec::ir::{IrBlock, IrMessage, IrRequest, IrRole};
+    use crate::codec::openai_chat::writer::request_stage_capacities;
+    use crate::codec::proto_codec::EgressLane;
+    use crate::codec::wire::stage::SCRATCH_KEEP_BYTES;
+
+    let req = IrRequest {
+        messages: vec![IrMessage {
+            role: IrRole::User,
+            content: vec![IrBlock::text("z".repeat(SCRATCH_KEEP_BYTES + 8192))],
+        }],
+        ..IrRequest::default()
+    };
+    let caps = LaneCaps::default();
+    let lane = EgressLane {
+        egress: "openai",
+        model: "gpt-4o",
+        caps: &caps,
+        shape: crate::sdk::codec::EgressShape {
+            names_model: true,
+            path_base: false,
+        },
+    };
+    let mut out = Vec::new();
+    crate::codec::openai_chat::protocol()
+        .writer()
+        .write_request_into(HOST, &req, &lane, &mut out)
+        .expect("openai chat request writes");
+    assert!(out.len() > SCRATCH_KEEP_BYTES);
+
+    let caps = request_stage_capacities();
+    for (idx, cap) in caps.into_iter().enumerate() {
+        assert!(
+            cap <= SCRATCH_KEEP_BYTES,
+            "REQUEST_STAGE buffer {idx} kept {cap} bytes (> {SCRATCH_KEEP_BYTES})"
+        );
+    }
+    assert_eq!(
+        caps[0], 0,
+        "oversized messages buffer must be dropped after wiping"
+    );
+}
+
+#[test]
+fn thread_local_gemini_citation_work_wipes_and_caps_at_64kib() {
+    use crate::codec::gemini::citations::citation_work_capacities;
+    use crate::codec::proto_codec::{AnswerDoc, TreeCell};
+    use crate::codec::wire::stage::SCRATCH_KEEP_BYTES;
+
+    let big_text = "g".repeat(SCRATCH_KEEP_BYTES + 8192);
+    let body = format!(
+        r#"{{"candidates":[{{"content":{{"role":"model","parts":[{{"text":"{big_text}"}}]}},"finishReason":"STOP","groundingMetadata":{{"groundingChunks":[{{"web":{{"uri":"https://example.invalid/a","title":"A"}}}}],"groundingSupports":[{{"segment":{{"startIndex":0,"endIndex":10,"text":"gggggggggg"}},"groundingChunkIndices":[0]}}]}}}}]}}"#
+    );
+    let cell = TreeCell::new();
+    let answer = AnswerDoc::read(body.as_bytes(), &cell).expect("valid gemini answer");
+    let ir = crate::codec::gemini::protocol()
+        .reader()
+        .read_response_doc(HOST, answer)
+        .expect("gemini response parses");
+    assert!(!ir.content.is_empty());
+
+    let (text_cap, citations_cap, kept_cap, starts_cap, cited_by_cap) = citation_work_capacities();
+    assert_eq!(
+        text_cap, 0,
+        "oversized ANSWER_WORK.text must be dropped after wiping"
+    );
+    assert!(citations_cap <= SCRATCH_KEEP_BYTES);
+    assert!(kept_cap <= SCRATCH_KEEP_BYTES);
+    assert!(starts_cap <= SCRATCH_KEEP_BYTES);
+    assert!(cited_by_cap <= SCRATCH_KEEP_BYTES);
+}
+
+#[test]
+fn crossing_stream_releases_arrived_dom_tree_after_translation_and_supports_failover() {
+    use crate::exchange::attempt::build_for_lane;
+
+    let shaping = shaping();
+    let caller: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let body = br#"{"model":"gpt-4o","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"secret prompt payload"}]}"#;
+    let mut arrived =
+        crate::exchange::arrive::arrive("POST", "/v1/messages", caller, body, &shaping)
+            .expect("anthropic request arrives");
+    let lane = shaping.lane("gpt-4o").expect("openai lane");
+
+    // Cross-dialect Anthropic -> OpenAI builds the bridge DOM inside `translate_request_indexed`
+    // and must immediately drop and wipe `Arrived.dom.tree` before upstream I/O or streaming.
+    let built = build_for_lane(
+        HOST,
+        &mut arrived,
+        lane,
+        lane.reasoning,
+        shaping.default_max_tokens,
+        shaping.reasoning_budgets,
+        shaping.translate_cap(),
+    )
+    .expect("first crossing attempt succeeds");
+    assert!(!built.body.is_empty());
+    drop(built);
+    assert!(
+        !arrived.has_dom_tree(),
+        "Arrived.dom.tree must be dropped immediately after request translation"
+    );
+
+    // Failover: a second attempt lazily rebuilds the DOM from `arrived.body` and drops it again.
+    let retry = build_for_lane(
+        HOST,
+        &mut arrived,
+        lane,
+        lane.reasoning,
+        shaping.default_max_tokens,
+        shaping.reasoning_budgets,
+        shaping.translate_cap(),
+    )
+    .expect("failover crossing attempt succeeds");
+    assert!(!retry.body.is_empty());
+    drop(retry);
+    assert!(
+        !arrived.has_dom_tree(),
+        "Arrived.dom.tree must be dropped after failover translation as well"
+    );
+
+    // Streaming reply open (`Reply::new`) for Anthropic ingress does not re-materialize `dom.tree`.
+    let head: &[(&[u8], &[u8])] = &[(b"content-type", b"text/event-stream")];
+    let ctx = ReplyCtx {
+        arrived: &arrived,
+        lane,
+        intent: intent_of(&arrived),
+        caller_owned: false,
+        translate_cap: shaping.translate_cap(),
+    };
+    let _reply = Reply::new(HOST, &ctx, 200, head);
+    assert!(
+        !arrived.has_dom_tree(),
+        "Anthropic streaming Reply::new must not retain Arrived.dom.tree during streaming"
+    );
+}
