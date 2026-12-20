@@ -566,3 +566,95 @@ fn target_caller_owned_reads_only_the_caller_owned_flag_bit() {
         plane::TGT_SIGHT | plane::TGT_CALLER_OWNED
     ));
 }
+
+/// Inline [`ReportedClassesTracker`] + [`UsageRows`] match the reference `BTreeMap` reconciliation
+/// across `Retain`, `Snapshot`, `Refund`, and heap spillover past `INLINE_USAGE_ROWS`.
+#[test]
+fn inline_reported_classes_tracker_matches_btreemap_including_overflow() {
+    use busbar_plugin_sdk::count::Count;
+
+    let mut btree = BTreeMap::new();
+    let mut tracker = ReportedClassesTracker::new();
+
+    // Build a report with > 8 declared classes to exercise both inline storage and heap spillover.
+    let mut exact = BTreeMap::new();
+    for (idx, &class) in describe::TOKEN_CLASSES
+        .iter()
+        .chain(
+            crate::codec::ir::open_class::OPEN_CLASSES
+                .iter()
+                .map(|(c, _)| c),
+        )
+        .take(10)
+        .enumerate()
+    {
+        exact.insert(
+            class.to_owned(),
+            Count::from_integer(i128::try_from(idx + 1).unwrap()).unwrap(),
+        );
+    }
+    let big = Units {
+        exact_counts: Some(std::sync::Arc::new(exact)),
+        ..Units::default()
+    };
+    let smaller = Units {
+        exact_counts: Some(std::sync::Arc::new(BTreeMap::from([
+            ("input".to_owned(), Count::from_integer(1).unwrap()),
+            ("output".to_owned(), Count::from_integer(1).unwrap()),
+        ]))),
+        ..Units::default()
+    };
+
+    for (units, update) in [
+        (Some(&big), UsageUpdate::Retain),
+        (Some(&smaller), UsageUpdate::Snapshot),
+        (None, UsageUpdate::Refund),
+    ] {
+        let (expected_rows, expected_dec) = reconcile_usage_rows(&mut btree, units, update);
+        let built = units
+            .map(|u| collect_usage_rows(u).0)
+            .unwrap_or_else(UsageRows::new);
+        let (actual_rows, actual_dec) = reconcile_usage_rows_inline(&mut tracker, built, update);
+        assert_eq!(actual_dec, expected_dec);
+        assert_eq!(actual_rows.as_slice(), expected_rows.as_slice());
+        assert_eq!(
+            final_usage_rows_inline(units, &tracker).as_slice(),
+            final_usage_rows(units, &btree).as_slice()
+        );
+    }
+}
+
+/// [`with_far_head`] handles the 16-header inline fast path and spills seamlessly to a heap buffer
+/// for larger response heads while preserving status, `Retry-After`, and exact header order.
+#[test]
+fn with_far_head_handles_inline_and_large_header_fallback() {
+    for count in [2usize, 16, 20] {
+        let mut head = Reply::new();
+        head.put_pod(rtag::H_STATUS, &U32Rec { value: 200, _r: 0 })
+            .unwrap();
+        head.put_pair(rtag::PAIR, "Retry-After", b"12").unwrap();
+        for i in 1..count {
+            let name = format!("x-custom-{i}");
+            let value = format!("v-{i}");
+            head.put_pair(rtag::PAIR, &name, value.as_bytes()).unwrap();
+        }
+        assert_eq!(head_status_of(head.as_bytes()).unwrap(), 200);
+        let seen = with_far_head(head.as_bytes(), |meta, fields| {
+            assert_eq!(meta.status, 200);
+            assert_eq!(meta.retry_after_s, 12);
+            assert_eq!(meta.retry_at_unix, None);
+            assert_eq!(meta.retry_after(|| 0), 12);
+            assert_eq!(fields.len(), count);
+            assert_eq!(fields[0], (&b"Retry-After"[..], &b"12"[..]));
+            let last_name = format!("x-custom-{}", count - 1);
+            let last_val = format!("v-{}", count - 1);
+            assert_eq!(
+                fields[count - 1],
+                (last_name.as_bytes(), last_val.as_bytes())
+            );
+            Ok(fields.len())
+        })
+        .unwrap();
+        assert_eq!(seen, count);
+    }
+}
