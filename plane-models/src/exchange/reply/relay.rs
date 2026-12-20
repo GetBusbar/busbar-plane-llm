@@ -359,7 +359,7 @@ impl Relay {
     /// Hand the stream's translator the request id the caller's head states, so a terminal error
     /// frame names it rather than minting its own. A no-op on a relay with no translator.
     pub fn set_stream_request_id(&mut self, id: &str) {
-        if let Some(t) = self.translate.as_mut() {
+        if let Some(t) = self.translate.as_deref_mut() {
             t.set_stream_request_id(id);
         }
     }
@@ -435,7 +435,7 @@ impl Relay {
             }
             return (Fed::Bytes(Cow::Borrowed(chunk)), false);
         }
-        if let Some(t) = self.translate.as_mut() {
+        if let Some(t) = self.translate.as_deref_mut() {
             let out = t.feed_borrowed(host, chunk);
             if let Some(framer) = self.json_array.as_mut() {
                 let mut framed = Vec::new();
@@ -468,14 +468,14 @@ impl Relay {
                 if let Some(scan) = &mut self.root_usage {
                     scan.feed(chunk);
                 }
-                if let Some(scan) = self.stop_scan.as_mut() {
+                if let Some(scan) = self.stop_scan.as_deref_mut() {
                     scan.feed(chunk);
                 }
             } else {
                 if let Some(scan) = &mut self.root_usage {
                     scan.feed(chunk);
                 }
-                if let Some(scan) = self.stop_scan.as_mut() {
+                if let Some(scan) = self.stop_scan.as_deref_mut() {
                     scan.feed(chunk);
                 }
                 self.nonstream_buf.extend_from_slice(chunk);
@@ -494,7 +494,7 @@ impl Relay {
                 released.extend_from_slice(&chunk[available..]);
                 return (Fed::Bytes(Cow::Owned(released)), truncated_now);
             }
-        } else if let Some(scan) = self.stop_scan.as_mut() {
+        } else if let Some(scan) = self.stop_scan.as_deref_mut() {
             scan.feed(chunk);
         }
         if let Some(framer) = self.json_array.as_mut() {
@@ -757,7 +757,7 @@ impl Relay {
         if defer && !move_deferred_buf {
             tail.extend_from_slice(&self.nonstream_buf);
         }
-        let translate_aborted = self.translate.as_ref().is_some_and(|t| t.aborted());
+        let translate_aborted = self.translate.as_deref().is_some_and(|t| t.aborted());
         let encoding_failed = self
             .translate
             .as_ref()
@@ -820,7 +820,7 @@ impl Relay {
         let mut unread = None;
         let usage = if !self.meter {
             None
-        } else if let Some(t) = self.translate.as_ref() {
+        } else if let Some(t) = self.translate.as_deref() {
             // What the far end's readers read before any fault, and nothing else.
             let usage = t.usage().map(|u| u.to_token_usage());
             let refused = t.terminal_error() == Some(crate::codec::framework::SIGNAL_IR_PARSE);
@@ -930,7 +930,7 @@ impl Relay {
     /// An accepted Responses terminal supplies the stream outcome even if the transport cuts.
     pub(super) fn responses_source_ended(&self) -> bool {
         self.translate
-            .as_ref()
+            .as_deref()
             .is_some_and(StreamTranslate::responses_source_ended)
     }
 
@@ -986,7 +986,7 @@ impl Relay {
                     self.ingress,
                     self.ingress_eventstream,
                     wire::MID_STREAM_GENERIC_DETAIL,
-                    self.translate.as_mut(),
+                    self.translate.as_deref_mut(),
                 ),
             };
             return Cut {
@@ -1043,7 +1043,7 @@ impl Relay {
     /// own or its closing `]`. A whole body has none to read: never ended before its relay ends.
     fn source_ended(&self) -> bool {
         self.translate
-            .as_ref()
+            .as_deref()
             .is_some_and(StreamTranslate::source_ended)
             || self
                 .native_array
@@ -1057,7 +1057,7 @@ impl Relay {
     #[must_use]
     pub(super) fn failed_generation(&self) -> bool {
         self.translate
-            .as_ref()
+            .as_deref()
             .is_some_and(StreamTranslate::provider_failed_generation)
             || self
                 .native_array
@@ -1067,7 +1067,7 @@ impl Relay {
 
     pub(super) fn provider_refunds_usage(&self) -> bool {
         self.translate
-            .as_ref()
+            .as_deref()
             .is_some_and(StreamTranslate::provider_refunds_usage)
             || self
                 .native_array
@@ -1237,7 +1237,7 @@ impl Relay {
         &self,
         host: &dyn crate::codec::cells::CodecHost,
     ) -> (Option<Billing>, bool) {
-        let Some(scan) = self.root_usage.as_ref() else {
+        let Some(scan) = self.root_usage.as_deref() else {
             return (None, false);
         };
         let Some(root) = scan.finish() else {
@@ -1327,7 +1327,7 @@ impl Relay {
         if let Some(array) = &self.native_array {
             return array.usage().map(|u| Billing::Tokens(u.to_token_usage()));
         }
-        if let Some(t) = self.translate.as_ref() {
+        if let Some(t) = self.translate.as_deref() {
             return t.usage().map(|u| Billing::Tokens(u.to_token_usage()));
         }
         if !self.upstream_failed || self.far_is_stream {
@@ -1341,7 +1341,7 @@ impl Relay {
             scan.feed(&self.nonstream_buf);
             scan
         });
-        let scan_ref = self.root_usage.as_ref().or(local_scan.as_ref());
+        let scan_ref = self.root_usage.as_deref().or(local_scan.as_ref());
         let ambiguous_gemini = self.chat_usage
             && self.ingress == PROTO_GEMINI
             && scan_ref.is_some_and(root_usage::RootUsage::ambiguous_gemini_usage);
