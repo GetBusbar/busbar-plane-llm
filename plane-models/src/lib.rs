@@ -32,6 +32,7 @@ mod exchange;
 #[doc(hidden)]
 pub mod fuzzing;
 mod host;
+pub(crate) use host::{plane_debug, plane_error, plane_warn};
 mod ledger;
 mod migrate;
 mod narrate;

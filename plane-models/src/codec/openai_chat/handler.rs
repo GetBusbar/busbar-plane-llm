@@ -160,12 +160,23 @@ fn sanitize_mime_type(raw: &str) -> Cow<'_, str> {
 fn decode_ir_b64(s: &str) -> Option<SlabBytes> {
     let decoded = base64_decode(s);
     if decoded.is_none() {
-        tracing::error!(
+        crate::plane_error!(
             "B64 audio payload in the IR failed to decode at egress — a reader's base64 \
              validation invariant was violated; refusing the audio write"
         );
     }
     decoded
+}
+
+/// Validate `body` as one JSON document without building a full DOM tree, then parse ONLY the
+/// last top-level `usage` member (if present) into a `serde_json::Value`.
+fn usage_subtree(body: &[u8]) -> Result<Option<Value>, crate::codec::cells::UsageTapFault> {
+    let (start, end) = crate::codec::wire::scan::valid_span(body)
+        .ok_or(crate::codec::cells::UsageTapFault::Decode)?;
+    let doc = crate::codec::wire::Raw::new(&body[start..end]);
+    Ok(doc
+        .member(keys::USAGE)
+        .map(crate::codec::json::legacy::tree))
 }
 
 /// Transcription (STT): multipart audio IN → `{text}` OUT.
@@ -182,13 +193,40 @@ leaf_op! {
     fn taps_usage(&self) -> bool {
         true
     }
+    fn extract_usage(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _ingress: &str,
+        body: &[u8],
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
+        let Some((start, end)) = crate::codec::wire::scan::valid_span(body) else {
+            return Ok(None);
+        };
+        let doc = crate::codec::wire::Raw::new(&body[start..end]);
+        let [text, usage] = doc.pick([keys::TEXT, keys::USAGE]);
+        if !text.is_some_and(crate::codec::wire::Raw::is_string) {
+            return Ok(None);
+        }
+        let Some(usage) = usage else {
+            return Ok(None);
+        };
+        let usage_val = crate::codec::json::legacy::tree(usage);
+        match parse_transcription_usage(body, &usage_val) {
+            Ok(Some(ParsedTranscriptionUsage {
+                billing: Billing::Tokens(tokens),
+                ..
+            })) => Ok(Some(tokens)),
+            Ok(_) => Ok(None),
+            Err(_) => Err(crate::codec::cells::UsageTapFault::Decode),
+        }
+    }
     fn recover_response_billing(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<Billing> {
-        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        parse_transcription_usage(body, value.get(keys::USAGE)?)
+        let usage = usage_subtree(body).ok().flatten()?;
+        parse_transcription_usage(body, &usage)
             .ok()
             .flatten()
             .map(|usage| usage.billing)
@@ -268,7 +306,7 @@ pub fn write_transcription_request(r: &TranscriptionReq) -> Bytes {
     .flatten()
     .any(|value| part_carries_delimiter(value.as_bytes(), boundary))
     {
-        tracing::warn!(
+        crate::plane_warn!(
             "openai transcription egress: text field carries multipart delimiter; refusing request"
         );
         return Bytes::new();
@@ -313,7 +351,7 @@ pub fn write_transcription_request(r: &TranscriptionReq) -> Bytes {
         let safe_mime = sanitize_mime_type(&blob.mime_type);
 
         if part_carries_delimiter(&bytes, boundary) {
-            tracing::warn!(
+            crate::plane_warn!(
                 "openai transcription egress: audio part carries the multipart delimiter; \
                  refusing the request rather than emitting a body it could inject parts into"
             );
@@ -654,17 +692,16 @@ leaf_op! {
         _ingress: &str,
         body: &[u8],
     ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
-        let value: Value = crate::codec::json::legacy::parse(body)
-            .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
-        Ok(read_embeddings_usage(value.get(keys::USAGE)).map(|usage| usage.to_token_usage()))
+        let usage = usage_subtree(body)?;
+        Ok(read_embeddings_usage(usage.as_ref()).map(|usage| usage.to_token_usage()))
     }
     fn recover_response_billing(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::Billing> {
-        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        read_embeddings_usage(value.get(keys::USAGE)).map(|usage| Billing::Tokens(usage.to_token_usage()))
+        let usage = usage_subtree(body).ok().flatten()?;
+        read_embeddings_usage(Some(&usage)).map(|usage| Billing::Tokens(usage.to_token_usage()))
     }
 
 }
@@ -802,13 +839,37 @@ leaf_op! {
     fn taps_usage(&self) -> bool {
         true
     }
+    fn extract_usage(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _ingress: &str,
+        body: &[u8],
+    ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
+        let (start, end) = crate::codec::wire::scan::valid_span(body)
+            .ok_or(crate::codec::cells::UsageTapFault::Decode)?;
+        let doc = crate::codec::wire::Raw::new(&body[start..end]);
+        let [data, usage] = doc.pick([keys::DATA, keys::USAGE]);
+        let Some(data) = data.filter(|d| d.is_array()) else {
+            return Err(crate::codec::cells::UsageTapFault::Decode);
+        };
+        for entry in data.elems() {
+            let [b64, url] = entry.pick([super::B64_JSON, keys::URL]);
+            if !b64.is_some_and(crate::codec::wire::Raw::is_string)
+                && !url.is_some_and(crate::codec::wire::Raw::is_string)
+            {
+                return Err(crate::codec::cells::UsageTapFault::Decode);
+            }
+        }
+        let usage = usage.map(crate::codec::json::legacy::tree);
+        Ok(read_image_usage_member(usage.as_ref()))
+    }
     fn recover_response_billing(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<Billing> {
-        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        read_image_usage(&value).map(Billing::Tokens)
+        let usage = usage_subtree(body).ok().flatten()?;
+        read_image_usage_member(Some(&usage)).map(Billing::Tokens)
     }
 
 }
@@ -1554,7 +1615,13 @@ pub fn read_image_request(
 /// `usage`; an object with no input/output count and no refusal (`{}`, a lone `total_tokens`) is no
 /// usage, so the answer bills its image count instead (never a silent zero).
 fn read_image_usage(v: &Value) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-    let usage = v.get(keys::USAGE).filter(|u| !u.is_null())?;
+    read_image_usage_member(v.get(keys::USAGE))
+}
+
+fn read_image_usage_member(
+    usage: Option<&Value>,
+) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+    let usage = usage.filter(|u| !u.is_null())?;
     if !usage.is_object() {
         let refusal = crate::codec::usage_count::unreadable(keys::USAGE, usage);
         crate::codec::usage_count::refused_count(super::VENDOR_NAME, &refusal);

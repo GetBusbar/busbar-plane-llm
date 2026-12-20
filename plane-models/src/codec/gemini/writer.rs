@@ -823,7 +823,7 @@ fn gemini_output_split(
     match split {
         Some(candidates) => (candidates, Some(reasoning)),
         None => {
-            tracing::warn!(
+            crate::plane_warn!(
                 protocol = "gemini",
                 output = %full,
                 reasoning,

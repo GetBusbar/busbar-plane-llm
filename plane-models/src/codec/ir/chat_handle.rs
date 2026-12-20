@@ -33,7 +33,7 @@ pub(crate) fn warn_dropped_image_details(ir: &IrRequest) {
                     detail: Some(d), ..
                 } if *d != crate::codec::ir::IrImageDetail::Auto => {
                     let detail = d.as_str();
-                    ::tracing::warn!(
+                    crate::plane_warn!(
                         detail,
                         "dropping image_url.detail because the selected target cannot express this image fidelity hint"
                     );
@@ -808,7 +808,7 @@ fn inspect_response_usage_inner(
                     if let Some(usage) = recovered {
                         return Ok(Some(usage));
                     }
-                    ::tracing::debug!(
+                    crate::plane_debug!(
                         protocol = ingress_protocol,
                         error = ?refusal,
                         "usage tap: read_response failed to decode a same-protocol 2xx body; \
@@ -843,7 +843,7 @@ fn inspect_response_usage_inner(
                 if let Some(usage) = p.reader().recover_response_usage_doc(answer) {
                     return Ok(Some(usage));
                 }
-                ::tracing::debug!(
+                crate::plane_debug!(
                     protocol = ingress_protocol,
                     error = ?e,
                     "usage tap: read_response failed to decode a same-protocol 2xx body; \
@@ -867,10 +867,16 @@ impl OperationHandler for ChatOperation {
     fn taps_usage(&self) -> bool {
         true
     }
+    fn stream_member(&self) -> Option<&'static str> {
+        Some("stream")
+    }
     fn wants_stream(&self, body: crate::codec::wire::Raw<'_>) -> bool {
         body.member("stream")
             .and_then(crate::codec::wire::Raw::as_bool)
             .unwrap_or(false)
+    }
+    fn affinity_member(&self) -> Option<&'static str> {
+        Some("system")
     }
     fn body_affinity_key<'a>(
         &self,

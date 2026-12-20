@@ -536,7 +536,7 @@ fn opt_dyn(
 /// One billed leaf-operation usage count that is present and unreadable, refused on its own: warned
 /// loudly, it bills nothing, nothing stands in for it, and the answer it rode on is served.
 pub fn refused_count(protocol: &'static str, unreadable: &UnreadableCount) {
-    tracing::warn!(
+    crate::plane_warn!(
         protocol,
         field = unreadable.field,
         spelling = %unreadable.spelling,
@@ -554,7 +554,7 @@ fn recorded_optional(
     match read {
         Ok(count) => count,
         Err(unreadable) => {
-            tracing::warn!(
+            crate::plane_warn!(
                 protocol,
                 field = unreadable.field,
                 spelling = %unreadable.spelling,
@@ -593,7 +593,7 @@ pub(crate) fn read_usage_dyn(
             // TODO(cold): a refused usage count is recorded with its reason.
             let refusal = unreadable.to_string();
             refused_counts.borrow_mut().push(refusal);
-            tracing::warn!(
+            crate::plane_warn!(
                 protocol,
                 field = unreadable.field,
                 spelling = %unreadable.spelling,
@@ -616,7 +616,7 @@ pub(crate) fn read_usage_dyn(
                 *s = match opt_dyn(usage, primary) {
                     Ok(None) => {
                         if usage.is_some() {
-                            tracing::warn!(
+                            crate::plane_warn!(
                                 protocol,
                                 primary = ?primary,
                                 "billed count absent: the raw count is recorded"
@@ -782,7 +782,7 @@ pub(crate) fn read_usage_dyn(
             if !whole && matches!(slot, CountSlot::Reasoning) {
                 // Reasoning is a non-billed sub-bucket of the output; a fractional one is kept out
                 // of the reasoning split, which a writer cannot tell from an absent one.
-                tracing::warn!(
+                crate::plane_warn!(
                     protocol,
                     field = "reasoning",
                     "reasoning count is not a whole number: kept out of the reasoning split; the \
@@ -1029,7 +1029,7 @@ pub fn reconcile_stated_total(
         }
         if reported.micros() % 1_000_000 != 0 || summed.micros() % 1_000_000 != 0 {
             if let Some(protocol) = protocol.filter(|_| reported != summed) {
-                tracing::warn!(protocol, identity, %reported, %summed, "exact usage total does not reconcile; positive gap remains an exact open count");
+                crate::plane_warn!(protocol, identity, %reported, %summed, "exact usage total does not reconcile; positive gap remains an exact open count");
             }
             return None;
         }
@@ -1052,7 +1052,7 @@ pub fn reconcile_stated_total(
         i64::try_from(summed_total - reported_total).map_or(i64::MIN, |gap| -gap)
     };
     if let Some(protocol) = protocol {
-        tracing::warn!(
+        crate::plane_warn!(
             protocol,
             identity,
             reported_total,

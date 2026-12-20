@@ -108,6 +108,8 @@ pub struct LazyDom {
     scan: Option<scan::ScanIndex>,
     /// The tree, once read.
     tree: std::sync::OnceLock<Option<Value>>,
+    /// Cached result of `codec::json::validate_unique_json` for the current body bytes.
+    unique: std::sync::OnceLock<bool>,
 }
 
 impl LazyDom {
@@ -117,6 +119,7 @@ impl LazyDom {
             validated: true,
             scan: None,
             tree: std::sync::OnceLock::new(),
+            unique: std::sync::OnceLock::new(),
         }
     }
 
@@ -126,6 +129,7 @@ impl LazyDom {
             validated: true,
             scan: Some(index),
             tree: std::sync::OnceLock::new(),
+            unique: std::sync::OnceLock::new(),
         }
     }
 
@@ -135,6 +139,7 @@ impl LazyDom {
             validated: true,
             scan: None,
             tree: std::sync::OnceLock::from(Some(tree)),
+            unique: std::sync::OnceLock::new(),
         }
     }
 
@@ -177,6 +182,32 @@ impl Arrived {
     #[must_use]
     pub(crate) fn scan_index(&self) -> Option<&scan::ScanIndex> {
         self.dom.scan.as_ref()
+    }
+
+    /// The value of the last top-level member named `name`, read from the arrival's recorded
+    /// member index when present (avoiding a full body scan), else via [`Self::intent_view`].
+    #[must_use]
+    pub(crate) fn top_member(&self, name: &str) -> Option<Raw<'_>> {
+        match self.dom.scan.as_ref() {
+            Some(index) if index.object => index
+                .members
+                .iter()
+                .rev()
+                .find(|m| m.is(&self.body, name))
+                .and_then(|m| self.body.get(m.value_start..m.value_end).map(Raw::new)),
+            Some(_) => None,
+            None => self.intent_view()?.member(name),
+        }
+    }
+
+    /// Whether `self.body` has unique object keys at every nesting level, computed at most once
+    /// per body revision so repeated relay/upstream checks and retries reuse the result.
+    #[must_use]
+    pub(crate) fn unique_json(&self) -> bool {
+        *self
+            .dom
+            .unique
+            .get_or_init(|| crate::codec::json::validate_unique_json(&self.body).is_ok())
     }
 
     /// The body as the caller's checked document, its bridge tree shared by every reader that

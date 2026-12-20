@@ -1436,7 +1436,7 @@ impl CohereReader {
             .is_some_and(|value| !value.is_null())
             && tool_choice.is_none()
         {
-            tracing::warn!(
+            crate::plane_warn!(
                 field = "tool_choice",
                 "unrecognized Cohere tool_choice uses the documented automatic tool policy"
             );

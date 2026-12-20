@@ -72,10 +72,10 @@ pub fn warn_dropped<'a>(dropped: impl IntoIterator<Item = &'a str>, warn: &DropW
         let path = crate::codec::drops::caller_path(name);
         match warn {
             DropWarn::Control(message) => {
-                tracing::warn!(control = name, path = %path, "{}", message);
+                crate::plane_warn!(control = name, path = %path, "{}", message);
             }
             DropWarn::Parameter(template) => {
-                tracing::warn!(
+                crate::plane_warn!(
                     parameter = name,
                     path = %path,
                     "{}",

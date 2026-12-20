@@ -771,7 +771,7 @@ impl<'a> GeminiCallLedger<'a> {
             tool_use_id.push_str(&self.calls[index].0);
             return;
         }
-        tracing::warn!(
+        crate::plane_warn!(
             tool_name = %name,
             "gemini functionResponse answers no unanswered functionCall of that name in the \
              history; it is carried with the function name as its tool_use_id and a foreign \
