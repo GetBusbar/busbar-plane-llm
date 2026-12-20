@@ -493,7 +493,7 @@ impl Reply {
                 output: Output::Off,
             };
         }
-        let mut fields = Vec::new();
+        let mut fields = Vec::with_capacity(head.len().min(8));
         match relay::content_type(ingress, egress, far_is_stream, json_array(ctx)) {
             relay::ContentType::Json => fields.push((
                 "content-type".to_string(),
@@ -510,10 +510,7 @@ impl Reply {
             }
         }
         let rid = failure::request_id_field(host, ingress, head);
-        let stream_request_id = rid
-            .as_ref()
-            .and_then(|(_, v)| std::str::from_utf8(v).ok())
-            .map(str::to_string);
+        let rid_index = rid.is_some().then_some(fields.len());
         fields.extend(rid);
         if ingress == egress {
             wire::relay_far_head(ingress, &mut fields, head);
@@ -549,7 +546,10 @@ impl Reply {
             },
             ctx.arrived.operation,
         );
-        if let Some(id) = stream_request_id.as_deref() {
+        if let Some(id) = rid_index
+            .and_then(|i| fields.get(i))
+            .and_then(|(_, v)| std::str::from_utf8(v).ok())
+        {
             relay.set_stream_request_id(id);
         }
         relay.defer_nonstream();
@@ -677,21 +677,21 @@ impl Reply {
                 units,
                 refunded,
             } => {
-                // The feed's second answer (the usage tap's copy ran past its cap) is the relay's own
-                // flag: its end reads it and names the reason `truncated` when nothing was readable.
-                let (fed, _) = relay.feed(host, bytes);
-                let mut out: Cow<'a, [u8]> = match fed {
-                    relay::Fed::Bytes(b) => b,
-                    relay::Fed::Nothing => Cow::Borrowed(&[]),
-                };
-                let head = if !relay.defers_head() || last {
-                    head.take()
-                } else {
-                    None
-                };
-                let newly_refunded = !*refunded && relay.provider_refunds_usage();
-                *refunded |= newly_refunded;
                 if !last {
+                    // The feed's second answer (the usage tap's copy ran past its cap) is the relay's own
+                    // flag: its end reads it and names the reason `truncated` when nothing was readable.
+                    let (fed, _) = relay.feed(host, bytes);
+                    let out: Cow<'a, [u8]> = match fed {
+                        relay::Fed::Bytes(b) => b,
+                        relay::Fed::Nothing => Cow::Borrowed(&[]),
+                    };
+                    let head = if !relay.defers_head() {
+                        head.take()
+                    } else {
+                        None
+                    };
+                    let newly_refunded = !*refunded && relay.provider_refunds_usage();
+                    *refunded |= newly_refunded;
                     let mut usage_update = UsageUpdate::Retain;
                     if newly_refunded {
                         *units = Units::default();
@@ -724,13 +724,24 @@ impl Reply {
                         unread: None,
                     };
                 }
-                let end = relay.end(host);
+                let (fed, end) = relay.feed_end(host, bytes);
+                let mut out: Cow<'a, [u8]> = match fed {
+                    relay::Fed::Bytes(b) => b,
+                    relay::Fed::Nothing => Cow::Borrowed(&[]),
+                };
+                let head = head.take();
+                let newly_refunded = !*refunded && relay.provider_refunds_usage();
+                *refunded |= newly_refunded;
                 let failed_generation = relay.failed_generation();
                 if let Some(document) = end.output {
                     self.output = Output::Stated(document);
                 }
                 if !end.bytes.is_empty() {
-                    out.to_mut().extend_from_slice(&end.bytes);
+                    if out.is_empty() {
+                        out = Cow::Owned(end.bytes);
+                    } else {
+                        out.to_mut().extend_from_slice(&end.bytes);
+                    }
                 }
                 let fault = end.stream_fault.map(Fault::Transient).or_else(|| {
                     end.generation_failed

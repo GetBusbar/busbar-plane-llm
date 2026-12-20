@@ -259,9 +259,9 @@ const OPENAI_USAGE_IDENTITY: &str = "openai.usage";
 
 /// An OpenAI Chat `usage` object (`None` when absent) to the IR usage through [`USAGE`]; the
 /// serving tier (`service_tier`, a top-level member beside `usage`) is a word, set from `tier`.
-fn read_openai_usage(
-    usage: Option<&serde_json::Value>,
-    tier: Option<&serde_json::Value>,
+fn read_openai_usage<'a, J: crate::codec::wire::Json<'a>>(
+    usage: Option<J>,
+    tier: Option<J>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(VENDOR_NAME, usage, USAGE)?;
     crate::codec::ir::cache_writes::normalize(&CACHE_WRITE_SLICES, usage, &mut ir);
@@ -269,7 +269,7 @@ fn read_openai_usage(
     ir.detail.usage_identity_note = crate::codec::usage_count::stated_total_note_if(
         VENDOR_NAME,
         OPENAI_USAGE_IDENTITY,
-        usage.and_then(|u| u.get(keys::TOTAL_TOKENS)),
+        usage.and_then(|u| u.member(keys::TOTAL_TOKENS)),
         &mut ir,
         !crate::codec::usage_count::refused_any(usage, USAGE),
     );
@@ -278,12 +278,248 @@ fn read_openai_usage(
     Ok(ir)
 }
 
+/// Zero-DOM single-pass OpenAI Chat usage projection straight to [`busbar_plugin_sdk::billing::TokenUsage`].
+/// Falls back to the full [`read_openai_usage`] table reader over `legacy::tree` when cache-write/TTL
+/// normalization, count refusals, or stated-total reconciliation mismatches occur.
+fn read_openai_usage_tokens_fast(
+    usage: Option<crate::codec::wire::Raw<'_>>,
+) -> busbar_plugin_sdk::billing::TokenUsage {
+    use crate::codec::wire::Raw;
+    use busbar_plugin_sdk::billing::TokenUsage;
+    use busbar_plugin_sdk::count::Count;
+    use std::collections::BTreeMap;
+
+    let Some(u) = usage.filter(|v| v.is_object()) else {
+        return TokenUsage {
+            exact_counts: Some(BTreeMap::new()),
+            ..Default::default()
+        };
+    };
+    let [prompt_val, completion_val, total_val, prompt_details_val] = u.pick([
+        PROMPT_TOKENS,
+        COMPLETION_TOKENS,
+        keys::TOTAL_TOKENS,
+        PROMPT_TOKENS_DETAILS,
+    ]);
+    let (cached_val, cache_write_val, cache_write_details_val) =
+        match prompt_details_val.filter(|v| v.is_object()) {
+            Some(d) => {
+                let [c, w, wd] = d.pick([
+                    keys::CACHED_TOKENS,
+                    keys::CACHE_WRITE_TOKENS,
+                    "cache_write_tokens_details",
+                ]);
+                (c, w, wd)
+            }
+            None => (None, None, None),
+        };
+
+    if cache_write_details_val.is_some() || cache_write_val.is_some_and(|v| !v.is_null()) {
+        return read_openai_usage_fallback(usage);
+    }
+
+    let parse_opt = |val: Option<Raw<'_>>| -> Result<Option<Count>, ()> {
+        match val {
+            None => Ok(None),
+            Some(v) if v.is_null() => Ok(None),
+            Some(v) => v
+                .num()
+                .and_then(|n| Count::parse(n.lexeme()).ok())
+                .filter(|n| !n.is_negative() && n.fits_a_64_bit_column())
+                .map(Some)
+                .ok_or(()),
+        }
+    };
+
+    let (Ok(prompt), Ok(completion), Ok(cached), Ok(total)) = (
+        parse_opt(prompt_val),
+        parse_opt(completion_val),
+        parse_opt(cached_val),
+        parse_opt(total_val),
+    ) else {
+        return read_openai_usage_fallback(usage);
+    };
+
+    let ordinary = match (prompt, cached) {
+        (Some(p), Some(cr)) => match p.checked_sub(cr) {
+            Ok(diff) if diff >= Count::ZERO => Some(diff),
+            _ => return read_openai_usage_fallback(usage),
+        },
+        (Some(p), None) => Some(p),
+        (None, _) => None,
+    };
+
+    let whole = |c: Count| -> Option<u64> {
+        (c.micros() % 1_000_000 == 0)
+            .then(|| u64::try_from(c.micros() / 1_000_000).ok())
+            .flatten()
+    };
+
+    if let Some(reported_total) = total {
+        let summed = [ordinary, completion, cached]
+            .into_iter()
+            .flatten()
+            .try_fold(Count::ZERO, Count::checked_add);
+        if summed.ok() != Some(reported_total) {
+            return read_openai_usage_fallback(usage);
+        }
+        // When fractional itemized counts sum to a whole `total_tokens` (e.g. 0.5 + 0.5 = 1),
+        // `reconcile_stated_total` still produces a `UsageIdentityNote` -> `open_units["unitemized_tokens"]`
+        // because the whole-unit `billable_tokens()` sum excludes fractional slots. Defer to the
+        // full table reconciler so `open_units` and diagnostics stay byte-for-byte identical.
+        if let Some(reported_whole) = whole(reported_total) {
+            let summed_whole = ordinary
+                .and_then(whole)
+                .unwrap_or(0)
+                .saturating_add(cached.and_then(whole).unwrap_or(0))
+                .saturating_add(completion.and_then(whole).unwrap_or(0));
+            if summed_whole != reported_whole {
+                return read_openai_usage_fallback(usage);
+            }
+        }
+    }
+
+    let mut exact = BTreeMap::new();
+    let mut out = TokenUsage::default();
+    if let Some(inp) = ordinary {
+        exact.insert("input".to_owned(), inp);
+        out.input = whole(inp).unwrap_or(0);
+    }
+    if let Some(comp) = completion {
+        exact.insert("output".to_owned(), comp);
+        out.output = whole(comp).unwrap_or(0);
+    }
+    if let Some(cr) = cached {
+        exact.insert("cache_read".to_owned(), cr);
+        out.cache_read = whole(cr);
+    }
+    out.exact_counts = Some(exact);
+    out
+}
+
+fn read_openai_usage_fallback(
+    usage: Option<crate::codec::wire::Raw<'_>>,
+) -> busbar_plugin_sdk::billing::TokenUsage {
+    // Cold error/fallback path (refusals, cache-write/TTL normalization, or stated-total
+    // mismatches): parse the usage sub-object via `legacy::tree` so refused-count spellings
+    // (e.g. `-1e2` -> `-1e+2`) match `serde_json::Value` / `origin/dev` byte-for-byte.
+    let usage_tree = usage.map(crate::codec::json::legacy::tree);
+    match read_openai_usage(usage_tree.as_ref(), None) {
+        Ok(ir) => ir.to_token_usage(),
+        Err(_) => busbar_plugin_sdk::billing::TokenUsage::default(),
+    }
+}
+
+/// Independent `serde_json::Value`-backed DOM reference for differential parity tests.
+/// Parses the response via `legacy::parse::<serde_json::Value>` and evaluates both response shape
+/// and [`read_openai_usage`] strictly over `&serde_json::Value` without touching `wire::scan` or
+/// `wire::Raw`.
+#[cfg(test)]
+pub(crate) fn inspect_response_usage_dom_ref(body: &[u8]) -> crate::codec::chat_handle::Inspection {
+    use crate::codec::cells::UsageTapFault;
+    use serde_json::Value;
+
+    let Ok(doc) = crate::codec::json::legacy::parse::<Value>(body) else {
+        return (false, Err(UsageTapFault::BadJson), false);
+    };
+    let Some(obj) = doc.as_object() else {
+        return (false, Err(UsageTapFault::Decode), true);
+    };
+    let Some(choice) = obj
+        .get(CHOICES)
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+    else {
+        return (false, Err(UsageTapFault::Decode), true);
+    };
+    let Some(message) = choice.get(keys::MESSAGE).and_then(Value::as_object) else {
+        return (false, Err(UsageTapFault::Decode), true);
+    };
+    if let Some(content_arr) = message.get(keys::CONTENT).and_then(Value::as_array) {
+        for block_val in content_arr {
+            if read_openai_part(block_val).is_err() {
+                return (false, Err(UsageTapFault::Decode), true);
+            }
+        }
+    }
+    if let Some(tc_arr) = message.get(keys::TOOL_CALLS).and_then(Value::as_array) {
+        for tc_val in tc_arr {
+            let func = tc_val.get(keys::FUNCTION);
+            let kind = tc_val.get(keys::TYPE).and_then(Value::as_str);
+            if func.is_none() && !kind.is_some_and(|t| t != keys::FUNCTION) {
+                return (false, Err(UsageTapFault::Decode), true);
+            }
+        }
+    }
+    let usage = match read_openai_usage(obj.get(keys::USAGE), obj.get(keys::SERVICE_TIER)) {
+        Ok(ir) => ir.to_token_usage(),
+        Err(_) => return (false, Err(UsageTapFault::Decode), true),
+    };
+    (false, Ok(Some(usage)), false)
+}
+
+/// Single-pass zero-DOM usage extraction for a same-protocol non-streaming OpenAI Chat 2xx
+/// response when no output gate needs the decoded IR.
+pub(crate) fn inspect_response_usage_only(
+    body: &[u8],
+    validated_span: Option<(usize, usize)>,
+) -> crate::codec::chat_handle::Inspection {
+    use crate::codec::cells::UsageTapFault;
+    use crate::codec::wire::Raw;
+
+    let (choices_val, usage_val) = match validated_span {
+        Some((start, end)) => {
+            let doc = Raw::new(&body[start..end]);
+            if !doc.is_object() {
+                return (false, Err(UsageTapFault::Decode), true);
+            }
+            let [choices, usage] = doc.pick([CHOICES, keys::USAGE]);
+            (choices, usage)
+        }
+        None => {
+            let Some(scanned) = crate::codec::wire::scan::validate_openai_response(body) else {
+                crate::codec::diagnostics::diag_debug!(
+                    crate::codec::diagnostics::USAGE_TAP_BAD_JSON,
+                    protocol = VENDOR_NAME,
+                    error = %crate::codec::json::parse_err_log(body.len()),
+                    "usage tap: failed to parse a same-protocol 2xx body as JSON"
+                );
+                return (false, Err(UsageTapFault::BadJson), false);
+            };
+            if !scanned.object {
+                return (false, Err(UsageTapFault::Decode), true);
+            }
+            (
+                scanned.choices.map(|(s, e)| Raw::new(&body[s..e])),
+                scanned.usage.map(|(s, e)| Raw::new(&body[s..e])),
+            )
+        }
+    };
+
+    if !reader::valid_response_shape(choices_val) {
+        ::tracing::debug!(
+            protocol = VENDOR_NAME,
+            "usage tap: read_response failed to decode a same-protocol 2xx body; \
+             billing 0 tokens for this request"
+        );
+        return (false, Err(UsageTapFault::Decode), true);
+    }
+
+    (
+        false,
+        Ok(Some(read_openai_usage_tokens_fast(usage_val))),
+        false,
+    )
+}
+
 /// `{prompt,completion}_tokens_details.{text,image,audio}_tokens` to the IR's by-modality split
 /// (presentation only, never billed).
-fn read_by_modality(usage: &serde_json::Value) -> Option<crate::codec::ir::IrUsageByModality> {
+fn read_by_modality<'a, J: crate::codec::wire::Json<'a>>(
+    usage: J,
+) -> Option<crate::codec::ir::IrUsageByModality> {
     let side = |details: &str| {
-        let d = usage.get(details);
-        let n = |k: &str| d.and_then(|d| d.get(k)).and_then(|v| v.as_u64());
+        let d = usage.member(details);
+        let n = |k: &str| d.and_then(|d| d.member(k)).and_then(J::as_u64);
         crate::codec::ir::IrModalityCounts {
             text: n(TEXT_TOKENS),
             image: n(IMAGE_TOKENS),

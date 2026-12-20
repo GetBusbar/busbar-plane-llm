@@ -68,6 +68,17 @@ pub struct ScanIndex {
     pub may_carry_cache_controls: bool,
 }
 
+/// Top-level `choices` and `usage` spans captured in the same single pass as JSON validation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenAiResponseScan {
+    /// Whether the root JSON value is an object.
+    pub object: bool,
+    /// Exact `(start, end)` span of the last top-level `"choices"` member value, if present.
+    pub choices: Option<(usize, usize)>,
+    /// Exact `(start, end)` span of the last top-level `"usage"` member value, if present.
+    pub usage: Option<(usize, usize)>,
+}
+
 /// Whether `b` is one JSON document the DOM read accepts.
 #[must_use]
 pub fn valid(b: &[u8]) -> bool {
@@ -83,7 +94,8 @@ pub fn valid_span(b: &[u8]) -> Option<(usize, usize)> {
     if std::str::from_utf8(b).is_err() {
         return None;
     }
-    grammar_with::<false>(b, None)
+    let mut none = NoTop;
+    grammar_with::<false, false>(b, &mut none)
 }
 
 /// Validate `b` as one JSON document and record its top-level object member spans and prompt-cache
@@ -94,9 +106,21 @@ pub fn validate_and_index(b: &[u8]) -> Option<ScanIndex> {
         return None;
     }
     let mut index = ScanIndex::default();
-    let span = grammar_with::<true>(b, Some(&mut index))?;
+    let span = grammar_with::<true, true>(b, &mut index)?;
     index.span = span;
     Some(index)
+}
+
+/// Validate `b` as one JSON document and capture the last top-level `"choices"` and `"usage"` value
+/// spans in the same single pass, allocating nothing.
+#[must_use]
+pub fn validate_openai_response(b: &[u8]) -> Option<OpenAiResponseScan> {
+    if std::str::from_utf8(b).is_err() {
+        return None;
+    }
+    let mut scan = OpenAiResponseScan::default();
+    let _ = grammar_with::<true, false>(b, &mut scan)?;
+    Some(scan)
 }
 
 /// `i` moved past the JSON whitespace at it.
@@ -215,17 +239,109 @@ fn literal(b: &[u8], i: usize, word: &[u8]) -> Option<usize> {
     (b.get(i..i + word.len())? == word).then_some(i + word.len())
 }
 
+/// Zero-cost sink for top-level member spans recorded during [`grammar_with`].
+trait TopSink {
+    fn set_object(&mut self);
+    fn record_member(
+        &mut self,
+        b: &[u8],
+        key_start: usize,
+        key_end: usize,
+        value_start: usize,
+        value_end: usize,
+    );
+    fn set_may_cache(&mut self, may_cache: bool);
+}
+
+struct NoTop;
+
+impl TopSink for NoTop {
+    #[inline]
+    fn set_object(&mut self) {}
+    #[inline]
+    fn record_member(&mut self, _: &[u8], _: usize, _: usize, _: usize, _: usize) {}
+    #[inline]
+    fn set_may_cache(&mut self, _: bool) {}
+}
+
+impl TopSink for ScanIndex {
+    #[inline]
+    fn set_object(&mut self) {
+        self.object = true;
+    }
+
+    #[inline]
+    fn record_member(
+        &mut self,
+        _: &[u8],
+        key_start: usize,
+        key_end: usize,
+        value_start: usize,
+        value_end: usize,
+    ) {
+        self.members.push(TopMember {
+            key_start,
+            key_end,
+            value_start,
+            value_end,
+        });
+    }
+
+    #[inline]
+    fn set_may_cache(&mut self, may_cache: bool) {
+        self.may_carry_cache_controls = may_cache;
+    }
+}
+
+/// Compare a validated JSON-quoted key against `expected` without allocating.
+#[inline]
+fn raw_key_is(raw: &[u8], expected: &str) -> bool {
+    let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default();
+    if inner.contains(&b'\\') {
+        super::read::Str::new(raw).is(expected)
+    } else {
+        inner == expected.as_bytes()
+    }
+}
+
+impl TopSink for OpenAiResponseScan {
+    #[inline]
+    fn set_object(&mut self) {
+        self.object = true;
+    }
+
+    #[inline]
+    fn record_member(
+        &mut self,
+        b: &[u8],
+        key_start: usize,
+        key_end: usize,
+        value_start: usize,
+        value_end: usize,
+    ) {
+        let raw = &b[key_start..key_end];
+        if raw_key_is(raw, "choices") {
+            self.choices = Some((value_start, value_end));
+        } else if raw_key_is(raw, "usage") {
+            self.usage = Some((value_start, value_end));
+        }
+    }
+
+    #[inline]
+    fn set_may_cache(&mut self, _: bool) {}
+}
+
 /// One past a key and its colon at `i` (whitespace before the key already passed), returning the
 /// key bounds and the byte offset of the value (whitespace after the colon passed).
 #[inline]
-fn key_colon_tracked<const INDEX: bool>(
+fn key_colon_tracked<const TRACK_CACHE: bool>(
     b: &[u8],
     i: usize,
     may_cache: &mut bool,
 ) -> Option<(usize, usize, usize)> {
     let key_start = i;
     let key_end = string(b, i)?;
-    if INDEX && !*may_cache {
+    if TRACK_CACHE && !*may_cache {
         let inner = &b[key_start + 1..key_end - 1];
         if inner == OPTIONS.as_bytes()
             || inner == BREAKPOINT.as_bytes()
@@ -239,31 +355,27 @@ fn key_colon_tracked<const INDEX: bool>(
     (b.get(colon) == Some(&b':')).then(|| (key_start, key_end, ws(b, colon + 1)))
 }
 
-/// Record one finished top-level member if `pending_key` and `out` are present.
+/// Record one finished top-level member if `pending_key` is present.
 #[inline]
-fn record_top_member(
-    out: &mut Option<&mut ScanIndex>,
+fn record_top_member<S: TopSink>(
+    b: &[u8],
+    out: &mut S,
     pending_key: &mut Option<(usize, usize)>,
     value_start: usize,
     value_end: usize,
 ) {
-    if let (Some((key_start, key_end)), Some(index)) = (pending_key.take(), out.as_deref_mut()) {
-        index.members.push(TopMember {
-            key_start,
-            key_end,
-            value_start,
-            value_end,
-        });
+    if let Some((key_start, key_end)) = pending_key.take() {
+        out.record_member(b, key_start, key_end, value_start, value_end);
     }
 }
 
 /// The grammar walk: `Some((start, end))` when the whole of `b` is one value and whitespace.
 /// Iterative; the open containers are a bit stack (set: object), never deeper than
-/// [`MAX_JSON_DEPTH`]. When `INDEX` is true, top-level object members and cache-control key
-/// presence are recorded into `out` in the same pass.
-fn grammar_with<const INDEX: bool>(
+/// [`MAX_JSON_DEPTH`]. When `TRACK_TOP` is true, top-level object members are reported to `out`
+/// in the same pass; when `TRACK_CACHE` is true, prompt-cache key presence is also tracked.
+fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool>(
     b: &[u8],
-    mut out: Option<&mut ScanIndex>,
+    out: &mut impl TopSink,
 ) -> Option<(usize, usize)> {
     const _: () = assert!(MAX_JSON_DEPTH <= 128);
     let mut objects: u128 = 0;
@@ -281,10 +393,8 @@ fn grammar_with<const INDEX: bool>(
                     return None;
                 }
                 let object = open == b'{';
-                if INDEX && depth == 0 && object {
-                    if let Some(index) = out.as_deref_mut() {
-                        index.object = true;
-                    }
+                if TRACK_TOP && depth == 0 && object {
+                    out.set_object();
                 }
                 if object {
                     objects |= 1u128 << depth;
@@ -298,8 +408,8 @@ fn grammar_with<const INDEX: bool>(
                     depth -= 1;
                     i += 1;
                 } else if object {
-                    let (ks, ke, vs) = key_colon_tracked::<INDEX>(b, i, &mut may_cache)?;
-                    if INDEX && depth == 1 {
+                    let (ks, ke, vs) = key_colon_tracked::<TRACK_CACHE>(b, i, &mut may_cache)?;
+                    if TRACK_TOP && depth == 1 {
                         pending_key = Some((ks, ke));
                         pending_val_start = vs;
                     }
@@ -318,8 +428,8 @@ fn grammar_with<const INDEX: bool>(
         }
         // A value ended at `i`: close containers until another value is due.
         let mut end = i;
-        if INDEX && depth == 1 {
-            record_top_member(&mut out, &mut pending_key, pending_val_start, i);
+        if TRACK_TOP && depth == 1 {
+            record_top_member(b, out, &mut pending_key, pending_val_start, i);
         }
         loop {
             i = ws(b, i);
@@ -327,10 +437,8 @@ fn grammar_with<const INDEX: bool>(
                 if i != b.len() {
                     return None;
                 }
-                if INDEX {
-                    if let Some(index) = out.as_deref_mut() {
-                        index.may_carry_cache_controls = may_cache;
-                    }
+                if TRACK_CACHE {
+                    out.set_may_cache(may_cache);
                 }
                 return Some((start, end));
             }
@@ -339,8 +447,8 @@ fn grammar_with<const INDEX: bool>(
                 b',' => {
                     i = ws(b, i + 1);
                     if object {
-                        let (ks, ke, vs) = key_colon_tracked::<INDEX>(b, i, &mut may_cache)?;
-                        if INDEX && depth == 1 {
+                        let (ks, ke, vs) = key_colon_tracked::<TRACK_CACHE>(b, i, &mut may_cache)?;
+                        if TRACK_TOP && depth == 1 {
                             pending_key = Some((ks, ke));
                             pending_val_start = vs;
                         }
@@ -352,16 +460,16 @@ fn grammar_with<const INDEX: bool>(
                     depth -= 1;
                     i += 1;
                     end = i;
-                    if INDEX && depth == 1 {
-                        record_top_member(&mut out, &mut pending_key, pending_val_start, i);
+                    if TRACK_TOP && depth == 1 {
+                        record_top_member(b, out, &mut pending_key, pending_val_start, i);
                     }
                 }
                 b']' if !object => {
                     depth -= 1;
                     i += 1;
                     end = i;
-                    if INDEX && depth == 1 {
-                        record_top_member(&mut out, &mut pending_key, pending_val_start, i);
+                    if TRACK_TOP && depth == 1 {
+                        record_top_member(b, out, &mut pending_key, pending_val_start, i);
                     }
                 }
                 _ => return None,

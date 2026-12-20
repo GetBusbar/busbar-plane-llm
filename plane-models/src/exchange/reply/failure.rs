@@ -35,7 +35,7 @@ pub(crate) fn request_id_field(
         .and_then(|name| head_value(far_head, name))
         .and_then(head_text);
     let (name, id) = wire::response_request_id(host, ingress, upstream)?;
-    head_field(name, id.as_bytes())
+    wire::is_valid_head_name(name).then(|| (name.to_ascii_lowercase(), id.into_bytes()))
 }
 
 /// Read the supported operation's error identity from its response heads and body.

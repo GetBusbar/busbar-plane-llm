@@ -121,11 +121,8 @@ impl ProtocolReader for OpenAiReader {
         &self,
         tail: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let v = crate::codec::json::legacy::tree(
-            super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?,
-        );
-
-        Some(read_openai_usage(Some(&v), None).ok()?.to_token_usage())
+        let raw = super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?;
+        Some(read_openai_usage_tokens_fast(Some(raw)))
     }
 
     fn extract_error(
@@ -576,6 +573,65 @@ impl ProtocolReader for OpenAiReader {
     ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
         read_response_doc(doc).map_err(crate::codec::proto_codec::BodyRefused::Ir)
     }
+}
+
+/// Zero-DOM check matching [`read_openai_part`]'s exact `Ok(_)` / `Err(_)` decision.
+fn valid_openai_part(block_val: Raw<'_>) -> bool {
+    if !block_val.is_object() {
+        return false;
+    }
+    let [kind_val, image_url, input_audio, file] =
+        block_val.pick([keys::TYPE, keys::IMAGE_URL, keys::INPUT_AUDIO, FILE]);
+    let Some(block_type) = kind_val.and_then(Raw::str) else {
+        // Object without a string `type` is unmodelled by `REQUEST_BLOCKS`, so `read_openai_part`
+        // drops it with `Ok(None)`.
+        return true;
+    };
+    if block_type.is(keys::IMAGE_URL) {
+        image_url.is_some()
+    } else if block_type.is(keys::INPUT_AUDIO) {
+        input_audio.is_some()
+    } else if block_type.is(FILE) {
+        file.is_some()
+    } else {
+        // `text`, `refusal`, and any unmodelled kind always succeed in `read_openai_part`.
+        true
+    }
+}
+
+/// Structural validation matching [`read_response_doc`]'s exact refusal set without allocating an
+/// [`crate::codec::ir::IrResponse`] or any `serde_json::Value` DOM nodes.
+pub(super) fn valid_response_shape(choices_val: Option<Raw<'_>>) -> bool {
+    let Some(choices_val) = choices_val.filter(|v| v.is_array()) else {
+        return false;
+    };
+    let Some(choice) = choices_val.elems().next() else {
+        return false;
+    };
+    let Some(message_val) = choice.member(keys::MESSAGE).filter(|v| v.is_object()) else {
+        return false;
+    };
+    let [content_val, tool_calls_val] = message_val.pick([keys::CONTENT, keys::TOOL_CALLS]);
+    if let Some(content_arr) = content_val.filter(|v| v.is_array()) {
+        for block_val in content_arr.elems() {
+            if !valid_openai_part(block_val) {
+                return false;
+            }
+        }
+    }
+    if let Some(tc_arr) = tool_calls_val.filter(|t| t.is_array()) {
+        for tc_val in tc_arr.elems() {
+            let [func, kind] = tc_val.pick([keys::FUNCTION, keys::TYPE]);
+            if func.is_none()
+                && !kind
+                    .and_then(Raw::str)
+                    .is_some_and(|t| !t.is(keys::FUNCTION))
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The provider's completion document read where it lies (design `DESIGN-plane-llm.md` 1.3, W0):

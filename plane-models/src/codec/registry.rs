@@ -92,6 +92,23 @@ pub(crate) fn reads_response_in_place(name: &str) -> bool {
         || name == bedrock::DECL.name
 }
 
+/// Single-pass zero-DOM usage extraction for dialects that support it when no output gate needs
+/// the decoded IR. Returns `None` for dialects that fall back to the full in-place reader.
+pub(crate) fn inspect_response_usage_fast(
+    name: &str,
+    body: &[u8],
+    validated_span: Option<(usize, usize)>,
+) -> Option<super::chat_handle::Inspection> {
+    if name == openai_chat::DECL.name {
+        Some(openai_chat::inspect_response_usage_only(
+            body,
+            validated_span,
+        ))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn has_terminal_usage_snapshot(name: &str) -> bool {
     name == openai_responses::DECL.name
 }

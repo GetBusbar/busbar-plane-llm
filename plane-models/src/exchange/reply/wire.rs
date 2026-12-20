@@ -73,15 +73,18 @@ pub fn relay_far_head(
 ) {
     let own = fields.len();
     for (name, value) in far_head {
-        let Some((name, value)) = std::str::from_utf8(name)
-            .ok()
-            .and_then(|n| head_field(n, value))
-        else {
+        let Ok(name) = std::str::from_utf8(name) else {
             continue;
         };
-        if !governed_response(dialect, &name) && !fields[..own].iter().any(|(n, _)| *n == name) {
-            fields.push((name, value));
+        if !is_valid_head_name(name)
+            || governed_response(dialect, name)
+            || fields[..own]
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+        {
+            continue;
         }
+        fields.push((name.to_ascii_lowercase(), value.to_vec()));
     }
 }
 
@@ -128,12 +131,17 @@ fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
+/// Whether `name` is a valid non-empty HTTP header token name.
+#[must_use]
+pub(crate) fn is_valid_head_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(name_byte)
+}
+
 /// A head field as a caller reads it: the name in its wire (lower-case) form, so a dialect may
 /// declare a relayed field the way its vendor spells it.
 #[must_use]
 pub fn head_field(name: &str, value: &[u8]) -> Option<(String, Vec<u8>)> {
-    (!name.is_empty() && name.bytes().all(name_byte))
-        .then(|| (name.to_ascii_lowercase(), value.to_vec()))
+    is_valid_head_name(name).then(|| (name.to_ascii_lowercase(), value.to_vec()))
 }
 
 /// The error kind a far-end status is reshaped into for a caller of another dialect: the native

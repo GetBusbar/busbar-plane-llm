@@ -22,6 +22,7 @@ pub mod lane;
 pub mod native;
 
 use std::borrow::Cow;
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -132,53 +133,122 @@ struct ProbeState {
     status: u16,
 }
 
+const CALLER_STACK_HEADERS: usize = 16;
+
+struct CallerEnds {
+    len: u8,
+    inline: [(u32, u32); CALLER_STACK_HEADERS],
+    heap: Option<Vec<(usize, usize)>>,
+}
+
+/// Borrow `req`'s head fields into a 16-field stack buffer (falling back to a `Vec` for larger
+/// heads) without allocating or copying into a [`Caller`].
+fn with_req_fields<R>(
+    req: &Req<'_>,
+    f: impl FnOnce(crate::codec::protocol::HeadFields<'_>) -> R,
+) -> R {
+    let pairs = req.headers();
+    let len = pairs.len();
+    if len <= CALLER_STACK_HEADERS {
+        let mut buf: [(&[u8], &[u8]); CALLER_STACK_HEADERS] = [(b"", b""); CALLER_STACK_HEADERS];
+        for (slot, (name, value)) in buf[..len].iter_mut().zip(pairs) {
+            *slot = (name.as_bytes(), value);
+        }
+        return f(&buf[..len]);
+    }
+    let mut fields = Vec::with_capacity(len);
+    for (name, value) in pairs {
+        fields.push((name.as_bytes(), value));
+    }
+    f(&fields)
+}
+
 /// The caller's head fields, kept for every attempt in one buffer that wipes on every drop path.
 struct Caller {
     bytes: busbar_plugin_sdk::secure::SecureVec,
-    ends: Vec<(usize, usize)>,
+    ends: CallerEnds,
 }
 
 impl Caller {
     fn of(req: &Req<'_>) -> Caller {
         let pairs = req.headers();
-        let size = pairs
+        let count = pairs.len();
+        let size: usize = pairs
             .clone()
             .map(|(name, value)| name.len() + value.len())
             .sum();
         let mut bytes = busbar_plugin_sdk::secure::SecureVec::with_capacity(size)
             .unwrap_or_else(|_| busbar_plugin_sdk::secure::SecureVec::new());
-        let mut ends = Vec::with_capacity(pairs.len());
+        if count <= CALLER_STACK_HEADERS && u32::try_from(size).is_ok() {
+            let mut slots = [(0u32, 0u32); CALLER_STACK_HEADERS];
+            let mut len = 0u8;
+            for (name, value) in pairs {
+                bytes.extend_from_slice(name.as_bytes());
+                let name_end = bytes.len() as u32;
+                bytes.extend_from_slice(value);
+                let end = bytes.len() as u32;
+                slots[usize::from(len)] = (name_end, end);
+                len += 1;
+            }
+            return Caller {
+                bytes,
+                ends: CallerEnds {
+                    len,
+                    inline: slots,
+                    heap: None,
+                },
+            };
+        }
+        let mut ends = Vec::with_capacity(count);
         for (name, value) in pairs {
             bytes.extend_from_slice(name.as_bytes());
             let name_end = bytes.len();
             bytes.extend_from_slice(value);
             ends.push((name_end, bytes.len()));
         }
-        Caller { bytes, ends }
+        Caller {
+            bytes,
+            ends: CallerEnds {
+                len: 0,
+                inline: [(0, 0); CALLER_STACK_HEADERS],
+                heap: Some(ends),
+            },
+        }
     }
 
     fn with_fields<R>(&self, f: impl FnOnce(crate::codec::protocol::HeadFields<'_>) -> R) -> R {
-        const STACK: usize = 16;
-        if self.ends.len() <= STACK {
-            let mut buf: [(&[u8], &[u8]); STACK] = [(b"", b""); STACK];
-            let mut start = 0;
-            for (slot, &(name_end, end)) in buf.iter_mut().zip(&self.ends) {
-                *slot = (&self.bytes[start..name_end], &self.bytes[name_end..end]);
-                start = end;
+        if let Some(ends) = &self.ends.heap {
+            if ends.len() <= CALLER_STACK_HEADERS {
+                let mut buf: [(&[u8], &[u8]); CALLER_STACK_HEADERS] =
+                    [(b"", b""); CALLER_STACK_HEADERS];
+                let mut start = 0;
+                for (slot, &(name_end, end)) in buf.iter_mut().zip(ends) {
+                    *slot = (&self.bytes[start..name_end], &self.bytes[name_end..end]);
+                    start = end;
+                }
+                return f(&buf[..ends.len()]);
             }
-            return f(&buf[..self.ends.len()]);
+            let mut start = 0;
+            let fields: Vec<(&[u8], &[u8])> = ends
+                .iter()
+                .map(|&(name_end, end)| {
+                    let field = (&self.bytes[start..name_end], &self.bytes[name_end..end]);
+                    start = end;
+                    field
+                })
+                .collect();
+            return f(&fields);
         }
-        let mut start = 0;
-        let fields: Vec<(&[u8], &[u8])> = self
-            .ends
-            .iter()
-            .map(|&(name_end, end)| {
-                let field = (&self.bytes[start..name_end], &self.bytes[name_end..end]);
-                start = end;
-                field
-            })
-            .collect();
-        f(&fields)
+        let len = usize::from(self.ends.len);
+        let mut buf: [(&[u8], &[u8]); CALLER_STACK_HEADERS] = [(b"", b""); CALLER_STACK_HEADERS];
+        let mut start = 0usize;
+        for (slot, &(name_end, end)) in buf[..len].iter_mut().zip(&self.ends.inline[..len]) {
+            let name_end = name_end as usize;
+            let end = end as usize;
+            *slot = (&self.bytes[start..name_end], &self.bytes[name_end..end]);
+            start = end;
+        }
+        f(&buf[..len])
     }
 }
 
@@ -220,7 +290,7 @@ struct Relay {
     /// The far end's last cumulative units.
     units: Option<Units>,
     /// Last amounts published to core, including authoritative withdrawals.
-    reported_classes: ReportedClasses,
+    reported_classes: ReportedClassesTracker,
     /// The last failure the plane classified: written if core's walk ends on it.
     failure: Option<SavedFailure>,
     /// An attempt this plane declined because the member's dialect cannot carry the request: written
@@ -370,7 +440,7 @@ impl Plane for Llm {
                 Kind::Probe(probe)
                     if from == plane::FROM_UPSTREAM && flags & plane::P_HEAD != 0 =>
                 {
-                    probe.status = head_of(bytes)?.status;
+                    probe.status = head_status_of(bytes)?;
                     Ok(())
                 }
                 _ => Ok(()),
@@ -381,8 +451,8 @@ impl Plane for Llm {
     fn end(&self, cx: Ctx<'_>, s: Session, out: &mut Out<'_, '_>) -> Result<(), Fail> {
         tracing::dispatcher::with_default(&self.logs, || match s.kind {
             Kind::Relay(relay) => {
-                let rows = final_usage_rows(relay.units.as_ref(), &relay.reported_classes);
-                put_usage_rows(out, &rows, relay.fee)?;
+                let rows = final_usage_rows_inline(relay.units.as_ref(), &relay.reported_classes);
+                put_usage_rows(out, rows.as_slice(), relay.fee)?;
                 Ok(())
             }
             Kind::Native(native) => native.end(cx, out),
@@ -436,8 +506,7 @@ impl Plane for Llm {
     ) -> Result<(), Fail> {
         tracing::dispatcher::with_default(&self.logs, || {
             let host = PlaneHost::new(cx);
-            let caller = Caller::of(req);
-            caller.with_fields(|fields| match what {
+            with_req_fields(req, |fields| match what {
                 plane::RENDER_REFUSAL => {
                     let refusal = refusal_of(arg)?;
                     // The head and path first (a caller's SigV4 head reads as Bedrock anywhere), then
@@ -630,9 +699,8 @@ impl Llm {
         kept: Option<bytes::Bytes>,
         out: &mut Out<'_, '_>,
     ) -> Result<Session, Fail> {
-        let caller = Caller::of(req);
         let target = target_of(req);
-        let arrival = caller.with_fields(|fields| {
+        let arrival = with_req_fields(req, |fields| {
             let door = NoCatalogue {
                 default_model: self.settings.default_models.for_route(req.route()),
             };
@@ -648,6 +716,7 @@ impl Llm {
                 return Ok(Session { kind: Kind::Local });
             }
         };
+        let caller = Caller::of(req);
         let handler = handler_of(&arrived);
         let intent = handler
             .map(|h| stream_intent(h, arrived.intent_view()))
@@ -705,7 +774,7 @@ impl Llm {
                 fee: false,
                 unread_stated: false,
                 units: None,
-                reported_classes: BTreeMap::new(),
+                reported_classes: ReportedClassesTracker::new(),
                 failure: None,
                 refused: None,
                 screens_output: req.flags() & plane::RQ_OUTPUT != 0,
@@ -991,15 +1060,11 @@ impl Llm {
             translate_cap,
         };
         if flags & plane::P_HEAD != 0 {
-            let head = head_of(bytes)?;
-            relay.far_status = head.status;
-            relay.retry_after_s = head.retry_after(|| cx.services().now_s());
-            let fields: Vec<(&[u8], &[u8])> = head
-                .fields
-                .iter()
-                .map(|(n, v)| (n.as_bytes(), *v))
-                .collect();
-            let mut reply = Reply::new(host, &ctx, head.status, &fields);
+            let (meta, mut reply) = with_far_head(bytes, |meta, fields| {
+                Ok((meta, Reply::new(host, &ctx, meta.status, fields)))
+            })?;
+            relay.far_status = meta.status;
+            relay.retry_after_s = meta.retry_after(|| cx.services().now_s());
             if relay.screens_output {
                 reply.keep_output();
             }
@@ -1251,7 +1316,7 @@ fn write_piece(
     // stand as stated and the mark says the rest never came (designer 1A, l2).
     // A count refused for passing what a total holds is usage that exists and was not billed: it is stated
     // as LEDGER_UNREAD (the rows that fit stand), never dropped without the mark.
-    let overflow = usage_rows_checked(&piece.units).1;
+    let (piece_rows, overflow) = collect_usage_rows(&piece.units);
     let unread = piece
         .unread
         .or(overflow.then_some(Unread::Decode))
@@ -1261,43 +1326,53 @@ fn write_piece(
                 && !relay.unread_stated
                 && (*reason == Unread::Truncated
                     || overflow
-                    || (usage_rows(&piece.units).is_empty()
+                    || (piece_rows.is_empty()
                         && relay
                             .units
                             .as_ref()
-                            .is_none_or(|units| usage_rows(units).is_empty())))
+                            .is_none_or(|units| !units_have_any_row(units))))
         });
     let mut after_body = None;
     if relay.bills && piece.usage_update == UsageUpdate::Refund {
-        let (rows, _) = reconcile_usage_rows(&mut relay.reported_classes, None, piece.usage_update);
+        let (rows, _) = reconcile_usage_rows_inline(
+            &mut relay.reported_classes,
+            UsageRows::new(),
+            piece.usage_update,
+        );
         relay.units = None;
-        put_usage_rows(out, &rows, relay.fee)?;
+        put_usage_rows(out, rows.as_slice(), relay.fee)?;
     } else if relay.bills && !units_empty(&piece.units) {
         // The head also writes the fee row. Otherwise, an identical cumulative report is already
         // on file in core.
         if piece.head.is_some() || relay.units.as_ref() != Some(&piece.units) {
-            let (rows, decreases) = reconcile_usage_rows(
+            let (rows, decreases) = reconcile_usage_rows_inline(
                 &mut relay.reported_classes,
-                Some(&piece.units),
+                piece_rows,
                 piece.usage_update,
             );
             // A client may cancel as soon as it sees this body. Publish the whole corrected
             // snapshot, including any withdrawals, before exposing the contradicting evidence.
             if decreases {
-                put_usage_rows(out, &rows, relay.fee)?;
+                put_usage_rows(out, rows.as_slice(), relay.fee)?;
             } else {
                 after_body = Some(rows);
             }
             relay.units = Some(piece.units);
         }
     } else if relay.fee && piece.head.is_some() {
-        after_body = Some(relay.units.as_ref().map(usage_rows).unwrap_or_default());
+        after_body = Some(
+            relay
+                .units
+                .as_ref()
+                .map(|units| collect_usage_rows(units).0)
+                .unwrap_or_else(UsageRows::new),
+        );
     }
     if !piece.bytes.is_empty() && relay.responded {
         out.body(&piece.bytes)?;
     }
     if let Some(rows) = after_body {
-        put_usage_rows(out, &rows, relay.fee)?;
+        put_usage_rows(out, rows.as_slice(), relay.fee)?;
     }
     if let Some(unread) = unread {
         let reason = unread.reason();
@@ -1394,17 +1469,17 @@ fn exhausted(
     Ok(())
 }
 
-/// The request target (path and query) of a request.
-fn target_of(req: &Req<'_>) -> String {
+/// The request target (path and query) of a request, borrowed when no query is present.
+fn target_of<'a>(req: &'a Req<'_>) -> Cow<'a, str> {
     let (path, query) = (req.path(), req.query());
     if query.is_empty() {
-        path.to_owned()
+        Cow::Borrowed(path)
     } else {
         let mut target = String::with_capacity(path.len() + 1 + query.len());
         target.push_str(path);
         target.push('?');
         target.push_str(query);
-        target
+        Cow::Owned(target)
     }
 }
 
@@ -1460,20 +1535,84 @@ impl UsageRow {
     }
 }
 
+const INLINE_USAGE_ROWS: usize = 8;
+
+/// Stack-backed buffer for per-piece LEDGER rows (zero heap allocation up to 8 classes).
+struct UsageRows {
+    len: u8,
+    inline: [UsageRow; INLINE_USAGE_ROWS],
+    heap: Option<Vec<UsageRow>>,
+}
+
+impl UsageRows {
+    const EMPTY_ROW: UsageRow = UsageRow {
+        class: "",
+        total_micros: 0,
+    };
+
+    fn new() -> Self {
+        Self {
+            len: 0,
+            inline: [Self::EMPTY_ROW; INLINE_USAGE_ROWS],
+            heap: None,
+        }
+    }
+
+    fn push(&mut self, row: UsageRow) {
+        if let Some(vec) = &mut self.heap {
+            vec.push(row);
+            return;
+        }
+        let len = usize::from(self.len);
+        if len < INLINE_USAGE_ROWS {
+            self.inline[len] = row;
+            self.len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(INLINE_USAGE_ROWS * 2);
+            vec.extend_from_slice(&self.inline);
+            vec.push(row);
+            self.heap = Some(vec);
+        }
+    }
+
+    fn as_slice(&self) -> &[UsageRow] {
+        match &self.heap {
+            Some(vec) => vec,
+            None => &self.inline[..usize::from(self.len)],
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[cfg(test)]
+    fn into_vec(self) -> Vec<UsageRow> {
+        match self.heap {
+            Some(vec) => vec,
+            None => self.inline[..usize::from(self.len)].to_vec(),
+        }
+    }
+}
+
 /// The far end's cumulative units as LEDGER rows, in declared class order: the token classes, then each
 /// open class it counted. A count outside what a total holds is refused (logged here; audited where the
 /// piece carried it), never floored.
+#[cfg(test)]
 pub(crate) fn usage_rows(units: &Units) -> Vec<UsageRow> {
-    usage_rows_checked(units).0
+    collect_usage_rows(units).0.into_vec()
 }
 
-/// [`usage_rows`] and whether a count was refused for passing what a total holds (the caller then states
-/// LEDGER_UNREAD: a refused count is usage that exists and was not billed, never silently dropped).
-fn usage_rows_checked(units: &Units) -> (Vec<UsageRow>, bool) {
+/// Build [`UsageRows`] once and report whether any count was refused for passing what a total holds.
+fn collect_usage_rows(units: &Units) -> (UsageRows, bool) {
     let mut refused = false;
     // INTERFACE-MOVE row 20: every row is one the far end reported; usage the plane could not read is
     // stated with LEDGER_UNREAD, never as an estimate or a floor.
-    let mut rows = Vec::new();
+    let mut rows = UsageRows::new();
     if let Some(exact) = &units.exact_counts {
         let classes = TOKEN_CLASSES.iter().copied().chain(
             crate::codec::ir::open_class::OPEN_CLASSES
@@ -1524,8 +1663,41 @@ fn usage_rows_checked(units: &Units) -> (Vec<UsageRow>, bool) {
     (rows, refused)
 }
 
+/// Whether `units` yields at least one valid LEDGER row without allocating.
+fn units_have_any_row(units: &Units) -> bool {
+    if let Some(exact) = &units.exact_counts {
+        let mut classes = TOKEN_CLASSES.iter().copied().chain(
+            crate::codec::ir::open_class::OPEN_CLASSES
+                .iter()
+                .map(|(name, _)| *name),
+        );
+        return classes.any(|class| {
+            exact
+                .get(class)
+                .is_some_and(|c| u64::try_from(c.micros()).is_ok() && c.fits_a_64_bit_column())
+        });
+    }
+    let tokens = [
+        units.tokens_in,
+        units.tokens_out,
+        units.cache_read,
+        units.cache_write,
+    ];
+    if (units.stated || tokens.iter().any(|&n| n != 0))
+        && tokens.iter().any(|&count| ledger::whole(count).is_some())
+    {
+        return true;
+    }
+    units.open.iter().any(|(name, &count)| {
+        ledger::whole(count).is_some()
+            && crate::codec::ir::open_class::OPEN_CLASSES
+                .iter()
+                .any(|(class, _)| class == name)
+    })
+}
+
 /// A whole-unit `count` of `class` as a row; one past what a total holds is refused, never floored.
-fn push_whole(rows: &mut Vec<UsageRow>, class: &'static str, count: u64) -> bool {
+fn push_whole(rows: &mut UsageRows, class: &'static str, count: u64) -> bool {
     match ledger::whole(count) {
         Some(total_micros) => {
             rows.push(UsageRow {
@@ -1541,11 +1713,117 @@ fn push_whole(rows: &mut Vec<UsageRow>, class: &'static str, count: u64) -> bool
     }
 }
 
+/// Sorted inline-backed map of the total last stated for each class (`None` once withdrawn).
+struct ReportedClassesTracker {
+    len: u8,
+    inline: [(&'static str, Option<u64>); INLINE_USAGE_ROWS],
+    heap: Option<Vec<(&'static str, Option<u64>)>>,
+}
+
+impl ReportedClassesTracker {
+    fn new() -> Self {
+        Self {
+            len: 0,
+            inline: [("", None); INLINE_USAGE_ROWS],
+            heap: None,
+        }
+    }
+
+    fn insert(&mut self, class: &'static str, total: Option<u64>) -> Option<Option<u64>> {
+        if let Some(vec) = &mut self.heap {
+            return match vec.binary_search_by_key(&class, |&(k, _)| k) {
+                Ok(i) => Some(std::mem::replace(&mut vec[i].1, total)),
+                Err(pos) => {
+                    vec.insert(pos, (class, total));
+                    None
+                }
+            };
+        }
+        let len = usize::from(self.len);
+        match self.inline[..len].binary_search_by_key(&class, |&(k, _)| k) {
+            Ok(i) => Some(std::mem::replace(&mut self.inline[i].1, total)),
+            Err(pos) => {
+                if len < INLINE_USAGE_ROWS {
+                    self.inline.copy_within(pos..len, pos + 1);
+                    self.inline[pos] = (class, total);
+                    self.len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(INLINE_USAGE_ROWS * 2);
+                    vec.extend_from_slice(&self.inline[..pos]);
+                    vec.push((class, total));
+                    vec.extend_from_slice(&self.inline[pos..]);
+                    self.heap = Some(vec);
+                }
+                None
+            }
+        }
+    }
+
+    fn as_slice(&self) -> &[(&'static str, Option<u64>)] {
+        match &self.heap {
+            Some(vec) => vec,
+            None => &self.inline[..usize::from(self.len)],
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [(&'static str, Option<u64>)] {
+        match &mut self.heap {
+            Some(vec) => vec,
+            None => &mut self.inline[..usize::from(self.len)],
+        }
+    }
+}
+
+/// Reconcile pre-built `rows` against previously published class totals without re-building rows.
+fn reconcile_usage_rows_inline(
+    reported_classes: &mut ReportedClassesTracker,
+    mut rows: UsageRows,
+    update: UsageUpdate,
+) -> (UsageRows, bool) {
+    let mut decreases = false;
+    for row in rows.as_slice() {
+        let prior = reported_classes.insert(row.class, Some(row.total_micros));
+        decreases |= prior.flatten().is_some_and(|old| old > row.total_micros);
+    }
+    if update != UsageUpdate::Retain {
+        let reported = rows.len();
+        for (class, total) in reported_classes.as_mut_slice() {
+            let class = *class;
+            if total.is_some()
+                && !rows.as_slice()[..reported]
+                    .iter()
+                    .any(|row| row.class == class)
+            {
+                decreases |= total.take().is_some_and(|old| old > 0);
+                rows.push(zero_usage_row(class));
+            }
+        }
+    }
+    (rows, decreases)
+}
+
+fn final_usage_rows_inline(
+    units: Option<&Units>,
+    reported_classes: &ReportedClassesTracker,
+) -> UsageRows {
+    let mut rows = units
+        .map(|u| collect_usage_rows(u).0)
+        .unwrap_or_else(UsageRows::new);
+    for &(class, total) in reported_classes.as_slice() {
+        if total.is_none() {
+            rows.push(zero_usage_row(class));
+        }
+    }
+    rows
+}
+
 /// The total last stated for each class; `None` once a refund or snapshot took it back to zero.
+#[cfg(test)]
 type ReportedClasses = BTreeMap<&'static str, Option<u64>>;
 
 /// Core keeps the latest total per class, so a class a later authoritative snapshot or a refund leaves out
 /// is stated again as zero (a lower total). A later explicit report restores its key, even at zero.
+#[cfg(test)]
 fn reconcile_usage_rows(
     reported_classes: &mut ReportedClasses,
     units: Option<&Units>,
@@ -1569,6 +1847,7 @@ fn reconcile_usage_rows(
     (rows, decreases)
 }
 
+#[cfg(test)]
 fn final_usage_rows(units: Option<&Units>, reported_classes: &ReportedClasses) -> Vec<UsageRow> {
     let mut rows = units.map(usage_rows).unwrap_or_default();
     rows.extend(
@@ -1588,9 +1867,12 @@ fn zero_usage_row(class: &'static str) -> UsageRow {
 }
 
 /// The far end's cumulative units as LEDGER rows (each states the running total of its class and core keeps
-/// the latest; [`usage_rows`]), and the request fee once it is incurred.
+/// the latest; [`collect_usage_rows`]), and the request fee once it is incurred.
 pub(crate) fn put_usage(out: &mut impl Sink, units: Option<&Units>, fee: bool) -> Result<(), Full> {
-    put_usage_rows(out, &units.map(usage_rows).unwrap_or_default(), fee)
+    let rows = units
+        .map(|u| collect_usage_rows(u).0)
+        .unwrap_or_else(UsageRows::new);
+    put_usage_rows(out, rows.as_slice(), fee)
 }
 
 fn put_usage_rows(out: &mut impl Sink, rows: &[UsageRow], fee: bool) -> Result<(), Full> {
@@ -1764,25 +2046,36 @@ fn put_projection(
     Ok(())
 }
 
-/// A far end's head as `piece` reads it: its status, `Retry-After` and fields.
-pub(crate) struct Head<'a> {
-    pub status: u16,
-    pub retry_after_s: u64,
+/// Status and `Retry-After` metadata read off a far end's head.
+#[derive(Clone, Copy, Debug)]
+struct HeadMeta {
+    status: u16,
+    retry_after_s: u64,
     /// `Retry-After` written as an HTTP-date: the Unix second it names. The seconds to wait are that
     /// second less the host's clock, read by the caller only when this is set.
-    pub retry_at_unix: Option<u64>,
-    pub fields: Vec<(&'a str, &'a [u8])>,
+    retry_at_unix: Option<u64>,
 }
 
-impl Head<'_> {
+impl HeadMeta {
     /// The seconds the far end asks the caller to wait: `Retry-After` as delta-seconds, or as an
     /// HTTP-date against `now_s` (the host's clock, read only for that form); 0 when absent or unread.
-    pub(crate) fn retry_after(&self, now_s: impl FnOnce() -> u64) -> u64 {
+    fn retry_after(self, now_s: impl FnOnce() -> u64) -> u64 {
         match self.retry_at_unix {
             Some(at) => at.saturating_sub(now_s()),
             None => self.retry_after_s,
         }
     }
+}
+
+/// A far end's head as `piece` reads it: its status, `Retry-After` and fields.
+pub(crate) struct Head<'a> {
+    pub status: u16,
+    #[cfg(test)]
+    pub retry_after_s: u64,
+    /// `Retry-After` written as an HTTP-date: the Unix second it names.
+    #[cfg(test)]
+    pub retry_at_unix: Option<u64>,
+    pub fields: Vec<(&'a str, &'a [u8])>,
 }
 
 /// The Unix second of an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`, RFC 9110 section 5.6.7), or
@@ -1820,11 +2113,86 @@ fn imf_fixdate_unix(text: &str) -> Option<u64> {
     Some(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
+/// Read only the status of a FROM_UPSTREAM P_HEAD without allocating a fields vector.
+fn head_status_of(bytes: &[u8]) -> Result<u16, Fail> {
+    let mut status = 0u16;
+    for answer in Answers::new(bytes) {
+        if let Answer::HeadStatus(code) = answer? {
+            status = u16::try_from(code).unwrap_or(0);
+        }
+    }
+    if status == 0 {
+        return Err(Fail::failed_because(
+            busbar_plugin_sdk::fail::failed::F_PROTOCOL,
+            "the far end's head states no status",
+        ));
+    }
+    Ok(status)
+}
+
+/// Read a FROM_UPSTREAM P_HEAD into a borrowed 16-field stack buffer (with heap fallback when
+/// more than 16 fields arrive) and invoke `f` with `(meta, fields)`.
+fn with_far_head<R>(
+    bytes: &[u8],
+    f: impl FnOnce(HeadMeta, crate::codec::protocol::HeadFields<'_>) -> Result<R, Fail>,
+) -> Result<R, Fail> {
+    const STACK: usize = 16;
+    let mut meta = HeadMeta {
+        status: 0,
+        retry_after_s: 0,
+        retry_at_unix: None,
+    };
+    let mut inline: [(&[u8], &[u8]); STACK] = [(b"", b""); STACK];
+    let mut inline_len: usize = 0;
+    let mut heap: Option<Vec<(&[u8], &[u8])>> = None;
+    for answer in Answers::new(bytes) {
+        match answer? {
+            Answer::HeadStatus(code) => {
+                meta.status = u16::try_from(code).unwrap_or(0);
+            }
+            Answer::Pair(name, value) => {
+                if name.eq_ignore_ascii_case("retry-after") {
+                    let text = std::str::from_utf8(value).ok().map(str::trim);
+                    match text.and_then(|v| v.parse().ok()) {
+                        Some(secs) => meta.retry_after_s = secs,
+                        None => meta.retry_at_unix = text.and_then(imf_fixdate_unix),
+                    }
+                }
+                let pair = (name.as_bytes(), value);
+                if let Some(vec) = heap.as_mut() {
+                    vec.push(pair);
+                } else if inline_len < STACK {
+                    inline[inline_len] = pair;
+                    inline_len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(STACK * 2);
+                    vec.extend_from_slice(&inline);
+                    vec.push(pair);
+                    heap = Some(vec);
+                }
+            }
+            _ => {}
+        }
+    }
+    if meta.status == 0 {
+        return Err(Fail::failed_because(
+            busbar_plugin_sdk::fail::failed::F_PROTOCOL,
+            "the far end's head states no status",
+        ));
+    }
+    match heap.as_deref() {
+        Some(fields) => f(meta, fields),
+        None => f(meta, &inline[..inline_len]),
+    }
+}
+
 /// Read a FROM_UPSTREAM P_HEAD: H_STATUS, then PAIR* (and core's generic facts, skipped).
 pub(crate) fn head_of(bytes: &[u8]) -> Result<Head<'_>, Fail> {
     let mut head = Head {
         status: 0,
+        #[cfg(test)]
         retry_after_s: 0,
+        #[cfg(test)]
         retry_at_unix: None,
         fields: Vec::new(),
     };
@@ -1834,6 +2202,7 @@ pub(crate) fn head_of(bytes: &[u8]) -> Result<Head<'_>, Fail> {
                 head.status = u16::try_from(status).unwrap_or(0);
             }
             Answer::Pair(name, value) => {
+                #[cfg(test)]
                 if name.eq_ignore_ascii_case("retry-after") {
                     let text = std::str::from_utf8(value).ok().map(str::trim);
                     match text.and_then(|v| v.parse().ok()) {
