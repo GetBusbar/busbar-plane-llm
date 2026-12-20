@@ -37,7 +37,10 @@ use super::proto_codec::*;
 
 mod arrival;
 pub(super) use arrival::model_source;
+#[cfg(not(test))]
 mod citations;
+#[cfg(test)]
+pub(crate) mod citations;
 mod framer;
 pub mod handler;
 pub(crate) mod native;

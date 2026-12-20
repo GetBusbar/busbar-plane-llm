@@ -656,22 +656,44 @@ impl<'a> Anchor<'a> {
     }
 }
 
-/// The most a reused citation buffer keeps between answers, in bytes: one an outsized answer grew
-/// past it is let go rather than held by the thread.
-const WORK_KEEP_BYTES: usize = 1 << 20;
+/// The most a reused citation buffer keeps between answers, in bytes (`64 KiB`): one an outsized
+/// answer grew past it is wiped and dropped rather than held by the thread.
+const WORK_KEEP_BYTES: usize = crate::codec::wire::stage::SCRATCH_KEEP_BYTES;
 
-/// Let `buf` go when it grew past [`WORK_KEEP_BYTES`]; otherwise keep its room, emptied.
+/// Clear `buf` and drop its allocation when capacity exceeds [`WORK_KEEP_BYTES`].
 fn kept_room<T>(buf: &mut Vec<T>) {
+    buf.clear();
     if buf.capacity().saturating_mul(std::mem::size_of::<T>()) > WORK_KEEP_BYTES {
         *buf = Vec::new();
-    } else {
-        buf.clear();
+    }
+}
+
+/// Wipe any owned strings and captured raw JSON held by an un-drained citation before dropping it.
+fn wipe_citation(citation: &mut IrCitation) {
+    if let Some(s) = citation.cited_text.as_mut() {
+        crate::codec::wire::stage::wipe_string(s);
+    }
+    if let Some(s) = citation.title.as_mut() {
+        crate::codec::wire::stage::wipe_string(s);
+    }
+    if let Some(s) = citation.url.as_mut() {
+        crate::codec::wire::stage::wipe_string(s);
+    }
+    if let Some(s) = citation.encrypted_index.as_mut() {
+        crate::codec::wire::stage::wipe_string(s);
+    }
+    if let Some(s) = citation.domain.as_mut() {
+        crate::codec::wire::stage::wipe_string(s);
+    }
+    if let Some(raw) = citation.raw.as_mut() {
+        raw.wipe();
     }
 }
 
 /// A buffered answer's citation work: its visible text joined (the offsets' anchor) and its
 /// citations before they are projected onto the text blocks. Reused by every answer this thread
-/// reads and cleared per use; taken out for one answer and put back after it.
+/// reads and cleared per use; taken out via [`AnswerWorkGuard`] and wiped, capped, and returned on
+/// drop.
 #[derive(Default)]
 struct AnswerWork {
     text: String,
@@ -680,7 +702,7 @@ struct AnswerWork {
 
 /// A candidate's grounding work: the chunks a support cites by index (each captured once), each
 /// Part's visible-text (character prefix, length), and the support that last cited each chunk.
-/// Reused and cleared as [`AnswerWork`] is.
+/// Reused and cleared as [`AnswerWork`] is, via [`GroundingWorkGuard`].
 #[derive(Default)]
 struct GroundingWork {
     kept: Vec<RawJson>,
@@ -704,42 +726,90 @@ thread_local! {
     };
 }
 
-impl AnswerWork {
+/// RAII borrow of [`ANSWER_WORK`]: wipes used answer text and any remaining citations, drops
+/// buffers exceeding [`WORK_KEEP_BYTES`], and returns the work to TLS on drop.
+struct AnswerWorkGuard(AnswerWork);
+
+impl AnswerWorkGuard {
     /// This thread's answer work, emptied.
     fn take() -> Self {
         let mut work = ANSWER_WORK.take();
         work.text.clear();
         work.citations.clear();
-        work
-    }
-
-    /// Give the work back, its outsized buffers let go.
-    fn keep(mut self) {
-        if self.text.capacity() > WORK_KEEP_BYTES {
-            self.text = String::new();
-        }
-        kept_room(&mut self.citations);
-        ANSWER_WORK.set(self);
+        Self(work)
     }
 }
 
-impl GroundingWork {
+impl Drop for AnswerWorkGuard {
+    fn drop(&mut self) {
+        crate::codec::wire::stage::release_scratch_string(&mut self.0.text);
+        for citation in &mut self.0.citations {
+            wipe_citation(citation);
+        }
+        kept_room(&mut self.0.citations);
+        let work = std::mem::take(&mut self.0);
+        let _ = ANSWER_WORK.try_with(|slot| slot.set(work));
+    }
+}
+
+/// RAII borrow of [`GROUNDING_WORK`]: wipes captured grounding chunk bytes, drops buffers
+/// exceeding [`WORK_KEEP_BYTES`], and returns the work to TLS on drop.
+struct GroundingWorkGuard(GroundingWork);
+
+impl GroundingWorkGuard {
     /// This thread's grounding work, emptied.
     fn take() -> Self {
         let mut work = GROUNDING_WORK.take();
         work.kept.clear();
         work.starts.clear();
         work.cited_by.clear();
-        work
+        Self(work)
     }
+}
 
-    /// Give the work back, its outsized buffers let go.
-    fn keep(mut self) {
-        kept_room(&mut self.kept);
-        kept_room(&mut self.starts);
-        kept_room(&mut self.cited_by);
-        GROUNDING_WORK.set(self);
+impl Drop for GroundingWorkGuard {
+    fn drop(&mut self) {
+        for raw in &mut self.0.kept {
+            raw.wipe();
+        }
+        kept_room(&mut self.0.kept);
+        kept_room(&mut self.0.starts);
+        kept_room(&mut self.0.cited_by);
+        let work = std::mem::take(&mut self.0);
+        let _ = GROUNDING_WORK.try_with(|slot| slot.set(work));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn citation_work_capacities() -> (usize, usize, usize, usize, usize) {
+    let (text_cap, citations_cap) = ANSWER_WORK.with(|slot| {
+        let work = slot.take();
+        let caps = (
+            work.text.capacity(),
+            work.citations
+                .capacity()
+                .saturating_mul(std::mem::size_of::<IrCitation>()),
+        );
+        slot.set(work);
+        caps
+    });
+    let (kept_cap, starts_cap, cited_by_cap) = GROUNDING_WORK.with(|slot| {
+        let work = slot.take();
+        let caps = (
+            work.kept
+                .capacity()
+                .saturating_mul(std::mem::size_of::<RawJson>()),
+            work.starts
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Option<(usize, usize)>>()),
+            work.cited_by
+                .capacity()
+                .saturating_mul(std::mem::size_of::<usize>()),
+        );
+        slot.set(work);
+        caps
+    });
+    (text_cap, citations_cap, kept_cap, starts_cap, cited_by_cap)
 }
 
 /// A candidate's citations appended to `out`: its `citationSources[]`, then its grounding.
@@ -834,9 +904,9 @@ fn extend_grounding_citations_at(
         return;
     }
     // The chunks a support cites by index, each captured once, into the thread's reused work.
-    let mut work = GroundingWork::take();
+    let mut work = GroundingWorkGuard::take();
     for chunk in chunks.elems() {
-        work.kept.push(captured(chunk, scratch));
+        work.0.kept.push(captured(chunk, scratch));
     }
     let parts = array(candidate.at(&[keys::CONTENT, FIELD_PARTS]));
     extend_grounding_supports_at(
@@ -844,13 +914,13 @@ fn extend_grounding_citations_at(
             .into_iter()
             .flat_map(Raw::elems)
             .map(GroundingSupport::borrow),
-        &mut work,
+        &mut work.0,
         anchor,
         parts,
         out,
         cloned_bytes,
     );
-    work.keep();
+    drop(work);
     if *cloned_bytes > MAX_GROUNDING_CLONE_BYTES {
         report_grounding_clone_loss();
     }
@@ -1161,7 +1231,7 @@ pub(super) fn attach_gemini_citations_to_text_blocks(
         return;
     }
     // The answer's text and its citations are staged in the thread's reused work.
-    let mut work = AnswerWork::take();
+    let mut work = AnswerWorkGuard::take();
     let mut blocks = TextBlockRanges::new();
     let mut chars = 0;
     let mut first = None;
@@ -1172,12 +1242,12 @@ pub(super) fn attach_gemini_citations_to_text_blocks(
                 let end = chars + part.chars().count();
                 blocks.insert(chars, (end, index));
                 chars = end;
-                work.text.push_str(part);
+                work.0.text.push_str(part);
             }
         }
     }
     if let Some(first) = first {
-        let AnswerWork { text, citations } = &mut work;
+        let AnswerWork { text, citations } = &mut work.0;
         let anchor = Anchor::text(Some(text.as_str()));
         let mut cloned_bytes = 0;
         read_citations_into(candidate, &anchor, &mut cloned_bytes, scratch, citations);
@@ -1207,7 +1277,7 @@ pub(super) fn attach_gemini_citations_to_text_blocks(
             );
         }
     }
-    work.keep();
+    drop(work);
 }
 
 /// Whether the citation's kept source object holds `key` (whichever arm holds it).

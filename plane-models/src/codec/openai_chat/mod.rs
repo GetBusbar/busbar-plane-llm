@@ -38,7 +38,10 @@ mod reader;
 pub(super) mod routes;
 pub(crate) mod slots;
 mod stream_tools;
+#[cfg(not(test))]
 mod writer;
+#[cfg(test)]
+pub(crate) mod writer;
 
 pub(crate) use reader::{read_native_stream_error, read_native_stream_usage, read_stream_done};
 pub(crate) use stream_tools::StreamTools;

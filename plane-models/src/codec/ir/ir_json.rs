@@ -54,6 +54,25 @@ pub enum IrJson {
     Raw(Box<Captured<Value>>),
 }
 
+/// Iteratively wipe every owned string (values and object keys) inside `root` before dropping it,
+/// avoiding recursion so deeply nested JSON cannot overflow the stack.
+pub(crate) fn wipe_json_value(root: Value) {
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::String(mut s) => crate::codec::wire::stage::wipe_string(&mut s),
+            Value::Array(arr) => stack.extend(arr),
+            Value::Object(map) => {
+                for (mut k, v) in map {
+                    crate::codec::wire::stage::wipe_string(&mut k);
+                    stack.push(v);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+}
+
 /// The tree of captured text (the pre-flip parser), read once.
 #[cold]
 #[inline(never)]
@@ -104,6 +123,19 @@ impl IrJson {
     #[must_use]
     pub fn canon(&self) -> Option<Canon<'_>> {
         self.raw().map(RawJson::canon)
+    }
+
+    /// Wipe any captured JSON bytes and cached bridge tree in place before dropping.
+    pub(crate) fn wipe(&mut self) {
+        match self {
+            Self::Tree(value) => wipe_json_value(std::mem::take(value)),
+            Self::Raw(captured) => {
+                captured.raw.wipe();
+                if let Some(tree) = captured.tree.take() {
+                    wipe_json_value(tree);
+                }
+            }
+        }
     }
 
     /// Write the value onto the end of `out`: captured text is copied; a tree is written as it was

@@ -899,7 +899,7 @@ impl Llm {
             .unwrap_or(crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT);
         let built = attempt::build_for_lane(
             &host,
-            &relay.arrived,
+            &mut relay.arrived,
             &lane,
             lane.reasoning,
             self.settings.default_max_tokens,
@@ -1052,17 +1052,23 @@ impl Llm {
             return decline(out, plane::FC_PROTOCOL, "the far end answered no attempt");
         };
         let translate_cap = relay.translate_cap;
-        let ctx = ReplyCtx {
-            arrived: &relay.arrived,
-            lane,
-            intent: relay.intent,
-            caller_owned: relay.caller_owned,
-            translate_cap,
-        };
         if flags & plane::P_HEAD != 0 {
-            let (meta, mut reply) = with_far_head(bytes, |meta, fields| {
-                Ok((meta, Reply::new(host, &ctx, meta.status, fields)))
-            })?;
+            let (meta, mut reply) = {
+                let ctx = ReplyCtx {
+                    arrived: &relay.arrived,
+                    lane,
+                    intent: relay.intent,
+                    caller_owned: relay.caller_owned,
+                    translate_cap,
+                };
+                with_far_head(bytes, |meta, fields| {
+                    Ok((meta, Reply::new(host, &ctx, meta.status, fields)))
+                })?
+            };
+            // `Reply::new` may materialize the bridge tree once to latch request-echo fields
+            // (OpenAI Responses / caller streams); release and wipe it before streaming body
+            // chunks so the parsed request DOM never lives across the reply stream.
+            relay.arrived.release_tree();
             relay.far_status = meta.status;
             relay.retry_after_s = meta.retry_after(|| cx.services().now_s());
             if relay.screens_output {
@@ -1070,6 +1076,13 @@ impl Llm {
             }
             relay.reply = Some(reply);
         }
+        let ctx = ReplyCtx {
+            arrived: &relay.arrived,
+            lane,
+            intent: relay.intent,
+            caller_owned: relay.caller_owned,
+            translate_cap,
+        };
         let Some(reply) = relay.reply.as_mut() else {
             return Ok(());
         };
@@ -1114,7 +1127,11 @@ impl Llm {
         };
         let dialect = lane.dialect;
         let window = lane.context_max;
-        write_piece(relay, piece, dialect, window, whole_end, out)
+        let res = write_piece(relay, piece, dialect, window, whole_end, out);
+        if last {
+            relay.arrived.release_tree();
+        }
+        res
     }
 }
 

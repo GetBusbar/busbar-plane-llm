@@ -663,8 +663,8 @@ fn joined_or_null<'a>(
 
 /// The request writer's staging buffers (the messages array, one message, its content parts, a
 /// tool result's JSON part and its text), reused by every request this thread writes and cleared
-/// per use, so a request grows no fresh buffer once they have grown. Taken out for one write and
-/// put back after it ([`RequestStage::kept`]).
+/// per use, so a request grows no fresh buffer once they have grown. Taken out for one write via
+/// [`RequestStageGuard`] and wiped, capped at `64 KiB`, and returned on drop.
 #[derive(Default)]
 struct RequestStage {
     messages: Vec<u8>,
@@ -673,10 +673,6 @@ struct RequestStage {
     json: Vec<u8>,
     text: String,
 }
-
-/// The most a staging buffer keeps between requests: one an outsized request grew past it is let
-/// go rather than held by the thread.
-const REQUEST_STAGE_KEEP: usize = 1 << 20;
 
 thread_local! {
     static REQUEST_STAGE: std::cell::Cell<RequestStage> = const {
@@ -690,25 +686,50 @@ thread_local! {
     };
 }
 
-impl RequestStage {
-    /// The buffers worth keeping for the next request.
-    fn kept(mut self) -> Self {
-        keep_stage_buffer(&mut self.messages);
-        keep_stage_buffer(&mut self.staged);
-        keep_stage_buffer(&mut self.content);
-        keep_stage_buffer(&mut self.json);
-        if self.text.capacity() > REQUEST_STAGE_KEEP {
-            self.text = String::new();
-        }
-        self
+/// RAII borrow of [`REQUEST_STAGE`]: wipes every staging buffer's used bytes, clears them, drops
+/// any allocation exceeding [`crate::codec::wire::stage::SCRATCH_KEEP_BYTES`] (`64 KiB`), and
+/// returns the buffers to TLS on normal completion, early return, or unwind.
+struct RequestStageGuard(RequestStage);
+
+impl RequestStageGuard {
+    /// This thread's request staging buffers, cleared.
+    fn take() -> Self {
+        let mut stage = REQUEST_STAGE.take();
+        stage.messages.clear();
+        stage.staged.clear();
+        stage.content.clear();
+        stage.json.clear();
+        stage.text.clear();
+        Self(stage)
     }
 }
 
-/// Let `buf` go when it grew past [`REQUEST_STAGE_KEEP`].
-fn keep_stage_buffer(buf: &mut Vec<u8>) {
-    if buf.capacity() > REQUEST_STAGE_KEEP {
-        *buf = Vec::new();
+impl Drop for RequestStageGuard {
+    fn drop(&mut self) {
+        crate::codec::wire::stage::release_scratch_vec(&mut self.0.messages);
+        crate::codec::wire::stage::release_scratch_vec(&mut self.0.staged);
+        crate::codec::wire::stage::release_scratch_vec(&mut self.0.content);
+        crate::codec::wire::stage::release_scratch_vec(&mut self.0.json);
+        crate::codec::wire::stage::release_scratch_string(&mut self.0.text);
+        let stage = std::mem::take(&mut self.0);
+        let _ = REQUEST_STAGE.try_with(|slot| slot.set(stage));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn request_stage_capacities() -> [usize; 5] {
+    REQUEST_STAGE.with(|slot| {
+        let stage = slot.take();
+        let caps = [
+            stage.messages.capacity(),
+            stage.staged.capacity(),
+            stage.content.capacity(),
+            stage.json.capacity(),
+            stage.text.capacity(),
+        ];
+        slot.set(stage);
+        caps
+    })
 }
 
 /// The answer message's `annotations` entries onto `list`: each written text block's url citations,
@@ -1020,15 +1041,14 @@ impl OpenAiWriter {
         // The messages, written once in order, each drop reported where it is met. A message is
         // staged first: the tool results it carries are listed before it, and it is left out when
         // they are all it carries.
-        let mut stage = REQUEST_STAGE.take();
+        let mut stage = RequestStageGuard::take();
         let RequestStage {
             messages,
             staged,
             content,
             json,
             text,
-        } = &mut stage;
-        messages.clear();
+        } = &mut stage.0;
         let mut list = crate::codec::wire::Arr::open(messages);
 
         let system_role = req
@@ -1482,7 +1502,6 @@ impl OpenAiWriter {
             obj.str(keys::USER, user);
         }
         obj.close();
-        REQUEST_STAGE.set(stage.kept());
     }
 }
 

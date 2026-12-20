@@ -137,9 +137,35 @@ impl LazyDom {
             tree: std::sync::OnceLock::from(Some(tree)),
         }
     }
+
+    /// Drop and wipe any cached bridge tree. A subsequent [`Arrived::doc`] consumer that still
+    /// needs a tree (such as failover or response echo) rebuilds it lazily from `body`.
+    pub(crate) fn release_tree(&mut self) {
+        if let Some(Some(tree)) = self.tree.take() {
+            crate::codec::ir::ir_json::wipe_json_value(tree);
+        }
+    }
+}
+
+impl Drop for LazyDom {
+    fn drop(&mut self) {
+        self.release_tree();
+    }
 }
 
 impl Arrived {
+    /// Drop and wipe the cached bridge tree once request translation no longer needs it.
+    pub(crate) fn release_tree(&mut self) {
+        self.dom.release_tree();
+    }
+
+    /// Test-only: whether the lazy bridge tree is currently populated.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn has_dom_tree(&self) -> bool {
+        self.dom.tree.get().is_some()
+    }
+
     /// Whether the body is JSON (the scan validated it, or the door read it).
     #[must_use]
     pub fn is_json(&self) -> bool {

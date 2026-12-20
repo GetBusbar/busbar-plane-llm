@@ -2012,7 +2012,7 @@ impl<'a> BuiltRequest<'a> {
 /// temporary one-lane [`Shaping`] table or copying upstream header names/values.
 pub(crate) fn build_for_lane<'a>(
     host: &dyn crate::codec::cells::CodecHost,
-    arrived: &'a Arrived,
+    arrived: &'a mut Arrived,
     lane: &Lane,
     reasoning: bool,
     default_max_tokens: u32,
@@ -2025,6 +2025,7 @@ pub(crate) fn build_for_lane<'a>(
         lane.dialect,
         lane.invoke || lane.path.is_some() || lane.path_base.is_some(),
     ) {
+        arrived.release_tree();
         // A count goes only where the far end counts it; no member's dialect stands in for it.
         return Err(Answer {
             audit: Some(audit.into()),
@@ -2039,39 +2040,56 @@ pub(crate) fn build_for_lane<'a>(
     let intent = stream_intent(handler, arrived.intent_view());
     // The caller's checked document: a crossing reads it, a same-dialect relay reads only its prompt
     // cache controls off it in place (SR5: its body goes out as byte-level splices, no tree).
-    let hop_v = arrived.doc();
-    let t = translate_request_indexed(
-        host,
-        ingress,
-        &arrived.path,
-        arrived.operation,
-        lane.shape(),
-        default_max_tokens,
-        reasoning_budgets,
-        reasoning,
-        hop_v,
-        &arrived.content_type,
-        &arrived.body,
-        arrived.scan_index(),
-    );
-    let (mut translated, dropped_controls) = (t.outcome?, t.dropped_controls);
-    if t.gemini_batch && translated.bytes.len() > translate_cap {
-        return Err(gemini_batch_over_cap(ingress));
-    }
-    if relays_gemini_batch(arrived, lane) {
-        relay_gemini_batch_models(
-            &mut translated,
-            &arrived.model,
-            lane.wire_model(),
-            translate_cap,
-        )?;
-    }
-    let pristine = translated.pristine;
-    let body = match translated.bytes {
-        // The relay borrows only the arrival's own body: share it rather than copy it.
-        Cow::Borrowed(_) => arrived.body.clone(),
-        Cow::Owned(bytes) => bytes.into(),
+    // Convert the translated bytes to owned `bytes::Bytes` inside the block so every borrow of
+    // `arrived` ends before we drop and wipe the bridge tree right after translation finishes.
+    let (translated_body, dropped_controls, audio_translation, gemini_batch) = {
+        let hop_v = arrived.doc();
+        let t = translate_request_indexed(
+            host,
+            ingress,
+            &arrived.path,
+            arrived.operation,
+            lane.shape(),
+            default_max_tokens,
+            reasoning_budgets,
+            reasoning,
+            hop_v,
+            &arrived.content_type,
+            &arrived.body,
+            arrived.scan_index(),
+        );
+        let gemini_batch = t.gemini_batch;
+        let audio_translation = t.audio_translation;
+        let dropped_controls = t.dropped_controls;
+        let translated_body = t.outcome.and_then(|mut translated| {
+            if gemini_batch && translated.bytes.len() > translate_cap {
+                return Err(gemini_batch_over_cap(ingress));
+            }
+            if relays_gemini_batch(arrived, lane) {
+                relay_gemini_batch_models(
+                    &mut translated,
+                    &arrived.model,
+                    lane.wire_model(),
+                    translate_cap,
+                )?;
+            }
+            let pristine = translated.pristine;
+            let body = match translated.bytes {
+                // The relay borrows only the arrival's own body: share it rather than copy it.
+                Cow::Borrowed(_) => arrived.body.clone(),
+                Cow::Owned(bytes) => bytes.into(),
+            };
+            Ok((body, pristine))
+        });
+        (
+            translated_body,
+            dropped_controls,
+            audio_translation,
+            gemini_batch,
+        )
     };
+    arrived.release_tree();
+    let (body, pristine) = translated_body?;
     let body = inject_stream_usage(ingress, lane, &intent, body_is_json, body)?;
     if let Err(detail) = validate_path_model(lane) {
         return Err(answer(ingress, 400, KIND_INVALID_REQUEST, detail));
@@ -2094,8 +2112,8 @@ pub(crate) fn build_for_lane<'a>(
                 arrived,
                 lane,
                 path,
-                t.audio_translation,
-                t.gemini_batch,
+                audio_translation,
+                gemini_batch,
             ))
         };
     if ingress == lane.dialect {
@@ -2134,9 +2152,10 @@ pub fn build(
     let ingress = arrived.dialect;
     let lane = shaping.lane(member).ok_or_else(|| internal(ingress))?;
     let reasoning = shaping.reasoning(pool, member).unwrap_or(lane.reasoning);
+    let mut arrived = arrived.clone();
     let built = build_for_lane(
         host,
-        arrived,
+        &mut arrived,
         lane,
         reasoning,
         shaping.default_max_tokens,

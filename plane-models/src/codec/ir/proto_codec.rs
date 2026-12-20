@@ -305,8 +305,22 @@ pub fn bridge_doc_bytes(doc: Doc<'_>) -> Option<Vec<u8>> {
     doc.tree().and_then(|tree| serde_json::to_vec(tree).ok())
 }
 
-/// The most the answer bridge's buffer keeps between answers.
-const BRIDGE_KEEP: usize = 1 << 20;
+thread_local! {
+    /// Answer bridge staging buffer, taken out for one read and wiped/capped on drop.
+    static BRIDGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// RAII borrow of [`BRIDGE`]: wipes used bytes, drops oversized buffers (`> SCRATCH_KEEP_BYTES`),
+/// and returns the buffer to TLS on normal completion, error, or unwind.
+struct BridgeGuard(Vec<u8>);
+
+impl Drop for BridgeGuard {
+    fn drop(&mut self) {
+        crate::codec::wire::stage::release_scratch_vec(&mut self.0);
+        let buf = std::mem::take(&mut self.0);
+        let _ = BRIDGE.try_with(|slot| slot.set(buf));
+    }
+}
 
 #[cold]
 #[inline(never)]
@@ -314,20 +328,22 @@ fn with_bridge_answer_bytes(
     answer: AnswerDoc<'_>,
     read: &mut dyn FnMut(&[u8]),
 ) -> Result<(), String> {
-    thread_local! {
-        static BRIDGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
-    }
     // Taken out for the read: a bridge nested inside `read` finds an empty buffer, never a lent one.
-    let mut bytes = BRIDGE.take();
-    bytes.clear();
-    let answered = serde_json::to_writer(&mut bytes, answer.tree())
-        .map(|()| read(&bytes))
-        .map_err(|e| e.to_string());
-    // An outsized answer's buffer is let go rather than held by the thread.
-    if bytes.capacity() <= BRIDGE_KEEP {
-        BRIDGE.set(bytes);
-    }
-    answered
+    let mut bytes = BridgeGuard(BRIDGE.take());
+    bytes.0.clear();
+    serde_json::to_writer(&mut bytes.0, answer.tree())
+        .map(|()| read(&bytes.0))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn bridge_capacity() -> usize {
+    BRIDGE.with(|slot| {
+        let buf = slot.take();
+        let cap = buf.capacity();
+        slot.set(buf);
+        cap
+    })
 }
 
 /// The operation bridge (`OperationHandler::read_response_doc`'s default; Stage B: native): `read`
