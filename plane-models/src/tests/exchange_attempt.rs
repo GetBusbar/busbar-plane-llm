@@ -1323,7 +1323,7 @@ fn bedrock_translation_refuses_when_audio_is_the_only_original_message_content()
         let body = json!({"model":"foo","messages":messages});
         let a = arrived("/v1/chat/completions", &h, &body.to_string());
         let (cap, subscriber) = warnings();
-        let refused = tracing::dispatcher::with_default(&subscriber, || {
+        let refused = crate::codec_diagnostics::with_default(&subscriber, || {
             build(HOST, &a, &h, &s, "p", "foo").expect_err("there is no representable turn")
         });
         assert_eq!(refused.status, 400);
@@ -2243,7 +2243,7 @@ fn cohere_bounds_combined_foreign_controls_are_clamped_and_audited_once() {
     let body = r#"{"model":"command-r-plus","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"top_p":1.0,"frequency_penalty":1.5,"presence_penalty":-0.5}"#;
     let a = arrived("/v1/chat/completions", &h, body);
     let (cap, cap_subscriber) = warnings();
-    let r = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let r = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         build(HOST, &a, &h, &s, "p", "command-r-plus").expect("translated")
     });
     let wire = far_json(&r);
@@ -2280,7 +2280,7 @@ fn cohere_bounds_native_attempt_preserves_bytes_without_clamping_or_diagnostics(
     let body = r#"{ "model" : "command-r-plus", "messages" : [{ "role" : "user", "content" : "hi" }], "p" : 1.0, "frequency_penalty" : 1.5, "presence_penalty" : -0.5 }"#;
     let a = arrived("/v2/chat", &h, body);
     let (cap, cap_subscriber) = warnings();
-    let r = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let r = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         build(HOST, &a, &h, &s, "p", "command-r-plus").expect("relayed")
     });
     assert_eq!(r.body, body.as_bytes());

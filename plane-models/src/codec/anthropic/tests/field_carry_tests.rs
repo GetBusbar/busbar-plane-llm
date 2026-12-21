@@ -658,7 +658,7 @@ fn anthropic_drops_penalties_seed_n_observably() {
 
     let (cap, cap_subscriber) = warnings();
     let sub = cap_subscriber.clone();
-    let out = tracing::dispatcher::with_default(&sub, || {
+    let out = crate::codec_diagnostics::with_default(&sub, || {
         anthropic_writer().write_request(crate::codec::test_host::HOST, &ir)
     });
 

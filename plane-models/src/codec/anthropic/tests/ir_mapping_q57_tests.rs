@@ -852,7 +852,7 @@ fn native_structured_output_warns_once_when_explicit_additional_properties_are_l
             schema["properties"]["dictionary"]["additionalProperties"] = json!({"type": "string"});
         }
         let (cap, subscriber) = warnings();
-        let (out, drops) = tracing::dispatcher::with_default(&subscriber, || {
+        let (out, drops) = crate::codec_diagnostics::with_default(&subscriber, || {
             scope(seam, || {
                 xreq_lane("openai", "anthropic", &body, &newest_lane())
             })

@@ -5989,53 +5989,25 @@ fn malformed_rerank_retains_full_billing_variants_and_units() {
 type Banners = Vec<(String, Option<String>)>;
 
 /// Every `diag` banner, and every uncoded line carrying an `error_map_value` (by its message), with
-/// that field, from a closure's tracing events.
+/// that field, from a closure's log events.
 fn banners_of(f: impl FnOnce()) -> Banners {
     use std::sync::{Arc, Mutex};
-    use tracing::field::{Field, Visit};
 
-    #[derive(Default)]
-    struct Fields {
-        diag: Option<String>,
-        message: Option<String>,
-        value: Option<String>,
-    }
-    impl Visit for Fields {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            match field.name() {
-                "diag" => self.diag = Some(format!("{value:?}")),
-                "message" => self.message = Some(format!("{value:?}")),
-                "error_map_value" => self.value = Some(format!("{value:?}")),
-                _ => {}
-            }
-        }
-    }
-    struct Capture(Arc<Mutex<Banners>>);
-    impl tracing::Subscriber for Capture {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            let mut fields = Fields::default();
-            event.record(&mut fields);
-
-            let line = fields
-                .diag
-                .or_else(|| fields.value.as_ref().and(fields.message));
-            if let Some(line) = line {
-                self.0.lock().unwrap().push((line, fields.value));
-            }
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
     let seen = Arc::new(Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(Capture(seen.clone()), f);
+    let sink = Arc::clone(&seen);
+    let hook: crate::sdk::log::TestHook = Arc::new(move |event| {
+        let diag = event.diag.map(|code| code.to_string());
+        let value = event
+            .fields
+            .iter()
+            .find(|(k, _)| k == "error_map_value")
+            .map(|(_, v)| format!("{v:?}"));
+        let line = diag.or_else(|| value.as_ref().map(|_| event.message.clone()));
+        if let Some(line) = line {
+            sink.lock().unwrap().push((line, value));
+        }
+    });
+    crate::sdk::log::with_test_hook(crate::sdk::log::LEVEL_DEBUG, hook, f);
     let mut seen = seen.lock().unwrap();
     std::mem::take(&mut *seen)
 }

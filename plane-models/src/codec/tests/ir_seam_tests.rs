@@ -960,7 +960,7 @@ fn unreadable_usage_attribution_warns_without_changing_billed_totals() {
     let body = json!({"input":10,"output":20,"reasoning_tokens":"bad",
                     "modalities":[{"modality":"audio","audio_tokens":"bad"}]});
     let (capture, capture_subscriber) = warnings();
-    let usage = tracing::dispatcher::with_default(&capture_subscriber, || {
+    let usage = crate::codec_diagnostics::with_default(&capture_subscriber, || {
         read_usage("test", Some(&tree::shared(&body)), &table)
     })
     .unwrap();
@@ -1009,7 +1009,7 @@ fn cohere_requests_refuse_malformed_output_and_tool_controls() {
         let (capture, capture_subscriber) = warnings();
         let body =
             json!({"model":"m","messages":[{"role":"user","content":"q"}],"tool_choice":value});
-        let request = tracing::dispatcher::with_default(&capture_subscriber, || {
+        let request = crate::codec_diagnostics::with_default(&capture_subscriber, || {
             protocol.reader().read_request(&tree::shared(&body))
         })
         .unwrap();
@@ -1058,7 +1058,7 @@ fn cohere_targeted_tool_degradation_is_visible() {
         name: "chosen".into(),
     });
     let (capture, capture_subscriber) = warnings();
-    let written = tracing::dispatcher::with_default(&capture_subscriber, || {
+    let written = crate::codec_diagnostics::with_default(&capture_subscriber, || {
         protocol
             .writer()
             .write_request(crate::codec::test_host::HOST, &request)
@@ -1104,7 +1104,7 @@ fn bedrock_video_names_never_become_unsupported_wire_members() {
             ..Default::default()
         };
         let (capture, capture_subscriber) = warnings();
-        let written = tracing::dispatcher::with_default(&capture_subscriber, || {
+        let written = crate::codec_diagnostics::with_default(&capture_subscriber, || {
             protocol
                 .writer()
                 .write_request(crate::codec::test_host::HOST, &request)
@@ -1210,7 +1210,7 @@ fn distinct_dropped_block_kinds_have_distinct_audit_paths() {
         ]})))
         .unwrap();
     let (capture, capture_subscriber) = warnings();
-    let (_, paths) = tracing::dispatcher::with_default(&capture_subscriber, || {
+    let (_, paths) = crate::codec_diagnostics::with_default(&capture_subscriber, || {
         drops::scope(
             Seam {
                 direction: Direction::Request,
@@ -1280,31 +1280,19 @@ fn drop_diagnostics_allow_subscriber_reentry_without_a_borrow_panic() {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
-    struct Reentrant(Arc<AtomicUsize>);
-    impl tracing::Subscriber for Reentrant {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, _: &tracing::Event<'_>) {
-            assert!(drops::is_open());
-            if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
-                drops::note(Dropped::new(
-                    "subscriber-path",
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    "subscriber",
-                ));
-            }
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
     let events = Arc::new(AtomicUsize::new(0));
-    let (_, paths) = tracing::subscriber::with_default(Reentrant(events.clone()), || {
+    let counter = Arc::clone(&events);
+    let hook: crate::sdk::log::TestHook = Arc::new(move |_| {
+        assert!(drops::is_open());
+        if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+            drops::note(Dropped::new(
+                "subscriber-path",
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                "subscriber",
+            ));
+        }
+    });
+    let (_, paths) = crate::sdk::log::with_test_hook(crate::sdk::log::LEVEL_DEBUG, hook, || {
         drops::scope(
             Seam {
                 direction: Direction::Request,
@@ -1337,7 +1325,7 @@ fn malformed_logprob_bytes_never_become_shortened_valid_tokens() {
             {"token":"bad top","logprob":-2.0,"bytes":[1,-1,2]},
             {"token":"valid top","logprob":-1.0,"bytes":[153]}]},
         {"token":"missing-logprob","bytes":[1]}]});
-    let entries = tracing::dispatcher::with_default(&capture_subscriber, || {
+    let entries = crate::codec_diagnostics::with_default(&capture_subscriber, || {
         read_token_logprobs(Some(&tree::shared(&body)))
     });
     assert_eq!(entries.len(), 1);
@@ -1449,7 +1437,7 @@ fn bedrock_unrepresentable_document_names_use_the_existing_neutral_label() {
             ..Default::default()
         };
         let (capture, capture_subscriber) = warnings();
-        let written = tracing::dispatcher::with_default(&capture_subscriber, || {
+        let written = crate::codec_diagnostics::with_default(&capture_subscriber, || {
             protocol
                 .writer()
                 .write_request(crate::codec::test_host::HOST, &request)
@@ -1484,7 +1472,7 @@ fn bedrock_unrepresentable_document_names_use_the_existing_neutral_label() {
         .read_request(&tree::shared(&native))
         .unwrap();
     let (capture, capture_subscriber) = warnings();
-    let (written, dropped) = tracing::dispatcher::with_default(&capture_subscriber, || {
+    let (written, dropped) = crate::codec_diagnostics::with_default(&capture_subscriber, || {
         crate::codec::drops::scope(
             crate::codec::drops::Seam {
                 direction: crate::codec::drops::Direction::Request,
@@ -1640,7 +1628,7 @@ fn dropped_stream_media_does_not_reserve_a_wire_block_index() {
             };
             emit(&stream_message_start("id"));
             let (capture, capture_subscriber) = warnings();
-            let frames = tracing::dispatcher::with_default(&capture_subscriber, || {
+            let frames = crate::codec_diagnostics::with_default(&capture_subscriber, || {
                 let mut frames = Vec::new();
                 if !leading_media {
                     frames.extend(emit(&IrStreamEvent::BlockStart {

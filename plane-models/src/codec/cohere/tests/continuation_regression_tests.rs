@@ -208,7 +208,7 @@ fn provider_error_signal_never_reaches_cohere_diagnostics() {
         provider_signal: Some("credential SECRET-CANARY".into()),
         retry_after: None,
     });
-    let frame = tracing::dispatcher::with_default(&subscriber, || {
+    let frame = crate::codec_diagnostics::with_default(&subscriber, || {
         let writer = CohereWriter;
         writer.write_response_event(crate::codec::test_host::HOST, &event)
     });

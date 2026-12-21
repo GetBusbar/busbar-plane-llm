@@ -1520,54 +1520,26 @@ fn indexed_stream_include_usage_matches_unindexed_byte_for_byte() {
 fn tls_log_bridge_routes_inside_enter_and_restores_ambient_subscriber() {
     use std::sync::{Arc, Mutex};
 
-    struct Capture(Arc<Mutex<Vec<String>>>);
-    impl tracing::Subscriber for Capture {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            struct Msg(String);
-            impl tracing::field::Visit for Msg {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    use std::fmt::Write as _;
-                    if field.name() == "message" {
-                        let _ = write!(self.0, "{value:?}");
-                    }
-                }
-            }
-            let mut m = Msg(String::new());
-            event.record(&mut m);
-            self.0.lock().expect("lock").push(m.0);
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
+    let make_hook = |log: Arc<Mutex<Vec<String>>>| -> crate::sdk::log::TestHook {
+        Arc::new(move |event| {
+            log.lock().expect("lock").push(event.message.clone());
+        })
+    };
 
     let ambient_log = Arc::new(Mutex::new(Vec::new()));
     let outer_log = Arc::new(Mutex::new(Vec::new()));
     let inner_log = Arc::new(Mutex::new(Vec::new()));
-    let ambient = tracing::Dispatch::new(Capture(ambient_log.clone()));
-    let outer = tracing::Dispatch::new(Capture(outer_log.clone()));
-    let inner = tracing::Dispatch::new(Capture(inner_log.clone()));
-    let id_a = crate::host::next_bridge_id();
-    let id_b = crate::host::next_bridge_id();
+    let ambient = make_hook(Arc::clone(&ambient_log));
+    let outer = make_hook(Arc::clone(&outer_log));
+    let inner = make_hook(Arc::clone(&inner_log));
 
-    tracing::dispatcher::with_default(&ambient, || {
+    crate::sdk::log::with_test_hook(crate::sdk::log::LEVEL_DEBUG, ambient, || {
         crate::plane_warn!("before");
         {
-            let _a = crate::host::enter(id_a, &outer);
+            let _a = crate::sdk::log::enter_test_hook(crate::sdk::log::LEVEL_DEBUG, outer);
             crate::plane_warn!("in-a-1");
             {
-                let _b = crate::host::enter(id_b, &inner);
+                let _b = crate::sdk::log::enter_test_hook(crate::sdk::log::LEVEL_DEBUG, inner);
                 crate::plane_warn!("in-b");
             }
             crate::plane_warn!("in-a-2");

@@ -268,7 +268,7 @@ fn openai_family_total_above_ledgered_classes_ledgers_unitemized_tokens() {
     for (dialect, usage) in cases {
         let (cap, subscriber) = warnings();
         let read =
-            tracing::dispatcher::with_default(&subscriber, || read_all_paths(dialect, &usage));
+            crate::codec_diagnostics::with_default(&subscriber, || read_all_paths(dialect, &usage));
         for (path, (u, note, remainder)) in ["buffered", "streamed"].iter().zip(&read) {
             assert_eq!(*u, (10, 0, 0, 5), "{dialect}/{path}");
             assert_eq!(*note, Some((35, 15, 20)), "{dialect}/{path}");

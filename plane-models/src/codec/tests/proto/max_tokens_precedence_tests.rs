@@ -163,7 +163,7 @@ fn cache_control_breakpoints_clamped_to_four_on_anthropic_egress() {
     let (cap, cap_subscriber) = warnings();
     let subscriber = cap_subscriber.clone();
     let mut req = ir;
-    tracing::dispatcher::with_default(&subscriber, || {
+    crate::codec_diagnostics::with_default(&subscriber, || {
         crate::codec::drops::scope(seam, || {
             crate::codec::chat_handle::chat_prepare_for_egress(&mut req, &prep)
         })

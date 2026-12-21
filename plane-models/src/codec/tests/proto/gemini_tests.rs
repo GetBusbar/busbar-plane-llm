@@ -740,7 +740,7 @@ fn gemini_cached_content_warns_naming_truncation_and_billing() {
     let (cap, cap_subscriber) = warnings();
     let subscriber = cap_subscriber.clone();
     let mut req = ir;
-    let ((), dropped) = tracing::dispatcher::with_default(&subscriber, || {
+    let ((), dropped) = crate::codec_diagnostics::with_default(&subscriber, || {
         crate::codec::drops::scope(seam, || {
             crate::codec::chat_handle::chat_prepare_for_egress(&mut req, &prep)
         })
@@ -771,7 +771,7 @@ fn gemini_cached_content_warns_naming_truncation_and_billing() {
     let (cap2, cap2_subscriber) = debug_diagnostics();
     let subscriber2 = cap2_subscriber.clone();
     let mut req2 = ir2;
-    tracing::dispatcher::with_default(&subscriber2, || {
+    crate::codec_diagnostics::with_default(&subscriber2, || {
         crate::codec::drops::scope(seam, || {
             crate::codec::chat_handle::chat_prepare_for_egress(&mut req2, &prep)
         })

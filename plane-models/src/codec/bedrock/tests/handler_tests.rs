@@ -125,7 +125,7 @@ fn bedrock_titan_image_drops_size_and_quality_as_1_5_5_did() {
         ..Default::default()
     };
     let (cap, cap_subscriber) = warnings();
-    let out = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let out = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         super::super::super::leaf_codec::image_write_request("bedrock", &ir)
     });
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();

@@ -31,7 +31,7 @@ fn warns(egress: &str, blocks: Vec<IrBlock>) -> Vec<String> {
     };
     let mut handle = ChatReqHandle(ir, Default::default());
     let (cap, cap_subscriber) = warnings();
-    tracing::dispatcher::with_default(&cap_subscriber, || {
+    crate::codec_diagnostics::with_default(&cap_subscriber, || {
         let _ = handle.write_egress_request(crate::codec::test_host::HOST, egress, "m");
     });
     diagnostic_texts(&cap)

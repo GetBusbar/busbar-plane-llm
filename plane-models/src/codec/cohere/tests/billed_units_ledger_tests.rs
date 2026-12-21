@@ -106,31 +106,19 @@ fn assert_ledgers(usage: &serde_json::Value, want: &[(&str, u64)]) {
     }
 }
 
-/// Counts every warning the usage seam emits.
-struct UsageWarnings(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-impl tracing::Subscriber for UsageWarnings {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() == tracing::Level::WARN
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        if event.metadata().target().ends_with("::codec::usage_count") {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 /// Every path ledgers exactly `want` and the usage seam warns exactly once (the raw fallback).
 fn assert_ledgers_with_one_fallback_warn(usage: &serde_json::Value, want: &[(&str, u64)]) {
     for (path, read) in PATHS {
         let warnings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let t = tracing::subscriber::with_default(UsageWarnings(warnings.clone()), || read(usage));
+        let counter = std::sync::Arc::clone(&warnings);
+        let hook: crate::sdk::log::TestHook = std::sync::Arc::new(move |event| {
+            if event.level == crate::sdk::log::LEVEL_WARN
+                && event.target.ends_with("::codec::usage_count")
+            {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let t = crate::sdk::log::with_test_hook(crate::sdk::log::LEVEL_WARN, hook, || read(usage));
         assert_eq!(t.exact_counts, Some(exact(want)), "{path}: {t:?}");
         assert_eq!(
             crate::codec::usage_census::tier_usage(&t).usage_units,

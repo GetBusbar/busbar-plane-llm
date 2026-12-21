@@ -361,30 +361,19 @@ fn ordinary_metadata_and_repeated_usage_keep_the_existing_cumulative_contract() 
     }
 }
 
-struct UsageWarnings(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-impl tracing::Subscriber for UsageWarnings {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() == tracing::Level::WARN
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        if event.metadata().target().ends_with("::codec::usage_count") {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 #[test]
 fn an_existing_usage_bearing_ir_event_refuses_and_warns_each_bad_count_only_once() {
     for ingress in ["anthropic", "openai", "gemini"] {
         let warnings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        tracing::subscriber::with_default(UsageWarnings(warnings.clone()), || {
+        let counter = std::sync::Arc::clone(&warnings);
+        let hook: crate::sdk::log::TestHook = std::sync::Arc::new(move |event| {
+            if event.level == crate::sdk::log::LEVEL_WARN
+                && event.target.ends_with("::codec::usage_count")
+            {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        crate::sdk::log::with_test_hook(crate::sdk::log::LEVEL_WARN, hook, || {
             let mut translated = stream(ingress);
             translated.feed(
                 &Host,

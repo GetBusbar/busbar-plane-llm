@@ -326,25 +326,8 @@ fn cohere_response_logprobs_drop_is_warned() {
         "usage": {"tokens": {"input_tokens": 1, "output_tokens": 1}}
     });
 
-    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let writer = std::sync::Arc::clone(&output);
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(move || Log(std::sync::Arc::clone(&writer)))
-        .finish();
-    let (ir, out) = tracing::subscriber::with_default(subscriber, || {
+    let (events, handle) = crate::codec_diagnostics::warnings();
+    let (ir, out) = crate::codec_diagnostics::with_default(&handle, || {
         let ir = CohereReader
             .read_response(crate::codec::test_host::HOST, &body)
             .expect("cohere response parses");
@@ -361,10 +344,10 @@ fn cohere_response_logprobs_drop_is_warned() {
     );
     assert_eq!(ir.logprobs[0].token, "hi");
     assert_eq!(ir.logprobs[0].logprob, -0.75);
-    let messages = String::from_utf8(output.lock().unwrap().clone()).expect("UTF-8 diagnostics");
+    let messages = crate::codec_diagnostics::diagnostic_texts(&events);
     assert!(
         messages
-            .lines()
+            .iter()
             .any(|m| m.contains("logprobs") && m.contains("no")),
         "dropping logprobs on the Cohere writer must warn (never silent): {:?}",
         messages

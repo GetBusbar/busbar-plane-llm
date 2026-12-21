@@ -22,7 +22,7 @@ fn translate(ingress: &str, egress: &str, body: &Value) -> (Vec<String>, Diagnos
         .expect("a chat handler");
     let prep = prep(ingress);
     let (cap, cap_subscriber) = warnings();
-    let out = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let out = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         handler.translate_request(
             crate::codec::test_host::HOST,
             TranslateReqInput::Json(
@@ -60,7 +60,7 @@ fn answer(egress: &str, ingress: &str, body: &Value) -> (Vec<String>, Diagnostic
     };
     let bytes = tree::bytes(body);
     let (cap, cap_subscriber) = warnings();
-    let whole = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let whole = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         crate::exchange::reply::whole::translate(crate::codec::test_host::HOST, &ctx, 200, &bytes)
     });
     (whole.dropped, cap)
@@ -251,7 +251,7 @@ fn outside_an_attempt_the_writers_own_warn_is_said() {
     };
     let (cap, cap_subscriber) = warnings();
     let writer = crate::codec::gemini::GeminiWriter;
-    tracing::dispatcher::with_default(&cap_subscriber, || {
+    crate::codec_diagnostics::with_default(&cap_subscriber, || {
         writer.write_request(crate::codec::test_host::HOST, &ir)
     });
     let text = "dropping parallel_tool_calls on Gemini egress";
@@ -868,7 +868,7 @@ fn cohere_bounds_direct_writer_diagnostics_name_the_actual_parameter_and_values(
                 .read_request(&tree::shared(&body))
                 .unwrap();
             let (cap, cap_subscriber) = warnings();
-            let wire = tracing::dispatcher::with_default(&cap_subscriber, || {
+            let wire = crate::codec_diagnostics::with_default(&cap_subscriber, || {
                 protocol_for("cohere")
                     .unwrap()
                     .writer()
@@ -903,7 +903,7 @@ fn cohere_bounds_temperature_diagnostic_keeps_its_compatibility_fields() {
         .read_request(&tree::shared(&body))
         .unwrap();
     let (cap, cap_subscriber) = warnings();
-    let wire = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let wire = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         protocol_for("cohere")
             .unwrap()
             .writer()
@@ -935,7 +935,7 @@ fn cohere_bounds_other_temperature_rows_keep_legacy_diagnostic_fields() {
         .unwrap();
     for dialect in ["anthropic", "bedrock"] {
         let (cap, cap_subscriber) = warnings();
-        let wire = tracing::dispatcher::with_default(&cap_subscriber, || {
+        let wire = crate::codec_diagnostics::with_default(&cap_subscriber, || {
             protocol_for(dialect)
                 .unwrap()
                 .writer()
@@ -1005,7 +1005,7 @@ fn cohere_bounds_same_dialect_request_relay_preserves_native_bytes() {
         path_base: None,
     };
     let (cap, cap_subscriber) = warnings();
-    let relayed = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let relayed = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         crate::exchange::attempt::relay_request(far, "application/json", bytes).expect("relayed")
     });
     assert_eq!(relayed.bytes.as_ref(), bytes);
