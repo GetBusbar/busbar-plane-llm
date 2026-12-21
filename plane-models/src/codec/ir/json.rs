@@ -24,8 +24,6 @@ pub use busbar_plugin_sdk::json::Value;
 
 pub mod legacy;
 
-pub use busbar_plugin_sdk::json::Deserializer;
-
 use crate::codec::wire::{self, Canon, Raw, Scratch, Str};
 
 /// The document forms the seam reads: the tree, or validity alone without building one.

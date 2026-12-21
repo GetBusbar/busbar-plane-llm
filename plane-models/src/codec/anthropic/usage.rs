@@ -255,6 +255,18 @@ pub(super) fn put_message_delta_usage(usage: &crate::codec::ir::IrUsage, out: &m
 }
 
 #[cfg(test)]
+pub(super) fn write_server_tool_use(usage: &crate::codec::ir::IrUsage) -> Value {
+    let mut out = Vec::new();
+    let mut obj = Obj::open(&mut out);
+    put_server_tool_use_member(&mut obj, usage);
+    obj.close();
+    crate::codec::json::parse::<Value>(&out)
+        .ok()
+        .and_then(|v| v.get(super::SERVER_TOOL_USE).cloned())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
 pub(super) fn write_usage_object(usage: Option<&crate::codec::ir::IrUsage>) -> Value {
     let mut out = Vec::new();
     put_usage_object(usage, &mut out);

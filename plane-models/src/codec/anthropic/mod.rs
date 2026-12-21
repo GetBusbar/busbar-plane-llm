@@ -1441,7 +1441,7 @@ fn put_message(
                     warn_hosted_record_dropped();
                     return;
                 }
-                put_block_prepared(blocks.item(), block, prepared_document);
+                put_block_prepared(blocks.item(), block, false, prepared_document);
             });
         }
         for (_, b) in inserts {
