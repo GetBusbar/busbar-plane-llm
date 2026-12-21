@@ -6,7 +6,7 @@
 //! super::…` below reaches the private items it always did.
 
 use super::{billed_count, read_count_u64, SPELLING_BUDGET};
-use crate::common::tree::{self, json, JsonValueTrait};
+use crate::common::tree::{self, json};
 
 #[test]
 fn a_float_spelled_integer_is_the_integer() {

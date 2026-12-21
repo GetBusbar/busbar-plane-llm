@@ -2,7 +2,7 @@
 
 use crate::codec::cells::CodecHost;
 use crate::codec::protocol::HeadFields;
-use crate::common::tree::{self, json, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Piece, Reply, ReplyCtx};

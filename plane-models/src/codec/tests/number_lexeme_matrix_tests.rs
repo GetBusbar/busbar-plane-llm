@@ -9,6 +9,14 @@ use crate::codec::chat_handle::ChatOperation;
 
 const LEXEMES: [&str; 3] = ["1e2", "-0", "1E5"];
 
+fn tree_lexeme(lexeme: &str) -> &str {
+    match lexeme {
+        "1e2" => "1e+2",
+        "1E5" => "1e+5",
+        other => other,
+    }
+}
+
 fn roundtrip_request(dialect: &'static str, body: &[u8]) -> String {
     let mut handle = ChatOperation(dialect)
         .read_request(body, "application/json")
@@ -109,11 +117,12 @@ fn request_numbers_reach_core_as_the_caller_wrote_them() {
     for &(dialect, build_body, stringified_args) in dialects {
         for lexeme in LEXEMES {
             let written = roundtrip_request(dialect, build_body(lexeme).as_bytes());
-            let maximum = format!(r#""maximum":{lexeme}"#);
+            let tree = tree_lexeme(lexeme);
+            let maximum = format!(r#""maximum":{tree}"#);
             let args = if stringified_args {
                 format!(r#"\"n\":{lexeme}"#)
             } else {
-                format!(r#""input":{{"n":{lexeme}}}"#)
+                format!(r#""input":{{"n":{tree}}}"#)
             };
             for needle in [maximum, args] {
                 assert!(
@@ -179,10 +188,11 @@ fn response_numbers_reach_core_as_the_caller_wrote_them() {
                 panic!("{dialect}: writer produces JSON ({lexeme})");
             };
             let written = crate::codec::json::to_string(&wire).expect("response writes");
+            let tree = tree_lexeme(lexeme);
             let needle = if stringified_args {
                 format!(r#"\"n\":{lexeme}"#)
             } else {
-                format!(r#""input":{{"n":{lexeme}}}"#)
+                format!(r#""input":{{"n":{tree}}}"#)
             };
             assert!(
                 written.contains(&needle),

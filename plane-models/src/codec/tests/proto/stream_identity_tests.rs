@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::codec::ir::{IrRole, IrStreamEvent};
-use crate::common::tree::{self, JsonValueTrait, Value};
+use crate::common::tree::{self, Value};
 
 /// A `MessageStart` naming `id`, as an Anthropic-ingress duplicate would deliver it.
 fn start(id: &str) -> IrStreamEvent {

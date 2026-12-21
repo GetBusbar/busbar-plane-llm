@@ -12,8 +12,8 @@ fn source_scoped_extra_namespaces_by_protocol() {
     let mut e: SourceScopedExtra = BTreeMap::new();
     e.entry("widget".into())
         .or_default()
-        .insert("logprobs", Value::from(true));
-    assert!(e["widget"].contains_key(&"logprobs"));
+        .insert("logprobs".to_owned(), Value::from(true));
+    assert!(e["widget"].contains_key("logprobs"));
     assert!(
         !e.contains_key("gadget"),
         "a foreign protocol's namespace is absent, not merged"

@@ -9,9 +9,7 @@ use crate::common;
 use common::SevensHost;
 use std::path::PathBuf;
 
-use crate::common::tree::{
-    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value,
-};
+use crate::common::tree::{self, json, Value};
 use crate::exchange::arrive::envelope_for;
 use crate::exchange::refuse::{core_refusal, Rendered};
 use busbar_plugin_sdk::fail::{failed, refused};
@@ -71,7 +69,7 @@ fn assert_matches_answer(cell: &str, r: &Rendered, want: &Value) {
         .as_object()
         .expect("headers")
         .iter()
-        .map(|(key, _)| key)
+        .map(|(key, _)| key.as_str())
         .filter(|n| *n != "content-length")
         .collect();
     have.sort();

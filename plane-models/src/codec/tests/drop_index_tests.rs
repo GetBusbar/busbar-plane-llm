@@ -8,7 +8,7 @@ use crate::codec::translate::{TranslateCodec as _, TranslateReqInput};
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
 use crate::sdk::operation::OpVerb;
 
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueMutTrait, Value};
+use crate::common::tree::{self, json, Value};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -168,7 +168,7 @@ fn request_with_unknown_keys(n: usize) -> Value {
     let object = body.as_object_mut().unwrap();
     for index in 0..n {
         object.insert(
-            &format!("fixture_unknown_{index:06}"),
+            format!("fixture_unknown_{index:06}"),
             json!("private fixture payload"),
         );
     }

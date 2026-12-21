@@ -3,7 +3,7 @@
 
 //! The statuses this plane's refusals wear where a dialect's vendor answers otherwise than core chose.
 
-use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, Value};
 use busbar_plugin_sdk::fail::refused;
 
 /// THE BEDROCK QUOTA REFUSAL WEARS THE STATUS THE PLANE DECLARES (`codec/bedrock/refusals.json`,

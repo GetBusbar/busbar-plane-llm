@@ -7,7 +7,7 @@
 //! (WORK, LOOKUP, deferred FORWARD, USAGE + RUN_USAGE) run in the plugin crate's tests.
 
 use super::*;
-use crate::common::tree::{self, json, JsonValueMutTrait, Value};
+use crate::common::tree::{self, json, Value};
 use busbar_plugin_sdk::host::Host;
 use busbar_plugin_sdk::plane::{tag, LookupHit, WorkAns, WorkRec};
 use busbar_plugin_sdk::records::{Records, Reply, Writer};
@@ -44,8 +44,8 @@ fn a_record_round_trips_and_refuses_a_member_it_does_not_know() {
     );
     let mut early = busbar_plugin_sdk::json::to_value(&record()).unwrap();
     let object = early.as_object_mut().unwrap();
-    object.remove(&"id");
-    object.remove(&"intent");
+    object.remove("id");
+    object.remove("intent");
     let early: Record = busbar_plugin_sdk::json::from_value(&early).unwrap();
     assert!(
         early.id.is_empty() && early.intent.is_empty(),
@@ -246,7 +246,7 @@ fn a_work_open_states_the_run_lifetime_within_thirty_days() {
 #[test]
 fn a_format_1_record_with_a_custody_scope_and_no_run_is_not_trusted() {
     let mut value: Value = tree::read(tree::bytes(&record()));
-    value.as_object_mut().unwrap().remove(&"work");
+    value.as_object_mut().unwrap().remove("work");
     value["scope"] = json!("ab".repeat(32));
     value["v"] = json!(1);
     assert!(busbar_plugin_sdk::json::from_value::<Record>(&value).is_err());

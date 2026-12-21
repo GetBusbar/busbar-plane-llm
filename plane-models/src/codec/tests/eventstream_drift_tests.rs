@@ -7,7 +7,7 @@
 //! concatenation, including a trailing partial frame at every split and a malformed prelude.
 
 use super::*;
-use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, Value};
 
 fn fixture() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -1,5 +1,5 @@
 use super::*;
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 use http::StatusCode;
 
 /// The cached streaming-CT set aggregated from the writer vtable must be exactly the SSE +
@@ -1280,9 +1280,9 @@ fn assert_written_openai_tool_arguments(roundtrip: &Value, expected: &Value) {
     let function = call["function"]
         .as_object()
         .expect("the emitted tool call has a function");
-    assert_eq!(function.get(&"name"), Some(&json!("get_weather")));
+    assert_eq!(function.get("name"), Some(&json!("get_weather")));
     let arguments = function
-        .get(&"arguments")
+        .get("arguments")
         .and_then(|value| value.as_str())
         .expect("the emitted function arguments are a JSON string");
     let parsed: Value = tree::read_str(arguments);

@@ -1,6 +1,6 @@
 use crate::codec::bedrock::bedrock_response_to_eventstream;
 use crate::codec::ir::{IrBlock, IrResponse, IrRole, IrUsage};
-use crate::common::tree::{self, json, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 
 /// A bedrock-ingress ConverseStream request answered by a BUFFERED (non-SSE) 2xx is rewrapped
 /// into the native binary eventstream frame sequence — not an `application/json` Converse body

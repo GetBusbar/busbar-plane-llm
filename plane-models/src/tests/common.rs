@@ -78,9 +78,7 @@ pub mod tree {
     pub use crate::codec::json::{Map, Value};
     /// The member of `value` at the JSON pointer `path`, as serde_json's `Value::pointer` reads it.
     pub use busbar_plugin_sdk::json::pointer as at;
-    pub use busbar_plugin_sdk::json::{
-        json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait,
-    };
+    pub use busbar_plugin_sdk::json::{json, JsonValueTrait};
 
     /// The shared (`serde_json`) form of a facade tree: what a dialect trait method takes.
     ///
@@ -165,12 +163,6 @@ pub mod tree {
     impl ToTree for Value {
         fn to_tree(&self) -> Value {
             self.clone()
-        }
-    }
-
-    impl ToTree for serde_json::Value {
-        fn to_tree(&self) -> Value {
-            own(self)
         }
     }
 

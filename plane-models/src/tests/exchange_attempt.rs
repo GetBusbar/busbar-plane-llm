@@ -7,7 +7,7 @@ use crate::codec_diagnostics;
 use crate::common;
 use codec_diagnostics::{diagnostic_texts, warnings};
 
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Map, Value};
+use crate::common::tree::{self, json, JsonValueTrait, Map, Value};
 use common::TestHost;
 
 use crate::exchange::arrive::arrive;
@@ -754,18 +754,18 @@ fn one_lane(
     provider_extra: &[(&str, &str)],
 ) -> Shaping {
     let mut provider = Map::new();
-    provider.insert("protocol", json!(dialect));
-    provider.insert("base_url", json!("https://far.example"));
+    provider.insert("protocol".to_owned(), json!(dialect));
+    provider.insert("base_url".to_owned(), json!("https://far.example"));
     for (k, v) in provider_extra {
-        provider.insert(*k, json!(v));
+        provider.insert((*k).to_owned(), json!(v));
     }
     let mut model = Map::new();
-    model.insert("provider", json!("far"));
+    model.insert("provider".to_owned(), json!("far"));
     if let Some(w) = wire {
-        model.insert("upstream_model", json!(w));
+        model.insert("upstream_model".to_owned(), json!(w));
     }
     let mut models = Map::new();
-    models.insert(member, json!(model));
+    models.insert(member.to_owned(), json!(model));
     Shaping::from_settings(&tree::shared(&json!({
         "providers": { "far": json!(provider) },
         "models": json!(models),
@@ -1162,9 +1162,9 @@ fn an_openai_callers_source_only_keys_never_reach_an_anthropic_far_end() {
     let v = far_json(&r);
     let obj = v.as_object().expect("an object");
     for key in ["logprobs", "top_logprobs", "n"] {
-        assert!(!obj.contains_key(&key), "{key} leaked: {v}");
+        assert!(!obj.contains_key(key), "{key} leaked: {v}");
     }
-    assert!(obj.contains_key(&"messages"), "{v}");
+    assert!(obj.contains_key("messages"), "{v}");
 }
 
 fn openai_ok_body() -> Vec<u8> {

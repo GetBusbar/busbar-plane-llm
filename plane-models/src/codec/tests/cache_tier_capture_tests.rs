@@ -48,7 +48,7 @@ use crate::codec::ir::{IrStreamEvent, StreamDecodeState};
 use crate::codec::openai_chat::OpenAiReader;
 use crate::codec::openai_responses::ResponsesReader;
 use crate::codec::proto_codec::{ProtocolReader, ProtocolWriter};
-use crate::common::tree::{self, json, JsonValueMutTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 
 /// Pull the usage off the one `MessageDelta` a terminal stream frame must emit.
 fn terminal_usage(events: &[IrStreamEvent]) -> &crate::codec::ir::IrUsage {
@@ -106,17 +106,17 @@ fn with_member(body: &Value, pointer: &str, value: Value) -> Value {
     let parts: Vec<&str> = pointer.trim_start_matches('/').split('/').collect();
     let (last, parents) = parts.split_last().expect("a non-empty pointer");
     let mut cursor = &mut out;
-    for p in parents {
+    for &p in parents {
         let members = cursor.as_object_mut().expect("a JSON object on the path");
         if members.get(p).is_none() {
-            members.insert(p, json!({}));
+            members.insert(p.to_owned(), json!({}));
         }
         cursor = members.get_mut(p).expect("the member was just ensured");
     }
     cursor
         .as_object_mut()
         .expect("a JSON object at the leaf's parent")
-        .insert(last, value);
+        .insert((*last).to_owned(), value);
     out
 }
 
@@ -126,7 +126,7 @@ fn without_billed_units(body: &Value) -> Value {
     out["usage"]
         .as_object_mut()
         .expect("a usage object")
-        .remove(&"billed_units");
+        .remove("billed_units");
     out
 }
 

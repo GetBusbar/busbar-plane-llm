@@ -6,7 +6,7 @@
 //! `safety_identifier`, `prompt_cache_key`.
 
 use crate::codec::proto_codec::protocol_for;
-use crate::common::tree::{self, json, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 
 /// `ingress` reader → the cross-protocol seam (clears `extra`) → `egress` writer.
 fn cross(ingress: &str, egress: &str, body: &Value) -> Value {

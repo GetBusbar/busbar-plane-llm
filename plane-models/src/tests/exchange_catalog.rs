@@ -7,7 +7,7 @@
 //! previous release answered (the oracle's `neutrality|models-empty|surface` cell holds the same
 //! bytes on the served binary).
 
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 use crate::exchange::catalog::{render_listing, BETA_PATH, PATH};
 
 fn head<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<(&'a [u8], &'a [u8])> {

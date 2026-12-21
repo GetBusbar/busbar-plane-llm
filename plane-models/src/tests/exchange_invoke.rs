@@ -7,7 +7,7 @@
 use crate::common;
 
 use crate::codec::eventstream::{encode_exception_frame, encode_frame};
-use crate::common::tree::{self, json, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 use crate::exchange::arrive::{arrive, Arrived};
 use crate::exchange::attempt::{build, stream_intent, upstream_path, FarRequest};
 use crate::exchange::handler_of;

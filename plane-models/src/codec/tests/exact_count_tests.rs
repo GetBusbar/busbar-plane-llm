@@ -1,5 +1,5 @@
 use super::*;
-use crate::common::tree::{self, JsonValueTrait};
+use crate::common::tree;
 use crate::exchange::reply::Units;
 use crate::plane::usage_rows as counts;
 

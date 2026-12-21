@@ -12,7 +12,7 @@
 
 use crate::common;
 
-use crate::common::tree::{self, json, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 use crate::exchange::arrive::{Arrived, PathModel};
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Reply, ReplyCtx};

@@ -6,7 +6,7 @@
 //! same constants, error codes, SSE frame probes, parses and writes, and `usage` strips.
 
 use super::*;
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 
 fn fixture() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -15,7 +15,7 @@ fn fixture() -> Value {
 }
 
 fn rows(doc: &Value, key: &str) -> Vec<Value> {
-    doc[key].as_array().expect(key).iter().cloned().collect()
+    doc[key].as_array().expect(key).to_vec()
 }
 
 fn bytes(v: &Value) -> Vec<u8> {

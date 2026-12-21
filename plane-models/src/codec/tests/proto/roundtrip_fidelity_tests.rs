@@ -3,7 +3,7 @@
 
 //! READ → WRITE round-trip fidelity, per protocol, on a RICH body.
 
-use crate::common::tree::{self, json, JsonContainerTrait, Value};
+use crate::common::tree::{self, json, Value};
 
 /// One field-level divergence between an original body and its round-tripped form.
 ///
@@ -23,13 +23,13 @@ fn diff(path: &str, want: &Value, got: &Value, out: &mut Vec<Divergence>) {
             } else {
                 format!("{path}.{k}")
             };
-            match g.get(&k) {
+            match g.get(k) {
                 Some(gv) => diff(&p, wv, gv, out),
                 None => out.push(Divergence(format!("LOST {p}"))),
             }
         }
         for (k, _) in g.iter() {
-            if w.get(&k).is_none() {
+            if w.get(k).is_none() {
                 let p = if path.is_empty() {
                     k.to_string()
                 } else {

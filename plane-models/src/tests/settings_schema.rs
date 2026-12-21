@@ -9,7 +9,7 @@
 //! config (no `format`; a pool named like one of the plane's keys is renamed), and the previous formats
 //! 4 (the block under `pools`), 3 and 2.
 
-use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, Value};
 
 use crate::migrate::settle;
 use crate::settings::SCHEMA;
@@ -285,7 +285,7 @@ fn the_canonical_bag_names_only_the_planes_own_members() {
         .as_object()
         .expect("the canonical member list")
         .iter()
-        .map(|(name, _)| name)
+        .map(|(name, _)| name.as_str())
         .collect();
     names.sort();
     assert_eq!(
@@ -308,7 +308,7 @@ fn the_canonical_bag_names_only_the_planes_own_members() {
         .as_object()
         .unwrap()
         .iter()
-        .map(|(key, _)| key)
+        .map(|(key, _)| key.as_str())
         .collect();
     keys.sort();
     assert_eq!(
@@ -331,7 +331,7 @@ fn the_member_schema_owns_the_plane_s_member_keys() {
         .as_object()
         .expect("the member keys")
         .iter()
-        .map(|(key, _)| key)
+        .map(|(key, _)| key.as_str())
         .collect();
     owned.sort();
     assert_eq!(
@@ -348,14 +348,14 @@ fn the_member_schema_owns_the_plane_s_member_keys() {
         .unwrap()
         .iter()
         .filter(|(_, property)| property.get("x-busbar-role").is_some())
-        .map(|(key, _)| key)
+        .map(|(key, _)| key.as_str())
         .collect();
     assert_eq!(roles, ["upstream_model"]);
     assert_eq!(member["upstream_model"]["x-busbar-role"], "upstream-name");
     let set_member = schema["$defs"]["setMember"]["properties"]
         .as_object()
         .expect("the set member keys");
-    let set_owned: Vec<&str> = set_member.iter().map(|(key, _)| key).collect();
+    let set_owned: Vec<&str> = set_member.iter().map(|(key, _)| key.as_str()).collect();
     assert_eq!(set_owned, ["reasoning"]);
     // Every model of the block and every pool member is read under those definitions.
     assert_eq!(
