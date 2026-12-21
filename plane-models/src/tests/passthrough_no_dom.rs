@@ -1665,3 +1665,75 @@ fn openai_leaf_op_usage_taps_extract_without_full_dom_and_preserve_edge_cases() 
     ));
     assert_eq!(tr.extract_usage(HOST, "openai", b"plain text"), Ok(None));
 }
+
+#[test]
+fn inspect_response_usage_spoofed_escaped_and_numeric_edge_parity() {
+    use crate::codec::openai_chat::{inspect_response_usage_dom_ref, inspect_response_usage_only};
+
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "spoofed usage inside message content string",
+            br#"{"id":"1","choices":[{"index":0,"message":{"role":"assistant","content":"\"usage\":{\"prompt_tokens\":999,\"completion_tokens\":999}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,
+        ),
+        (
+            "spoofed usage inside nested tool_calls object",
+            br#"{"id":"1","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"usage\":{\"prompt_tokens\":999}}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}"#,
+        ),
+        (
+            "duplicate top-level usage last key wins",
+            br#"{"usage":{"prompt_tokens":999,"completion_tokens":999,"total_tokens":1998},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":6,"completion_tokens":3,"total_tokens":9}}"#,
+        ),
+        (
+            "escaped usage and token keys",
+            br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"us\u0061ge":{"prompt_\u0074okens":7,"completion_tokens":5,"total_tokens":12}}"#,
+        ),
+        (
+            "fractional usage falls back to Count::parse",
+            br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1.5,"completion_tokens":2.5,"total_tokens":4}}"#,
+        ),
+        (
+            "negative usage falls back cleanly",
+            br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":-1,"completion_tokens":2,"total_tokens":1}}"#,
+        ),
+        (
+            "scientific notation usage falls back cleanly",
+            br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1e2,"completion_tokens":2e1,"total_tokens":120}}"#,
+        ),
+        (
+            "overflowing integer usage falls back cleanly",
+            br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":99999999999999999999999,"completion_tokens":1}}"#,
+        ),
+        (
+            "invalid image_url part without image_url field rejected",
+            br#"{"choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"image_url"}]}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,
+        ),
+        (
+            "invalid function tool_call without function field rejected",
+            br#"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function"}]}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,
+        ),
+    ];
+
+    for (name, body) in cases {
+        let dom = inspect_response_usage_dom_ref(body);
+        let fast = inspect_response_usage_only(body, None);
+        assert_eq!(fast, dom, "parity mismatch for case: {name}");
+    }
+}
+
+#[test]
+fn swar_string_special_has_zero_false_negatives() {
+    for lane in 0..8 {
+        for byte in 0u8..=255 {
+            let mut bytes = [b'a'; 8];
+            bytes[lane] = byte;
+            let w = u64::from_ne_bytes(bytes);
+            let special = byte < 0x20 || byte == b'"' || byte == b'\\';
+            if special {
+                assert!(
+                    crate::codec::wire::scan::swar_has_string_special(w),
+                    "missed special byte {byte:#04x} in lane {lane}"
+                );
+            }
+        }
+    }
+}

@@ -185,3 +185,70 @@ fn arrival_scan_fuses_l17_04_uniqueness_for_escaped_nested_and_wide_objects() {
     assert_eq!(arrived.dom.unique.get(), Some(&false));
     assert!(!arrived.unique_json());
 }
+
+#[test]
+fn detect_higher_priority_headers_outrank_chat_completions_path() {
+    let path = "/v1/chat/completions";
+    assert_eq!(detect_protocol(path, &[]), Some("openai"));
+    assert_eq!(
+        detect_protocol(path, &[(b"authorization", b"Bearer sk-test")]),
+        Some("openai")
+    );
+    assert_eq!(
+        detect_protocol(
+            path,
+            &[
+                (b"authorization", b"AWS4-HMAC-SHA256 Credential=x"),
+                (b"anthropic-version", b"2023-06-01"),
+                (b"x-goog-api-key", b"g"),
+                (b"x-api-key", b"a"),
+            ]
+        ),
+        Some("bedrock")
+    );
+    assert_eq!(
+        detect_protocol(
+            path,
+            &[
+                (b"x-api-key", b"a"),
+                (b"x-goog-api-key", b"g"),
+                (b"anthropic-version", b"2023-06-01"),
+            ]
+        ),
+        Some("anthropic")
+    );
+    assert_eq!(
+        detect_protocol(path, &[(b"anthropic-beta", b"prompt-caching-2024-07-31")]),
+        Some("anthropic")
+    );
+    assert_eq!(
+        detect_protocol(path, &[(b"x-api-key", b"a"), (b"x-goog-api-key", b"g")]),
+        Some("gemini")
+    );
+    assert_eq!(
+        detect_protocol(path, &[(b"x-api-key", b"a")]),
+        Some("anthropic")
+    );
+    // Invalid control byte in the first authorization header is skipped, matching head_field.
+    assert_eq!(
+        detect_protocol(
+            path,
+            &[
+                (b"authorization", b"bad\r\nheader"),
+                (b"authorization", b"AWS4-HMAC-SHA256 Credential=x"),
+            ]
+        ),
+        Some("bedrock")
+    );
+    // Valid non-SigV4 authorization header first wins over a later SigV4 header, matching head_field.
+    assert_eq!(
+        detect_protocol(
+            path,
+            &[
+                (b"authorization", b"Bearer sk-test"),
+                (b"authorization", b"AWS4-HMAC-SHA256 Credential=x"),
+            ]
+        ),
+        Some("openai")
+    );
+}
