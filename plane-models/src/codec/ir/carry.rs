@@ -556,6 +556,7 @@ pub fn clamp(v: f64, min: f64, max: f64) -> (f64, bool) {
 /// The write walk: emit every slot of `table` that `req` carries into `out` at its wire path through
 /// the row's modifiers (a dropped row is omitted with its warn, a clamp applied and warned when it
 /// changed the value, a list capped).
+#[cfg(test)]
 pub fn write_fields(table: Table, req: &IrRequest, egress: Egress, out: &mut Map<String, Value>) {
     write_fields_into(table, req, egress, &mut MapSink { out, req });
 }
@@ -619,11 +620,13 @@ pub trait CarrySink {
 }
 
 /// The tree sink: each value written into a map at its path (the write walk as it was).
+#[cfg(test)]
 struct MapSink<'m> {
     out: &'m mut Map<String, Value>,
     req: &'m IrRequest,
 }
 
+#[cfg(test)]
 impl CarrySink for MapSink<'_> {
     fn put(&mut self, path: &[&'static str], value: Carried<'_>) -> bool {
         let value = match value {

@@ -1,8 +1,7 @@
 use super::*;
 use crate::codec::ir::IrDelta;
-use crate::codec::json::object;
 use crate::codec::keys;
-use crate::codec::wire::{Obj, Scratch};
+use crate::codec::wire::{Arr, Clash, NumOut, Obj, Scratch};
 
 /// Converse `usage.totalTokens`: every token consumed, cache tokens included. AWS reports
 /// `inputTokens` as non-cached input only (full input is `inputTokens + cacheReadInputTokens +
@@ -120,7 +119,7 @@ impl ProtocolWriter for BedrockWriter {
     }
 
     /// The production write: the lane's [`LaneCaps`] choose the structured-output form (see
-    /// `write_request_with`).
+    /// `write_request_bytes`).
     #[cfg(test)]
     fn write_request_for_lane(
         &self,
@@ -129,14 +128,14 @@ impl ProtocolWriter for BedrockWriter {
         _model: &str,
         caps: &LaneCaps,
     ) -> serde_json::Value {
-        let (body, _) = self.write_request_with(req, caps, &mut Vec::new());
-        legacy::from_contract(&body).unwrap_or_default()
+        let mut out = Vec::new();
+        let _ = self.write_request_bytes(req, caps, None, &mut out);
+        legacy::parse(&out).unwrap_or_default()
     }
 
-    /// The production write as bytes: the plane's tree `write_request_with` builds, shaped as the
-    /// router shapes a Converse body (the shim keys, and `stream` where the model rides in the URL;
-    /// the model is never a member) and written straight onto `out`, members in key order and every
-    /// number as spelled. No second tree is made.
+    /// The production write as bytes: written directly onto `out` in member name order, shaped for
+    /// the lane (shim keys removed, `stream` removed when model rides in the URL, no `model` in
+    /// body), with no intermediate DOM tree.
     fn write_request_into(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -144,8 +143,10 @@ impl ProtocolWriter for BedrockWriter {
         lane: &crate::codec::proto_codec::EgressLane<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), crate::codec::proto_codec::WriteRefusal> {
-        let (body, lost_all_message_content) = self.write_request_with(req, lane.caps, out);
+        let mark = out.len();
+        let lost_all_message_content = self.write_request_bytes(req, lane.caps, Some(lane), out);
         if lost_all_message_content {
+            out.truncate(mark);
             return Err(crate::codec::proto_codec::WriteRefusal::Ir(IrError {
                 class: StatusClass::ClientError,
                 provider_signal: Some(
@@ -154,18 +155,13 @@ impl ProtocolWriter for BedrockWriter {
                 retry_after: None,
             }));
         }
-        let Some(mut body) = crate::codec::json::to_contract(body) else {
+        if busbar_plugin_sdk::spans::exceeds_max_depth(
+            &out[mark..],
+            crate::codec::json::MAX_JSON_DEPTH,
+        ) {
+            out.truncate(mark);
             return Err(crate::codec::proto_codec::WriteRefusal::Unencodable);
-        };
-        if let Some(members) = body.as_object_mut() {
-            for key in crate::codec::wire_shim::ROUTER_SHIM_KEYS {
-                members.remove(*key);
-            }
-            if crate::codec::decl_of(lane.egress).is_some_and(|decl| decl.has_model_in_url) {
-                members.remove("stream");
-            }
         }
-        crate::codec::json::write_into(out, &body);
         Ok(())
     }
 
@@ -680,67 +676,53 @@ impl BedrockWriter {
 }
 
 impl BedrockWriter {
-    /// The request write for a lane with the declared [`LaneCaps`] (the model gate has already
-    /// run — see `write_request_for_lane`). Also reports whether all original message content was
-    /// lost during projection. `scratch` (the op's output buffer) stages the text a member is read
-    /// back from, and is left as it was given; every array is built straight into the tree.
-    fn write_request_with(
+    /// Write the Converse request straight into `out` in member name order, with no intermediate
+    /// DOM tree. Returns `true` when all original message content was lost during projection.
+    fn write_request_bytes(
         &self,
         req: &crate::codec::ir::IrRequest,
         caps: &LaneCaps,
-        scratch: &mut Vec<u8>,
-    ) -> (Value, bool) {
+        lane: Option<&crate::codec::proto_codec::EgressLane<'_>>,
+        out: &mut Vec<u8>,
+    ) -> bool {
         crate::codec::logprob_wire::drop_unrepresentable_ask(req, "bedrock", false);
-        let mut out = Map::new();
+        let mut scratch = Scratch::default();
 
-        // The IR's sentinel members are serde trees until #13 F4: read through the plane's tree here.
-        let sentinel = |name: &str| {
-            req.extra
-                .get(name)
-                .and_then(legacy::to_contract)
-                .filter(|v| v.is_object())
-        };
+        let sentinel = |name: &str| req.extra.get(name).filter(|v| v.is_object());
         let cache_points = sentinel(CACHE_POINTS_SENTINEL);
         let system_cache_points = cache_points
-            .as_ref()
             .and_then(|cp| cp.get(keys::SYSTEM))
             .and_then(|v| v.as_array())
-            .map(|a| a.as_slice());
+            .map(Vec::as_slice);
         let message_cache_points = cache_points
-            .as_ref()
             .and_then(|cp| cp.get(keys::MESSAGES))
             .and_then(|v| v.as_array())
-            .map(|a| a.as_slice());
+            .map(Vec::as_slice);
 
         let guard_content = sentinel(GUARD_CONTENT_SENTINEL);
         let system_guard_content = guard_content
-            .as_ref()
             .and_then(|gc| gc.get(keys::SYSTEM))
             .and_then(|v| v.as_array())
-            .map(|a| a.as_slice());
+            .map(Vec::as_slice);
         let message_guard_content = guard_content
-            .as_ref()
             .and_then(|gc| gc.get(keys::MESSAGES))
             .and_then(|v| v.as_array())
-            .map(|a| a.as_slice());
+            .map(Vec::as_slice);
 
         let doc_video = sentinel(DOC_VIDEO_SENTINEL);
         let message_doc_video = doc_video
-            .as_ref()
             .and_then(|dv| dv.get(keys::MESSAGES))
             .and_then(|v| v.as_array())
-            .map(|a| a.as_slice());
+            .map(Vec::as_slice);
 
         let emit_inline_system_cache = system_cache_points.is_none();
+        let mut system_items: Vec<Vec<u8>> = Vec::new();
         if !req.system.is_empty() || system_cache_points.is_some() || system_guard_content.is_some()
         {
-            let mut text_arr = busbar_plugin_sdk::json::Array::new();
-
             let guard_modelled = stashed_ir_indices([system_guard_content], None);
             for (sys_idx, block) in req.system.iter().enumerate() {
                 let _block_origin =
                     crate::codec::drops::block_scope(req.block_origins.system.get(sys_idx));
-
                 if guard_modelled.contains(&sys_idx) {
                     continue;
                 }
@@ -750,31 +732,30 @@ impl BedrockWriter {
                     ..
                 } = block
                 {
-                    text_arr.push(object(&mut [(keys::TEXT, Value::from(text.as_str()))]));
+                    let mut b = Vec::new();
+                    let mut o = Obj::open(&mut b);
+                    o.str(keys::TEXT, text);
+                    o.close();
+                    system_items.push(b);
 
                     if let Some(cc) = cache_control.as_ref().filter(|_| emit_inline_system_cache) {
-                        text_arr.push(bedrock_cache_point(cc));
+                        let mut cp = Vec::new();
+                        write_bedrock_cache_point_into(cc, &mut cp);
+                        system_items.push(cp);
                     }
                 }
             }
-
-            splice_cache_points(
-                &mut text_arr,
+            splice_raw_markers(
+                &mut system_items,
                 system_cache_points
                     .into_iter()
                     .flatten()
                     .chain(system_guard_content.into_iter().flatten()),
             );
-
-            if !text_arr.is_empty() {
-                out.insert(keys::SYSTEM.to_owned(), Value::from(text_arr));
-            }
         }
 
         let emit_inline_message_cache = message_cache_points.is_none();
-        // Partition once; preserve stash order for equal-position markers and retain
-        // projected indices even when an entry has no usable wire marker.
-        let mut markers_by_message: foldhash::HashMap<u64, Vec<Value>> =
+        let mut markers_by_message: foldhash::HashMap<u64, Vec<&serde_json::Value>> =
             foldhash::HashMap::default();
         let mut modelled_by_message: foldhash::HashMap<u64, std::collections::BTreeSet<usize>> =
             foldhash::HashMap::default();
@@ -798,13 +779,11 @@ impl BedrockWriter {
                             .insert(index as usize);
                     }
                 }
-                markers_by_message
-                    .entry(message)
-                    .or_default()
-                    .push(entry.clone());
+                markers_by_message.entry(message).or_default().push(entry);
             }
         }
-        let mut msgs_arr = busbar_plugin_sdk::json::Array::new();
+
+        let mut msgs: Vec<(&'static str, Vec<Vec<u8>>)> = Vec::new();
         let mut dropped_nonempty_turn = false;
         let mut wrote_nonempty_turn = false;
         for (msg_idx, msg) in req.messages.iter().enumerate() {
@@ -816,16 +795,12 @@ impl BedrockWriter {
                 .unwrap_or(&[]);
 
             let role_str = match msg.role {
-                crate::codec::ir::IrRole::User => keys::USER,
+                crate::codec::ir::IrRole::User | crate::codec::ir::IrRole::Tool => keys::USER,
                 crate::codec::ir::IrRole::Assistant => keys::ASSISTANT,
-
-                crate::codec::ir::IrRole::Tool => keys::USER,
-
                 crate::codec::ir::IrRole::System => continue,
             };
 
-            let mut content_arr = busbar_plugin_sdk::json::Array::new();
-
+            let mut content_items: Vec<Vec<u8>> = Vec::new();
             let stashed_here = modelled_by_message.get(&(msg_idx as u64));
             for (block_idx, block) in msg.content.iter().enumerate() {
                 let _block_origin =
@@ -848,13 +823,15 @@ impl BedrockWriter {
                     | crate::codec::ir::IrBlock::HostedToolRecord { .. } => None,
                 };
 
-                let written_before = content_arr.len();
+                let written_before = content_items.len();
                 match block {
                     b @ crate::codec::ir::IrBlock::Text {
                         text, citations, ..
                     } => {
                         if let Some(sr) = b.as_search_result() {
-                            content_arr.push(super::write_bedrock_search_result(&sr));
+                            let mut item = Vec::new();
+                            super::write_bedrock_search_result_into(&sr, &mut item);
+                            content_items.push(item);
                         } else if b.is_citation_carrier() {
                             crate::codec::drops::writer_drop!(
                                 crate::codec::drops::TEXT,
@@ -864,41 +841,48 @@ impl BedrockWriter {
                                  rejected (COH-17)"
                             );
                         } else {
-                            let mut cits = busbar_plugin_sdk::json::Array::new();
-                            for citation in citations {
-                                if let Some(citation) =
-                                    super::write_bedrock_citation(citation, scratch)
-                                {
-                                    cits.push(citation);
+                            let mut cits = citations
+                                .iter()
+                                .filter_map(super::citations::Citation::project)
+                                .peekable();
+                            let mut item = Vec::new();
+                            let mut obj = Obj::open(&mut item);
+                            if cits.peek().is_some() {
+                                if let Some(mut cited) = obj.obj(super::CITATIONS_CONTENT) {
+                                    if let Some(mut list) = cited.arr(keys::CITATIONS) {
+                                        for citation in cits {
+                                            citation.write(list.item());
+                                        }
+                                        list.close();
+                                    }
+                                    if let Some(mut text_content) = cited.arr(keys::CONTENT) {
+                                        let mut tb = text_content.obj();
+                                        tb.str(keys::TEXT, text);
+                                        tb.close();
+                                        text_content.close();
+                                    }
+                                    cited.close();
                                 }
-                            }
-                            if cits.is_empty() {
-                                content_arr
-                                    .push(object(&mut [(keys::TEXT, Value::from(text.as_str()))]));
                             } else {
-                                let text_content =
-                                    vec![object(&mut [(keys::TEXT, Value::from(text.as_str()))])];
-                                content_arr.push(object(&mut [(
-                                    super::CITATIONS_CONTENT,
-                                    object(&mut [
-                                        (keys::CONTENT, Value::from(text_content)),
-                                        (keys::CITATIONS, Value::from(cits)),
-                                    ]),
-                                )]));
+                                obj.str(keys::TEXT, text);
                             }
+                            obj.close();
+                            content_items.push(item);
                         }
                     }
                     crate::codec::ir::IrBlock::ToolUse {
                         id, name, input, ..
                     } => {
-                        content_arr.push(object(&mut [(
-                            super::TOOL_USE_CAMEL,
-                            object(&mut [
-                                (super::TOOL_USE_ID, Value::from(id.as_str())),
-                                (keys::NAME, Value::from(name.as_str())),
-                                (keys::INPUT, input.to_tree()),
-                            ]),
-                        )]));
+                        let mut item = Vec::new();
+                        let mut obj = Obj::open(&mut item);
+                        if let Some(mut tu) = obj.obj(super::TOOL_USE_CAMEL) {
+                            tu.canon(keys::INPUT, input.canon());
+                            tu.str(keys::NAME, name);
+                            tu.str(super::TOOL_USE_ID, id);
+                            tu.close();
+                        }
+                        obj.close();
+                        content_items.push(item);
                     }
                     crate::codec::ir::IrBlock::ToolResult {
                         tool_use_id,
@@ -906,116 +890,132 @@ impl BedrockWriter {
                         is_error,
                         ..
                     } => {
-                        let mut inner_content = busbar_plugin_sdk::json::Array::new();
-                        for (block_index, inner_block) in content.iter().enumerate() {
-                            let _block_origin = crate::codec::drops::child_scope(block_index);
-
-                            match inner_block {
-                                b @ crate::codec::ir::IrBlock::Text { text, .. } => {
-                                    if let Some(sr) = b.as_search_result() {
-                                        inner_content.push(super::write_bedrock_search_result(&sr));
-                                    } else {
-                                        inner_content.push(object(&mut [(
-                                            keys::TEXT,
-                                            Value::from(text.as_str()),
-                                        )]));
-                                    }
-                                }
-
-                                crate::codec::ir::IrBlock::HostedToolRecord { .. } => {
-                                    crate::codec::drops::writer_drop!(
-                                        crate::codec::drops::HOSTED_TOOL,
-                                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                        [],
-                                        "dropping a hosted tool record inside a Bedrock toolResult: \
-                                         Converse has no form for it"
-                                    );
-                                }
-                                crate::codec::ir::IrBlock::Json(value) => {
-                                    inner_content.push(object(&mut [(
-                                        keys::JSON,
-                                        super::plane_tree(value),
-                                    )]));
-                                }
-                                crate::codec::ir::IrBlock::Image { source, .. } => {
-                                    if let Some(image_block) = bedrock_image_block(source) {
-                                        inner_content
-                                            .push(object(&mut [(keys::IMAGE, image_block)]));
-                                    }
-                                }
-                                crate::codec::ir::IrBlock::ToolUse {
-                                    id, name, input, ..
-                                } => {
-                                    inner_content.push(object(&mut [(
-                                        keys::JSON,
-                                        object(&mut [
-                                            (super::TOOL_USE_ID, Value::from(id.as_str())),
-                                            (keys::NAME, Value::from(name.as_str())),
-                                            (keys::INPUT, input.to_tree()),
-                                        ]),
-                                    )]));
-                                }
-                                crate::codec::ir::IrBlock::ToolResult {
-                                    tool_use_id,
-                                    is_error,
-                                    ..
-                                } => {
-                                    inner_content.push(object(&mut [(
-                                        keys::JSON,
-                                        object(&mut [
-                                            (super::TOOL_USE_ID, Value::from(tool_use_id.as_str())),
-                                            ("isError", Value::from(*is_error)),
-                                        ]),
-                                    )]));
-                                }
-
-                                crate::codec::ir::IrBlock::Thinking { .. } => {
-                                    crate::codec::drops::writer_drop!(
-                                        crate::codec::drops::THINKING,
-                                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                        [],
-                                        "dropping non-representable Thinking block inside a Bedrock toolResult"
-                                    );
-                                }
-
-                                crate::codec::ir::IrBlock::Media {
-                                    kind,
-                                    source,
-                                    name,
-                                    citations,
-                                    context,
-                                    ..
-                                } => {
-                                    if let Some(b) = bedrock_media_content_block(
-                                        *kind,
-                                        source,
-                                        name.as_deref(),
-                                        *citations,
-                                        context.as_deref(),
-                                    ) {
-                                        inner_content.push(b);
-                                    }
-                                }
-                            }
-                        }
-
                         let status_str = if *is_error {
                             keys::ERROR_WORD
                         } else {
                             "success"
                         };
-                        content_arr.push(object(&mut [(
-                            super::TOOL_RESULT,
-                            object(&mut [
-                                (super::TOOL_USE_ID, Value::from(tool_use_id.as_str())),
-                                (keys::CONTENT, Value::from(inner_content)),
-                                (keys::STATUS, Value::from(status_str)),
-                            ]),
-                        )]));
+                        let mut item = Vec::new();
+                        let mut obj = Obj::open(&mut item);
+                        if let Some(mut tr) = obj.obj(super::TOOL_RESULT) {
+                            if let Some(mut inner) = tr.arr(keys::CONTENT) {
+                                for (block_index, inner_block) in content.iter().enumerate() {
+                                    let _block_origin =
+                                        crate::codec::drops::child_scope(block_index);
+                                    match inner_block {
+                                        b @ crate::codec::ir::IrBlock::Text { text, .. } => {
+                                            if let Some(sr) = b.as_search_result() {
+                                                super::write_bedrock_search_result_into(
+                                                    &sr,
+                                                    inner.item(),
+                                                );
+                                            } else {
+                                                let mut o = inner.obj();
+                                                o.str(keys::TEXT, text);
+                                                o.close();
+                                            }
+                                        }
+                                        crate::codec::ir::IrBlock::HostedToolRecord { .. } => {
+                                            crate::codec::drops::writer_drop!(
+                                                crate::codec::drops::HOSTED_TOOL,
+                                                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                                [],
+                                                "dropping a hosted tool record inside a Bedrock toolResult: \
+                                                 Converse has no form for it"
+                                            );
+                                        }
+                                        crate::codec::ir::IrBlock::Json(value) => {
+                                            let mut o = inner.obj();
+                                            if let Some(slot) = o.key(keys::JSON) {
+                                                super::write_ir_json_into(value, slot);
+                                            }
+                                            o.close();
+                                        }
+                                        crate::codec::ir::IrBlock::Image { source, .. } => {
+                                            if let Some(image) = ConverseImage::project(source) {
+                                                let mut o = inner.obj();
+                                                if let Some(slot) = o.key(keys::IMAGE) {
+                                                    image.write(slot, &mut scratch);
+                                                }
+                                                o.close();
+                                            }
+                                        }
+                                        crate::codec::ir::IrBlock::ToolUse {
+                                            id,
+                                            name,
+                                            input,
+                                            ..
+                                        } => {
+                                            let mut o = inner.obj();
+                                            if let Some(mut j) = o.obj(keys::JSON) {
+                                                j.canon(keys::INPUT, input.canon());
+                                                j.str(keys::NAME, name);
+                                                j.str(super::TOOL_USE_ID, id);
+                                                j.close();
+                                            }
+                                            o.close();
+                                        }
+                                        crate::codec::ir::IrBlock::ToolResult {
+                                            tool_use_id,
+                                            is_error,
+                                            ..
+                                        } => {
+                                            let mut o = inner.obj();
+                                            if let Some(mut j) = o.obj(keys::JSON) {
+                                                j.bool("isError", *is_error);
+                                                j.str(super::TOOL_USE_ID, tool_use_id);
+                                                j.close();
+                                            }
+                                            o.close();
+                                        }
+                                        crate::codec::ir::IrBlock::Thinking { .. } => {
+                                            crate::codec::drops::writer_drop!(
+                                                crate::codec::drops::THINKING,
+                                                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                                [],
+                                                "dropping non-representable Thinking block inside a Bedrock toolResult"
+                                            );
+                                        }
+                                        crate::codec::ir::IrBlock::Media {
+                                            kind,
+                                            source,
+                                            name,
+                                            citations,
+                                            context,
+                                            ..
+                                        } => {
+                                            let mut mb = Vec::new();
+                                            if write_bedrock_media_content_block_into(
+                                                *kind,
+                                                source,
+                                                name.as_deref(),
+                                                *citations,
+                                                context.as_deref(),
+                                                &mut mb,
+                                            ) {
+                                                inner.item().extend_from_slice(&mb);
+                                            }
+                                        }
+                                    }
+                                }
+                                inner.close();
+                            }
+                            tr.str(keys::STATUS, status_str);
+                            tr.str(super::TOOL_USE_ID, tool_use_id);
+                            tr.close();
+                        }
+                        obj.close();
+                        content_items.push(item);
                     }
                     crate::codec::ir::IrBlock::Image { source, .. } => {
-                        if let Some(image_block) = bedrock_image_block(source) {
-                            content_arr.push(object(&mut [(keys::IMAGE, image_block)]));
+                        if let Some(image) = ConverseImage::project(source) {
+                            let mut item = Vec::new();
+                            let mut obj = Obj::open(&mut item);
+                            if let Some(slot) = obj.key(keys::IMAGE) {
+                                image.write(slot, &mut scratch);
+                            }
+                            obj.close();
+                            content_items.push(item);
                         }
                     }
                     crate::codec::ir::IrBlock::Thinking {
@@ -1038,10 +1038,13 @@ impl BedrockWriter {
                                 &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
                                 [origin = ?signature_origin, ],
                                 "dropping a reasoning signature on Bedrock egress: another model \
-                                 family minted it");
+                                 family minted it"
+                            );
                         }
-                        let signature = if foreign { &None } else { signature };
-                        content_arr.push(bedrock_reasoning_block(text, signature, *redacted));
+                        let sig = if foreign { None } else { signature.as_deref() };
+                        let mut item = Vec::new();
+                        write_bedrock_reasoning_block_into(text, sig, *redacted, &mut item);
+                        content_items.push(item);
                     }
                     crate::codec::ir::IrBlock::Media {
                         kind,
@@ -1051,14 +1054,16 @@ impl BedrockWriter {
                         context,
                         ..
                     } => {
-                        if let Some(b) = bedrock_media_content_block(
+                        let mut item = Vec::new();
+                        if write_bedrock_media_content_block_into(
                             *kind,
                             source,
                             name.as_deref(),
                             *citations,
                             context.as_deref(),
+                            &mut item,
                         ) {
-                            content_arr.push(b);
+                            content_items.push(item);
                         }
                     }
                     crate::codec::ir::IrBlock::Json(_)
@@ -1066,48 +1071,35 @@ impl BedrockWriter {
                 }
 
                 if let Some(cc) = block_cache_control
-                    .filter(|_| emit_inline_message_cache && content_arr.len() > written_before)
+                    .filter(|_| emit_inline_message_cache && content_items.len() > written_before)
                 {
-                    content_arr.push(bedrock_cache_point(cc));
+                    let mut cp = Vec::new();
+                    write_bedrock_cache_point_into(cc, &mut cp);
+                    content_items.push(cp);
                 }
             }
 
             if let Some(for_this_msg) = markers_by_message.remove(&(msg_idx as u64)) {
-                splice_cache_points(&mut content_arr, &for_this_msg);
+                splice_raw_markers(&mut content_items, for_this_msg);
             }
 
-            // A turn emptied by projection must not become a blank Converse text block.
             if !msg.content.is_empty() {
-                if content_arr.is_empty() {
+                if content_items.is_empty() {
                     dropped_nonempty_turn = true;
                     continue;
                 }
                 wrote_nonempty_turn = true;
             }
 
-            if let Some(prev_content) = msgs_arr
-                .last_mut()
-                .filter(|last| last.get(keys::ROLE).and_then(|r| r.as_str()) == Some(role_str))
-                .and_then(|last| last.get_mut(keys::CONTENT))
-                .and_then(|c| c.as_array_mut())
-            {
-                for item in content_arr.drain(..) {
-                    prev_content.push(item);
-                }
+            if let Some((_, prev_items)) = msgs.last_mut().filter(|(r, _)| *r == role_str) {
+                prev_items.extend(content_items);
                 continue;
             }
 
-            if content_arr.is_empty() {
-                content_arr.push(object(&mut [(keys::TEXT, Value::from(""))]));
+            if content_items.is_empty() {
+                content_items.push(b"{\"text\":\"\"}".to_vec());
             }
-            let mut msg_obj = Map::new();
-            msg_obj.insert(keys::ROLE.to_owned(), Value::from(role_str));
-            msg_obj.insert(keys::CONTENT.to_owned(), Value::from(content_arr));
-            msgs_arr.push(Value::from(msg_obj));
-        }
-
-        if !msgs_arr.is_empty() {
-            out.insert(keys::MESSAGES.to_owned(), Value::from(msgs_arr));
+            msgs.push((role_str, content_items));
         }
 
         if req.reasoning.is_some() {
@@ -1120,59 +1112,46 @@ impl BedrockWriter {
             );
         }
 
-        let mut inference_config = req
-            .extra
-            .get(super::INFERENCE_CONFIG)
-            .and_then(legacy::to_contract)
-            .and_then(into_object)
-            .unwrap_or_default();
-        if let Some(max_tokens) = req.max_tokens {
-            inference_config.insert(
-                super::MAX_TOKENS_CAMEL.to_owned(),
-                Value::from(u64::from(max_tokens)),
-            );
-        }
-
-        out.insert(
-            super::INFERENCE_CONFIG.to_owned(),
-            Value::from(inference_config),
-        );
-        // The carry table writes into the shared serde map: it fills its own, which merges into `out` here
-        // by path (a bridge at that boundary, #13 F4 deletes it).
-        let mut carried = Default::default();
-        crate::codec::carry::write_fields(
+        let mut inf_record = crate::codec::carry::Record::new();
+        let mut rest = crate::codec::json::Extra::new();
+        crate::codec::carry::write_fields_split(
             super::map::REQUEST,
             req,
             crate::codec::carry::Egress { thinking: false },
-            &mut carried,
+            &mut rest,
+            Some((super::INFERENCE_CONFIG, &mut inf_record)),
+            &mut scratch,
         );
-        for (key, value) in &carried {
-            if let Some(value) = legacy::to_contract(value) {
-                merge_member(&mut out, key, value);
-            }
-        }
-        if out
-            .get(super::INFERENCE_CONFIG)
-            .and_then(|v| v.as_object())
-            .is_some_and(|members| members.is_empty())
-        {
-            out.remove(super::INFERENCE_CONFIG);
+        if let Some(max_tokens) = req.max_tokens {
+            inf_record.insert(
+                super::MAX_TOKENS_CAMEL,
+                crate::codec::carry::Member::Num(NumOut::U64(u64::from(max_tokens))),
+            );
         }
 
-        let mut output_config = req
+        let extra_obj_raw = |key: &str, scratch: &mut Scratch| {
+            req.extra
+                .get(key)
+                .filter(|v| v.is_object())
+                .map(|v| legacy::raw(v, scratch))
+        };
+        let extra_inf_raw = extra_obj_raw(super::INFERENCE_CONFIG, &mut scratch);
+        let extra_out_cfg_raw = extra_obj_raw(super::OUTPUT_CONFIG_CAMEL, &mut scratch);
+        let extra_tool_cfg_raw = extra_obj_raw(keys::TOOL_CONFIG, &mut scratch);
+        let extra_addl_raw = extra_obj_raw(super::ADDITIONAL_MODEL_REQUEST_FIELDS, &mut scratch);
+
+        let has_extra_text_format = req
             .extra
             .get(super::OUTPUT_CONFIG_CAMEL)
-            .and_then(legacy::to_contract)
-            .and_then(into_object)
-            .unwrap_or_default();
-
-        if let Some(rf) = &req.response_format {
+            .and_then(|v| v.as_object())
+            .is_some_and(|m| m.contains_key(super::TEXT_FORMAT));
+        let mut text_format_buf = Vec::new();
+        let emit_text_format = if let Some(rf) = &req.response_format {
             match super::bedrock_text_format_representable(rf) {
-                _ if output_config.get(super::TEXT_FORMAT).is_some() => {}
+                _ if has_extra_text_format => false,
                 true if caps.native_structured_output => {
-                    if let Some(tf) = super::write_bedrock_text_format(rf, scratch) {
-                        output_config.entry(super::TEXT_FORMAT).or_insert(tf);
-                    }
+                    let mut tmp = Vec::new();
+                    super::write_bedrock_text_format_into(rf, &mut text_format_buf, &mut tmp)
                 }
                 true => {
                     crate::codec::drops::writer_drop!(
@@ -1183,6 +1162,7 @@ impl BedrockWriter {
                          native structured outputs (`native_structured_output`), and Converse \
                          rejects `outputConfig.textFormat` on a model without them"
                     );
+                    false
                 }
                 false => {
                     crate::codec::drops::writer_drop!(
@@ -1193,98 +1173,58 @@ impl BedrockWriter {
                          `outputConfig.textFormat` models only a JSON schema, and this directive \
                          carries none (schema-less JSON mode or plain text)"
                     );
+                    false
                 }
             }
-        }
-        if !output_config.is_empty() {
-            out.insert(
-                super::OUTPUT_CONFIG_CAMEL.to_owned(),
-                Value::from(output_config),
-            );
-        }
-
-        let mut tool_config = req
-            .extra
-            .get(keys::TOOL_CONFIG)
-            .and_then(legacy::to_contract)
-            .and_then(into_object)
-            .unwrap_or_default();
+        } else {
+            false
+        };
 
         let is_sent = |t: &&crate::codec::ir::IrTool| {
             req.allowed_tools
                 .as_ref()
                 .is_none_or(|allowed| allowed.contains(&t.name))
         };
-        if req.allowed_tools.is_some() || !req.tools.is_empty() {
-            tool_config.remove(keys::TOOLS);
-        }
-        let mut sent_tools = req.tools.iter().filter(is_sent).peekable();
-        if sent_tools.peek().is_some() {
-            let mut tools_arr = busbar_plugin_sdk::json::Array::new();
-            for tool in sent_tools {
-                let mut tool_spec = Map::new();
-                tool_spec.insert(keys::NAME.to_owned(), Value::from(tool.name.as_str()));
+        let replace_extra_tools = req.allowed_tools.is_some() || !req.tools.is_empty();
+        let sent_tools: Vec<&crate::codec::ir::IrTool> = req.tools.iter().filter(is_sent).collect();
+        let extra_tool_cfg_has_tools = !replace_extra_tools
+            && req
+                .extra
+                .get(keys::TOOL_CONFIG)
+                .and_then(|v| v.as_object())
+                .is_some_and(|m| m.contains_key(keys::TOOLS));
+        let emit_tool_config = !sent_tools.is_empty() || extra_tool_cfg_has_tools;
 
-                if let Some(desc) = &tool.description {
-                    tool_spec.insert(keys::DESCRIPTION.to_owned(), Value::from(desc.as_str()));
-                }
-
-                if let Some(strict) = tool.strict {
-                    tool_spec.insert(keys::STRICT.to_owned(), Value::from(strict));
-                }
-
-                let mut input_schema = Map::new();
-                input_schema.insert(keys::JSON.to_owned(), tool.input_schema.to_tree());
-                tool_spec.insert(
-                    super::INPUT_SCHEMA_CAMEL.to_owned(),
-                    Value::from(input_schema),
-                );
-
-                let mut tool_obj = Map::new();
-                tool_obj.insert(super::TOOL_SPEC.to_owned(), Value::from(tool_spec));
-                tools_arr.push(Value::from(tool_obj));
-
-                if let Some(cc) = &tool.cache_control {
-                    tools_arr.push(bedrock_cache_point(cc));
-                }
-            }
-
-            tool_config.insert(keys::TOOLS.to_owned(), Value::from(tools_arr));
-        }
-
-        tool_config.remove(super::TOOL_CHOICE_CAMEL);
-
-        if tool_config.get(keys::TOOLS).is_some() {
+        let mut tool_choice_buf = Vec::new();
+        let emit_tool_choice = if emit_tool_config {
             if let Some(tc) = &req.tool_choice {
-                match write_bedrock_tool_choice(tc) {
-                    Some(v) => {
-                        tool_config.insert(super::TOOL_CHOICE_CAMEL.to_owned(), v);
-                    }
-
-                    None => {
-                        crate::codec::drops::writer_drop!(
-                            crate::codec::drops::TOOL_CHOICE,
-                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                            [],
-                            "dropping tool_choice=None: Bedrock Converse has no 'do not call a tool' \
-                             directive, so toolChoice is omitted and the backend may still call a tool"
-                        );
-                    }
+                if write_bedrock_tool_choice_into(tc, &mut tool_choice_buf) {
+                    true
+                } else {
+                    crate::codec::drops::writer_drop!(
+                        crate::codec::drops::TOOL_CHOICE,
+                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                        [],
+                        "dropping tool_choice=None: Bedrock Converse has no 'do not call a tool' \
+                         directive, so toolChoice is omitted and the backend may still call a tool"
+                    );
+                    false
                 }
+            } else {
+                false
             }
-        } else if req.tool_choice.is_some() {
-            crate::codec::drops::writer_drop!(
-                crate::codec::drops::TOOL_CHOICE,
-                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                [],
-                "dropping tool_choice with no accompanying tools: Bedrock Converse rejects a \
-                 toolConfig whose toolChoice has no tools array, so it is omitted"
-            );
-        }
-
-        if tool_config.get(keys::TOOLS).is_some() {
-            out.insert(keys::TOOL_CONFIG.to_owned(), Value::from(tool_config));
-        }
+        } else {
+            if req.tool_choice.is_some() {
+                crate::codec::drops::writer_drop!(
+                    crate::codec::drops::TOOL_CHOICE,
+                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                    [],
+                    "dropping tool_choice with no accompanying tools: Bedrock Converse rejects a \
+                     toolConfig whose toolChoice has no tools array, so it is omitted"
+                );
+            }
+            false
+        };
 
         if req.parallel_tool_calls.is_some() {
             crate::codec::drops::writer_drop!(
@@ -1296,36 +1236,12 @@ impl BedrockWriter {
             );
         }
 
-        let mut additional_fields = req
-            .extra
-            .get(super::ADDITIONAL_MODEL_REQUEST_FIELDS)
-            .and_then(legacy::to_contract)
-            .and_then(into_object)
-            .unwrap_or_default();
-        if let Some(top_k) = req.top_k {
-            let key = if req.extra.get(TOP_K_CAMEL_SENTINEL).is_some() {
-                super::TOP_K_CAMEL
-            } else {
-                super::TOP_K
-            };
-            additional_fields.insert(key.to_owned(), Value::from(u64::from(top_k)));
-        }
-        if !additional_fields.is_empty() {
-            out.insert(
-                super::ADDITIONAL_MODEL_REQUEST_FIELDS.to_owned(),
-                Value::from(additional_fields),
-            );
-        }
-
-        if let Some(pairs) = req
+        let request_metadata = req
             .metadata
             .as_deref()
-            .filter(|_| !req.extra.get(super::FIELD_REQUEST_METADATA).is_some())
-        {
-            if let Some(m) = super::write_bedrock_request_metadata(pairs) {
-                out.insert(super::FIELD_REQUEST_METADATA.to_owned(), m);
-            }
-        }
+            .filter(|_| !req.extra.contains_key(super::FIELD_REQUEST_METADATA))
+            .map(super::filter_bedrock_request_metadata)
+            .filter(|m| !m.is_empty());
 
         crate::codec::carry::warn_drops(
             super::map::REQUEST,
@@ -1342,60 +1258,194 @@ impl BedrockWriter {
             if key == super::INFERENCE_CONFIG
                 || key == keys::TOOL_CONFIG
                 || key == super::OUTPUT_CONFIG_CAMEL
+                || key == super::ADDITIONAL_MODEL_REQUEST_FIELDS
+                || key == CACHE_POINTS_SENTINEL
+                || key == GUARD_CONTENT_SENTINEL
+                || key == DOC_VIDEO_SENTINEL
+                || key == TOP_K_CAMEL_SENTINEL
             {
                 continue;
             }
-
-            if key == super::ADDITIONAL_MODEL_REQUEST_FIELDS {
-                continue;
-            }
-
-            if key == CACHE_POINTS_SENTINEL {
-                continue;
-            }
-
-            if key == GUARD_CONTENT_SENTINEL {
-                continue;
-            }
-
-            if key == DOC_VIDEO_SENTINEL {
-                continue;
-            }
-
-            if key == TOP_K_CAMEL_SENTINEL {
-                continue;
-            }
-            out.insert(key.clone(), legacy::to_contract(value).unwrap_or_default());
+            rest.insert(
+                std::borrow::Cow::Owned(key.clone()),
+                legacy::raw(value, &mut scratch),
+            );
         }
 
-        (
-            Value::from(out),
-            dropped_nonempty_turn && !wrote_nonempty_turn,
-        )
-    }
-}
+        if let Some(lane) = lane {
+            for key in crate::codec::wire_shim::ROUTER_SHIM_KEYS {
+                rest.remove(*key);
+            }
+            if crate::codec::decl_of(lane.egress).is_some_and(|decl| decl.has_model_in_url) {
+                rest.remove("stream");
+            }
+        }
 
-fn into_object(value: Value) -> Option<Map> {
-    match value {
-        Value::Object(map) => Some(map),
-        _ => None,
-    }
-}
+        let empty_raw = crate::codec::json::RawJson::empty_object();
+        let non_empty_raw = |raw: &Option<crate::codec::json::RawJson>| {
+            raw.as_ref().is_some_and(|r| r.canon().bytes() != b"{}")
+        };
 
-/// Put `value` under `key`, merging into an object already there (the carry table writes paths such as
-/// `inferenceConfig.temperature` beside the members this writer made).
-fn merge_member(out: &mut Map, key: &str, value: Value) {
-    match (out.get_mut(key), value.as_object()) {
-        (Some(existing), Some(incoming)) if existing.is_object() => {
-            for (member, inner) in incoming.iter() {
-                if let Some(slot) = existing.as_object_mut() {
-                    merge_member(slot, member, inner.clone());
+        let mut obj = Obj::open_over_extra(out, &rest, &[], Clash::RestWins);
+
+        if req.top_k.is_some() || non_empty_raw(&extra_addl_raw) {
+            let over = extra_addl_raw.as_ref().unwrap_or(&empty_raw);
+            if let Some(mut addl) = obj.obj_over(
+                super::ADDITIONAL_MODEL_REQUEST_FIELDS,
+                over.canon(),
+                &[],
+                Clash::FixedWins,
+            ) {
+                if let Some(top_k) = req.top_k {
+                    let key = if req.extra.contains_key(TOP_K_CAMEL_SENTINEL) {
+                        super::TOP_K_CAMEL
+                    } else {
+                        super::TOP_K
+                    };
+                    addl.u64(key, u64::from(top_k));
                 }
+                addl.close();
             }
         }
-        _ => {
-            out.insert(key.to_owned(), value);
+
+        if !inf_record.is_empty() || non_empty_raw(&extra_inf_raw) {
+            let over = extra_inf_raw.as_ref().unwrap_or(&empty_raw);
+            if let Some(mut inf) =
+                obj.obj_over(super::INFERENCE_CONFIG, over.canon(), &[], Clash::FixedWins)
+            {
+                for (key, member) in &inf_record {
+                    member.write_to(&mut inf, key);
+                }
+                inf.close();
+            }
         }
+
+        if !msgs.is_empty() {
+            if let Some(mut messages_arr) = obj.arr(keys::MESSAGES) {
+                for (role_str, items) in &msgs {
+                    let mut m = messages_arr.obj();
+                    if let Some(mut content) = m.arr(keys::CONTENT) {
+                        for item in items {
+                            content.item().extend_from_slice(item);
+                        }
+                        content.close();
+                    }
+                    m.str(keys::ROLE, role_str);
+                    m.close();
+                }
+                messages_arr.close();
+            }
+        }
+
+        if emit_text_format || non_empty_raw(&extra_out_cfg_raw) {
+            let over = extra_out_cfg_raw.as_ref().unwrap_or(&empty_raw);
+            if let Some(mut oc) = obj.obj_over(
+                super::OUTPUT_CONFIG_CAMEL,
+                over.canon(),
+                &[],
+                Clash::RestWins,
+            ) {
+                if emit_text_format {
+                    if let Some(slot) = oc.key(super::TEXT_FORMAT) {
+                        slot.extend_from_slice(&text_format_buf);
+                    }
+                }
+                oc.close();
+            }
+        }
+
+        if let Some(meta) = &request_metadata {
+            if let Some(mut m) = obj.obj(super::FIELD_REQUEST_METADATA) {
+                for (k, v) in meta {
+                    m.str(k, v);
+                }
+                m.close();
+            }
+        }
+
+        if !system_items.is_empty() {
+            if let Some(mut sys) = obj.arr(keys::SYSTEM) {
+                for item in &system_items {
+                    sys.item().extend_from_slice(item);
+                }
+                sys.close();
+            }
+        }
+
+        if emit_tool_config {
+            let over = extra_tool_cfg_raw.as_ref().unwrap_or(&empty_raw);
+            let skip: &[&str] = if replace_extra_tools {
+                &[super::TOOL_CHOICE_CAMEL, keys::TOOLS]
+            } else {
+                &[super::TOOL_CHOICE_CAMEL]
+            };
+            if let Some(mut tc) =
+                obj.obj_over(keys::TOOL_CONFIG, over.canon(), skip, Clash::FixedWins)
+            {
+                if emit_tool_choice {
+                    if let Some(slot) = tc.key(super::TOOL_CHOICE_CAMEL) {
+                        slot.extend_from_slice(&tool_choice_buf);
+                    }
+                }
+                if !sent_tools.is_empty() {
+                    if let Some(mut tools_arr) = tc.arr(keys::TOOLS) {
+                        for tool in &sent_tools {
+                            let mut tool_obj = tools_arr.obj();
+                            if let Some(mut spec) = tool_obj.obj(super::TOOL_SPEC) {
+                                if let Some(desc) = &tool.description {
+                                    spec.str(keys::DESCRIPTION, desc);
+                                }
+                                if let Some(mut schema) = spec.obj(super::INPUT_SCHEMA_CAMEL) {
+                                    schema.canon(keys::JSON, tool.input_schema.canon());
+                                    schema.close();
+                                }
+                                spec.str(keys::NAME, &tool.name);
+                                if let Some(strict) = tool.strict {
+                                    spec.bool(keys::STRICT, strict);
+                                }
+                                spec.close();
+                            }
+                            tool_obj.close();
+
+                            if let Some(cc) = &tool.cache_control {
+                                write_bedrock_cache_point_into(cc, tools_arr.item());
+                            }
+                        }
+                        tools_arr.close();
+                    }
+                }
+                tc.close();
+            }
+        }
+
+        obj.close();
+        dropped_nonempty_turn && !wrote_nonempty_turn
+    }
+}
+
+/// Splice captured sentinel marker blocks (`{"i": idx, "block": ...}`) as canonical JSON bytes
+/// into `items` at their original indices, preserving stash order on ties.
+fn splice_raw_markers<'v>(
+    items: &mut Vec<Vec<u8>>,
+    entries: impl IntoIterator<Item = &'v serde_json::Value>,
+) {
+    let mut pending: std::collections::BTreeMap<(usize, usize), Vec<u8>> =
+        std::collections::BTreeMap::new();
+    for entry in entries {
+        let Some(idx) = entry.get(keys::I).and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Some(block) = entry.get(keys::BLOCK) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        crate::codec::json::write_into(&mut bytes, block);
+        let seq = pending.len();
+        pending.insert((idx as usize, seq), bytes);
+    }
+    for ((idx, _), bytes) in pending {
+        let at = idx.min(items.len());
+        items.insert(at, bytes);
     }
 }
 
