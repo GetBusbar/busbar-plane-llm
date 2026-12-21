@@ -15,13 +15,13 @@
     )
 )]
 
-use crate::codec::ir::arrival::{ModelSource, PathError, PathModel};
+use crate::codec::ir::arrival::{percent_decode_into, ModelSource, PathError, PathModel};
 
 /// `%XX` decoding of the path's model segment straight into the model the arrival owns (a
 /// malformed escape is left as it was; invalid UTF-8 a valid escape produces is U+FFFD), with no
-/// intermediate copy.
+/// intermediate copy when no `%` is present.
 fn decode_model_into(segment: &str, model: &mut String) {
-    model.push_str(&percent_encoding::percent_decode_str(segment).decode_utf8_lossy());
+    percent_decode_into(segment, model);
 }
 
 pub(crate) fn model_source(path: &str, body: &[u8]) -> Result<ModelSource, PathError> {

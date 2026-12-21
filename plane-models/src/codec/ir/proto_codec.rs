@@ -2668,7 +2668,7 @@ fn decode_tool_id_hex(hexpart: &str) -> Option<String> {
     {
         return None;
     }
-    let bytes = ::hex::decode(hexpart).ok()?;
+    let bytes = busbar_plugin_sdk::codec::hex_decode(hexpart.as_bytes())?.into_vec();
     String::from_utf8(bytes).ok()
 }
 

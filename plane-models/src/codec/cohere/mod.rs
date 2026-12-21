@@ -1194,7 +1194,7 @@ fn cohere_prompt_tokens(usage: &crate::codec::ir::IrUsage) -> u64 {
 /// bare RFC-4122 UUIDv4s with no prefix (version nibble `4` opening group 3, variant `10xx` opening
 /// group 4), so a synthesized id must match to stay indistinguishable.
 fn format_uuid_layout(bytes: &[u8; 16]) -> String {
-    let s = ::hex::encode(bytes);
+    let s = busbar_plugin_sdk::codec::hex_lower(bytes);
     format!(
         "{}-{}-{}-{}-{}",
         &s[0..8],
