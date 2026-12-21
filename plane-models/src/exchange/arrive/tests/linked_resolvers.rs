@@ -108,3 +108,80 @@ fn test_residual_dialect_names_none_rather_than_defaulting_to_openai() {
         );
     }
 }
+
+#[test]
+fn workspace_release_profile_sets_fat_lto_and_single_cgu() {
+    let manifest = include_str!("../../../../../Cargo.toml");
+    let section = manifest
+        .split_once("[profile.release]")
+        .map(|(_, rest)| rest)
+        .expect("workspace Cargo.toml must declare [profile.release]");
+    assert!(section.contains("opt-level = 3"), "missing opt-level = 3");
+    assert!(section.contains("lto = \"fat\""), "missing lto = \"fat\"");
+    assert!(
+        section.contains("codegen-units = 1"),
+        "missing codegen-units = 1"
+    );
+}
+
+#[test]
+fn arrival_scan_fuses_l17_04_uniqueness_for_escaped_nested_and_wide_objects() {
+    let headers: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+
+    let clean = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
+    let arrived = super::arrive("POST", "/v1/chat/completions", headers, clean, &())
+        .expect("clean request arrives");
+    assert_eq!(
+        arrived.dom.unique.get(),
+        Some(&true),
+        "arrival scan must compute L17-04 uniqueness in one pass"
+    );
+    assert!(arrived.unique_json());
+
+    // Escaped duplicate key at top level ("model" vs "mod\u0065l").
+    let escaped_dup = br#"{"model":"gpt-4o","mod\u0065l":"gpt-4o","messages":[]}"#;
+    let arrived = super::arrive("POST", "/v1/chat/completions", headers, escaped_dup, &())
+        .expect("escaped duplicate JSON still parses as RFC 8259");
+    assert_eq!(arrived.dom.unique.get(), Some(&false));
+    assert!(!arrived.unique_json());
+
+    // Surrogate-pair escaped key colliding with literal UTF-8 emoji in a nested object.
+    let surrogate_dup =
+        "{\"model\":\"gpt-4o\",\"meta\":{\"\u{1F600}\":1,\"\\uD83D\\uDE00\":2}}".as_bytes();
+    let arrived = super::arrive("POST", "/v1/chat/completions", headers, surrogate_dup, &())
+        .expect("surrogate duplicate JSON arrives");
+    assert_eq!(arrived.dom.unique.get(), Some(&false));
+    assert!(!arrived.unique_json());
+
+    // Wide object (> 16 keys, spills to BTreeSet): unique vs duplicate past index 16.
+    let mut wide_unique = String::from(r#"{"model":"gpt-4o""#);
+    for i in 0..24 {
+        wide_unique.push_str(&format!(r#","k{i}":{i}"#));
+    }
+    wide_unique.push('}');
+    let arrived = super::arrive(
+        "POST",
+        "/v1/chat/completions",
+        headers,
+        wide_unique.as_bytes(),
+        &(),
+    )
+    .expect("wide unique object arrives");
+    assert_eq!(arrived.dom.unique.get(), Some(&true));
+
+    let mut wide_dup = String::from(r#"{"model":"gpt-4o""#);
+    for i in 0..20 {
+        wide_dup.push_str(&format!(r#","k{i}":{i}"#));
+    }
+    wide_dup.push_str(r#","k\u00319":999}"#);
+    let arrived = super::arrive(
+        "POST",
+        "/v1/chat/completions",
+        headers,
+        wide_dup.as_bytes(),
+        &(),
+    )
+    .expect("wide duplicate object arrives");
+    assert_eq!(arrived.dom.unique.get(), Some(&false));
+    assert!(!arrived.unique_json());
+}
