@@ -267,6 +267,7 @@ pub fn map_keys_sorted() -> bool {
 
 /// Serialize a document to a `String` (error envelopes, SSE-event data) with exact numbers, every
 /// object's members in key order ([`KeyOrdered`]).
+#[cfg(test)]
 #[inline]
 pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, serde_json::Error> {
     if map_keys_sorted() {
@@ -295,6 +296,7 @@ pub fn from_contract(value: &busbar_plugin_sdk::json::Value) -> Option<Value> {
 ///
 /// # Errors
 /// A number whose written lexeme does not read back.
+#[cfg(test)]
 pub fn contract_to_vec(
     value: &busbar_plugin_sdk::json::Value,
 ) -> Result<Vec<u8>, serde_json::Error> {
@@ -302,8 +304,10 @@ pub fn contract_to_vec(
 }
 
 /// [`KeyOrdered`] over the contract's tree.
+#[cfg(test)]
 struct ContractKeyOrdered<'a>(&'a busbar_plugin_sdk::json::Value);
 
+#[cfg(test)]
 impl serde::Serialize for ContractKeyOrdered<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::{Error as _, SerializeMap};

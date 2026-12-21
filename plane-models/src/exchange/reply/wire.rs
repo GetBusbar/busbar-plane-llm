@@ -259,7 +259,7 @@ pub fn mid_stream_error_bytes(
     let framed = translate.is_some_and(|t| t.terminal_error_frame_into(host, &err, &mut frames))
         || dialect.write_error_frame_into(host, &err, &mut frames);
     let frame = frames.iter().next().filter(|_| framed);
-    let bytes = match frame {
+    match frame {
         Some((event_type, data)) => {
             let mut out = Vec::new();
             // A frame whose data did not serialize carries the agnostic envelope instead.
@@ -277,8 +277,7 @@ pub fn mid_stream_error_bytes(
             out
         }
         None => agnostic_stream_error_frame(message),
-    };
-    bytes
+    }
 }
 
 /// The dialect-free terminal stream error frame: a bare `data:` frame over the agnostic envelope.
