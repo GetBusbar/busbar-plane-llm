@@ -240,3 +240,61 @@ fn refused_cache_write_clears_the_aggregate_and_ttl_projections() {
         zero.detail.exact_counts.unwrap()
     );
 }
+
+#[test]
+fn sparse_usage_delta_preserves_accumulated_non_token_exact_counts() {
+    use busbar_plugin_sdk::count::Count;
+    use std::collections::BTreeMap;
+
+    let mut start = usage(100, 0, None, None);
+    start.detail.search_units = Some(0);
+    start.detail.exact_counts = Some(BTreeMap::from([
+        ("input".into(), Count::from(100_u64)),
+        ("output".into(), Count::ZERO),
+        ("search_units".into(), Count::ZERO),
+    ]));
+    let mut acc = start.clone();
+
+    let mut search_delta = usage(0, 10, None, None);
+    search_delta.detail.search_units = Some(2);
+    search_delta.detail.exact_counts = Some(BTreeMap::from([
+        ("output".into(), Count::from(10_u64)),
+        ("search_units".into(), Count::from(2_u64)),
+    ]));
+    super::backfill_from_start_usage(&mut search_delta, &start, Some(&acc));
+    merge_trailing_usage(&mut acc, &search_delta);
+    assert_eq!(acc.detail.search_units, Some(2));
+    assert_eq!(
+        acc.to_token_usage()
+            .exact_counts
+            .unwrap()
+            .get("search_units"),
+        Some(&Count::from(2_u64))
+    );
+
+    let mut output_only = usage(0, 25, None, None);
+    output_only.detail.exact_counts =
+        Some(BTreeMap::from([("output".into(), Count::from(25_u64))]));
+    super::backfill_from_start_usage(&mut output_only, &start, Some(&acc));
+    merge_trailing_usage(&mut acc, &output_only);
+
+    assert_eq!(acc.output_tokens, 25);
+    assert_eq!(acc.detail.search_units, Some(2));
+    assert_eq!(
+        output_only
+            .detail
+            .exact_counts
+            .as_ref()
+            .and_then(|exact| exact.get("search_units")),
+        Some(&Count::from(2_u64)),
+        "backfill must inherit the latest accumulated search_units count"
+    );
+    assert_eq!(
+        acc.to_token_usage()
+            .exact_counts
+            .unwrap()
+            .get("search_units"),
+        Some(&Count::from(2_u64)),
+        "sparse output-only delta must not revert authoritative search_units exact count to zero"
+    );
+}

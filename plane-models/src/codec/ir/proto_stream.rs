@@ -2063,8 +2063,9 @@ fn backfill_from_start_usage(
         usage.detail.exact_tool_use_prompt_tokens = prompt.exact_tool_use_prompt_tokens;
         usage.detail.tool_use_prompt_tokens = prompt.tool_use_prompt_tokens;
     }
-    // Keep each reported token count and its legacy projection together. Other classes still
-    // use the message-start fallback. Treat a cache write aggregate and its TTL slices as one count.
+    // Keep each reported token count and its legacy projection together. Other classes inherit
+    // from the latest accumulated report first, then fall back to message_start. Treat a cache
+    // write aggregate and its TTL slices as one count.
     let cache_write = |class: &str| {
         matches!(
             class,
@@ -2092,7 +2093,9 @@ fn backfill_from_start_usage(
             .get_or_insert_with(Default::default);
         if let Some(counts) = &prompt.exact_counts {
             for (class, count) in counts {
-                if missing(class) {
+                if missing(class)
+                    || (!token_class(class) && class.as_str() != UNITEMIZED_TOKENS_CLASS)
+                {
                     exact.entry(class.clone()).or_insert(*count);
                 }
             }
