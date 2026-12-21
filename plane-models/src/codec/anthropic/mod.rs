@@ -24,10 +24,10 @@ mod ids;
 mod slots;
 mod usage;
 use crate::codec::dialect::ir_parse_error;
-use crate::codec::json::{legacy, Map, MapExt, Value};
+use crate::codec::json::{legacy, Value};
 use crate::codec::keys;
 use blocks::*;
-use busbar_plugin_sdk::json::{json, JsonValueTrait};
+use busbar_plugin_sdk::json::json;
 use citations::*;
 #[cfg(test)]
 pub use ids::request_id_from_entropy;
@@ -449,12 +449,6 @@ impl InlineDocument<'_> {
         src.str(keys::TYPE, kind);
         src.close();
     }
-
-    /// The source as the response block tree holds it.
-    fn tree(&self) -> Value {
-        let (data, media_type, kind) = self.members();
-        json!({ (keys::TYPE): kind, (MEDIA_TYPE): media_type, (keys::DATA): data })
-    }
 }
 
 fn inline_document_source<'a>(media_type: &str, data: &'a str) -> Option<InlineDocument<'a>> {
@@ -682,29 +676,6 @@ fn warn_hosted_record_dropped() {
     );
 }
 
-/// The block's tree plus the members the published response block schemas require and a request
-/// block must not carry: `text` gets `citations: null`, `tool_use` gets `caller: {"type":"direct"}`,
-/// `thinking` gets `signature: ""` (matching the `content_block_start` seed).
-fn write_response_block(block: &crate::codec::ir::IrBlock) -> Value {
-    let mut val = write_block_in_context(block, true);
-    if let Some(obj) = val.as_object_mut() {
-        match obj.get(keys::TYPE).and_then(|t| t.as_str()) {
-            Some(keys::TEXT) => {
-                obj.entry(keys::CITATIONS).or_insert(Value::Null);
-            }
-            Some(STOP_TOOL_USE) => {
-                obj.entry(W_CALLER)
-                    .or_insert_with(|| json!({ (keys::TYPE): DIRECT }));
-            }
-            Some(keys::THINKING) => {
-                obj.entry(keys::SIGNATURE).or_insert_with(|| json!(""));
-            }
-            _ => {}
-        }
-    }
-    val
-}
-
 /// Parse `cache_control` (`{"type":"ephemeral"}`) into the IR's `CacheControl`. Shared by every
 /// site that can carry a breakpoint (text/system blocks, tool definitions, tool_use/tool_result)
 /// so none is silently dropped.
@@ -728,19 +699,6 @@ fn read_cache_control(
         })),
         None => Err(ir_parse_error()),
         Some(_) => Err(ir_parse_error()),
-    }
-}
-
-fn write_cache_control(cc: &crate::codec::ir::CacheControl) -> Value {
-    match cc.kind {
-        crate::codec::ir::CacheKind::Ephemeral => {
-            let mut value = Map::new();
-            if let Some(ttl) = cc.ttl {
-                value.put(TTL, json!(ttl.as_str()));
-            }
-            value.put(keys::TYPE, json!(CACHE_KIND_EPHEMERAL));
-            Value::from(value)
-        }
     }
 }
 
@@ -843,12 +801,13 @@ fn write_anthropic_stop_reason_detailed(
     }
 }
 
-/// The `stop_details` member (required, nullable): the refusal object when the stop is written as
-/// `refusal` and the IR carries a Refusal detail, else `null`.
-fn write_anthropic_stop_details(
+/// Write the `stop_details` member (required, nullable) directly onto `obj`: the refusal object
+/// when the stop is written as `refusal` and the IR carries a Refusal detail, else `null`.
+fn put_anthropic_stop_details(
+    obj: &mut crate::codec::wire::Obj<'_, '_>,
     reason: Option<crate::codec::ir::IrStopReason>,
     detail: Option<&crate::codec::ir::IrStopDetail>,
-) -> Value {
+) {
     match (reason.map(write_anthropic_stop_reason), detail) {
         (
             Some(STOP_REFUSAL),
@@ -856,260 +815,29 @@ fn write_anthropic_stop_details(
                 category,
                 explanation,
             }),
-        ) => json!({
-            (keys::TYPE): STOP_REFUSAL,
-            (CATEGORY): category,
-            (EXPLANATION): explanation,
-        }),
-        _ => Value::Null,
+        ) => {
+            if let Some(mut det) = obj.obj(STOP_DETAILS) {
+                match category.as_deref() {
+                    Some(cat) => det.str(CATEGORY, cat),
+                    None => det.null(CATEGORY),
+                }
+                match explanation.as_deref() {
+                    Some(exp) => det.str(EXPLANATION, exp),
+                    None => det.null(EXPLANATION),
+                }
+                det.str(keys::TYPE, STOP_REFUSAL);
+                det.close();
+            }
+        }
+        _ => obj.null(STOP_DETAILS),
     }
 }
 
+#[cfg(test)]
 fn write_block_in_context(block: &crate::codec::ir::IrBlock, response: bool) -> Value {
-    write_block_prepared(block, response, None)
-}
-
-fn write_block_prepared<'a>(
-    block: &'a crate::codec::ir::IrBlock,
-    response: bool,
-    prepared_document: Option<InlineDocument<'a>>,
-) -> Value {
-    if let Some(sr) = block.as_search_result() {
-        return write_search_result(&sr, block);
-    }
-    match block {
-        crate::codec::ir::IrBlock::Text {
-            text,
-            cache_control,
-            citations,
-            refusal: _,
-        } => {
-            let mut obj = Map::new();
-            obj.put(keys::TYPE, json!(keys::TEXT));
-            obj.put(keys::TEXT, json!(text));
-            if let Some(cc) = cache_control {
-                obj.put(CACHE_CONTROL, write_cache_control(cc));
-            }
-            if !citations.is_empty() {
-                let arr: Vec<Value> = citations
-                    .iter()
-                    .filter_map(|citation| {
-                        if response {
-                            write_response_citation(citation)
-                        } else {
-                            write_citation(citation)
-                        }
-                    })
-                    .collect();
-                if !arr.is_empty() {
-                    obj.put(keys::CITATIONS, Value::from(arr));
-                }
-            }
-            Value::from(obj)
-        }
-
-        crate::codec::ir::IrBlock::Thinking {
-            text,
-            redacted: true,
-            cache_control,
-            ..
-        } => {
-            let mut obj = Map::new();
-            obj.put(keys::TYPE, json!(BLOCK_TYPE_REDACTED_THINKING));
-            obj.put(keys::DATA, json!(text));
-            if let Some(cc) = cache_control {
-                obj.put(CACHE_CONTROL, write_cache_control(cc));
-            }
-            Value::from(obj)
-        }
-        crate::codec::ir::IrBlock::Thinking {
-            text,
-            signature,
-            redacted: false,
-            cache_control,
-            kind: _,
-            signature_origin: _,
-        } => {
-            let mut obj = Map::new();
-            obj.put(keys::TYPE, json!(keys::THINKING));
-            obj.put(keys::THINKING, json!(text));
-            if let Some(sig) = signature {
-                obj.put(keys::SIGNATURE, json!(sig));
-            }
-            if let Some(cc) = cache_control {
-                obj.put(CACHE_CONTROL, write_cache_control(cc));
-            }
-            Value::from(obj)
-        }
-        crate::codec::ir::IrBlock::ToolUse {
-            id,
-            name,
-            input,
-            cache_control,
-
-            thought_signature: _,
-        } => {
-            let mut obj = Map::new();
-            obj.put(keys::TYPE, json!(STOP_TOOL_USE));
-            obj.put(keys::ID, json!(id));
-            obj.put(keys::NAME, json!(name));
-            obj.put(keys::INPUT, input.to_tree());
-            if let Some(cc) = cache_control {
-                obj.put(CACHE_CONTROL, write_cache_control(cc));
-            }
-            Value::from(obj)
-        }
-        crate::codec::ir::IrBlock::ToolResult {
-            tool_use_id,
-            content,
-            is_error,
-            cache_control,
-        } => {
-            let mut obj = Map::new();
-            obj.put(keys::TYPE, json!(TOOL_RESULT));
-            obj.put(TOOL_USE_ID, json!(tool_use_id));
-            if content.is_empty() {
-                obj.put(keys::CONTENT, json!(""));
-            } else {
-                let kept: Vec<Value> = content
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, b)| crate::codec::drops::with_child_origin(index, || {
-                        let mut prepared_document = None;
-                        if !attachment_is_sendable(b, &mut prepared_document)
-                            || (matches!(b, crate::codec::ir::IrBlock::Text { text, .. } if text.is_empty())
-                                && b.as_search_result().is_none()) {
-                            return None;
-                        }
-                        Some(match b {
-                        crate::codec::ir::IrBlock::Json(v) => json!({
-                            (keys::TYPE): keys::TEXT,
-                            (keys::TEXT): legacy::to_contract(v.tree())
-                                .and_then(|v| crate::codec::json::to_string(&v).ok())
-                                .unwrap_or_default(),
-                        }),
-                        other => write_block_prepared(other, false, prepared_document),
-                        })
-                    }))
-                    .collect();
-                if kept.is_empty() {
-                    obj.put(keys::CONTENT, json!(""));
-                } else {
-                    obj.put(keys::CONTENT, Value::from(kept));
-                }
-            }
-            if *is_error {
-                obj.put(IS_ERROR, Value::from(true));
-            }
-            if let Some(cc) = cache_control {
-                obj.put(CACHE_CONTROL, write_cache_control(cc));
-            }
-            Value::from(obj)
-        }
-        crate::codec::ir::IrBlock::Image {
-            source,
-            cache_control,
-            detail: _,
-        } => {
-            let mut img = match source {
-                crate::codec::ir::IrImageSource::Url(url)
-                | crate::codec::ir::IrImageSource::UrlWithMime { url, .. } => {
-                    json!({ (keys::TYPE): keys::IMAGE, (keys::SOURCE): { (keys::TYPE): keys::URL, (keys::URL): url } })
-                }
-                crate::codec::ir::IrImageSource::Base64 { media_type, data } => {
-                    match anthropic_image_media_type(media_type) {
-                        Some(wire_media_type) => json!({
-                            (keys::TYPE): keys::IMAGE,
-                            (keys::SOURCE): { (keys::TYPE): keys::BASE64, (MEDIA_TYPE): wire_media_type, (keys::DATA): data }
-                        }),
-                        None => {
-                            crate::codec::drops::writer_drop!(
-                                crate::codec::drops::IMAGE,
-                                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                [media_type = %media_type, ],
-                                "dropping image block on Anthropic egress: media_type is not one of \
-                                 image/{{jpeg,png,gif,webp}}, the only set Anthropic accepts — \
-                                 emitting it verbatim would 400 the backend");
-                            json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" })
-                        }
-                    }
-                }
-
-                crate::codec::ir::IrImageSource::Vendor { vendor, value }
-                    if *vendor == VENDOR_NAME =>
-                {
-                    json!({ (keys::TYPE): keys::IMAGE, (keys::SOURCE): legacy::to_contract(value.tree()).unwrap_or_default() })
-                }
-                crate::codec::ir::IrImageSource::Vendor { .. } => {
-                    json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" })
-                }
-            };
-            if let Some(cc) = cache_control {
-                if let Some(obj) = img.as_object_mut() {
-                    obj.put(CACHE_CONTROL, write_cache_control(cc));
-                }
-            }
-            img
-        }
-        crate::codec::ir::IrBlock::Media {
-            kind,
-            source,
-            name,
-            cache_control,
-            citations,
-            context,
-        } => {
-            if *kind != crate::codec::ir::IrMediaKind::Document {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::block(kind.as_str()),
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [media_kind = kind.as_str(),],
-                    "dropping attachment on Anthropic egress: the Messages API has a `document` \
-                     content block and NO audio or video block, so this attachment has no native \
-                     slot; it is NOT emitted"
-                );
-                return json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" });
-            }
-            let src = match source {
-                crate::codec::ir::IrImageSource::Url(url)
-                | crate::codec::ir::IrImageSource::UrlWithMime { url, .. } => {
-                    json!({ (keys::TYPE): keys::URL, (keys::URL): url })
-                }
-                crate::codec::ir::IrImageSource::Base64 { media_type, data } => {
-                    match prepared_document.or_else(|| inline_document_source(media_type, data)) {
-                        Some(src) => src.tree(),
-                        None => {
-                            return json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" });
-                        }
-                    }
-                }
-
-                crate::codec::ir::IrImageSource::Vendor { value, .. } => {
-                    legacy::to_contract(value.tree()).unwrap_or_default()
-                }
-            };
-            let mut doc = json!({ (keys::TYPE): BLOCK_TYPE_DOCUMENT, (keys::SOURCE): src });
-            if let Some(obj) = doc.as_object_mut() {
-                if let Some(n) = name {
-                    obj.put(keys::TITLE, json!(n));
-                }
-
-                if let Some(c) = context {
-                    obj.put(keys::CONTEXT, json!(c));
-                }
-                if let Some(enabled) = citations {
-                    obj.put(keys::CITATIONS, json!({ (keys::ENABLED): enabled }));
-                }
-                if let Some(cc) = cache_control {
-                    obj.put(CACHE_CONTROL, write_cache_control(cc));
-                }
-            }
-            doc
-        }
-        crate::codec::ir::IrBlock::Json(_) | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {
-            json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" })
-        }
-    }
+    let mut out = Vec::new();
+    put_block_prepared(&mut out, block, response, None);
+    crate::codec::json::parse::<Value>(&out).unwrap_or_default()
 }
 
 /// IR effort word to `output_config.effort`. There is no `minimal`; `low` is the nearest.
@@ -1147,7 +875,7 @@ fn close_object_schemas(schema: &mut Value) -> bool {
     }
     let is_object = schema.get(keys::PROPERTIES).is_some()
         || match schema.get(keys::TYPE) {
-            Some(t) if t.is_str() => t.as_str() == Some(keys::OBJECT),
+            Some(t) if t.is_string() => t.as_str() == Some(keys::OBJECT),
             Some(ts) => ts
                 .as_array()
                 .is_some_and(|ts| ts.iter().any(|t| t.as_str() == Some(keys::OBJECT))),
@@ -1262,36 +990,6 @@ fn attachment_is_sendable<'a>(
 }
 
 /// A native `search_result` block with its original text parts, citation switch and cache breakpoint.
-fn write_search_result(
-    sr: &crate::codec::ir::IrSearchResultParts<'_>,
-    block: &crate::codec::ir::IrBlock,
-) -> Value {
-    let mut obj = Map::new();
-    obj.put(keys::TYPE, json!(BLOCK_TYPE_SEARCH_RESULT));
-    obj.put(keys::SOURCE, json!(sr.source));
-    obj.put(keys::TITLE, json!(sr.title));
-    let parts: Vec<Value> = sr
-        .parts
-        .iter()
-        .map(|text| json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }))
-        .collect();
-    obj.put(keys::CONTENT, Value::from(parts));
-    if let Some(cfg) = sr.citations_config {
-        obj.put(
-            keys::CITATIONS,
-            legacy::to_contract(cfg.tree()).unwrap_or_default(),
-        );
-    }
-    if let crate::codec::ir::IrBlock::Text {
-        cache_control: Some(cc),
-        ..
-    } = block
-    {
-        obj.put(CACHE_CONTROL, write_cache_control(cc));
-    }
-    Value::from(obj)
-}
-
 /// A request block with no Anthropic form, written as an empty text block.
 fn put_empty_text(out: &mut Vec<u8>) {
     let mut obj = crate::codec::wire::Obj::open(out);
@@ -1325,13 +1023,21 @@ enum DocumentSource<'a> {
 
 /// One request content block written by the W0 writer into `out` (an element's buffer).
 fn put_block(out: &mut Vec<u8>, block: &crate::codec::ir::IrBlock) {
-    put_block_prepared(out, block, None);
+    put_block_prepared(out, block, false, None);
+}
+
+/// One response content block written by the W0 writer into `out` with response-required fields
+/// (`text` gets `citations: null` when absent, `tool_use` gets `caller: {"type":"direct"}`,
+/// `thinking` gets `signature: ""` when absent).
+fn put_response_block(out: &mut Vec<u8>, block: &crate::codec::ir::IrBlock) {
+    put_block_prepared(out, block, true, None);
 }
 
 /// [`put_block`] with the inline document source [`attachment_is_sendable`] already prepared.
 fn put_block_prepared<'a>(
     out: &mut Vec<u8>,
     block: &'a crate::codec::ir::IrBlock,
+    response: bool,
     prepared_document: Option<InlineDocument<'a>>,
 ) {
     use crate::codec::ir::{IrBlock, IrImageSource};
@@ -1356,9 +1062,11 @@ fn put_block_prepared<'a>(
                 let mark = obj.mark();
                 let mut any = false;
                 if let Some(mut list) = obj.arr(keys::CITATIONS) {
+                    let mut cit_buf = Vec::new();
                     for citation in citations {
-                        if let Some(written) = write_citation(citation) {
-                            crate::codec::json::write_into(list.item(), &written);
+                        cit_buf.clear();
+                        if put_citation_into(citation, response, &mut cit_buf) {
+                            list.item().extend_from_slice(&cit_buf);
                         }
                     }
                     any = !list.is_empty();
@@ -1366,7 +1074,12 @@ fn put_block_prepared<'a>(
                 }
                 if !any {
                     obj.undo(mark);
+                    if response {
+                        obj.null(keys::CITATIONS);
+                    }
                 }
+            } else if response {
+                obj.null(keys::CITATIONS);
             }
             obj.str(keys::TEXT, text);
             obj.str(keys::TYPE, keys::TEXT);
@@ -1401,6 +1114,8 @@ fn put_block_prepared<'a>(
             }
             if let Some(sig) = signature {
                 obj.str(keys::SIGNATURE, sig);
+            } else if response {
+                obj.str(keys::SIGNATURE, "");
             }
             obj.str(keys::THINKING, text);
             obj.str(keys::TYPE, keys::THINKING);
@@ -1416,6 +1131,12 @@ fn put_block_prepared<'a>(
             let mut obj = Obj::open(out);
             if let Some(cc) = cache_control {
                 put_cache_control(&mut obj, cc);
+            }
+            if response {
+                if let Some(mut caller) = obj.obj(W_CALLER) {
+                    caller.str(keys::TYPE, DIRECT);
+                    caller.close();
+                }
             }
             obj.str(keys::ID, id);
             obj.canon(keys::INPUT, input.canon());
@@ -1598,7 +1319,7 @@ fn put_tool_result_content(out: &mut Vec<u8>, content: &[crate::codec::ir::IrBlo
                     part.str(keys::TYPE, keys::TEXT);
                     part.close();
                 }
-                other => put_block_prepared(list.item(), other, prepared_document),
+                other => put_block_prepared(list.item(), other, false, prepared_document),
             }
         });
     }
@@ -1844,26 +1565,15 @@ impl Default for AnthropicWriter {
 include!("tests/mod_anthropic_writer_helper.rs");
 
 impl AnthropicWriter {
-    /// Only blocks with an Anthropic projection consume a native content index.
-    fn compact_frames(&self, mut frames: Vec<(String, Value)>) -> Vec<(String, Value)> {
+    /// Compact an IR block index onto Anthropic's contiguous wire index sequence; only blocks with
+    /// an Anthropic projection consume a native content index.
+    fn wire_index_for(&self, index: usize, is_start: bool) -> usize {
         let mut stream = self.stream.lock();
-        for (event, frame) in &mut frames {
-            let Some(index) = frame
-                .get(keys::INDEX)
-                .and_then(Value::as_u64)
-                .and_then(|index| usize::try_from(index).ok())
-            else {
-                continue;
-            };
-            if event == EVT_CONTENT_BLOCK_START && !stream.wire_indices.contains_key(&index) {
-                let next = stream.wire_indices.len();
-                stream.wire_indices.insert(index, next);
-            }
-            if let Some(wire_index) = stream.wire_indices.get(&index) {
-                frame[keys::INDEX] = json!(wire_index);
-            }
+        if is_start && !stream.wire_indices.contains_key(&index) {
+            let next = stream.wire_indices.len();
+            stream.wire_indices.insert(index, next);
         }
-        frames
+        stream.wire_indices.get(&index).copied().unwrap_or(index)
     }
     /// THE STREAM'S `message.id`: the first one wins.
     fn carried_message_id(

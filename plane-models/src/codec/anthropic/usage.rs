@@ -3,11 +3,10 @@
 
 //! Anthropic `usage` objects: the usage table and the buffered / `message_delta` usage writers.
 
-use super::{IrError, Map, MapExt, Value};
-use crate::codec::json::legacy;
+use super::{IrError, Value};
 use crate::codec::keys;
 use crate::codec::usage_count::{read_usage, CountRead, CountSlot, UsageCount};
-use busbar_plugin_sdk::json::json;
+use crate::codec::wire::Obj;
 
 /// Anthropic's usage counts, as data. The four totals come first, then the 5m/1h cache-creation
 /// tier split (slices of `cache_creation_input_tokens`, never additions to it), the separately
@@ -58,9 +57,7 @@ pub(super) const COUNT_LABEL: &str = super::VENDOR_NAME;
 pub(super) fn read_anthropic_usage(
     usage_val: Option<&Value>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
-    // The shared count reader still takes the serde tree: a bridge at that boundary (#13 F4 deletes it).
-    let wire_usage = usage_val.and_then(legacy::from_contract);
-    let mut usage = read_usage(COUNT_LABEL, wire_usage.as_ref(), USAGE)?;
+    let mut usage = read_usage(COUNT_LABEL, usage_val, USAGE)?;
     // This provider field is an integer counter. Keep independently valid tokens when
     // the execution count is malformed; absent/null remains unknown, not zero.
     if usage_val
@@ -84,118 +81,82 @@ pub(super) fn read_anthropic_usage(
     Ok(usage)
 }
 
-/// The IR's wire count of a usage class, as the plane's tree (the IR hands it as a serde tree: a bridge at
-/// that boundary, #13 F4 deletes it).
-fn wire_count(usage: &crate::codec::ir::IrUsage, class: &str, whole: u64) -> Value {
-    legacy::to_contract(&usage.wire_count(class, whole)).unwrap_or_default()
-}
-
-/// The `cache_creation` tier object `{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}`; the
-/// schema requires the member and both counters, so:
-///
-/// * a reported tier is emitted as-is, the unreported sibling as `0` (the tiers are slices of
-///   `cache_creation_input_tokens`);
-/// * no tier and no cache write: the all-zero object a real uncached response carries;
-/// * no tier but a non-zero cache write (a backend that knows only the total, e.g. Bedrock
-///   `cacheWriteInputTokens`): `null`, rather than an invented split that would not sum.
-pub(super) fn write_cache_creation_object(usage: &crate::codec::ir::IrUsage) -> Value {
+/// Write the `cache_creation` tier object `{ephemeral_1h_input_tokens, ephemeral_5m_input_tokens}`
+/// or `null` onto `obj` at `cache_creation`.
+fn put_cache_creation_member(obj: &mut Obj<'_, '_>, usage: &crate::codec::ir::IrUsage) {
     let d = &usage.detail;
     let any_tier =
         d.cache_creation_5m_input_tokens.is_some() || d.cache_creation_1h_input_tokens.is_some();
     if !any_tier && usage.cache_creation_input_tokens.unwrap_or(0) > 0 {
-        return Value::Null;
+        obj.null(super::CACHE_CREATION);
+        return;
     }
-    json!({
-        (super::EPHEMERAL_5M_INPUT_TOKENS): d.cache_creation_5m_input_tokens.unwrap_or(0),
-        (super::EPHEMERAL_1H_INPUT_TOKENS): d.cache_creation_1h_input_tokens.unwrap_or(0),
-    })
+    if let Some(mut cc) = obj.obj(super::CACHE_CREATION) {
+        cc.u64(
+            super::EPHEMERAL_1H_INPUT_TOKENS,
+            d.cache_creation_1h_input_tokens.unwrap_or(0),
+        );
+        cc.u64(
+            super::EPHEMERAL_5M_INPUT_TOKENS,
+            d.cache_creation_5m_input_tokens.unwrap_or(0),
+        );
+        cc.close();
+    }
 }
 
-/// `usage.output_tokens_details`: `{thinking_tokens: N}` when known, else `null`. Required by both
-/// `Usage` and `MessageDeltaUsage`.
-pub(super) fn write_output_tokens_details(usage: &crate::codec::ir::IrUsage) -> Value {
+/// Write `usage.output_tokens_details`: `{thinking_tokens: N}` when known, else `null`.
+fn put_output_tokens_details_member(obj: &mut Obj<'_, '_>, usage: &crate::codec::ir::IrUsage) {
     match usage.detail.reasoning_tokens {
-        Some(t) => json!({ (super::THINKING_TOKENS): t }),
-        None => Value::Null,
+        Some(t) => {
+            if let Some(mut det) = obj.obj(keys::OUTPUT_TOKENS_DETAILS) {
+                det.u64(super::THINKING_TOKENS, t);
+                det.close();
+            }
+        }
+        None => obj.null(keys::OUTPUT_TOKENS_DETAILS),
     }
 }
 
-/// `usage.server_tool_use`: `{web_search_requests, web_fetch_requests}` when a server-tool count is
-/// known, else `null`.
-pub(super) fn write_server_tool_use(usage: &crate::codec::ir::IrUsage) -> Value {
+/// Write `usage.server_tool_use`: `{code_execution_requests?, web_fetch_requests,
+/// web_search_requests}` when a server-tool count is known, else `null`.
+fn put_server_tool_use_member(obj: &mut Obj<'_, '_>, usage: &crate::codec::ir::IrUsage) {
     let detail = &usage.detail;
-    if detail.web_search_requests.is_none()
-        && detail.web_fetch_requests.is_none()
-        && detail.code_execution_requests.is_none()
-        && !detail.exact_counts.as_ref().is_some_and(|e| {
-            e.contains_key("search_units")
-                || e.contains_key("web_fetch_requests")
-                || e.contains_key("code_execution_requests")
-        })
-    {
-        return Value::Null;
-    }
-    let mut value = json!({
-        (super::WEB_SEARCH_REQUESTS): wire_count(usage, "search_units", detail.web_search_requests.unwrap_or(0)),
-        (super::WEB_FETCH_REQUESTS): wire_count(usage, "web_fetch_requests", detail.web_fetch_requests.unwrap_or(0)),
-    });
-    if detail.code_execution_requests.is_some()
+    let has_code_exec = detail.code_execution_requests.is_some()
         || detail
             .exact_counts
             .as_ref()
-            .is_some_and(|e| e.contains_key("code_execution_requests"))
+            .is_some_and(|e| e.contains_key("code_execution_requests"));
+    if detail.web_search_requests.is_none()
+        && detail.web_fetch_requests.is_none()
+        && !has_code_exec
+        && !detail
+            .exact_counts
+            .as_ref()
+            .is_some_and(|e| e.contains_key("search_units") || e.contains_key("web_fetch_requests"))
     {
-        value["code_execution_requests"] = wire_count(
-            usage,
-            "code_execution_requests",
-            detail.code_execution_requests.unwrap_or(0),
-        );
+        obj.null(super::SERVER_TOOL_USE);
+        return;
     }
-    value
-}
-
-/// The full wire `usage` object of a `Message` (the buffered response and the
-/// `message_start.message` skeleton, both the `Usage` schema).
-pub(super) fn write_usage_object(usage: Option<&crate::codec::ir::IrUsage>) -> Value {
-    let zero = crate::codec::ir::IrUsage::default();
-    let usage = usage.unwrap_or(&zero);
-    let mut usage_map = Map::new();
-    usage_map.put(
-        keys::INPUT_TOKENS,
-        wire_count(usage, "input", usage.input_tokens),
-    );
-    usage_map.put(
-        keys::OUTPUT_TOKENS,
-        wire_count(usage, "output", usage.output_tokens),
-    );
-    usage_map.put(
-        super::CACHE_CREATION_INPUT_TOKENS,
-        wire_count(
-            usage,
-            "cache_write",
-            usage.cache_creation_input_tokens.unwrap_or(0),
-        ),
-    );
-    usage_map.put(
-        super::CACHE_READ_INPUT_TOKENS,
-        wire_count(
-            usage,
-            "cache_read",
-            usage.cache_read_input_tokens.unwrap_or(0),
-        ),
-    );
-    usage_map.put(super::CACHE_CREATION, write_cache_creation_object(usage));
-    usage_map.put("inference_geo", Value::Null);
-    usage_map.put(
-        keys::OUTPUT_TOKENS_DETAILS,
-        write_output_tokens_details(usage),
-    );
-    usage_map.put(super::SERVER_TOOL_USE, write_server_tool_use(usage));
-
-    let tier = anthropic_served_tier(usage.detail.service_tier.as_deref())
-        .map_or(Value::Null, |t| json!(t));
-    usage_map.put(keys::SERVICE_TIER, tier);
-    Value::from(usage_map)
+    if let Some(mut stu) = obj.obj(super::SERVER_TOOL_USE) {
+        if has_code_exec {
+            stu.num(
+                "code_execution_requests",
+                usage.wire_count_out(
+                    "code_execution_requests",
+                    detail.code_execution_requests.unwrap_or(0),
+                ),
+            );
+        }
+        stu.num(
+            super::WEB_FETCH_REQUESTS,
+            usage.wire_count_out("web_fetch_requests", detail.web_fetch_requests.unwrap_or(0)),
+        );
+        stu.num(
+            super::WEB_SEARCH_REQUESTS,
+            usage.wire_count_out("search_units", detail.web_search_requests.unwrap_or(0)),
+        );
+        stu.close();
+    }
 }
 
 /// The IR served tier to a `usage.service_tier` word, or `None` when Anthropic has none. The IR
@@ -222,46 +183,87 @@ pub(super) fn anthropic_served_tier(tier: Option<&str>) -> Option<&'static str> 
     mapped
 }
 
-/// The wire `usage` object of a `message_delta` (`MessageDeltaUsage`). `input_tokens`,
-/// `output_tokens`, both cache counters, `output_tokens_details` and `server_tool_use` are always
-/// present, zero/null when unknown.
-pub(super) fn write_message_delta_usage(usage: &crate::codec::ir::IrUsage) -> Value {
-    let mut usage_map = Map::new();
-    usage_map.put(
-        keys::INPUT_TOKENS,
-        wire_count(usage, "input", usage.input_tokens),
-    );
-    usage_map.put(
-        keys::OUTPUT_TOKENS,
-        wire_count(usage, "output", usage.output_tokens),
-    );
-    usage_map.put(
+/// Write the full wire `usage` object of a `Message` (buffered response and `message_start`)
+/// directly onto `out` in sorted key order.
+pub(super) fn put_usage_object(usage: Option<&crate::codec::ir::IrUsage>, out: &mut Vec<u8>) {
+    let zero = crate::codec::ir::IrUsage::default();
+    let usage = usage.unwrap_or(&zero);
+    let mut obj = Obj::open(out);
+    put_cache_creation_member(&mut obj, usage);
+    obj.num(
         super::CACHE_CREATION_INPUT_TOKENS,
-        wire_count(
-            usage,
+        usage.wire_count_out(
             "cache_write",
             usage.cache_creation_input_tokens.unwrap_or(0),
         ),
     );
-    usage_map.put(
+    obj.num(
         super::CACHE_READ_INPUT_TOKENS,
-        wire_count(
-            usage,
-            "cache_read",
-            usage.cache_read_input_tokens.unwrap_or(0),
+        usage.wire_count_out("cache_read", usage.cache_read_input_tokens.unwrap_or(0)),
+    );
+    obj.null("inference_geo");
+    obj.num(
+        keys::INPUT_TOKENS,
+        usage.wire_count_out("input", usage.input_tokens),
+    );
+    obj.num(
+        keys::OUTPUT_TOKENS,
+        usage.wire_count_out("output", usage.output_tokens),
+    );
+    put_output_tokens_details_member(&mut obj, usage);
+    put_server_tool_use_member(&mut obj, usage);
+    match anthropic_served_tier(usage.detail.service_tier.as_deref()) {
+        Some(tier) => obj.str(keys::SERVICE_TIER, tier),
+        None => obj.null(keys::SERVICE_TIER),
+    }
+    obj.close();
+}
+
+/// Write the wire `usage` object of a `message_delta` (`MessageDeltaUsage`) directly onto `out` in
+/// sorted key order.
+pub(super) fn put_message_delta_usage(usage: &crate::codec::ir::IrUsage, out: &mut Vec<u8>) {
+    let d = &usage.detail;
+    let mut obj = Obj::open(out);
+    if d.cache_creation_5m_input_tokens.is_some() || d.cache_creation_1h_input_tokens.is_some() {
+        put_cache_creation_member(&mut obj, usage);
+    }
+    obj.num(
+        super::CACHE_CREATION_INPUT_TOKENS,
+        usage.wire_count_out(
+            "cache_write",
+            usage.cache_creation_input_tokens.unwrap_or(0),
         ),
     );
-    usage_map.put(
-        keys::OUTPUT_TOKENS_DETAILS,
-        write_output_tokens_details(usage),
+    obj.num(
+        super::CACHE_READ_INPUT_TOKENS,
+        usage.wire_count_out("cache_read", usage.cache_read_input_tokens.unwrap_or(0)),
     );
-    usage_map.put(super::SERVER_TOOL_USE, write_server_tool_use(usage));
-    let d = &usage.detail;
-    if d.cache_creation_5m_input_tokens.is_some() || d.cache_creation_1h_input_tokens.is_some() {
-        usage_map.put(super::CACHE_CREATION, write_cache_creation_object(usage));
-    }
+    obj.num(
+        keys::INPUT_TOKENS,
+        usage.wire_count_out("input", usage.input_tokens),
+    );
+    obj.num(
+        keys::OUTPUT_TOKENS,
+        usage.wire_count_out("output", usage.output_tokens),
+    );
+    put_output_tokens_details_member(&mut obj, usage);
+    put_server_tool_use_member(&mut obj, usage);
     if let Some(tier) = anthropic_served_tier(d.service_tier.as_deref()) {
-        usage_map.put(keys::SERVICE_TIER, json!(tier));
+        obj.str(keys::SERVICE_TIER, tier);
     }
-    Value::from(usage_map)
+    obj.close();
+}
+
+#[cfg(test)]
+pub(super) fn write_usage_object(usage: Option<&crate::codec::ir::IrUsage>) -> Value {
+    let mut out = Vec::new();
+    put_usage_object(usage, &mut out);
+    crate::codec::json::parse::<Value>(&out).unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(super) fn write_message_delta_usage(usage: &crate::codec::ir::IrUsage) -> Value {
+    let mut out = Vec::new();
+    put_message_delta_usage(usage, &mut out);
+    crate::codec::json::parse::<Value>(&out).unwrap_or_default()
 }
