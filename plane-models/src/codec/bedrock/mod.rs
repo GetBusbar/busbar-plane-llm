@@ -591,15 +591,6 @@ const STREAM_DROPS: &[&str] = &[
     "modelStreamErrorException.originalStatusCode",
 ];
 
-/// A retained value as the plane's tree: its text read as it lies, or a bridged tree converted.
-#[cfg(test)]
-fn plane_tree(value: &crate::codec::ir::IrJson) -> Value {
-    match value.canon() {
-        Some(canon) => crate::codec::json::parse::<Value>(canon.bytes()).unwrap_or_default(),
-        None => legacy::to_contract(value.tree()).unwrap_or_default(),
-    }
-}
-
 /// Member `key` of a retained object as the plane's tree.
 #[cfg(test)]
 fn plane_member(value: &crate::codec::ir::IrJson, key: &str) -> Option<Value> {

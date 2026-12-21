@@ -1,7 +1,7 @@
 use super::*;
 use crate::codec::ir::IrDelta;
 use crate::codec::keys;
-use crate::codec::wire::{Arr, Clash, NumOut, Obj, Scratch};
+use crate::codec::wire::{Clash, NumOut, Obj, Scratch};
 
 /// Converse `usage.totalTokens`: every token consumed, cache tokens included. AWS reports
 /// `inputTokens` as non-cached input only (full input is `inputTokens + cacheReadInputTokens +

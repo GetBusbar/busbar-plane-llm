@@ -1,8 +1,7 @@
 //! Converse `Citation` projection: the neutral [`crate::codec::ir::IrCitation`] to and from the Bedrock
 //! `Citation` object and the buffered `citationsContent` block.
 
-/// Project an [`crate::codec::ir::IrCitation`] into the Converse `Citation` object, the same field
-/// set the streaming `citation` delta carries, so one helper serves both paths.
+#[cfg(test)]
 use crate::codec::json::Value;
 use crate::codec::keys;
 use crate::codec::wire::{Json, Kind};
