@@ -3,12 +3,11 @@
 
 //! The partial tool calls in a translated Chat stream. Native relay bypasses this state.
 
-use std::{collections::BTreeMap, mem::size_of};
-
-use serde_json::Value;
+use std::{borrow::Cow, collections::BTreeMap, mem::size_of};
 
 use super::{keys, MAX_OPEN_TOOLS, MAX_TOOL_INDEX};
 use crate::codec::ir::{IrBlockMeta, IrDelta, IrStreamEvent};
+use crate::codec::wire::{Json as _, Raw};
 
 const INVALID_INDEX: &str = "OpenAI stream tool index must be an integer from 0 through 127";
 const INVALID_FRAGMENT: &str = "OpenAI stream tool fragment has an invalid shape";
@@ -54,32 +53,33 @@ impl Default for StreamTools {
 
 pub(super) struct Fragment<'a> {
     pub(super) index: usize,
-    id: Option<&'a str>,
-    name: Option<&'a str>,
-    pub(super) arguments: Option<&'a str>,
+    id: Option<Cow<'a, str>>,
+    name: Option<Cow<'a, str>>,
+    pub(super) arguments: Option<Cow<'a, str>>,
 }
 
 impl<'a> Fragment<'a> {
-    pub(super) fn read(part: &'a Value) -> Result<Self, &'static str> {
-        let index = part
-            .get(keys::INDEX)
-            .and_then(Value::as_u64)
+    pub(super) fn read(part: Raw<'a>) -> Result<Self, &'static str> {
+        let [index_val, id_val, func_val] = part.pick([keys::INDEX, keys::ID, keys::FUNCTION]);
+        let index = index_val
+            .and_then(Raw::as_u64)
             .filter(|&index| index <= MAX_TOOL_INDEX)
             .ok_or(INVALID_INDEX)? as usize;
-        let function = part.get(keys::FUNCTION).filter(|value| !value.is_null());
+        let function = func_val.filter(|value| !value.is_null());
         if function.is_some_and(|value| !value.is_object()) {
             return Err(INVALID_FRAGMENT);
         }
-        let string = |value: Option<&'a Value>| match value {
-            Some(value) if !value.is_null() => value.as_str().map(Some).ok_or(INVALID_FRAGMENT),
+        let string = |value: Option<Raw<'a>>| match value {
+            Some(value) if !value.is_null() => value.text().map(Some).ok_or(INVALID_FRAGMENT),
             _ => Ok(None),
         };
+        let [name_val, args_val] =
+            function.map_or([None, None], |f| f.pick([keys::NAME, keys::ARGUMENTS]));
         Ok(Self {
             index,
-            id: string(part.get(keys::ID))?.filter(|value| !value.is_empty()),
-            name: string(function.and_then(|value| value.get(keys::NAME)))?
-                .filter(|value| !value.is_empty()),
-            arguments: string(function.and_then(|value| value.get(keys::ARGUMENTS)))?,
+            id: string(id_val)?.filter(|value| !value.is_empty()),
+            name: string(name_val)?.filter(|value| !value.is_empty()),
+            arguments: string(args_val)?,
         })
     }
 }
@@ -115,7 +115,7 @@ impl StreamTools {
         fragment: &Fragment<'_>,
         legacy: bool,
     ) -> Result<(), &'static str> {
-        if let Some(id) = fragment.id {
+        if let Some(id) = fragment.id.as_deref() {
             if self
                 .calls
                 .iter()
@@ -141,8 +141,18 @@ impl StreamTools {
                 slot.insert(Call::default())
             }
         };
-        set_identity(&mut self.bytes, self.cap, &mut call.id, fragment.id)?;
-        set_identity(&mut self.bytes, self.cap, &mut call.name, fragment.name)
+        set_identity(
+            &mut self.bytes,
+            self.cap,
+            &mut call.id,
+            fragment.id.as_deref(),
+        )?;
+        set_identity(
+            &mut self.bytes,
+            self.cap,
+            &mut call.name,
+            fragment.name.as_deref(),
+        )
     }
 
     pub(super) fn next_pending(&self) -> Option<usize> {

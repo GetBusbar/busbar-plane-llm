@@ -633,9 +633,9 @@ const MAX_ANTHROPIC_BLOCK_INDEX: u64 = 1023;
 
 /// A streaming event's `index`, bounded by `MAX_ANTHROPIC_BLOCK_INDEX`. `None` (the event is
 /// dropped) when it is missing or non-numeric; unlike the Bedrock reader, which defaults to 0.
-fn read_clamped_block_index(data: &Value) -> Option<usize> {
-    data.get(keys::INDEX)
-        .and_then(|i| i.as_u64())
+fn read_clamped_block_index(data: crate::codec::wire::Raw<'_>) -> Option<usize> {
+    data.member(keys::INDEX)
+        .and_then(crate::codec::wire::Raw::as_u64)
         .filter(|index| *index <= MAX_ANTHROPIC_BLOCK_INDEX)
         .and_then(|index| usize::try_from(index).ok())
 }

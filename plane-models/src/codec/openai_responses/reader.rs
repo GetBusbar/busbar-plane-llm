@@ -3,6 +3,34 @@ use crate::codec::dialect::ir_parse_error;
 use crate::codec::ir::ir_encode::{synth_response_tool_call_id, tool_input_from_arguments};
 use crate::codec::wire::{Raw, Str};
 
+/// Zero-DOM `wire_index` over `Raw`: `output_index` also rejects duplicate keys (matching
+/// `tool_usage::mask_ambiguous_event`, which masks duplicate `output_index` to `false`).
+fn wire_index_raw(raw: Raw<'_>, key: &str, unique: bool) -> Option<usize> {
+    let mut found: Option<Raw<'_>> = None;
+    let mut count = 0usize;
+    let bytes = raw.bytes();
+    busbar_plugin_sdk::spans::scan(bytes, 0, |m| {
+        if m.is(key) {
+            count += 1;
+            found = bytes.get(m.value_start..m.value_end).map(Raw::new);
+        }
+    })?;
+    if unique && count > 1 {
+        return None;
+    }
+    let value = match found {
+        None => 0,
+        Some(value) => value.as_u64()?,
+    };
+    (value <= MAX_OUTPUT_INDEX as u64).then_some(value as usize)
+}
+
+fn part_index_raw(raw: Raw<'_>, state: &mut crate::codec::ir::StreamDecodeState) -> Option<usize> {
+    let output = wire_index_raw(raw, OUTPUT_INDEX, true)?;
+    let content = wire_index_raw(raw, "content_index", false)?;
+    part_index_at(output, content, state)
+}
+
 /// Preserve the legacy item index for the first part and reserve a disjoint, bounded
 /// range for subsequent parts. Never clamp distinct malformed wire identities together.
 fn part_index(data: &Value, state: &mut crate::codec::ir::StreamDecodeState) -> Option<usize> {
@@ -257,7 +285,30 @@ impl ProtocolReader for ResponsesReader {
         state: &mut crate::codec::ir::StreamDecodeState,
         out: &mut Vec<IrStreamEvent>,
     ) {
-        out.extend(self.events_from(frame.event(), frame.tree(), state));
+        let event_type = frame.event();
+        match event_type {
+            EVT_OUTPUT_TEXT_DELTA
+            | EVT_REFUSAL_DELTA
+            | EVT_REFUSAL_DONE
+            | EVT_FUNCTION_CALL_ARGS_DELTA
+            | EVT_REASONING_TEXT_DELTA
+            | EVT_REASONING_SUMMARY_TEXT_DELTA
+            | EVT_CONTENT_PART_DONE => {
+                self.read_hot_delta_raw(event_type, frame.raw(), state, out);
+            }
+            EVT_RESPONSE_CREATED
+            | "response.in_progress"
+            | EVT_OUTPUT_ITEM_ADDED
+            | EVT_OUTPUT_ITEM_DONE
+            | EVT_OUTPUT_TEXT_ANNOTATION_ADDED
+            | EVT_RESPONSE_COMPLETED
+            | EVT_RESPONSE_FAILED
+            | EVT_RESPONSE_INCOMPLETE
+            | "error" => {
+                out.extend(self.events_from(event_type, frame.tree(), state));
+            }
+            _ => {}
+        }
     }
 
     fn read_response_doc(
@@ -854,6 +905,178 @@ impl ResponsesReader {
         Ok(ir)
     }
 
+    /// Zero-DOM fast path for hot per-token Responses stream delta/part-done events.
+    fn read_hot_delta_raw(
+        &self,
+        event_type: &str,
+        raw: Raw<'_>,
+        state: &mut crate::codec::ir::StreamDecodeState,
+        out: &mut Vec<IrStreamEvent>,
+    ) {
+        use crate::codec::wire::Json as _;
+        if !raw.is_object() {
+            return;
+        }
+        let Some(output) = wire_index_raw(raw, OUTPUT_INDEX, true) else {
+            out.push(invalid_stream_index());
+            return;
+        };
+        if wire_index_raw(raw, "content_index", false).is_none() {
+            out.push(invalid_stream_index());
+            return;
+        }
+        match event_type {
+            EVT_OUTPUT_TEXT_DELTA => {
+                let [delta_val, logprobs_val] = raw.pick([keys::DELTA, keys::LOGPROBS]);
+                let Some(delta) = delta_val.and_then(Raw::str).filter(|s| !s.is_empty()) else {
+                    return;
+                };
+                let Some(idx) = part_index_raw(raw, state) else {
+                    out.push(invalid_stream_index());
+                    return;
+                };
+                if state.responses_closed.contains(&idx) || state.open_tools.contains(&idx) {
+                    return;
+                }
+                let text_key = idx + TEXT_INDEX_KEY_OFFSET;
+                if !state.open_tools.contains(&text_key) {
+                    if state.open_tools.len() >= MAX_OPEN_TOOLS {
+                        out.push(invalid_stream_index());
+                        return;
+                    }
+                    state.open_tools.insert(text_key);
+                    state.block_origins.insert(
+                        idx,
+                        crate::codec::ir::IrBlockOrigin::at(&origin::STREAM_TEXT),
+                    );
+                    out.push(IrStreamEvent::BlockStart {
+                        index: idx,
+                        block: crate::codec::ir::IrBlockMeta::Text,
+                        refusal: false,
+                    });
+                }
+                out.push(IrStreamEvent::BlockDelta {
+                    index: idx,
+                    delta: crate::codec::ir::IrDelta::TextDelta(delta.decode()),
+                });
+                if let Some(lp_arr) = logprobs_val.filter(|v| v.is_array()) {
+                    if lp_arr.elems().next().is_some() {
+                        let lps = crate::codec::logprob_wire::read_logprob_content(Some(lp_arr));
+                        if !lps.is_empty() {
+                            out.push(IrStreamEvent::BlockDelta {
+                                index: idx,
+                                delta: crate::codec::ir::IrDelta::LogprobsDelta(lps),
+                            });
+                        }
+                    }
+                }
+            }
+
+            EVT_FUNCTION_CALL_ARGS_DELTA => {
+                if let Some(delta) = raw
+                    .member(keys::DELTA)
+                    .and_then(Raw::str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if raw.member(OUTPUT_INDEX).and_then(Raw::as_u64).is_some()
+                        && state.open_tools.contains(&output)
+                    {
+                        out.push(IrStreamEvent::BlockDelta {
+                            index: output,
+                            delta: crate::codec::ir::IrDelta::InputJsonDelta(delta.decode()),
+                        });
+                    }
+                }
+            }
+
+            EVT_REASONING_TEXT_DELTA | EVT_REASONING_SUMMARY_TEXT_DELTA => {
+                let Some(delta) = raw
+                    .member(keys::DELTA)
+                    .and_then(Raw::str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return;
+                };
+                if state.responses_closed.contains(&output) {
+                    return;
+                }
+                if !state.open_tools.contains(&output)
+                    && !state.open_tools.contains(&(output + TEXT_INDEX_KEY_OFFSET))
+                {
+                    if state.open_tools.len() >= MAX_OPEN_TOOLS {
+                        out.push(invalid_stream_index());
+                        return;
+                    }
+                    state.open_tools.insert(output);
+                    let kind = if event_type == EVT_REASONING_TEXT_DELTA {
+                        crate::codec::ir::IrThinkingKind::Full
+                    } else {
+                        crate::codec::ir::IrThinkingKind::Summary
+                    };
+                    let source = if event_type == EVT_REASONING_TEXT_DELTA {
+                        &origin::STREAM_REASONING_TEXT
+                    } else {
+                        &origin::STREAM_REASONING_SUMMARY
+                    };
+                    state
+                        .block_origins
+                        .insert(output, crate::codec::ir::IrBlockOrigin::at(source));
+                    out.push(IrStreamEvent::BlockStart {
+                        index: output,
+                        block: crate::codec::ir::IrBlockMeta::Thinking { kind: Some(kind) },
+                        refusal: false,
+                    });
+                }
+                out.push(IrStreamEvent::BlockDelta {
+                    index: output,
+                    delta: crate::codec::ir::IrDelta::ThinkingDelta(delta.decode()),
+                });
+            }
+
+            EVT_REFUSAL_DELTA | EVT_REFUSAL_DONE => {
+                let Some(idx) = part_index_raw(raw, state) else {
+                    out.push(invalid_stream_index());
+                    return;
+                };
+                if state.responses_closed.contains(&idx) {
+                    return;
+                }
+                let done = event_type == EVT_REFUSAL_DONE;
+                let field = if done { keys::REFUSAL } else { keys::DELTA };
+                let text = raw
+                    .member(field)
+                    .and_then(Json::text)
+                    .unwrap_or(std::borrow::Cow::Borrowed(""));
+                let source = if done {
+                    &origin::STREAM_REFUSAL_DONE
+                } else {
+                    &origin::STREAM_REFUSAL_DELTA
+                };
+                emit_refusal_text(idx, &text, done, source, state, out);
+                if done
+                    && state.tool_ir_index.contains_key(&idx)
+                    && state.open_tools.remove(&(idx + TEXT_INDEX_KEY_OFFSET))
+                {
+                    state.responses_closed.insert(idx);
+                    out.push(IrStreamEvent::BlockStop { index: idx });
+                }
+            }
+
+            EVT_CONTENT_PART_DONE => {
+                let Some(idx) = part_index_raw(raw, state) else {
+                    out.push(invalid_stream_index());
+                    return;
+                };
+                if state.open_tools.remove(&(idx + TEXT_INDEX_KEY_OFFSET)) {
+                    state.responses_closed.insert(idx);
+                    out.push(IrStreamEvent::BlockStop { index: idx });
+                }
+            }
+
+            _ => {}
+        }
+    }
+
     /// One wire event to its IR events (the trait's `read_response_events`).
     fn events_from(
         &self,
@@ -868,19 +1091,10 @@ impl ResponsesReader {
         }
 
         // Validate before payload guards so malformed identities cannot silently
-        // disappear on tool, reasoning, empty-delta, or completion paths.
+        // disappear on item or annotation paths.
         if matches!(
             event_type,
-            EVT_OUTPUT_ITEM_ADDED
-                | EVT_OUTPUT_ITEM_DONE
-                | EVT_CONTENT_PART_DONE
-                | EVT_OUTPUT_TEXT_DELTA
-                | EVT_OUTPUT_TEXT_ANNOTATION_ADDED
-                | EVT_REFUSAL_DELTA
-                | EVT_REFUSAL_DONE
-                | EVT_FUNCTION_CALL_ARGS_DELTA
-                | EVT_REASONING_TEXT_DELTA
-                | EVT_REASONING_SUMMARY_TEXT_DELTA
+            EVT_OUTPUT_ITEM_ADDED | EVT_OUTPUT_ITEM_DONE | EVT_OUTPUT_TEXT_ANNOTATION_ADDED
         ) && (wire_index(data, OUTPUT_INDEX).is_none()
             || wire_index(data, "content_index").is_none())
         {
@@ -1009,134 +1223,6 @@ impl ResponsesReader {
                 }
             }
 
-            EVT_REASONING_TEXT_DELTA | EVT_REASONING_SUMMARY_TEXT_DELTA => {
-                let delta = data
-                    .get(keys::DELTA)
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if !delta.is_empty() {
-                    let Some(idx) = wire_index(data, OUTPUT_INDEX) else {
-                        out.push(invalid_stream_index());
-                        return out;
-                    };
-                    if state.responses_closed.contains(&idx) {
-                        return out;
-                    }
-
-                    if !state.open_tools.contains(&idx)
-                        && !state.open_tools.contains(&(idx + TEXT_INDEX_KEY_OFFSET))
-                    {
-                        if state.open_tools.len() >= MAX_OPEN_TOOLS {
-                            out.push(invalid_stream_index());
-                            return out;
-                        }
-                        state.open_tools.insert(idx);
-
-                        let kind = if event_type == EVT_REASONING_TEXT_DELTA {
-                            crate::codec::ir::IrThinkingKind::Full
-                        } else {
-                            crate::codec::ir::IrThinkingKind::Summary
-                        };
-                        let source = if event_type == EVT_REASONING_TEXT_DELTA {
-                            &origin::STREAM_REASONING_TEXT
-                        } else {
-                            &origin::STREAM_REASONING_SUMMARY
-                        };
-                        state
-                            .block_origins
-                            .insert(idx, crate::codec::ir::IrBlockOrigin::at(source));
-                        out.push(IrStreamEvent::BlockStart {
-                            index: idx,
-                            block: crate::codec::ir::IrBlockMeta::Thinking { kind: Some(kind) },
-                            refusal: false,
-                        });
-                    }
-                    out.push(IrStreamEvent::BlockDelta {
-                        index: idx,
-                        delta: crate::codec::ir::IrDelta::ThinkingDelta(delta),
-                    });
-                }
-            }
-
-            EVT_OUTPUT_TEXT_DELTA => {
-                let delta = data
-                    .get(keys::DELTA)
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                if !delta.is_empty() {
-                    let Some(idx) = part_index(data, state) else {
-                        out.push(invalid_stream_index());
-                        return out;
-                    };
-                    if state.responses_closed.contains(&idx) {
-                        return out;
-                    }
-
-                    let text_key = idx + TEXT_INDEX_KEY_OFFSET;
-                    if state.open_tools.contains(&idx) {
-                        return out;
-                    }
-                    let already_open = state.open_tools.contains(&text_key);
-                    if !already_open {
-                        if state.open_tools.len() >= MAX_OPEN_TOOLS {
-                            out.push(invalid_stream_index());
-                            return out;
-                        }
-                        state.open_tools.insert(text_key);
-                        state.block_origins.insert(
-                            idx,
-                            crate::codec::ir::IrBlockOrigin::at(&origin::STREAM_TEXT),
-                        );
-                        out.push(IrStreamEvent::BlockStart {
-                            index: idx,
-                            block: crate::codec::ir::IrBlockMeta::Text,
-                            refusal: false,
-                        });
-                    }
-                    out.push(IrStreamEvent::BlockDelta {
-                        index: idx,
-                        delta: crate::codec::ir::IrDelta::TextDelta(delta),
-                    });
-
-                    let lps = read_responses_logprobs(data.get(keys::LOGPROBS));
-                    if !lps.is_empty() {
-                        out.push(IrStreamEvent::BlockDelta {
-                            index: idx,
-                            delta: crate::codec::ir::IrDelta::LogprobsDelta(lps),
-                        });
-                    }
-                }
-            }
-
-            EVT_REFUSAL_DELTA | EVT_REFUSAL_DONE => {
-                let Some(idx) = part_index(data, state) else {
-                    out.push(invalid_stream_index());
-                    return out;
-                };
-                if state.responses_closed.contains(&idx) {
-                    return out;
-                }
-                let done = event_type == EVT_REFUSAL_DONE;
-                let field = if done { keys::REFUSAL } else { keys::DELTA };
-                let text = data.get(field).and_then(|v| v.as_str()).unwrap_or("");
-                let source = if done {
-                    &origin::STREAM_REFUSAL_DONE
-                } else {
-                    &origin::STREAM_REFUSAL_DELTA
-                };
-                emit_refusal_text(idx, text, done, source, state, &mut out);
-                if done
-                    && state.tool_ir_index.contains_key(&idx)
-                    && state.open_tools.remove(&(idx + TEXT_INDEX_KEY_OFFSET))
-                {
-                    state.responses_closed.insert(idx);
-                    out.push(IrStreamEvent::BlockStop { index: idx });
-                }
-            }
-
             EVT_OUTPUT_TEXT_ANNOTATION_ADDED => {
                 let Some(idx) = part_index(data, state) else {
                     out.push(invalid_stream_index());
@@ -1160,68 +1246,35 @@ impl ResponsesReader {
                 }
             }
 
-            EVT_FUNCTION_CALL_ARGS_DELTA => {
-                let delta = data
-                    .get(keys::DELTA)
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if !delta.is_empty() && data.get(OUTPUT_INDEX).and_then(|i| i.as_u64()).is_some() {
-                    let Some(idx) = wire_index(data, OUTPUT_INDEX) else {
-                        out.push(invalid_stream_index());
-                        return out;
-                    };
-
-                    if state.open_tools.contains(&idx) {
-                        out.push(IrStreamEvent::BlockDelta {
-                            index: idx,
-                            delta: crate::codec::ir::IrDelta::InputJsonDelta(delta),
-                        });
-                    }
-                }
-            }
-
-            EVT_OUTPUT_ITEM_DONE | EVT_CONTENT_PART_DONE => {
+            EVT_OUTPUT_ITEM_DONE => {
                 let Some(output) = wire_index(data, OUTPUT_INDEX) else {
                     out.push(invalid_stream_index());
                     return out;
                 };
-                if event_type == EVT_CONTENT_PART_DONE {
-                    let Some(idx) = part_index(data, state) else {
-                        out.push(invalid_stream_index());
-                        return out;
-                    };
+                if state.open_tools.remove(&output) {
+                    if let Some(sig) = data
+                        .get(ITEM)
+                        .filter(|it| {
+                            it.get(keys::TYPE).and_then(|t| t.as_str()) == Some(ITEM_TYPE_REASONING)
+                        })
+                        .and_then(reasoning_encrypted_content)
+                    {
+                        out.push(IrStreamEvent::BlockDelta {
+                            index: output,
+                            delta: crate::codec::ir::IrDelta::SignatureDelta(sig.to_string()),
+                        });
+                    }
+                    state.responses_closed.insert(output);
+                    out.push(IrStreamEvent::BlockStop { index: output });
+                }
+                // This item's parts are one contiguous key range of the ordered part map.
+                for (_, &idx) in state
+                    .responses_parts
+                    .range((output, 0)..=(output, usize::MAX))
+                {
                     if state.open_tools.remove(&(idx + TEXT_INDEX_KEY_OFFSET)) {
                         state.responses_closed.insert(idx);
                         out.push(IrStreamEvent::BlockStop { index: idx });
-                    }
-                } else {
-                    if state.open_tools.remove(&output) {
-                        if let Some(sig) = data
-                            .get(ITEM)
-                            .filter(|it| {
-                                it.get(keys::TYPE).and_then(|t| t.as_str())
-                                    == Some(ITEM_TYPE_REASONING)
-                            })
-                            .and_then(reasoning_encrypted_content)
-                        {
-                            out.push(IrStreamEvent::BlockDelta {
-                                index: output,
-                                delta: crate::codec::ir::IrDelta::SignatureDelta(sig.to_string()),
-                            });
-                        }
-                        state.responses_closed.insert(output);
-                        out.push(IrStreamEvent::BlockStop { index: output });
-                    }
-                    // This item's parts are one contiguous key range of the ordered part map.
-                    for (_, &idx) in state
-                        .responses_parts
-                        .range((output, 0)..=(output, usize::MAX))
-                    {
-                        if state.open_tools.remove(&(idx + TEXT_INDEX_KEY_OFFSET)) {
-                            state.responses_closed.insert(idx);
-                            out.push(IrStreamEvent::BlockStop { index: idx });
-                        }
                     }
                 }
             }

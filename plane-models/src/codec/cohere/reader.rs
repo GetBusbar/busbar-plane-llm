@@ -124,214 +124,198 @@ impl ProtocolReader for CohereReader {
         state: &mut crate::codec::ir::StreamDecodeState,
         out: &mut Vec<IrStreamEvent>,
     ) {
-        let data = frame.tree();
-        if data.as_str() == Some(crate::codec::dialect::SSE_DONE_SENTINEL) || !data.is_object() {
+        use crate::codec::wire::Json as _;
+        let raw = frame.raw();
+        if !raw.is_object() {
             return;
         }
-
-        let event_type_val = data.get(keys::TYPE).and_then(|t| t.as_str()).unwrap_or("");
-        match event_type_val {
+        let Some(event_type_cow) = raw.member(keys::TYPE).and_then(Json::text) else {
+            return;
+        };
+        match event_type_cow.as_ref() {
             ET_MESSAGE_START => {
                 if !state.started {
                     state.started = true;
-
-                    let id = data
-                        .get(keys::ID)
-                        .and_then(|v| v.as_str())
+                    let [id_val, model_val] = raw.pick([keys::ID, keys::MODEL]);
+                    let id = id_val
+                        .and_then(Raw::str)
                         .filter(|s| !s.is_empty())
-                        .map(String::from);
+                        .map(Str::decode);
+                    let model = model_val
+                        .and_then(Raw::str)
+                        .filter(|s| !s.is_empty())
+                        .map(Str::decode);
                     out.push(IrStreamEvent::MessageStart {
                         role: crate::codec::ir::IrRole::Assistant,
                         usage: None,
                         id,
                         created: None,
-
-                        model: data
-                            .get(keys::MODEL)
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(String::from),
+                        model,
                     });
                 }
             }
 
-            ET_CONTENT_START
-                if data
-                    .get(keys::DELTA)
-                    .and_then(|d| d.get(keys::MESSAGE))
-                    .and_then(|m| m.get(keys::CONTENT))
-                    .and_then(|c| c.get(keys::TYPE))
-                    .and_then(|t| t.as_str())
-                    == Some(keys::THINKING) =>
-            {
-                if cohere_open_thinking_index(state).is_none() {
-                    cohere_close_text_slot(state, out);
-                    if let Some(index) =
-                        cohere_open_thinking_block(state, out, &SOURCE_STREAM_THINKING_START)
-                    {
-                        if let Some(text) = data
-                            .get(keys::DELTA)
-                            .and_then(|d| d.get(keys::MESSAGE))
-                            .and_then(|m| m.get(keys::CONTENT))
-                            .and_then(cohere_thinking_part)
-                            .filter(|s| !s.is_empty())
+            ET_CONTENT_START => {
+                let [delta_val, index_val] = raw.pick([keys::DELTA, keys::INDEX]);
+                let content = delta_val
+                    .and_then(|d| d.member(keys::MESSAGE))
+                    .and_then(|m| m.member(keys::CONTENT));
+                let is_thinking = content
+                    .and_then(|c| c.member(keys::TYPE))
+                    .and_then(Raw::str)
+                    .is_some_and(|t| t.is(keys::THINKING));
+                if is_thinking {
+                    if cohere_open_thinking_index(state).is_none() {
+                        cohere_close_text_slot(state, out);
+                        if let Some(index) =
+                            cohere_open_thinking_block(state, out, &SOURCE_STREAM_THINKING_START)
+                        {
+                            if let Some(text) = content
+                                .and_then(cohere_thinking_part_raw)
+                                .filter(|s| !s.is_empty())
+                            {
+                                out.push(IrStreamEvent::BlockDelta {
+                                    index,
+                                    delta: crate::codec::ir::IrDelta::ThinkingDelta(
+                                        text.into_owned(),
+                                    ),
+                                });
+                            }
+                        } else {
+                            out.push(cohere_frame_limit_error());
+                        }
+                    }
+                } else {
+                    if state.text_block_closed {
+                        let seen = state
+                            .tool_ir_index
+                            .range(TEXT_FRAME_BASE..THINKING_FRAME_BASE)
+                            .count();
+                        let Some(index) =
+                            cohere_assign_tool_ir_index(state, TEXT_FRAME_BASE + seen)
+                        else {
+                            out.push(cohere_frame_limit_error());
+                            return;
+                        };
+                        state.text_index = Some(index);
+                        state.text_block_closed = false;
+                    }
+                    cohere_close_thinking_block(state, out);
+
+                    if !state.text_block_open {
+                        state.text_block_open = true;
+                        state.cohere_citations.content_index = index_val
+                            .and_then(Raw::as_i64)
+                            .and_then(|index| usize::try_from(index).ok());
+                        state.cohere_citations.block_start = state.cohere_citations.answer_chars;
+                        let ti = cohere_text_ir_index(state);
+                        state.block_origins.insert(
+                            ti,
+                            crate::codec::ir::IrBlockOrigin::at(&SOURCE_STREAM_TEXT_START),
+                        );
+                        out.push(IrStreamEvent::BlockStart {
+                            index: ti,
+                            block: crate::codec::ir::IrBlockMeta::Text,
+                            refusal: false,
+                        });
+                        if let Some(text) = content
+                            .filter(|c| {
+                                c.member(keys::TYPE)
+                                    .and_then(Raw::str)
+                                    .is_none_or(|kind| kind.is(keys::TEXT))
+                            })
+                            .and_then(|c| c.member(keys::TEXT))
+                            .and_then(Raw::str)
+                            .filter(|text| !text.is_empty())
                         {
                             out.push(IrStreamEvent::BlockDelta {
-                                index,
-                                delta: crate::codec::ir::IrDelta::ThinkingDelta(text.to_string()),
+                                index: ti,
+                                delta: crate::codec::ir::IrDelta::TextDelta(text.decode()),
                             });
                         }
-                    } else {
-                        out.push(cohere_frame_limit_error());
                     }
                 }
             }
 
-            ET_CONTENT_DELTA
-                if let Some(text) = data
-                    .get(keys::DELTA)
-                    .and_then(|d| d.get(keys::MESSAGE))
-                    .and_then(|m| m.get(keys::CONTENT))
-                    .and_then(cohere_thinking_part) =>
-            {
-                let index = match cohere_open_thinking_index(state) {
-                    Some(index) => Some(index),
-                    None => {
-                        cohere_close_text_slot(state, out);
-                        cohere_open_thinking_block(state, out, &SOURCE_STREAM_THINKING_DELTA)
-                    }
-                };
-                let Some(index) = index else {
-                    out.push(cohere_frame_limit_error());
-                    return;
-                };
-                if !text.is_empty() {
-                    out.push(IrStreamEvent::BlockDelta {
-                        index,
-                        delta: crate::codec::ir::IrDelta::ThinkingDelta(text.to_string()),
-                    });
-                }
-            }
-            ET_CONTENT_START => {
-                if state.text_block_closed {
-                    let seen = state
-                        .tool_ir_index
-                        .range(TEXT_FRAME_BASE..THINKING_FRAME_BASE)
-                        .count();
-                    let Some(index) = cohere_assign_tool_ir_index(state, TEXT_FRAME_BASE + seen)
-                    else {
+            ET_CONTENT_DELTA => {
+                let [delta_val, index_val, logprobs_val] =
+                    raw.pick([keys::DELTA, keys::INDEX, keys::LOGPROBS]);
+                let content_obj = delta_val
+                    .and_then(|d| d.member(keys::MESSAGE))
+                    .and_then(|m| m.member(keys::CONTENT));
+                if let Some(text) = content_obj.and_then(cohere_thinking_part_raw) {
+                    let index = match cohere_open_thinking_index(state) {
+                        Some(index) => Some(index),
+                        None => {
+                            cohere_close_text_slot(state, out);
+                            cohere_open_thinking_block(state, out, &SOURCE_STREAM_THINKING_DELTA)
+                        }
+                    };
+                    let Some(index) = index else {
                         out.push(cohere_frame_limit_error());
                         return;
                     };
-                    state.text_index = Some(index);
-                    state.text_block_closed = false;
-                }
-                cohere_close_thinking_block(state, out);
-
-                if !state.text_block_open {
-                    state.text_block_open = true;
-                    state.cohere_citations.content_index = data
-                        .get(keys::INDEX)
-                        .and_then(|index| index.as_i64())
-                        .and_then(|index| usize::try_from(index).ok());
-                    state.cohere_citations.block_start = state.cohere_citations.answer_chars;
-                    let ti = cohere_text_ir_index(state);
-                    state.block_origins.insert(
-                        ti,
-                        crate::codec::ir::IrBlockOrigin::at(&SOURCE_STREAM_TEXT_START),
-                    );
-                    out.push(IrStreamEvent::BlockStart {
-                        index: ti,
-                        block: crate::codec::ir::IrBlockMeta::Text,
-                        refusal: false,
-                    });
-                    if let Some(text) = data
-                        .get(keys::DELTA)
-                        .and_then(|delta| delta.get(keys::MESSAGE))
-                        .and_then(|message| message.get(keys::CONTENT))
-                        .filter(|content| {
-                            content
-                                .get(keys::TYPE)
-                                .and_then(|kind| kind.as_str())
-                                .is_none_or(|kind| kind == keys::TEXT)
-                        })
-                        .and_then(|content| content.get(keys::TEXT))
-                        .and_then(|text| text.as_str())
-                        .filter(|text| !text.is_empty())
-                    {
+                    if !text.is_empty() {
                         out.push(IrStreamEvent::BlockDelta {
-                            index: ti,
-                            delta: crate::codec::ir::IrDelta::TextDelta(text.to_owned()),
+                            index,
+                            delta: crate::codec::ir::IrDelta::ThinkingDelta(text.into_owned()),
                         });
                     }
-                }
-            }
-            ET_CONTENT_DELTA if !state.text_block_closed => {
-                cohere_close_thinking_block(state, out);
+                } else if !state.text_block_closed {
+                    cohere_close_thinking_block(state, out);
 
-                let text_idx = cohere_text_ir_index(state);
-                if !state.text_block_open {
-                    state.text_block_open = true;
-                    state.cohere_citations.content_index = data
-                        .get(keys::INDEX)
-                        .and_then(|index| index.as_i64())
-                        .and_then(|index| usize::try_from(index).ok());
-                    state.cohere_citations.block_start = state.cohere_citations.answer_chars;
-                    state.block_origins.insert(
-                        text_idx,
-                        crate::codec::ir::IrBlockOrigin::at(&SOURCE_STREAM_TEXT_DELTA),
-                    );
-                    out.push(IrStreamEvent::BlockStart {
-                        index: text_idx,
-                        block: crate::codec::ir::IrBlockMeta::Text,
-                        refusal: false,
-                    });
-                }
+                    let text_idx = cohere_text_ir_index(state);
+                    if !state.text_block_open {
+                        state.text_block_open = true;
+                        state.cohere_citations.content_index = index_val
+                            .and_then(Raw::as_i64)
+                            .and_then(|index| usize::try_from(index).ok());
+                        state.cohere_citations.block_start = state.cohere_citations.answer_chars;
+                        state.block_origins.insert(
+                            text_idx,
+                            crate::codec::ir::IrBlockOrigin::at(&SOURCE_STREAM_TEXT_DELTA),
+                        );
+                        out.push(IrStreamEvent::BlockStart {
+                            index: text_idx,
+                            block: crate::codec::ir::IrBlockMeta::Text,
+                            refusal: false,
+                        });
+                    }
 
-                if let Some(delta_obj) = data.get(keys::DELTA) {
-                    if let Some(content_obj) = delta_obj
-                        .get(keys::MESSAGE)
-                        .and_then(|m| m.get(keys::CONTENT))
-                    {
-                        if let Some(text) = content_obj.as_str() {
+                    if let Some(content_obj) = content_obj {
+                        if let Some(text) = content_obj.str() {
                             if !text.is_empty() {
                                 out.push(IrStreamEvent::BlockDelta {
                                     index: text_idx,
-                                    delta: crate::codec::ir::IrDelta::TextDelta(text.to_string()),
+                                    delta: crate::codec::ir::IrDelta::TextDelta(text.decode()),
                                 });
                             }
-                        } else if let Some(block_obj) =
-                            content_obj.is_object().then_some(content_obj)
-                        {
-                            let ty = block_obj.get(keys::TYPE).and_then(|t| t.as_str());
-                            if ty.is_none() || ty == Some(keys::TEXT) {
-                                if let Some(text) =
-                                    block_obj.get(keys::TEXT).and_then(|t| t.as_str())
-                                {
+                        } else if content_obj.is_object() {
+                            let [ty_val, text_val] = content_obj.pick([keys::TYPE, keys::TEXT]);
+                            let ty = ty_val.and_then(Raw::str);
+                            if ty.is_none_or(|t| t.is(keys::TEXT)) {
+                                if let Some(text) = text_val.and_then(Raw::str) {
                                     if !text.is_empty() {
                                         out.push(IrStreamEvent::BlockDelta {
                                             index: text_idx,
                                             delta: crate::codec::ir::IrDelta::TextDelta(
-                                                text.to_string(),
+                                                text.decode(),
                                             ),
                                         });
                                     }
                                 }
                             }
-                        } else if let Some(content_arr) = content_obj.as_array() {
-                            for block_val in content_arr {
-                                if let Some(block_obj) = block_val.is_object().then_some(block_val)
-                                {
-                                    if block_obj.get(keys::TYPE).and_then(|t| t.as_str())
-                                        == Some(keys::TEXT)
-                                    {
-                                        if let Some(text) =
-                                            block_obj.get(keys::TEXT).and_then(|t| t.as_str())
-                                        {
+                        } else if content_obj.is_array() {
+                            for block_val in content_obj.elems() {
+                                if block_val.is_object() {
+                                    let [ty_val, text_val] =
+                                        block_val.pick([keys::TYPE, keys::TEXT]);
+                                    if ty_val.and_then(Raw::str).is_some_and(|t| t.is(keys::TEXT)) {
+                                        if let Some(text) = text_val.and_then(Raw::str) {
                                             out.push(IrStreamEvent::BlockDelta {
                                                 index: text_idx,
                                                 delta: crate::codec::ir::IrDelta::TextDelta(
-                                                    text.to_string(),
+                                                    text.decode(),
                                                 ),
                                             });
                                         }
@@ -340,13 +324,19 @@ impl ProtocolReader for CohereReader {
                             }
                         }
                     }
-                }
 
-                if let Some(lp) = data.get(keys::LOGPROBS).and_then(read_cohere_logprob) {
-                    out.push(IrStreamEvent::BlockDelta {
-                        index: text_idx,
-                        delta: crate::codec::ir::IrDelta::LogprobsDelta(vec![lp]),
-                    });
+                    if logprobs_val.is_some_and(|v| !v.is_null()) {
+                        if let Some(lp) = frame
+                            .tree()
+                            .get(keys::LOGPROBS)
+                            .and_then(read_cohere_logprob)
+                        {
+                            out.push(IrStreamEvent::BlockDelta {
+                                index: text_idx,
+                                delta: crate::codec::ir::IrDelta::LogprobsDelta(vec![lp]),
+                            });
+                        }
+                    }
                 }
             }
 
@@ -366,19 +356,20 @@ impl ProtocolReader for CohereReader {
                         refusal: false,
                     });
                 }
-                if let Some(text) = data
-                    .get(keys::DELTA)
-                    .and_then(|d| d.get(keys::MESSAGE))
-                    .and_then(|m| m.get(TOOL_PLAN))
-                    .and_then(|p| p.as_str())
+                if let Some(text) = raw
+                    .member(keys::DELTA)
+                    .and_then(|d| d.member(keys::MESSAGE))
+                    .and_then(|m| m.member(TOOL_PLAN))
+                    .and_then(Raw::str)
                     .filter(|s| !s.is_empty())
                 {
                     out.push(IrStreamEvent::BlockDelta {
                         index: plan_idx,
-                        delta: crate::codec::ir::IrDelta::ThinkingDelta(text.to_string()),
+                        delta: crate::codec::ir::IrDelta::ThinkingDelta(text.decode()),
                     });
                 }
             }
+
             ET_CONTENT_END => {
                 if cohere_open_thinking_index(state).is_some() {
                     cohere_close_thinking_block(state, out);
@@ -386,7 +377,9 @@ impl ProtocolReader for CohereReader {
                     cohere_close_text_slot(state, out);
                 }
             }
+
             ET_MESSAGE_END => {
+                let data = frame.tree();
                 cohere_close_thinking_block(state, out);
                 cohere_close_text_slot(state, out);
                 let raw_finish_reason = data
@@ -423,7 +416,6 @@ impl ProtocolReader for CohereReader {
 
                 out.push(IrStreamEvent::MessageDelta {
                     stop_reason,
-
                     stop_sequence: None,
                     usage,
                     stop_detail: None,
@@ -432,10 +424,9 @@ impl ProtocolReader for CohereReader {
             }
 
             ET_TOOL_CALL_START => {
-                let frame_idx = match cohere_frame_index(data) {
+                let frame_idx = match cohere_frame_index_raw(raw) {
                     Ok(index) => index,
                     Err(error) => {
-                        // The refusal alone: the frame's events read before it are discarded.
                         out.clear();
                         out.push(IrStreamEvent::Error(error));
                         return;
@@ -443,21 +434,20 @@ impl ProtocolReader for CohereReader {
                 };
                 cohere_close_thinking_block(state, out);
                 cohere_close_text_slot(state, out);
-                let tc = data
-                    .get(keys::DELTA)
-                    .and_then(|d| d.get(keys::MESSAGE))
-                    .and_then(|m| m.get(keys::TOOL_CALLS));
-                let id = tc
-                    .and_then(|t| t.get(keys::ID))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let name = tc
-                    .and_then(|t| t.get(keys::FUNCTION))
-                    .and_then(|f| f.get(keys::NAME))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let tc = raw
+                    .member(keys::DELTA)
+                    .and_then(|d| d.member(keys::MESSAGE))
+                    .and_then(|m| m.member(keys::TOOL_CALLS));
+                let [id_val, func_val] =
+                    tc.map_or([None, None], |t| t.pick([keys::ID, keys::FUNCTION]));
+                let id = id_val
+                    .and_then(Raw::str)
+                    .map_or_else(String::new, Str::decode);
+                let [name_val, args_val] =
+                    func_val.map_or([None, None], |f| f.pick([keys::NAME, keys::ARGUMENTS]));
+                let name = name_val
+                    .and_then(Raw::str)
+                    .map_or_else(String::new, Str::decode);
 
                 if let Some(ir_idx) = cohere_assign_tool_ir_index(state, frame_idx) {
                     state.block_origins.insert(
@@ -470,46 +460,43 @@ impl ProtocolReader for CohereReader {
                         refusal: false,
                     });
 
-                    if let Some(args) = tc
-                        .and_then(|t| t.get(keys::FUNCTION))
-                        .and_then(|f| f.get(keys::ARGUMENTS))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
+                    if let Some(args) = args_val.and_then(Raw::str).filter(|s| !s.is_empty()) {
                         out.push(IrStreamEvent::BlockDelta {
                             index: ir_idx,
-                            delta: crate::codec::ir::IrDelta::InputJsonDelta(args.to_string()),
+                            delta: crate::codec::ir::IrDelta::InputJsonDelta(args.decode()),
                         });
                     }
                 } else if !state.tool_ir_index.contains_key(&frame_idx) {
                     out.push(cohere_frame_limit_error());
                 }
             }
+
             ET_TOOL_CALL_DELTA => {
-                let frame_idx = match cohere_frame_index(data) {
+                let frame_idx = match cohere_frame_index_raw(raw) {
                     Ok(index) => index,
                     Err(error) => return cohere_refuse_frame(out, error),
                 };
 
                 if let Some(ir_idx) = state.tool_ir_index.get(&frame_idx).copied() {
-                    if let Some(args) = data
-                        .get(keys::DELTA)
-                        .and_then(|d| d.get(keys::MESSAGE))
-                        .and_then(|m| m.get(keys::TOOL_CALLS))
-                        .and_then(|t| t.get(keys::FUNCTION))
-                        .and_then(|f| f.get(keys::ARGUMENTS))
-                        .and_then(|v| v.as_str())
+                    if let Some(args) = raw
+                        .member(keys::DELTA)
+                        .and_then(|d| d.member(keys::MESSAGE))
+                        .and_then(|m| m.member(keys::TOOL_CALLS))
+                        .and_then(|t| t.member(keys::FUNCTION))
+                        .and_then(|f| f.member(keys::ARGUMENTS))
+                        .and_then(Raw::str)
                         .filter(|s| !s.is_empty())
                     {
                         out.push(IrStreamEvent::BlockDelta {
                             index: ir_idx,
-                            delta: crate::codec::ir::IrDelta::InputJsonDelta(args.to_string()),
+                            delta: crate::codec::ir::IrDelta::InputJsonDelta(args.decode()),
                         });
                     }
                 }
             }
+
             ET_TOOL_CALL_END => {
-                let frame_idx = match cohere_frame_index(data) {
+                let frame_idx = match cohere_frame_index_raw(raw) {
                     Ok(index) => index,
                     Err(error) => return cohere_refuse_frame(out, error),
                 };
@@ -520,16 +507,17 @@ impl ProtocolReader for CohereReader {
             }
 
             ET_CITATION_START => {
-                if let Some(raw) = data
+                let data = frame.tree();
+                if let Some(raw_citations) = data
                     .get(keys::DELTA)
                     .and_then(|d| d.get(keys::MESSAGE))
                     .and_then(|m| m.get(keys::CITATIONS))
                 {
-                    let entries = raw
+                    let entries = raw_citations
                         .as_array()
                         .into_iter()
                         .flat_map(|array| array.iter())
-                        .chain(raw.is_object().then_some(raw));
+                        .chain(raw_citations.is_object().then_some(raw_citations));
                     let mut citations = Vec::new();
                     for entry in entries {
                         let kind = entry.get(keys::TYPE);

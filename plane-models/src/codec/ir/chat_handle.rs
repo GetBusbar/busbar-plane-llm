@@ -283,17 +283,17 @@ pub fn drop_untranslatable_response(
     if !drops::is_open() {
         return;
     }
-    let body = answer.tree();
-    crate::codec::dialect::drop_untranslatable_response_metadata(egress_protocol, answer.raw());
+    let raw = answer.raw();
+    crate::codec::dialect::drop_untranslatable_response_metadata(egress_protocol, raw);
     super::proto_codec::with_reader(egress_protocol, |r| {
         drops::note_unmodelled_blocks(
             r.grammar().response_blocks,
-            body,
+            raw,
             drops::UNMODELLED_ANSWER_BLOCK,
         );
 
         if let Some(carried) = r.grammar().response_carried {
-            drops::note_unmapped(&carried, "", body);
+            drops::note_unmapped(&carried, "", raw);
         }
     });
 }

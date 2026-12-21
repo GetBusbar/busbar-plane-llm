@@ -915,8 +915,8 @@ const COHERE_TOOL_CHOICE_NONE: &str = "NONE";
 
 /// Preserve absent-index compatibility, but reject malformed or out-of-range identities
 /// rather than aliasing them to another tool call.
-fn cohere_frame_index(data: &Value) -> Result<usize, IrError> {
-    let Some(value) = data.get(keys::INDEX) else {
+fn cohere_frame_index_raw(data: crate::codec::wire::Raw<'_>) -> Result<usize, IrError> {
+    let Some(value) = data.member(keys::INDEX) else {
         return Ok(0);
     };
     value
@@ -1354,15 +1354,21 @@ fn cohere_close_text_slot(
 /// The `thinking` text a Cohere content object carries, when the object IS a thinking part: its
 /// `type` says so, or (a real Cohere `content-delta`, which carries no `type`) it has a `thinking`
 /// member and no `text` member.
-fn cohere_thinking_part(content: &Value) -> Option<&str> {
-    let obj = content.is_object().then_some(content)?;
-    let ty = obj.get(keys::TYPE).and_then(|t| t.as_str());
-    let is_thinking = ty == Some(keys::THINKING)
-        || (ty.is_none() && obj.get(keys::THINKING).is_some() && obj.get(keys::TEXT).is_none());
+fn cohere_thinking_part_raw(
+    content: crate::codec::wire::Raw<'_>,
+) -> Option<std::borrow::Cow<'_, str>> {
+    use crate::codec::wire::Json as _;
+    if !content.is_object() {
+        return None;
+    }
+    let [ty_val, thinking_val, text_val] = content.pick([keys::TYPE, keys::THINKING, keys::TEXT]);
+    let ty = ty_val.and_then(crate::codec::wire::Raw::str);
+    let is_thinking = ty.is_some_and(|t| t.is(keys::THINKING))
+        || (ty.is_none() && thinking_val.is_some() && text_val.is_none());
     is_thinking.then(|| {
-        obj.get(keys::THINKING)
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
+        thinking_val
+            .and_then(Json::text)
+            .unwrap_or(std::borrow::Cow::Borrowed(""))
     })
 }
 

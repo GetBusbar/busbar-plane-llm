@@ -442,16 +442,8 @@ impl StreamCalls {
     /// Observe item evidence and snapshots from terminal events accepted by the decoder.
     /// Malformed relevant evidence is sticky.
     fn observe(&mut self, event: &str, data: &Value, accepted_terminal: bool) -> bool {
-        match event {
-            "response.output_item.added"
-            | "response.output_item.done"
-            | "response.image_generation_call.completed"
-            | "response.code_interpreter_call.completed" => {}
-            super::EVT_RESPONSE_COMPLETED
-            | super::EVT_RESPONSE_INCOMPLETE
-            | super::EVT_RESPONSE_FAILED
-                if accepted_terminal => {}
-            _ => return false,
+        if !watches_event(event, accepted_terminal) {
+            return false;
         }
         if !self.refused && self.event(event, data).is_err() {
             self.refused = true;
@@ -479,6 +471,21 @@ impl StreamCalls {
         );
     }
 }
+/// Whether [`capture_tool_usage`] inspects frames of `event` (so hot per-token frames skip the
+/// bridge tree entirely).
+pub(crate) fn watches_event(event: &str, accepted_terminal: bool) -> bool {
+    match event {
+        "response.output_item.added"
+        | "response.output_item.done"
+        | "response.image_generation_call.completed"
+        | "response.code_interpreter_call.completed" => true,
+        super::EVT_RESPONSE_COMPLETED
+        | super::EVT_RESPONSE_INCOMPLETE
+        | super::EVT_RESPONSE_FAILED => accepted_terminal,
+        _ => false,
+    }
+}
+
 /// Preserve hosted tool usage across stream cuts when the wire carries per-call evidence.
 pub(crate) fn capture_tool_usage(
     event: &str,
