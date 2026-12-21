@@ -297,9 +297,7 @@ pub fn from_contract(value: &busbar_plugin_sdk::json::Value) -> Option<Value> {
 /// # Errors
 /// A number whose written lexeme does not read back.
 #[cfg(test)]
-pub fn contract_to_vec(
-    value: &busbar_plugin_sdk::json::Value,
-) -> Result<Vec<u8>, serde_json::Error> {
+fn contract_to_vec(value: &busbar_plugin_sdk::json::Value) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&ContractKeyOrdered(value))
 }
 

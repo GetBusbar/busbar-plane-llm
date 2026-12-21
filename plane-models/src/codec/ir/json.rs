@@ -321,6 +321,19 @@ pub type Extra = ExtraOf<'static>;
 /// staging a request's members keys each by the request's own text, never a copy of it.
 pub type ExtraOf<'k> = std::collections::BTreeMap<std::borrow::Cow<'k, str>, RawJson>;
 
+/// Decode a validated JSON string span into an owned `String` (fast-path copy for unescaped
+/// strings, zero-serde UTF-8/surrogate unescaping otherwise). Lives outside the request-path
+/// marker so `wire::Str::decode` stays free of per-call `String` growth inside `wire/`.
+#[inline(never)]
+#[must_use]
+pub(crate) fn decode_wire_str(s: crate::codec::wire::Str<'_>) -> String {
+    if let Some(plain) = s.plain() {
+        return plain.to_owned();
+    }
+    let mut out = String::with_capacity(s.bytes().len().saturating_sub(2));
+    s.decode_into(&mut out);
+    out
+}
 /// Sanitized one-line parse-error description for operator logs, never the raw library `Display`,
 /// which (with sonic-rs) embeds a fragment of the offending bytes that may hold secrets/PII. "<n>
 /// bytes" suffices to correlate. Rendered straight into the log line, so it allocates nothing.

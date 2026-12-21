@@ -325,14 +325,18 @@ impl<'a> Str<'a> {
         Unescaped::of(self.0).cmp(other.bytes())
     }
 
+    /// The raw JSON string bytes, quotes included.
+    #[must_use]
+    pub const fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+
     /// The text as the IR owns it: decoded once, straight from the body into the allocation the IR
     /// keeps. The ONLY way a marked reader makes a `String`.
     #[inline(never)]
     #[must_use]
     pub fn decode(self) -> String {
-        let mut out = String::with_capacity(self.0.len().saturating_sub(2));
-        self.decode_into(&mut out);
-        out
+        crate::codec::json::decode_wire_str(self)
     }
 
     /// The decoded text appended to a buffer the caller owns (an IR field, the op's buffer).
