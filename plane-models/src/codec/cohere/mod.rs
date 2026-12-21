@@ -1685,17 +1685,6 @@ mod citation_scaling_tests;
 #[path = "tests/wire_index_tests.rs"]
 mod wire_index_tests;
 
-/// The IR's wire count of a usage class, as the plane's tree (the IR hands it as a serde tree: a bridge at
-/// that boundary, #13 F4 deletes it).
-fn wire_count(usage: &crate::codec::ir::IrUsage, class: &str, whole: u64) -> Value {
-    legacy::to_contract(&usage.wire_count(class, whole)).unwrap_or_default()
-}
-
-/// As [`wire_count`], for a total over several classes.
-fn wire_total(usage: &crate::codec::ir::IrUsage, classes: &[&str], whole: u64) -> Value {
-    legacy::to_contract(&usage.wire_total(classes, whole)).unwrap_or_default()
-}
-
 #[cfg(test)]
 #[path = "tests/embedding_bytes_tests.rs"]
 mod embedding_bytes_tests;
