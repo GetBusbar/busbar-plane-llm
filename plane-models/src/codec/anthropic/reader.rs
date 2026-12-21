@@ -546,7 +546,7 @@ impl AnthropicReader {
         let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
         for block_val in content_val.elems() {
             let block_val = block_val.tree();
-            if !super::RESPONSE_BLOCKS.iter().all(|g| g.models(&block_val)) {
+            if !super::RESPONSE_BLOCKS.iter().all(|g| g.models(&*block_val)) {
                 continue;
             }
             let (block, origin) = read_block_with_origin(&block_val, OriginSite::Response)?;
