@@ -111,6 +111,11 @@ impl SecretJson {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn wipe_depth(&self) -> usize {
+        self.depth
+    }
+
     /// The canonical text, borrowed. Copy it only into custody: a plain copy is a leak (R4).
     #[must_use]
     pub fn as_json(&self) -> &str {
