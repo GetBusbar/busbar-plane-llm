@@ -44,7 +44,7 @@ use crate::exchange::reply::{
 };
 use crate::exchange::shaping::Lane;
 use crate::exchange::{catalog, handler_of, probe, project, webhook};
-use crate::host::{LogBridge, PlaneHost};
+use crate::host::PlaneHost;
 use crate::ledger;
 use crate::migrate;
 use crate::settings::Settings;
@@ -83,10 +83,9 @@ const HOP_BY_HOP: &[&str] = &[
 /// ONE OPENED INSTANCE: its settings, the canonical bag `open` converted them to (when the bag it was
 /// given was older), and the log bridge every call binds in TLS.
 pub struct Llm {
-    id: u64,
     settings: Settings,
     write_back: Option<Vec<u8>>,
-    logs: tracing::Dispatch,
+    cx: Ctx<'static>,
     lanes: lane::LaneCache,
 }
 
@@ -331,21 +330,18 @@ impl Plugin for Llm {
 
     fn open(cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
         let settled = migrate::settle(settings)?;
-        let id = crate::host::next_bridge_id();
-        let logs = LogBridge::dispatch(cx);
         // What the conversion changed that the operator must know of (a renamed 1.5.5 pool) reaches
         // core's log under this instance.
         {
-            let _bridge = crate::host::enter(id, &logs);
+            let _bridge = crate::sdk::log::enter(cx, crate::describe::ERRORS);
             for line in &settled.report {
                 crate::plane_warn!("{line}");
             }
         }
         Ok(Llm {
-            id,
             settings: settled.settings,
             write_back: settled.write_back,
-            logs,
+            cx,
             lanes: lane::LaneCache::default(),
         })
     }
@@ -404,7 +400,7 @@ impl Plane for Llm {
         body: Body<'_>,
         out: &mut Out<'_, '_>,
     ) -> Result<Session, Fail> {
-        let _bridge = crate::host::enter(self.id, &self.logs);
+        let _bridge = crate::sdk::log::enter(self.cx, crate::describe::ERRORS);
         self.request_in(cx, req, body, out)
     }
 
@@ -415,7 +411,7 @@ impl Plane for Llm {
         target: &Target<'_>,
         out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
-        let _bridge = crate::host::enter(self.id, &self.logs);
+        let _bridge = crate::sdk::log::enter(self.cx, crate::describe::ERRORS);
         self.upstream_in(cx, s, target, out)
     }
 
@@ -427,7 +423,7 @@ impl Plane for Llm {
         out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
         let (from, exchange, flags, bytes) = (piece.from, piece.exchange, piece.flags, piece.bytes);
-        let _bridge = crate::host::enter(self.id, &self.logs);
+        let _bridge = crate::sdk::log::enter(self.cx, crate::describe::ERRORS);
         if matches!(s.kind, Kind::Pools) && from == plane::FROM_CORE && flags & plane::P_SET != 0 {
             s.kind = Kind::Local;
             let view = self.settings.pools.pools_view_answered(bytes);
@@ -449,7 +445,7 @@ impl Plane for Llm {
     }
 
     fn end(&self, cx: Ctx<'_>, s: Session, out: &mut Out<'_, '_>) -> Result<(), Fail> {
-        let _bridge = crate::host::enter(self.id, &self.logs);
+        let _bridge = crate::sdk::log::enter(self.cx, crate::describe::ERRORS);
         match s.kind {
             Kind::Relay(relay) => {
                 let rows = final_usage_rows_inline(relay.units.as_ref(), &relay.reported_classes);
@@ -478,7 +474,7 @@ impl Plane for Llm {
         conversation: &[u8],
         _out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
-        let _bridge = crate::host::enter(self.id, &self.logs);
+        let _bridge = crate::sdk::log::enter(self.cx, crate::describe::ERRORS);
         let Kind::Relay(relay) = &mut s.kind else {
             return Err(Fail::refused_because(
                 refused::R_INVALID,
@@ -504,7 +500,7 @@ impl Plane for Llm {
         arg: &[u8],
         out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
-        let _bridge = crate::host::enter(self.id, &self.logs);
+        let _bridge = crate::sdk::log::enter(self.cx, crate::describe::ERRORS);
         let host = PlaneHost::new(cx);
         with_req_fields(req, |fields| match what {
             plane::RENDER_REFUSAL => {
@@ -592,7 +588,7 @@ impl Plane for Llm {
         target: &Target<'_>,
         out: &mut Out<'_, '_>,
     ) -> Result<Session, Fail> {
-        let _bridge = crate::host::enter(self.id, &self.logs);
+        let _bridge = crate::sdk::log::enter(self.cx, crate::describe::ERRORS);
         let view = target_view(target);
         let lane = self
             .lanes

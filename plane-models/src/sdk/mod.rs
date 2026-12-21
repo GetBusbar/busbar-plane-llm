@@ -8,6 +8,7 @@
 
 pub mod codec;
 pub mod ir;
+pub mod log;
 pub mod operation;
 pub mod protocol;
 pub mod secret_json;
