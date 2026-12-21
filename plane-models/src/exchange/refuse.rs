@@ -8,7 +8,6 @@ use crate::codec::protocol::{
 };
 use crate::codec::registry::{PROTO_OPENAI, PROTO_RESPONSES};
 use busbar_plugin_sdk::fail::refused;
-use serde::Serialize;
 
 use super::decl;
 
@@ -23,26 +22,12 @@ pub struct Rendered {
     pub body: Vec<u8>,
 }
 
-/// The agnostic envelope: `{"error": {"message", "type"}}`, serialized straight from the borrowed
-/// words (no JSON tree).
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct Agnostic<'a> {
-    error: AgnosticError<'a>,
-}
-
-/// The agnostic envelope's `error` member.
-#[derive(Clone, Copy, Debug, Serialize)]
-struct AgnosticError<'a> {
-    message: &'a str,
-    #[serde(rename = "type")]
-    kind: &'a str,
-}
-
-/// The agnostic envelope for `kind` and `message`.
-#[must_use]
-pub fn agnostic_envelope<'a>(kind: &'a str, message: &'a str) -> Agnostic<'a> {
-    Agnostic {
-        error: AgnosticError { message, kind },
+/// Write the agnostic envelope `{"error":{"message":...,"type":...}}` straight into `out`.
+pub fn write_agnostic_envelope_into(out: &mut Vec<u8>, kind: &str, message: &str) {
+    let mut root = crate::codec::wire::Obj::open(out);
+    if let Some(mut err) = root.obj("error") {
+        err.str("message", message);
+        err.str("type", kind);
     }
 }
 
@@ -57,7 +42,9 @@ pub fn render(
     retry_after_s: u32,
 ) -> Rendered {
     let agnostic = || {
-        crate::codec::json::legacy::to_vec(&agnostic_envelope(kind, message)).unwrap_or_default()
+        let mut out = Vec::with_capacity(message.len() + kind.len() + 36);
+        write_agnostic_envelope_into(&mut out, kind, message);
+        out
     };
     let mut fields = vec![(
         "content-type".to_string(),
@@ -137,21 +124,24 @@ pub(crate) fn uses_openai_model_error(envelope: &str) -> bool {
 
 /// The OpenAI request error for an unknown model selected by a model-taking operation.
 pub(crate) fn openai_model_error(model: &str) -> Rendered {
-    let body = serde_json::json!({
-        "error": {
-            "message": model_not_found(model, None),
-            "type": ERR_TYPE_INVALID_REQUEST,
-            "param": "model",
-            "code": "model_not_found",
-        },
-    });
+    let message = model_not_found(model, None);
+    let mut body = Vec::with_capacity(message.len() + 96);
+    {
+        let mut root = crate::codec::wire::Obj::open(&mut body);
+        if let Some(mut err) = root.obj("error") {
+            err.str("code", "model_not_found");
+            err.str("message", &message);
+            err.str("param", "model");
+            err.str("type", ERR_TYPE_INVALID_REQUEST);
+        }
+    }
     Rendered {
         status: 404,
         fields: vec![(
             "content-type".to_owned(),
             APPLICATION_JSON.as_bytes().to_vec(),
         )],
-        body: crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
+        body,
     }
 }
 

@@ -160,7 +160,7 @@ pub fn from_contract(value: &Value) -> Option<Value> {
 
 /// Whether `value` nests no deeper than [`MAX_JSON_DEPTH`] containers.
 #[inline(never)]
-fn within_bound(value: &Value) -> bool {
+pub(crate) fn within_bound(value: &Value) -> bool {
     let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
     while let Some((node, depth)) = stack.pop() {
         if let Some(items) = node.as_array() {
