@@ -189,16 +189,18 @@ struct ExchangeResult {
     done: bool,
 }
 
+type HeadPairs = Vec<(&'static [u8], &'static [u8])>;
+
 fn run_exchange(
     shaping: &Shaping,
-    inbound: Dialect,
-    outbound: Dialect,
+    pair: (Dialect, Dialect),
     stream: bool,
     req_body: &[u8],
     far_status: u16,
     far_head: &[(&[u8], &[u8])],
     far_chunks: &[&[u8]],
 ) -> ExchangeResult {
+    let (inbound, outbound) = pair;
     let path = inbound.path(outbound.pool(), stream);
     let arrived = arrive("POST", &path, JSON_HEAD, req_body, shaping).unwrap_or_else(|e| {
         panic!(
@@ -600,10 +602,7 @@ fn rich_stream_frames(d: Dialect) -> Vec<Vec<u8>> {
 }
 
 /// Native upstream error body and headers for each outbound dialect.
-fn upstream_error_payload(
-    d: Dialect,
-    status: u16,
-) -> (Vec<(&'static [u8], &'static [u8])>, Vec<u8>) {
+fn upstream_error_payload(d: Dialect, status: u16) -> (HeadPairs, Vec<u8>) {
     match d {
         Dialect::OpenAi | Dialect::Responses => {
             let (ty, code) = match status {
@@ -819,8 +818,7 @@ fn matrix_36_non_stream_chat_system_sampling_and_utf8() {
             let resp = plain_response(outbound);
             let res = run_exchange(
                 &shaping,
-                inbound,
-                outbound,
+                (inbound, outbound),
                 false,
                 &req,
                 200,
@@ -882,8 +880,7 @@ fn matrix_36_parallel_tools_nested_args_and_tool_choices() {
                 let resp = parallel_tool_response(outbound);
                 let res = run_exchange(
                     &shaping,
-                    inbound,
-                    outbound,
+                    (inbound, outbound),
                     false,
                     &req,
                     200,
@@ -945,8 +942,7 @@ fn matrix_36_thinking_and_multimodal_images() {
             let resp = thinking_response(outbound);
             let res = run_exchange(
                 &shaping,
-                inbound,
-                outbound,
+                (inbound, outbound),
                 false,
                 &req,
                 200,
@@ -1007,8 +1003,7 @@ fn matrix_36_streaming_adversarial_chunk_splits_are_byte_identical() {
 
             let by_frame = run_exchange(
                 &shaping,
-                inbound,
-                outbound,
+                (inbound, outbound),
                 true,
                 &req,
                 200,
@@ -1017,8 +1012,7 @@ fn matrix_36_streaming_adversarial_chunk_splits_are_byte_identical() {
             );
             let by_7b = run_exchange(
                 &shaping,
-                inbound,
-                outbound,
+                (inbound, outbound),
                 true,
                 &req,
                 200,
@@ -1027,8 +1021,7 @@ fn matrix_36_streaming_adversarial_chunk_splits_are_byte_identical() {
             );
             let by_mega = run_exchange(
                 &shaping,
-                inbound,
-                outbound,
+                (inbound, outbound),
                 true,
                 &req,
                 200,
@@ -1106,8 +1099,7 @@ fn matrix_36_negative_malformed_requests_and_upstream_error_envelopes() {
                 let (far_head, far_body) = upstream_error_payload(outbound, far_status);
                 let res = run_exchange(
                     &shaping,
-                    inbound,
-                    outbound,
+                    (inbound, outbound),
                     false,
                     &req,
                     far_status,
@@ -1209,8 +1201,7 @@ fn matrix_36_mid_stream_cancel_and_in_band_provider_errors() {
                 let err_slices: Vec<&[u8]> = err_frames.iter().map(Vec::as_slice).collect();
                 let res = run_exchange(
                     &shaping,
-                    inbound,
-                    outbound,
+                    (inbound, outbound),
                     true,
                     &req,
                     200,
@@ -1264,8 +1255,7 @@ fn matrix_36_unsupported_extra_parameters_are_handled_cleanly() {
             let resp = plain_response(outbound);
             let res = run_exchange(
                 &shaping,
-                inbound,
-                outbound,
+                (inbound, outbound),
                 false,
                 &req,
                 200,
@@ -1373,8 +1363,7 @@ fn matrix_36_tool_only_responses_buffered_and_streaming() {
             let resp = tool_only_response(outbound);
             let res = run_exchange(
                 &shaping,
-                inbound,
-                outbound,
+                (inbound, outbound),
                 false,
                 &req,
                 200,
@@ -1403,8 +1392,7 @@ fn matrix_36_tool_only_responses_buffered_and_streaming() {
             let split5: Vec<&[u8]> = whole.chunks(5).collect();
             let by_frame = run_exchange(
                 &shaping,
-                inbound,
-                outbound,
+                (inbound, outbound),
                 true,
                 &sreq,
                 200,
@@ -1413,8 +1401,7 @@ fn matrix_36_tool_only_responses_buffered_and_streaming() {
             );
             let by_5 = run_exchange(
                 &shaping,
-                inbound,
-                outbound,
+                (inbound, outbound),
                 true,
                 &sreq,
                 200,
@@ -1468,8 +1455,7 @@ fn matrix_36_stop_reason_max_tokens_mapping() {
             let resp = max_tokens_response(outbound);
             let res = run_exchange(
                 &shaping,
-                inbound,
-                outbound,
+                (inbound, outbound),
                 false,
                 &req,
                 200,
@@ -1522,8 +1508,7 @@ fn matrix_36_cached_token_usage_accounting() {
             let req = plain_request(inbound, outbound.pool(), false);
             let res = run_exchange(
                 &shaping,
-                inbound,
-                outbound,
+                (inbound, outbound),
                 false,
                 &req,
                 200,
@@ -1560,8 +1545,7 @@ fn matrix_36_one_byte_adversarial_split_and_stream_options_injection() {
 
             let by_frame = run_exchange(
                 &shaping,
-                inbound,
-                outbound,
+                (inbound, outbound),
                 true,
                 &sreq,
                 200,
@@ -1570,8 +1554,7 @@ fn matrix_36_one_byte_adversarial_split_and_stream_options_injection() {
             );
             let by_1b = run_exchange(
                 &shaping,
-                inbound,
-                outbound,
+                (inbound, outbound),
                 true,
                 &sreq,
                 200,
@@ -1593,8 +1576,7 @@ fn matrix_36_one_byte_adversarial_split_and_stream_options_injection() {
     let slices: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
     let res = run_exchange(
         &shaping,
-        Dialect::OpenAi,
-        Dialect::OpenAi,
+        (Dialect::OpenAi, Dialect::OpenAi),
         true,
         oai_no_opts,
         200,
@@ -1643,8 +1625,7 @@ fn matrix_36_json_edge_cases_escaped_keys_duplicates_and_depth_129() {
     let resp = plain_response(Dialect::Anthropic);
     let res = run_exchange(
         &shaping,
-        Dialect::OpenAi,
-        Dialect::Anthropic,
+        (Dialect::OpenAi, Dialect::Anthropic),
         false,
         escaped_oai,
         200,
@@ -1806,8 +1787,7 @@ fn matrix_subtle_protocol_quirks_accounting_and_eventstream_dispatch() {
     let req = plain_request(Dialect::OpenAi, Dialect::Anthropic.pool(), false);
     let res = run_exchange(
         &shaping,
-        Dialect::OpenAi,
-        Dialect::Anthropic,
+        (Dialect::OpenAi, Dialect::Anthropic),
         false,
         &req,
         200,
@@ -1834,7 +1814,7 @@ fn matrix_subtle_protocol_quirks_accounting_and_eventstream_dispatch() {
             raw_eventstream_exception("internalFailure", b"not JSON"),
         ),
     ] {
-        let frames = vec![
+        let frames = [
             encode_frame("messageStart", br#"{"role":"assistant"}"#),
             encode_frame(
                 "contentBlockDelta",
@@ -1853,8 +1833,7 @@ fn matrix_subtle_protocol_quirks_accounting_and_eventstream_dispatch() {
             let sreq = plain_request(inbound, Dialect::Bedrock.pool(), true);
             let res = run_exchange(
                 &shaping,
-                inbound,
-                Dialect::Bedrock,
+                (inbound, Dialect::Bedrock),
                 true,
                 &sreq,
                 200,
@@ -1886,8 +1865,7 @@ fn matrix_subtle_protocol_quirks_accounting_and_eventstream_dispatch() {
         let sreq = plain_request(inbound, Dialect::Cohere.pool(), true);
         let res = run_exchange(
             &shaping,
-            inbound,
-            Dialect::Cohere,
+            (inbound, Dialect::Cohere),
             true,
             &sreq,
             200,
@@ -1912,8 +1890,7 @@ fn matrix_subtle_protocol_quirks_accounting_and_eventstream_dispatch() {
         let sreq = plain_request(inbound, Dialect::Responses.pool(), true);
         let res = run_exchange(
             &shaping,
-            inbound,
-            Dialect::Responses,
+            (inbound, Dialect::Responses),
             true,
             &sreq,
             200,
