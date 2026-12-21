@@ -58,20 +58,37 @@ pub fn protocol() -> Protocol {
 const ANTHROPIC_PING_SSE_FRAME: &[u8] = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
 
 /// Anthropic's `GET /v1/models` envelope: `model` objects in a single complete page
-/// (`data`, `has_more: false`, `first_id`, `last_id`).
+/// (`data`, `has_more: false`, `first_id`, `last_id`), written directly in sorted key order.
 fn models_list_envelope(names: &[&str], out: &mut Vec<u8>) {
-    crate::codec::json::legacy::write_into(out, &models_list_tree(names));
-}
-
-/// The envelope [`models_list_envelope`] writes, as the shared tree.
-fn models_list_tree(names: &[&str]) -> serde_json::Value {
-    let data: Vec<serde_json::Value> = names.iter().map(|id| model_object(id)).collect();
-    serde_json::json!({
-        (keys::DATA): data,
-        "has_more": false,
-        "first_id": names.first(),
-        "last_id": names.last(),
-    })
+    let mut root = crate::codec::wire::Obj::open(out);
+    if let Some(mut data) = root.arr(keys::DATA) {
+        for id in names {
+            let mut m = data.obj();
+            m.null("capabilities");
+            m.str("created_at", "1970-01-01T00:00:00Z");
+            m.null("deprecated_at");
+            m.str("display_name", id);
+            m.str(keys::ID, id);
+            m.str("lifecycle", "active");
+            m.null("line");
+            m.null("max_input_tokens");
+            m.null(keys::MAX_TOKENS);
+            m.null("retires_at");
+            m.str(keys::TYPE, keys::MODEL);
+            m.close();
+        }
+        data.close();
+    }
+    match names.first() {
+        Some(id) => root.str("first_id", id),
+        None => root.null("first_id"),
+    }
+    root.bool("has_more", false);
+    match names.last() {
+        Some(id) => root.str("last_id", id),
+        None => root.null("last_id"),
+    }
+    root.close();
 }
 
 /// Metadata for a caller-visible, callable local catalog alias, shared by list and retrieve.

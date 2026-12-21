@@ -21,7 +21,6 @@
 use std::borrow::Cow;
 
 use crate::codec::protocol::HeadFields;
-use serde::Serialize;
 
 use crate::codec::ir::eventstream::{drain_frames_signaled, DrainStatus};
 use busbar_plugin_sdk::spans::{self, Edit};
@@ -187,29 +186,17 @@ fn kind_of(exception: &str) -> &'static str {
     "api_error"
 }
 
-/// The Anthropic dialect's error envelope, its members in the order the JSON tree it replaces
-/// wrote them (sorted): `{"error": {"message", "type"}, "type": "error"}`.
-#[derive(Serialize)]
-struct Envelope<'a> {
-    error: EnvelopeError<'a>,
-    #[serde(rename = "type")]
-    kind: &'static str,
-}
-
-/// The envelope's `error` member.
-#[derive(Serialize)]
-struct EnvelopeError<'a> {
-    message: &'a str,
-    #[serde(rename = "type")]
-    kind: &'a str,
-}
-
-/// The Anthropic dialect's borrowed error envelope for a refusal's `kind` and `message`.
-fn envelope<'a>(kind: &'a str, message: &'a str) -> Envelope<'a> {
-    Envelope {
-        error: EnvelopeError { message, kind },
-        kind: "error",
+/// Write the Anthropic dialect's error envelope onto `out` in sorted key order:
+/// `{"error":{"message":...,"type":...},"type":"error"}`.
+fn write_envelope(kind: &str, message: &str, out: &mut Vec<u8>) {
+    let mut root = crate::codec::wire::Obj::open(out);
+    if let Some(mut err) = root.obj("error") {
+        err.str("message", message);
+        err.str("type", kind);
+        err.close();
     }
+    root.str("type", "error");
+    root.close();
 }
 
 /// A refused answer's body, re-stated in the Anthropic dialect's error envelope from Bedrock's
@@ -239,7 +226,7 @@ pub fn restate_error(head: HeadFields<'_>, body: &[u8], out: &mut Vec<u8>) -> bo
         .map(|(_, v)| String::from_utf8_lossy(v))
         .unwrap_or_default();
     let message = message_member(body).unwrap_or_else(|| String::from_utf8_lossy(body));
-    crate::codec::json::legacy::write_into(out, &envelope(kind_of(&exception), &message));
+    write_envelope(kind_of(&exception), &message, out);
     true
 }
 
@@ -489,7 +476,7 @@ fn sse(out: &mut Vec<u8>, event: &str, data: &[u8]) {
 /// Write a refusal directly into the event output, without an intermediate JSON body.
 fn sse_error(out: &mut Vec<u8>, kind: &str, message: &str) {
     out.extend_from_slice(b"event: error\ndata: ");
-    crate::codec::json::legacy::write_into(out, &envelope(kind, message));
+    write_envelope(kind, message, out);
     out.extend_from_slice(b"\n\n");
 }
 

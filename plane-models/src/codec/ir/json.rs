@@ -269,6 +269,14 @@ impl RawJson {
         Self(std::borrow::Cow::Borrowed(b"{}".as_slice()))
     }
 
+    /// The text `{"properties":{},"type":"object"}` (a static constant: no allocation).
+    #[must_use]
+    pub fn default_object_schema() -> RawJson {
+        Self(std::borrow::Cow::Borrowed(
+            br#"{"properties":{},"type":"object"}"#.as_slice(),
+        ))
+    }
+
     /// For unmarked dialects that still hold a tree: `value` in the plane's spelling.
     #[must_use]
     pub fn from_tree(value: &Value) -> RawJson {

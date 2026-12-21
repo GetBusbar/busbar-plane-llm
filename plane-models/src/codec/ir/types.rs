@@ -949,6 +949,32 @@ impl IrResponseFormat {
         }
     }
 
+    /// A `json_schema` directive read from checked wire bytes (`Raw`), capturing `schema` without
+    /// building a DOM tree.
+    pub fn from_json_schema_raw(
+        js: Option<crate::codec::wire::Raw<'_>>,
+        scratch: &mut crate::codec::wire::Scratch,
+    ) -> Self {
+        use crate::codec::wire::{Raw, Str};
+        let [name_val, schema_val, strict_val, desc_val] = js.map_or([None; 4], |j| {
+            j.pick([
+                crate::codec::keys::NAME,
+                crate::codec::keys::SCHEMA,
+                crate::codec::keys::STRICT,
+                crate::codec::keys::DESCRIPTION,
+            ])
+        });
+        Self {
+            json: true,
+            schema: schema_val
+                .and_then(|s| crate::codec::json::RawJson::capture(s, scratch))
+                .map(crate::codec::ir::IrJson::from),
+            name: name_val.and_then(Raw::str).map(Str::decode),
+            strict: strict_val.and_then(Raw::as_bool),
+            description: desc_val.and_then(Raw::str).map(Str::decode),
+        }
+    }
+
     /// A `json_schema` directive read from the object holding `name`/`schema`/`strict`/`description`:
     pub fn from_json_schema_members(js: Option<&Value>) -> Self {
         let text = |k: &str| {

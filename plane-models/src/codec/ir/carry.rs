@@ -996,6 +996,29 @@ fn warn_slot(slot: Slot, text: &str, value: bool, req: &IrRequest) {
     }
 }
 
+/// Keep in `extra` every top-level member of `doc` (as it lies, last of duplicates) that `table`
+/// does not model, materializing only those unmodelled members into `extra`.
+pub fn keep_unmodelled_doc(
+    table: Table,
+    doc: crate::codec::wire::Raw<'_>,
+    scratch: &mut crate::codec::wire::Scratch,
+    extra: &mut crate::codec::ir::IrMembers,
+) {
+    doc.each_member(scratch, |key, value, _| {
+        let key_cow: Cow<'_, str> = match key.plain() {
+            Some(plain) => Cow::Borrowed(plain),
+            None => Cow::Owned(key.decode()),
+        };
+        if !models(table, &key_cow) {
+            extra.insert(
+                key_cow.into_owned(),
+                crate::codec::json::legacy::tree(value),
+            );
+        }
+        true
+    });
+}
+
 /// Keep in `extra` every top-level member of `obj` that `table` does not model (same-dialect
 /// fidelity for what the dialect has no row or structural code for).
 pub fn keep_unmodelled(
