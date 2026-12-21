@@ -19,7 +19,9 @@ fn rows(doc: &Value, key: &str) -> Vec<Value> {
 }
 
 fn bytes(v: &Value) -> Vec<u8> {
-    ::hex::decode(v.as_str().expect("hex string")).expect("hex")
+    busbar_plugin_sdk::codec::hex_decode(v.as_str().expect("hex string").as_bytes())
+        .expect("hex")
+        .into_vec()
 }
 
 #[test]
