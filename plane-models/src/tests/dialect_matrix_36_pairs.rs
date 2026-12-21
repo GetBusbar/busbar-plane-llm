@@ -1131,10 +1131,24 @@ fn matrix_36_negative_malformed_requests_and_upstream_error_envelopes() {
                     "{pair}: unexpected fault classification"
                 );
                 if far_status == 401 {
-                    // Deployment credential failure is never leaked as 401 to the caller.
+                    // Deployment credential failure renders the ingress dialect's native auth
+                    // refusal status and generic message, never leaking the upstream error body.
+                    let expected_auth_status = match inbound {
+                        Dialect::Bedrock => 403,
+                        Dialect::Gemini => 400,
+                        Dialect::OpenAi
+                        | Dialect::Responses
+                        | Dialect::Anthropic
+                        | Dialect::Cohere => 401,
+                    };
                     assert_eq!(
-                        res.status, 502,
-                        "{pair}: deployment 401 must surface as 502"
+                        res.status, expected_auth_status,
+                        "{pair}: deployment 401 must surface as ingress native auth status"
+                    );
+                    let err_text = String::from_utf8_lossy(&res.answered);
+                    assert!(
+                        !err_text.contains("upstream failure 401"),
+                        "{pair}: deployment 401 must not leak upstream error message: {err_text}"
                     );
                 } else {
                     assert_eq!(res.status, far_status, "{pair}: status mismatch");
