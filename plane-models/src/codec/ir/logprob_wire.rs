@@ -160,6 +160,7 @@ fn read_logprob_content_dyn(content: Option<&dyn DynJson<'_>>) -> Vec<IrTokenLog
 
 /// Neutral IR logprobs to OpenAI's `logprobs` object. `bytes` is synthesized from the token's UTF-8
 /// when the source protocol (Gemini) carries none; an explicit null stays null.
+#[cfg(test)]
 pub fn write_token_logprobs(lps: &[IrTokenLogprob]) -> serde_json::Value {
     let content: Vec<serde_json::Value> = lps
         .iter()
@@ -185,6 +186,7 @@ pub fn write_token_logprobs(lps: &[IrTokenLogprob]) -> serde_json::Value {
     serde_json::json!({ (keys::CONTENT): content, (keys::REFUSAL): serde_json::Value::Null })
 }
 
+#[cfg(test)]
 fn write_bytes(token: &str, bytes: Option<&[u8]>, bytes_null: bool) -> serde_json::Value {
     match bytes {
         Some(bytes) => serde_json::json!(bytes),

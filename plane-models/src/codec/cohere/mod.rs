@@ -4,12 +4,12 @@
 //! Cohere v2 protocol reader/writer implementation.
 
 use crate::codec::ir::{IrCohereCitation, IrStreamEvent};
-use crate::codec::json::{legacy, Map, MapExt, Value};
+use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
 use crate::codec::protocol::*;
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_plugin_sdk::json::{json, JsonValueTrait};
+use busbar_plugin_sdk::json::json;
 #[cfg(test)]
 use busbar_plugin_sdk::upstream::StatusClass;
 use http::StatusCode;
@@ -604,18 +604,18 @@ fn write_cohere_citation(
         let mut raw = legacy::to_contract(raw.tree())?;
         let span = span.filter(|_| raw.get(CITATION_CONTENT_INDEX).is_none());
         if let (Some(object), Some((start, end))) = (raw.as_object_mut(), span) {
-            object.put(keys::START, json!(start));
-            object.put(keys::END, json!(end));
+            object.insert(keys::START.to_owned(), json!(start));
+            object.insert(keys::END.to_owned(), json!(end));
             if let Some(text) = &c.cited_text {
-                object.put(keys::TEXT, json!(text));
+                object.insert(keys::TEXT.to_owned(), json!(text));
             }
         }
         return Some(raw);
     }
     let mut obj = Map::new();
     if let Some((start, end)) = span {
-        obj.put(keys::START, json!(start));
-        obj.put(keys::END, json!(end));
+        obj.insert(keys::START.to_owned(), json!(start));
+        obj.insert(keys::END.to_owned(), json!(end));
     } else if c.start_index.is_some() || c.end_index.is_some() {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::member("citations"),
@@ -625,18 +625,18 @@ fn write_cohere_citation(
         );
     }
     if let Some(t) = &c.cited_text {
-        obj.put(keys::TEXT, json!(t));
+        obj.insert(keys::TEXT.to_owned(), json!(t));
     }
     let mut source = Map::new();
     if let Some(u) = &c.url {
-        source.put(keys::URL, json!(u));
+        source.insert(keys::URL.to_owned(), json!(u));
     }
     if let Some(t) = &c.title {
-        source.put(keys::TITLE, json!(t));
+        source.insert(keys::TITLE.to_owned(), json!(t));
     }
     if !source.is_empty() {
-        obj.put(
-            SOURCES,
+        obj.insert(
+            SOURCES.to_owned(),
             json!([{ (keys::TYPE): keys::DOCUMENT, (keys::DOCUMENT): Value::from(source) }]),
         );
     }
@@ -958,16 +958,22 @@ fn read_cohere_response_format(v: &Value) -> Option<crate::codec::ir::IrResponse
 }
 
 /// Project [`crate::codec::ir::IrResponseFormat`] into Cohere v2's `response_format`; the only code that builds it.
-fn write_cohere_response_format(rf: &crate::codec::ir::IrResponseFormat) -> Value {
+/// Write [`crate::codec::ir::IrResponseFormat`] as Cohere v2's `response_format` straight into
+/// `out` in member name order.
+fn write_cohere_response_format_into(rf: &crate::codec::ir::IrResponseFormat, out: &mut Vec<u8>) {
+    use crate::codec::wire::Obj;
+    let mut obj = Obj::open(out);
     if !rf.json {
-        return json!({ (keys::TYPE): keys::TEXT });
-    }
-    match &rf.schema {
-        Some(schema) => {
-            json!({ (keys::TYPE): keys::JSON_OBJECT, (keys::JSON_SCHEMA): legacy::to_contract(schema.tree()).unwrap_or_default() })
+        obj.str(keys::TYPE, keys::TEXT);
+    } else {
+        if let Some(schema) = &rf.schema {
+            if let Some(slot) = obj.key(keys::JSON_SCHEMA) {
+                crate::codec::json::write_into(slot, schema.tree());
+            }
         }
-        None => json!({ (keys::TYPE): keys::JSON_OBJECT }),
+        obj.str(keys::TYPE, keys::JSON_OBJECT);
     }
+    obj.close();
 }
 
 /// Read Cohere v2's request `thinking` into the IR reasoning ask (see `read_request`):
@@ -988,22 +994,27 @@ fn read_cohere_reasoning(v: Option<&Value>) -> Option<crate::codec::ir::IrReason
     }
 }
 
-/// Project the IR reasoning ask into Cohere v2's `thinking`, inverse of [`read_cohere_reasoning`]. A
-/// numeric budget is emitted as is and an effort word goes through the operator's effort-budget
-/// table; `Dynamic` is Cohere's own budget-less `{type:"enabled"}`, needing no table guess.
-fn write_cohere_reasoning(ask: crate::codec::ir::IrReasoningAsk, table: [u32; 4]) -> Value {
+/// Write the IR reasoning ask as Cohere v2's `thinking` straight into `out` in member name order,
+/// inverse of [`read_cohere_reasoning`].
+fn write_cohere_reasoning_into(
+    ask: crate::codec::ir::IrReasoningAsk,
+    table: [u32; 4],
+    out: &mut Vec<u8>,
+) {
+    use crate::codec::wire::Obj;
+    let mut obj = Obj::open(out);
     match ask {
         crate::codec::ir::IrReasoningAsk::Off => {
-            json!({ (keys::TYPE): keys::DISABLED })
+            obj.str(keys::TYPE, keys::DISABLED);
         }
-
-        other => match other.to_budget(table) {
-            Some(budget) => {
-                json!({ (keys::TYPE): keys::ENABLED, (TOKEN_BUDGET): budget })
+        other => {
+            if let Some(budget) = other.to_budget(table) {
+                obj.u64(TOKEN_BUDGET, u64::from(budget));
             }
-            None => json!({ (keys::TYPE): keys::ENABLED }),
-        },
+            obj.str(keys::TYPE, keys::ENABLED);
+        }
     }
+    obj.close();
 }
 
 /// Read a Cohere v2 document (`{"id"?: "…", "data": {…}}`: a user content part's `document`, or an
@@ -1040,7 +1051,7 @@ fn read_cohere_document(doc: &Value) -> crate::codec::ir::IrBlock {
         let name = title.or(id);
         let plain = d.as_object().is_some_and(|members| {
             members.iter().all(|(k, v)| match k.as_str() {
-                keys::TEXT | keys::TITLE => v.is_str(),
+                keys::TEXT | keys::TITLE => v.is_string(),
                 _ => false,
             })
         });
@@ -1082,7 +1093,7 @@ fn read_cohere_image_detail(image_url: Option<&Value>) -> Option<crate::codec::i
 /// follow-up).
 fn read_cohere_tool_result_document(doc: &Value) -> crate::codec::ir::IrBlock {
     match doc.get(keys::DATA) {
-        Some(data) if data.is_str() => {
+        Some(data) if data.is_string() => {
             crate::codec::ir::IrBlock::text(data.as_str().unwrap_or_default().to_string())
         }
         Some(data) if !data.is_null() => {
@@ -1107,29 +1118,42 @@ fn read_cohere_tool_result_document(doc: &Value) -> crate::codec::ir::IrBlock {
 }
 
 /// The document object shared by top-level `documents` and tool-result document parts.
-fn write_cohere_document(
+/// Write a Cohere v2 document (`{"data": {"text": ..., "title"?: ...}}` or native vendor JSON)
+/// straight into `out`, returning `true` when representable.
+fn write_cohere_document_into(
     source: &crate::codec::ir::IrImageSource,
     name: Option<&str>,
-) -> Option<Value> {
+    out: &mut Vec<u8>,
+) -> bool {
+    use crate::codec::wire::Obj;
     match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            legacy::to_contract(value.tree())
+            crate::codec::json::write_into(out, value.tree());
+            true
         }
         crate::codec::ir::IrImageSource::Base64 { media_type, data }
             if media_type
                 .get(..5)
                 .is_some_and(|p| p.eq_ignore_ascii_case("text/")) =>
         {
-            let bytes = busbar_plugin_sdk::media::base64_decode(data)?;
-            let text = std::str::from_utf8(&bytes).ok()?;
-            let mut d = Map::new();
-            d.put(keys::TEXT, json!(text));
-            if let Some(n) = name.filter(|s| !s.is_empty()) {
-                d.put(keys::TITLE, json!(n));
+            let Some(bytes) = busbar_plugin_sdk::media::base64_decode(data) else {
+                return false;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return false;
+            };
+            let mut root = Obj::open(out);
+            if let Some(mut d) = root.obj(keys::DATA) {
+                d.str(keys::TEXT, text);
+                if let Some(n) = name.filter(|s| !s.is_empty()) {
+                    d.str(keys::TITLE, n);
+                }
+                d.close();
             }
-            Some(json!({ (keys::DATA): Value::from(d) }))
+            root.close();
+            true
         }
-        _ => None,
+        _ => false,
     }
 }
 

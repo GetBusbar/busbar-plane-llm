@@ -2237,6 +2237,15 @@ impl ResponsesWriter {
         self.stream().output_items.insert(wire_index, item);
     }
 
+    #[cfg(test)]
+    fn record_output_item(&self, index: usize, item: &Value) -> Result<(), IrError> {
+        let mut bytes = Vec::new();
+        crate::codec::json::write_into(&mut bytes, item);
+        let wire_index = self.reserve_output_item(index, bytes.len())?;
+        self.store_output_item(wire_index, bytes);
+        Ok(())
+    }
+
     /// Reserve lifetime retained payload before any writer clones or accumulator allocations.
     /// Closed items remain charged because the terminal response retains their complete data.
     fn reserve_stream_event(&self, event: &IrStreamEvent) -> Result<(), IrError> {
