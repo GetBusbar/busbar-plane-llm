@@ -383,7 +383,7 @@ pub(super) fn read_block_with_origin(
                         crate::codec::ir::IrBlock::Image {
                             source: crate::codec::ir::IrImageSource::Vendor {
                                 vendor: VENDOR_NAME,
-                                value: legacy::from_contract(source).unwrap_or_default().into(),
+                                value: source.clone().into(),
                             },
                             cache_control,
                             detail: None,
@@ -487,7 +487,7 @@ pub(super) fn read_block_with_origin(
                 },
                 _ => crate::codec::ir::IrImageSource::Vendor {
                     vendor: VENDOR_NAME,
-                    value: legacy::from_contract(source).unwrap_or_default().into(),
+                    value: source.clone().into(),
                 },
             };
             Ok(crate::codec::ir::IrBlock::Media {
@@ -518,7 +518,7 @@ pub(super) fn read_block_with_origin(
                 title,
                 parts,
                 obj.get(keys::CITATIONS)
-                    .and_then(legacy::from_contract)
+                    .cloned()
                     .map(crate::codec::ir::IrJson::from_tree),
                 cache_control,
             ))
@@ -588,7 +588,7 @@ pub(super) fn read_tool(tool_val: &Value) -> Result<crate::codec::ir::IrTool, Ir
         .get(keys::TYPE)
         .and_then(|v| v.as_str())
         .filter(|t| *t != TOOL_TYPE_CUSTOM)
-        .and_then(|_| legacy::from_contract(tool_val));
+        .map(|_| tool_val.clone());
 
     Ok(crate::codec::ir::IrTool {
         name,

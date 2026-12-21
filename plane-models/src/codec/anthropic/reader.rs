@@ -33,9 +33,10 @@ impl ProtocolReader for AnthropicReader {
         &self,
         tail: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let v = legacy::to_contract(&legacy::tree(
-            super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?,
-        ))?;
+        let v = legacy::tree(super::super::usage_tail::isolate_tail_usage_object(
+            tail,
+            b"\"usage\"",
+        )?);
 
         Some(usage::read_anthropic_usage(Some(&v)).ok()?.to_token_usage())
     }
@@ -109,48 +110,39 @@ impl ProtocolReader for AnthropicReader {
         Some(crate::codec::ir::IrSignatureOrigin::Anthropic)
     }
 
-    // Stage B: native (the document's shared tree, read once and kept, as the default bridge read it).
     fn read_request_doc(
         &self,
         doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
         let wire = doc.tree().ok_or_else(ir_parse_error)?;
-        // The caller's document read through the plane's tree; `wire` itself goes to the shared
-        // carry helpers that still take the serde tree (a bridge at that boundary, #13 F4 deletes it).
-        let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
-        self.request_from(&body, wire)
+        self.request_from(wire)
     }
 
     fn read_request_body(
         &self,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrRequest, crate::codec::proto_codec::BodyRefused> {
-        use crate::codec::proto_codec::{read_request_tree, request_trees, BodyRefused};
-        // Every number keeps the caller's lexeme: the plane's tree is read from the bytes, not from
-        // the serde tree (whose scanner rewrites `1e2` as `1e+2` and `-0` as `0`).
-        let Some((exact, wire)) = request_trees(body) else {
+        use crate::codec::proto_codec::{read_request_tree, request_tree, BodyRefused};
+        let Some(exact) = request_tree(body) else {
             return read_request_tree(self, body);
         };
-        self.request_from(&exact, &wire).map_err(BodyRefused::Ir)
+        self.request_from(&exact).map_err(BodyRefused::Ir)
     }
 
-    // Stage B: native (the answer's bridge tree).
     fn recover_response_usage_doc(
         &self,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let body = legacy::to_contract(answer.tree())?;
-        let usage = body.get(keys::USAGE)?;
+        let usage = answer.tree().get(keys::USAGE)?;
         Some(read_anthropic_usage(Some(usage)).ok()?.to_token_usage())
     }
 
-    // Stage B: native (the frame's bridge tree).
     fn recover_frame_usage(
         &self,
         frame: crate::codec::proto_codec::StreamFrame<'_>,
     ) -> Option<ReportedStreamUsage> {
         let event_type = frame.event();
-        let data = legacy::to_contract(frame.tree())?;
+        let data = frame.tree();
         let (usage, at_start) = match event_type {
             EVT_MESSAGE_START => (data.get(keys::MESSAGE)?.get(keys::USAGE)?, true),
             EVT_MESSAGE_DELTA => (data.get(keys::USAGE)?, false),
@@ -167,7 +159,6 @@ impl ProtocolReader for AnthropicReader {
         })
     }
 
-    // Stage B: native (the frame's bridge tree).
     fn read_response_frame_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -175,22 +166,15 @@ impl ProtocolReader for AnthropicReader {
         state: &mut crate::codec::ir::StreamDecodeState,
         out: &mut Vec<IrStreamEvent>,
     ) {
-        // A tree reader: its events are handed over into the caller's list.
-        if let Some(data) = legacy::to_contract(frame.tree()) {
-            out.extend(self.read_events(host, frame.event(), &data, state));
-        }
+        out.extend(self.read_events(host, frame.event(), frame.tree(), state));
     }
 
-    // Stage B: native (the answer's bridge tree, masked as the caller asked).
     fn read_response_doc(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        self.read_answer(
-            &crate::codec::proto_codec::whole_answer_tree(answer.tree())
-                .ok_or_else(ir_parse_error)?,
-        )
+        self.read_answer(crate::codec::proto_codec::whole_answer_tree(answer.tree()))
     }
 
     /// SR5 ASK-1: the answer read where it lies (`proto_codec::answer_document`), by the same
@@ -562,10 +546,7 @@ impl AnthropicReader {
         let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
         for block_val in content_val.elems() {
             let block_val = block_val.tree();
-            // The grammar rows still judge the serde tree (a bridge, #13 F4 deletes it).
-            if !legacy::from_contract(&block_val)
-                .is_some_and(|b| super::RESPONSE_BLOCKS.iter().all(|g| g.models(&b)))
-            {
+            if !super::RESPONSE_BLOCKS.iter().all(|g| g.models(&block_val)) {
                 continue;
             }
             let (block, origin) = read_block_with_origin(&block_val, OriginSite::Response)?;
@@ -639,16 +620,9 @@ mod block_origin_tests;
 impl AnthropicReader {
     /// The request read from the plane's tree of the caller's document (`body`) and the serde tree of the
     /// same document (`wire`) the shared carry helpers still take.
-    fn request_from(
-        &self,
-        body: &Value,
-        wire: &serde_json::Value,
-    ) -> Result<crate::codec::ir::IrRequest, IrError> {
+    fn request_from(&self, body: &Value) -> Result<crate::codec::ir::IrRequest, IrError> {
         let obj = body;
-        let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
-        if !obj.is_object() {
-            return Err(ir_parse_error());
-        }
+        let wire_obj = body.as_object().ok_or_else(ir_parse_error)?;
 
         if obj.get(ANTHROPIC_UNMODELED_BLOCKS_SENTINEL).is_some() {
             return Err(ir_parse_error());
@@ -710,7 +684,7 @@ impl AnthropicReader {
         if !unmodeled_blocks.is_empty() {
             extra.insert(
                 ANTHROPIC_UNMODELED_BLOCKS_SENTINEL.to_string(),
-                legacy::from_contract(&Value::from(unmodeled_blocks)).unwrap_or_default(),
+                Value::from(unmodeled_blocks),
             );
         }
 

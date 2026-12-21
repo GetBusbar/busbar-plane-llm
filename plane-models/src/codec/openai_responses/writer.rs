@@ -25,8 +25,8 @@ impl ProtocolWriter for ResponsesWriter {
     /// request-echo members with the client's values (see `ResponsesWriter::store_request_echo`).
     // Stage B: native (the document's shared tree).
     fn set_request_echo_doc(&self, ingress_request_body: crate::codec::proto_codec::Doc<'_>) {
-        if let Some(body) = ingress_request_body.tree().and_then(legacy::to_contract) {
-            self.store_request_echo(&body);
+        if let Some(body) = ingress_request_body.tree() {
+            self.store_request_echo(body);
         }
     }
 
@@ -143,13 +143,8 @@ impl ProtocolWriter for ResponsesWriter {
                         ])
                     })
                     .collect();
-                match legacy::from_contract(&Value::from(framed)) {
-                    Some(framed) => {
-                        obj.insert(keys::INPUT.to_string(), framed);
-                        true
-                    }
-                    None => false,
-                }
+                obj.insert(keys::INPUT.to_string(), Value::from(framed));
+                true
             },
         )
     }
@@ -1878,8 +1873,6 @@ impl ResponsesWriter {
                 .map(write_responses_incomplete_reason)
                 .unwrap_or(INCOMPLETE_REASON_OTHER)
         });
-        let echo = resp.request_echo.as_ref().and_then(legacy::to_contract);
-
         write_response_object_into(
             out,
             host,
@@ -1893,7 +1886,7 @@ impl ResponsesWriter {
                 incomplete_reason,
                 served_tier,
                 usage: Some(&resp.usage),
-                echo: echo.as_ref(),
+                echo: resp.request_echo.as_ref(),
                 unstated_sampling: Some(1.0),
                 full_resource: true,
             },

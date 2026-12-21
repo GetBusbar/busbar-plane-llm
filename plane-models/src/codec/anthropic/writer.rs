@@ -908,7 +908,7 @@ fn write_request(
             .schema
             .as_ref()
             .map(crate::codec::ir::IrJson::tree)
-            .and_then(legacy::to_contract)
+            .cloned()
         else {
             return Err(json_output_refused(JSON_OUTPUT_WITHOUT_SCHEMA));
         };

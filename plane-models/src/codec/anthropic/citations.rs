@@ -61,7 +61,7 @@ pub(super) fn read_citation(val: &Value) -> crate::codec::ir::IrCitation {
         end_index,
         encrypted_index,
 
-        raw: legacy::from_contract(val).map(crate::codec::ir::IrJson::from_tree),
+        raw: Some(crate::codec::ir::IrJson::from_tree(val.clone())),
         ..Default::default()
     }
 }

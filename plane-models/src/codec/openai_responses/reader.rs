@@ -152,18 +152,17 @@ static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
 };
 
 impl ProtocolReader for ResponsesReader {
-    // Stage B: native (the answer's bridge tree).
     fn recover_response_usage_doc(
         &self,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let body = &legacy::to_contract(answer.tree())?;
+        let body = answer.tree();
         let usage = body.get(keys::USAGE);
         if usage.is_none() && body.get("tool_usage").is_none() && body.get("output").is_none() {
             return None;
         }
 
-        let measured = read_usage_tree(usage, Some(body)).ok()?;
+        let measured = read_responses_usage(usage, Some(body)).ok()?;
         (usage.is_some_and(|value| !value.is_null())
             || measured
                 .detail
@@ -178,11 +177,12 @@ impl ProtocolReader for ResponsesReader {
         &self,
         tail: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let v = legacy::to_contract(&legacy::tree(
-            super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?,
-        ))?;
+        let v = legacy::tree(super::super::usage_tail::isolate_tail_usage_object(
+            tail,
+            b"\"usage\"",
+        )?);
 
-        Some(read_usage_tree(Some(&v), None).ok()?.to_token_usage())
+        Some(read_responses_usage(Some(&v), None).ok()?.to_token_usage())
     }
 
     fn extract_error(
@@ -227,36 +227,29 @@ impl ProtocolReader for ResponsesReader {
     fn classify(&self, status: StatusCode, body: &[u8]) -> CanonicalSignal {
         crate::codec::dialect_classify::bearer(status.as_u16(), body)
     }
-    // Stage B: native (the document's shared tree, read once and kept).
     fn read_request_doc(
         &self,
         doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
         let wire = doc.tree().ok_or_else(ir_parse_error)?;
-        // The caller's document read through the plane's tree; `wire` itself goes to the shared carry
-        // table that still takes the serde tree (a bridge at that boundary, #13 F4 deletes it).
-        let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
         let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
-        self.request_from(&body, wire_obj)
+        self.request_from(wire, wire_obj)
     }
 
     fn read_request_body(
         &self,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrRequest, crate::codec::proto_codec::BodyRefused> {
-        use crate::codec::proto_codec::{read_request_tree, request_trees, BodyRefused};
-        // Every number keeps the caller's lexeme: the plane's tree is read from the bytes, not from
-        // the serde tree (whose scanner rewrites `1e2` as `1e+2` and `-0` as `0`).
-        let Some((exact, wire)) = request_trees(body) else {
+        use crate::codec::proto_codec::{read_request_tree, request_tree, BodyRefused};
+        let Some(exact) = request_tree(body) else {
             return read_request_tree(self, body);
         };
-        let wire_obj = wire
+        let wire_obj = exact
             .as_object()
             .ok_or_else(|| BodyRefused::Ir(ir_parse_error()))?;
         self.request_from(&exact, wire_obj).map_err(BodyRefused::Ir)
     }
 
-    // Stage B: native (the frame's bridge tree).
     fn read_response_frame_events(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -264,22 +257,15 @@ impl ProtocolReader for ResponsesReader {
         state: &mut crate::codec::ir::StreamDecodeState,
         out: &mut Vec<IrStreamEvent>,
     ) {
-        // A tree reader: its events are handed over into the caller's list.
-        if let Some(data) = legacy::to_contract(frame.tree()) {
-            out.extend(self.events_from(frame.event(), &data, state));
-        }
+        out.extend(self.events_from(frame.event(), frame.tree(), state));
     }
 
-    // Stage B: native (the answer's bridge tree, masked as the caller asked).
     fn read_response_doc(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        self.answer_from(
-            &crate::codec::proto_codec::whole_answer_tree(answer.tree())
-                .ok_or_else(ir_parse_error)?,
-        )
+        self.answer_from(crate::codec::proto_codec::whole_answer_tree(answer.tree()))
     }
 
     /// The answer with its ambiguous tool-usage members masked (`tool_usage::mask_ambiguous`: the
@@ -362,7 +348,7 @@ impl ResponsesReader {
 
         if obj
             .get(PREVIOUS_RESPONSE_ID)
-            .is_some_and(|v| !v.is_null() && !v.is_str())
+            .is_some_and(|v| !v.is_null() && !v.is_string())
         {
             return Err(ir_parse_error());
         }
@@ -397,10 +383,10 @@ impl ResponsesReader {
         let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
 
         if let Some(input_val) = obj.get(keys::INPUT) {
-            if !input_val.is_null() && !input_val.is_str() && !input_val.is_array() {
+            if !input_val.is_null() && !input_val.is_string() && !input_val.is_array() {
                 return Err(ir_parse_error());
             }
-            if input_val.is_str() {
+            if input_val.is_string() {
                 let text = input_val.as_str().unwrap_or("").to_string();
                 messages.push(crate::codec::ir::IrMessage {
                     role: crate::codec::ir::IrRole::User,
@@ -490,11 +476,7 @@ impl ResponsesReader {
                                 .unwrap_or("")
                                 .to_string();
 
-                            let input = tool_input_from_arguments(
-                                item.get(keys::ARGUMENTS)
-                                    .and_then(legacy::from_contract)
-                                    .as_ref(),
-                            );
+                            let input = tool_input_from_arguments(item.get(keys::ARGUMENTS));
 
                             messages.push(crate::codec::ir::IrMessage {
                                 role: crate::codec::ir::IrRole::Assistant,
@@ -520,7 +502,7 @@ impl ResponsesReader {
                                 .to_string();
                             let output_val = item.get(keys::OUTPUT);
                             let (content_blocks, child_origins) = match output_val {
-                                Some(text) if text.is_str() => (
+                                Some(text) if text.is_string() => (
                                     vec![crate::codec::ir::IrBlock::text(
                                         text.as_str().unwrap_or("").to_string(),
                                     )],
@@ -556,7 +538,7 @@ impl ResponsesReader {
                         }
                         Some(ITEM_TYPE_MESSAGE) => {
                             if let Some(cv) = item.get(keys::CONTENT) {
-                                if !cv.is_null() && !cv.is_str() && !cv.is_array() {
+                                if !cv.is_null() && !cv.is_string() && !cv.is_array() {
                                     return Err(ir_parse_error());
                                 }
                             }
@@ -662,7 +644,7 @@ impl ResponsesReader {
                         let content_val = item.get(keys::CONTENT);
 
                         if let Some(cv) = content_val {
-                            if !cv.is_null() && !cv.is_str() && !cv.is_array() {
+                            if !cv.is_null() && !cv.is_string() && !cv.is_array() {
                                 return Err(ir_parse_error());
                             }
                         }
@@ -742,8 +724,7 @@ impl ResponsesReader {
                         description: None,
                         input_schema: crate::codec::json::RawJson::null(),
                         cache_control: None,
-                        hosted: legacy::from_contract(tool_val)
-                            .map(crate::codec::ir::IrJson::from_tree),
+                        hosted: Some(crate::codec::ir::IrJson::from_tree(tool_val.clone())),
                         strict: None,
                     });
                     continue;
@@ -800,10 +781,8 @@ impl ResponsesReader {
             if key == keys::TEXT {
                 if let Some(text_obj) = value.as_object() {
                     let mut remainder = serde_json::Map::new();
-                    for (k, v) in text_obj.iter().filter(|(k, _)| *k != keys::FORMAT) {
-                        if let Some(v) = legacy::from_contract(v) {
-                            remainder.insert(k.to_string(), v);
-                        }
+                    for (k, v) in text_obj.iter().filter(|(k, _)| k.as_str() != keys::FORMAT) {
+                        remainder.insert(k.clone(), v.clone());
                     }
                     if !remainder.is_empty() {
                         extra.insert(keys::TEXT.to_string(), serde_json::Value::Object(remainder));
@@ -814,15 +793,11 @@ impl ResponsesReader {
             if crate::codec::carry::models(super::map::REQUEST, key) {
                 continue;
             }
-            if let Some(value) = legacy::from_contract(value) {
-                extra.insert(key.to_string(), value);
-            }
+            extra.insert(key.clone(), value.clone());
         }
 
         if let Some(model_val) = obj.get(keys::MODEL) {
-            if let Some(model_val) = legacy::from_contract(model_val) {
-                extra.insert(keys::MODEL.to_string(), model_val);
-            }
+            extra.insert(keys::MODEL.to_string(), model_val.clone());
         }
 
         let reasoning = obj
@@ -1275,7 +1250,7 @@ impl ResponsesReader {
                         // TODO(cold): IrError owns its signal as a String.
                         let provider_signal = Some(signal.to_string());
 
-                        let usage = match read_usage_tree(
+                        let usage = match read_responses_usage(
                             response_obj.get(keys::USAGE),
                             Some(response_obj),
                         )
@@ -1385,14 +1360,16 @@ impl ResponsesReader {
                         stop_reason
                     };
 
-                    let usage =
-                        match read_usage_tree(response_obj.get(keys::USAGE), Some(response_obj)) {
-                            Ok(usage) => usage,
-                            Err(refusal) => {
-                                out.push(IrStreamEvent::Error(refusal));
-                                return out;
-                            }
-                        };
+                    let usage = match read_responses_usage(
+                        response_obj.get(keys::USAGE),
+                        Some(response_obj),
+                    ) {
+                        Ok(usage) => usage,
+                        Err(refusal) => {
+                            out.push(IrStreamEvent::Error(refusal));
+                            return out;
+                        }
+                    };
 
                     close_open_blocks(&mut out, state);
                     out.push(IrStreamEvent::MessageDelta {
@@ -1481,7 +1458,7 @@ impl ResponsesReader {
     /// ambiguous tool-usage members already masked.
     fn answer_from(&self, body: &Value) -> Result<crate::codec::ir::IrResponse, IrError> {
         let mut ir = Self::answer_parts(body, |key| body.get(key))?;
-        ir.usage = read_usage_tree(body.get(keys::USAGE), Some(body))?;
+        ir.usage = read_responses_usage(body.get(keys::USAGE), Some(body))?;
         Ok(ir)
     }
 
@@ -1516,11 +1493,11 @@ impl ResponsesReader {
     ) -> Result<crate::codec::ir::IrUsage, IrError> {
         use crate::codec::proto_codec::AnswerValue as _;
         use crate::codec::wire::{Json, Kind};
-        let shared = |value: Raw<'a>| legacy::from_contract(&value.tree());
-        let usage = top(keys::USAGE).and_then(shared);
+        let shared = |value: Raw<'a>| value.tree().into_owned();
+        let usage = top(keys::USAGE).map(shared);
         let mut response = serde_json::Map::new();
         for key in [super::tool_usage::RESPONSE_KEYS[1], keys::SERVICE_TIER] {
-            if let Some(value) = top(key).and_then(shared) {
+            if let Some(value) = top(key).map(shared) {
                 response.insert(key.into(), value);
             }
         }
@@ -1532,12 +1509,12 @@ impl ResponsesReader {
                     .and_then(Json::text)
                     .is_some_and(|kind| super::tool_usage::CALL_ITEM_TYPES.contains(&&*kind));
                 if call || item.kind() != Kind::Object {
-                    items.push(shared(item).unwrap_or_default());
+                    items.push(shared(item));
                     continue;
                 }
                 let mut stub = serde_json::Map::new();
                 for key in [keys::TYPE, keys::ID] {
-                    if let Some(value) = item.member(key).and_then(shared) {
+                    if let Some(value) = item.member(key).map(shared) {
                         stub.insert(key.into(), value);
                     }
                 }
@@ -1686,12 +1663,7 @@ impl ResponsesReader {
                     };
 
                     let arguments = item.member(keys::ARGUMENTS).map(|a| a.tree());
-                    let input = tool_input_from_arguments(
-                        arguments
-                            .as_deref()
-                            .and_then(legacy::from_contract)
-                            .as_ref(),
-                    );
+                    let input = tool_input_from_arguments(arguments.as_deref());
 
                     content.push(crate::codec::ir::IrBlock::ToolUse {
                         id: call_id,
@@ -1777,9 +1749,7 @@ impl ResponsesReader {
             .member(keys::ID)
             .and_then(Json::text)
             .map(Cow::into_owned);
-        let created = obj
-            .member(keys::CREATED_AT)
-            .and_then(|c| busbar_plugin_sdk::json::JsonValueTrait::as_u64(&*c.tree()));
+        let created = obj.member(keys::CREATED_AT).and_then(|c| c.tree().as_u64());
 
         // An echo that is present, not null and not the empty string.
         let echoed = |value: J| value.kind() != Kind::Null && !value.text_is("");

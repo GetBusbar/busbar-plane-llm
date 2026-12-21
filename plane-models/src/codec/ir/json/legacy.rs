@@ -278,6 +278,7 @@ pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, serd
 
 /// The contract's tree of a plane document. Both sides now share the same `serde_json::Value`
 /// facade type, so crossing only verifies the nesting bound without serializing and re-parsing.
+#[cfg(test)]
 #[must_use]
 pub fn to_contract(value: &Value) -> Option<busbar_plugin_sdk::json::Value> {
     super::within_bound(value).then(|| value.clone())
@@ -285,6 +286,7 @@ pub fn to_contract(value: &Value) -> Option<busbar_plugin_sdk::json::Value> {
 
 /// This plane's tree of a contract document: the inverse of [`to_contract`], verifying the nesting
 /// bound without serializing and re-parsing.
+#[cfg(test)]
 #[must_use]
 pub fn from_contract(value: &busbar_plugin_sdk::json::Value) -> Option<Value> {
     super::within_bound(value).then(|| value.clone())

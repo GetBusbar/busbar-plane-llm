@@ -862,7 +862,7 @@ fn read_anthropic_output_format(v: &Value) -> Option<crate::codec::ir::IrRespons
     if v.get(keys::TYPE).and_then(|t| t.as_str()) != Some(OUTPUT_FORMAT_JSON_SCHEMA) {
         return None;
     }
-    let schema = legacy::from_contract(v.get(keys::SCHEMA).filter(|s| s.is_object())?)?;
+    let schema = v.get(keys::SCHEMA).filter(|s| s.is_object())?.clone();
     Some(crate::codec::ir::IrResponseFormat::bare(true, Some(schema)))
 }
 

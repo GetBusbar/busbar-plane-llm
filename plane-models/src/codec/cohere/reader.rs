@@ -41,14 +41,12 @@ impl ProtocolReader for CohereReader {
         (!token.is_empty()).then(|| read_cohere_stop_reason(token))
     }
 
-    // Stage B: native (the answer's bridge tree).
     fn recover_response_usage_doc(
         &self,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let body = legacy::to_contract(answer.tree())?;
         Some(
-            read_cohere_usage(Some(body.get(keys::USAGE)?))
+            read_cohere_usage(Some(answer.tree().get(keys::USAGE)?))
                 .ok()?
                 .to_token_usage(),
         )
@@ -58,9 +56,10 @@ impl ProtocolReader for CohereReader {
         &self,
         tail: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let v = legacy::to_contract(&legacy::tree(
-            super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?,
-        ))?;
+        let v = legacy::tree(super::super::usage_tail::isolate_tail_usage_object(
+            tail,
+            b"\"usage\"",
+        )?);
 
         Some(read_cohere_usage(Some(&v)).ok()?.to_token_usage())
     }
@@ -99,32 +98,25 @@ impl ProtocolReader for CohereReader {
         crate::codec::dialect_classify::cohere(status, body)
     }
 
-    // Stage B: native (the document's shared tree, read once and kept).
     fn read_request_doc(
         &self,
         doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
         let wire = doc.tree().ok_or_else(ir_parse_error)?;
-        // The caller's document read through the plane's tree; `wire` itself goes to the shared
-        // carry helpers that still take the serde tree (a bridge at that boundary, #13 F4 deletes it).
-        let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
-        self.request_from(&body, wire)
+        self.request_from(wire)
     }
 
     fn read_request_body(
         &self,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrRequest, crate::codec::proto_codec::BodyRefused> {
-        use crate::codec::proto_codec::{read_request_tree, request_trees, BodyRefused};
-        // Every number keeps the caller's lexeme: the plane's tree is read from the bytes, not from
-        // the serde tree (whose scanner rewrites `1e2` as `1e+2` and `-0` as `0`).
-        let Some((exact, wire)) = request_trees(body) else {
+        use crate::codec::proto_codec::{read_request_tree, request_tree, BodyRefused};
+        let Some(exact) = request_tree(body) else {
             return read_request_tree(self, body);
         };
-        self.request_from(&exact, &wire).map_err(BodyRefused::Ir)
+        self.request_from(&exact).map_err(BodyRefused::Ir)
     }
 
-    // Stage B: native (the frame's bridge tree).
     fn read_response_frame_events(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -132,10 +124,7 @@ impl ProtocolReader for CohereReader {
         state: &mut crate::codec::ir::StreamDecodeState,
         out: &mut Vec<IrStreamEvent>,
     ) {
-        let Some(data) = legacy::to_contract(frame.tree()) else {
-            return;
-        };
-        let data = &data;
+        let data = frame.tree();
         if data.as_str() == Some(crate::codec::dialect::SSE_DONE_SENTINEL) || !data.is_object() {
             return;
         }
@@ -639,16 +628,12 @@ impl ProtocolReader for CohereReader {
         &GRAMMAR
     }
 
-    // Stage B: native (the answer's bridge tree, masked as the caller asked).
     fn read_response_doc(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        read_cohere_answer(
-            &crate::codec::proto_codec::whole_answer_tree(answer.tree())
-                .ok_or_else(ir_parse_error)?,
-        )
+        read_cohere_answer(crate::codec::proto_codec::whole_answer_tree(answer.tree()))
     }
 
     /// SR5 ASK-1: the answer read where it lies (`proto_codec::answer_document`), by the same
@@ -947,9 +932,7 @@ const USAGE: &[UsageCount] = &[
 /// count it reads is ledgered under its class (`IrUsage::to_token_usage`), the billed
 /// `classifications` included.
 fn read_cohere_usage(usage: Option<&Value>) -> Result<crate::codec::ir::IrUsage, IrError> {
-    // The shared count reader still takes the serde tree: a bridge at that boundary (#13 F4 deletes it).
-    let wire_usage = usage.and_then(legacy::from_contract);
-    crate::codec::usage_count::read_usage(VENDOR_NAME, wire_usage.as_ref(), USAGE)
+    crate::codec::usage_count::read_usage(VENDOR_NAME, usage, USAGE)
 }
 
 #[cfg(test)]
@@ -967,16 +950,9 @@ fn cohere_frame_limit_error() -> IrStreamEvent {
 impl CohereReader {
     /// The request read from the plane's tree of the caller's document (`body`) and the serde tree of the
     /// same document (`wire`) the shared carry helpers still take.
-    fn request_from(
-        &self,
-        body: &Value,
-        wire: &serde_json::Value,
-    ) -> Result<crate::codec::ir::IrRequest, IrError> {
+    fn request_from(&self, body: &Value) -> Result<crate::codec::ir::IrRequest, IrError> {
         let obj = body;
-        let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
-        if !obj.is_object() {
-            return Err(ir_parse_error());
-        }
+        let wire_obj = body.as_object().ok_or_else(ir_parse_error)?;
         let mut citation_budget = super::CohereCitationBudget::default();
 
         let mut extra = crate::codec::ir::IrRequest::default().extra;

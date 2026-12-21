@@ -151,7 +151,7 @@ fn read_cohere_citation(entry: &Value) -> Option<crate::codec::ir::IrCitation> {
         start_index,
         end_index,
         cohere: Some(IrCohereCitation {
-            group: Some(legacy::from_contract(entry)?.into()),
+            group: Some(entry.clone().into()),
             answer_start: 0,
         }),
         ..Default::default()
@@ -601,7 +601,7 @@ fn write_cohere_citation(
         return None;
     }
     if let Some(raw) = c.cohere_group() {
-        let mut raw = legacy::to_contract(raw.tree())?;
+        let mut raw = raw.tree().clone();
         let span = span.filter(|_| raw.get(CITATION_CONTENT_INDEX).is_none());
         if let (Some(object), Some((start, end))) = (raw.as_object_mut(), span) {
             object.insert(keys::START.to_owned(), json!(start));
@@ -951,7 +951,7 @@ fn read_cohere_response_format(v: &Value) -> Option<crate::codec::ir::IrResponse
             v.get(keys::JSON_SCHEMA)
                 .filter(|s| s.is_object())
                 .or_else(|| v.get("schema"))
-                .and_then(legacy::from_contract),
+                .cloned(),
         )),
         None => None,
     }
@@ -1064,7 +1064,7 @@ fn read_cohere_document(doc: &Value) -> crate::codec::ir::IrBlock {
         kind: crate::codec::ir::IrMediaKind::Document,
         source: crate::codec::ir::IrImageSource::Vendor {
             vendor: VENDOR_NAME,
-            value: legacy::from_contract(doc).unwrap_or_default().into(),
+            value: doc.clone().into(),
         },
         name: id.map(String::from),
         cache_control: None,
@@ -1096,14 +1096,12 @@ fn read_cohere_tool_result_document(doc: &Value) -> crate::codec::ir::IrBlock {
         Some(data) if data.is_string() => {
             crate::codec::ir::IrBlock::text(data.as_str().unwrap_or_default().to_string())
         }
-        Some(data) if !data.is_null() => {
-            crate::codec::ir::IrBlock::Json(legacy::from_contract(data).unwrap_or_default().into())
-        }
+        Some(data) if !data.is_null() => crate::codec::ir::IrBlock::Json(data.clone().into()),
         _ => crate::codec::ir::IrBlock::Media {
             kind: crate::codec::ir::IrMediaKind::Document,
             source: crate::codec::ir::IrImageSource::Vendor {
                 vendor: VENDOR_NAME,
-                value: legacy::from_contract(doc).unwrap_or_default().into(),
+                value: doc.clone().into(),
             },
             name: doc
                 .get(keys::ID)

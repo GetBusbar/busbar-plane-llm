@@ -4,7 +4,6 @@
 //! The Anthropic spelling of the typed request slots: hosted (server) tools, service tier and the slots Anthropic cannot carry.
 
 use super::Value;
-use crate::codec::json::legacy;
 use crate::codec::keys;
 use busbar_plugin_sdk::json::JsonValueTrait;
 
@@ -66,15 +65,10 @@ pub(super) fn read_hosted_tool(tool_val: &Value) -> Option<crate::codec::ir::IrH
             .unwrap_or_default()
     };
     if ty.starts_with(HOSTED_TYPE_PREFIX_WEB_SEARCH) {
-        // The IR's member reader takes the serde tree (a bridge at that boundary, #13 F4 deletes it).
         let user_location = obj
             .get(keys::USER_LOCATION)
-            .filter(|v| v.is_object())
-            .and_then(legacy::from_contract)
-            .and_then(|v| {
-                v.as_object()
-                    .map(crate::codec::ir::IrUserLocation::read_members)
-            });
+            .and_then(Value::as_object)
+            .map(crate::codec::ir::IrUserLocation::read_members);
         Some(crate::codec::ir::IrHostedTool::WebSearch(
             crate::codec::ir::IrWebSearch {
                 max_uses: max_uses(),

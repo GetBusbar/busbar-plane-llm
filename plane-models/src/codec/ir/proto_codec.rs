@@ -205,20 +205,17 @@ pub enum BodyRefused {
 const SERDE_DEFAULT_DEPTH: usize = 127;
 
 /// A request body read with every number keeping the caller's lexeme (`1e2` stays `1e2`, `-0` stays
-/// `-0`): the plane's tree of it, and the serde tree the shared carry helpers still take (read from
-/// the first, so the same document). `None` for a body the default tree read takes: one the serde
-/// reader refuses, or nests past its recursion limit ([`SERDE_DEFAULT_DEPTH`]); the caller then reads
-/// it as [`read_request_tree`], so every refusal keeps the parser's text.
+/// `-0`). `None` for a body the default tree read takes: one the serde reader refuses, or nests
+/// past its recursion limit ([`SERDE_DEFAULT_DEPTH`]); the caller then reads it as
+/// [`read_request_tree`], so every refusal keeps the parser's text.
 #[must_use]
-pub fn request_trees(body: &[u8]) -> Option<(crate::codec::json::Value, serde_json::Value)> {
+pub fn request_tree(body: &[u8]) -> Option<crate::codec::json::Value> {
     if busbar_plugin_sdk::json::exceeds_max_depth(body, SERDE_DEFAULT_DEPTH)
         || !crate::codec::wire::scan::valid(body)
     {
         return None;
     }
-    let exact = crate::codec::json::parse::<crate::codec::json::Value>(body).ok()?;
-    let wire = crate::codec::json::legacy::from_contract(&exact)?;
-    Some((exact, wire))
+    crate::codec::json::parse::<crate::codec::json::Value>(body).ok()
 }
 
 /// [`ProtocolReader::read_request_body`]'s default (and a reader's fallback for a body it does not
@@ -420,14 +417,13 @@ impl<'a> AnswerValue<'a> for crate::codec::wire::Raw<'a> {
     }
 }
 
-/// The plane's tree of a whole answer the shared tree holds (`legacy::to_contract`): the tree read
-/// of the readers that read the plane's tree (anthropic, responses, cohere), counted in test builds.
-/// SR5 ASK-1: their in-place read never takes it.
+/// Borrow the shared answer tree for readers that still read a tree (anthropic, responses,
+/// cohere), counted in test builds. SR5 ASK-1: their in-place read never takes it.
 #[must_use]
-pub fn whole_answer_tree(body: &serde_json::Value) -> Option<crate::codec::json::Value> {
+pub fn whole_answer_tree(body: &serde_json::Value) -> &crate::codec::json::Value {
     #[cfg(test)]
     answer_tree_count::bump();
-    crate::codec::json::legacy::to_contract(body)
+    body
 }
 
 /// Test-only: how many whole-answer trees of the plane's kind were built on this thread
@@ -1602,7 +1598,7 @@ pub trait ProtocolWriter: Send + Sync {
         caps: &LaneCaps,
     ) -> Result<Option<busbar_plugin_sdk::json::Value>, IrError> {
         self.try_write_request_for_lane(host, req, model, caps)
-            .map(|tree| crate::codec::json::legacy::to_contract(&tree))
+            .map(crate::codec::json::to_contract)
     }
 
     /// Test-only: [`Self::try_write_response`] as the contract's tree.
@@ -1616,7 +1612,7 @@ pub trait ProtocolWriter: Send + Sync {
         resp: &crate::codec::ir::IrResponse,
     ) -> Result<Option<busbar_plugin_sdk::json::Value>, IrError> {
         self.try_write_response(host, resp)
-            .map(|tree| crate::codec::json::legacy::to_contract(&tree))
+            .map(crate::codec::json::to_contract)
     }
 
     /// THE REQUEST WRITE, as bytes: the final egress body for `lane` written onto `out`, the

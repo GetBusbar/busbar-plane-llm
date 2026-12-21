@@ -1138,10 +1138,10 @@ fn responses_block_with_origin(
             } else {
                 crate::codec::ir::IrImageSource::Vendor {
                     vendor: VENDOR_NAME,
-                    value: legacy::from_contract(&json!({
+                    value: json!({
                         (keys::FILE_ID): obj.get(keys::FILE_ID).and_then(|v| v.as_str()).unwrap_or("")
-                    }))
-                    .unwrap_or_default().into(),
+                    })
+                    .into(),
                 }
             };
             let kind = match &source {
@@ -1408,9 +1408,7 @@ fn responses_input_image_block(item: &Value) -> Option<crate::codec::ir::IrBlock
         return Some(crate::codec::ir::IrBlock::Image {
             source: crate::codec::ir::IrImageSource::Vendor {
                 vendor: VENDOR_NAME,
-                value: legacy::from_contract(&json!({ (keys::FILE_ID): file_id }))
-                    .unwrap_or_default()
-                    .into(),
+                value: json!({ (keys::FILE_ID): file_id }).into(),
             },
             cache_control: None,
             detail,
@@ -1563,11 +1561,9 @@ fn read_text_format(text_val: Option<&Value>) -> Option<crate::codec::ir::IrResp
     match format.get(keys::TYPE).and_then(|t| t.as_str()) {
         Some(keys::TEXT) => Some(crate::codec::ir::IrResponseFormat::bare(false, None)),
 
-        Some(keys::JSON_SCHEMA) => Some(
-            crate::codec::ir::IrResponseFormat::from_json_schema_members(
-                legacy::from_contract(format).as_ref(),
-            ),
-        ),
+        Some(keys::JSON_SCHEMA) => {
+            Some(crate::codec::ir::IrResponseFormat::from_json_schema_members(Some(format)))
+        }
 
         Some(_) => Some(crate::codec::ir::IrResponseFormat::bare(true, None)),
         None => None,
@@ -1651,17 +1647,6 @@ const RESPONSES_USAGE_IDENTITY: &str = "openai_responses.usage";
 
 /// A Responses `usage` object (`None` when absent) to IR usage through [`USAGE`]; the served tier
 /// (RSP-17) is a word on `response`, not a count.
-fn read_usage_tree(
-    usage: Option<&Value>,
-    response: Option<&Value>,
-) -> Result<crate::codec::ir::IrUsage, IrError> {
-    // Every reader below takes the serde tree (the shared count readers, `tool_usage`, the carry words): the
-    // whole function is a bridge at that boundary, #13 F4 deletes it.
-    let usage = usage.and_then(legacy::from_contract);
-    let response = response.and_then(legacy::from_contract);
-    read_responses_usage(usage.as_ref(), response.as_ref())
-}
-
 fn read_responses_usage(
     usage: Option<&serde_json::Value>,
     response: Option<&serde_json::Value>,
@@ -2583,7 +2568,7 @@ fn read_file_annotations(annotations: Option<&Value>) -> Vec<crate::codec::ir::I
                     filename: text(keys::FILENAME),
                     index: a.get(keys::INDEX).and_then(|v| v.as_i64()),
                 }),
-                raw: legacy::from_contract(a).map(crate::codec::ir::IrJson::from_tree),
+                raw: Some(crate::codec::ir::IrJson::from_tree(a.clone())),
                 ..Default::default()
             })
         })
@@ -2631,9 +2616,7 @@ fn read_moderation_of(moderation: Option<&Value>) -> Vec<crate::codec::ir::IrSaf
             crate::codec::ir::IrSafetyVerdict::flagged_categories(
                 moderation
                     .and_then(|m| m.get(side))
-                    .and_then(|r| r.get(MODERATION_CATEGORIES))
-                    .and_then(legacy::from_contract)
-                    .as_ref(),
+                    .and_then(|r| r.get(MODERATION_CATEGORIES)),
             )
         })
         .collect()
