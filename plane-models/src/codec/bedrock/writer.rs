@@ -200,23 +200,160 @@ impl ProtocolWriter for BedrockWriter {
     /// the same `contentBlockIndex`, as a native stream interleaves them.
     fn write_response_frames(
         &self,
-        host: &dyn crate::codec::cells::CodecHost,
+        _host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
         out: &mut crate::codec::proto_codec::Frames,
     ) -> Result<(), IrError> {
-        if let IrStreamEvent::BlockDelta {
-            index,
-            delta: IrDelta::CitationsDelta(cits),
-        } = ev
-        {
-            for citation in cits {
-                self.write_citation_frame(*index, citation, out);
+        match ev {
+            IrStreamEvent::MessageStart { .. } => {
+                self.begin_stream();
+                out.push(ET_MESSAGE_START, |buf| {
+                    let mut obj = Obj::open(buf);
+                    obj.str(keys::ROLE, keys::ASSISTANT);
+                    obj.close();
+                });
             }
-            return Ok(());
-        }
-        // Stage B: native (the frame's tree written as the plane writes it, key order).
-        if let Some((event, tree)) = self.event_tree(host, ev) {
-            out.push(event, |buf| crate::codec::json::write_into(buf, &tree));
+
+            IrStreamEvent::BlockStart {
+                index,
+                block,
+                refusal: _,
+            } => {
+                if let crate::codec::ir::IrBlockMeta::ToolUse { id, name } = block {
+                    let index = self.mark_block_open(*index);
+                    out.push(ET_CONTENT_BLOCK_START, |buf| {
+                        let mut obj = Obj::open(buf);
+                        obj.u64(super::CONTENT_BLOCK_INDEX, index as u64);
+                        if let Some(mut start) = obj.obj(keys::START) {
+                            if let Some(mut tu) = start.obj(super::TOOL_USE_CAMEL) {
+                                tu.str(keys::NAME, name);
+                                tu.str(super::TOOL_USE_ID, id);
+                                tu.close();
+                            }
+                            start.close();
+                        }
+                        obj.close();
+                    });
+                }
+            }
+
+            IrStreamEvent::BlockDelta { index, delta } => match delta {
+                IrDelta::CitationsDelta(cits) => {
+                    for citation in cits {
+                        self.write_citation_frame(*index, citation, out);
+                    }
+                }
+                IrDelta::MediaDelta(block) => {
+                    crate::codec::drops::writer_drop!(
+                        crate::codec::drops::block(block.kind_name()),
+                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                        [],
+                        "dropping generated media on Bedrock streaming egress: no native media delta"
+                    );
+                }
+                IrDelta::LogprobsDelta(_) => {}
+                IrDelta::TextDelta(text)
+                | IrDelta::ThinkingDelta(text)
+                | IrDelta::SignatureDelta(text)
+                | IrDelta::RedactedReasoningDelta(text)
+                    if text.is_empty() => {}
+                _ => {
+                    let wire_idx = if matches!(delta, IrDelta::InputJsonDelta(_)) {
+                        self.wire_index(*index)
+                    } else {
+                        self.implicit_block_index(*index)
+                    };
+                    out.push(ET_CONTENT_BLOCK_DELTA, |buf| {
+                        let mut obj = Obj::open(buf);
+                        obj.u64(super::CONTENT_BLOCK_INDEX, wire_idx as u64);
+                        if let Some(mut d) = obj.obj(keys::DELTA) {
+                            match delta {
+                                IrDelta::TextDelta(text) => d.str(keys::TEXT, text),
+                                IrDelta::InputJsonDelta(input) => {
+                                    if let Some(mut tu) = d.obj(super::TOOL_USE_CAMEL) {
+                                        tu.str(keys::INPUT, input);
+                                        tu.close();
+                                    }
+                                }
+                                IrDelta::ThinkingDelta(text) => {
+                                    if let Some(mut rc) = d.obj(super::REASONING_CONTENT) {
+                                        rc.str(keys::TEXT, text);
+                                        rc.close();
+                                    }
+                                }
+                                IrDelta::SignatureDelta(sig) => {
+                                    if let Some(mut rc) = d.obj(super::REASONING_CONTENT) {
+                                        rc.str(keys::SIGNATURE, sig);
+                                        rc.close();
+                                    }
+                                }
+                                IrDelta::RedactedReasoningDelta(redacted) => {
+                                    if let Some(mut rc) = d.obj(super::REASONING_CONTENT) {
+                                        rc.str(super::REDACTED_CONTENT, redacted);
+                                        rc.close();
+                                    }
+                                }
+                                IrDelta::MediaDelta(_)
+                                | IrDelta::CitationsDelta(_)
+                                | IrDelta::LogprobsDelta(_) => {}
+                            }
+                            d.close();
+                        }
+                        obj.close();
+                    });
+                }
+            },
+
+            IrStreamEvent::BlockStop { index } => {
+                if self.take_block_open(*index) {
+                    let wire_idx = self.wire_index(*index);
+                    out.push(ET_CONTENT_BLOCK_STOP, |buf| {
+                        let mut obj = Obj::open(buf);
+                        obj.u64(super::CONTENT_BLOCK_INDEX, wire_idx as u64);
+                        obj.close();
+                    });
+                }
+            }
+
+            IrStreamEvent::MessageDelta {
+                stop_reason,
+                usage,
+                stop_sequence: _,
+                stop_detail,
+            } => match stop_reason {
+                Some(reason) => {
+                    let reason = stop_reason_reverse_detailed(*reason, stop_detail.as_ref());
+                    out.push(ET_MESSAGE_STOP, |buf| {
+                        let mut obj = Obj::open(buf);
+                        obj.str(super::STOP_REASON, reason);
+                        obj.close();
+                    });
+                }
+                None => {
+                    out.push(ET_METADATA, |buf| {
+                        let mut obj = Obj::open(buf);
+                        write_served_tier(&mut obj, usage);
+                        if let Some(slot) = obj.key(keys::USAGE) {
+                            write_usage(slot, usage);
+                        }
+                        obj.close();
+                    });
+                }
+            },
+
+            IrStreamEvent::MessageStop => {
+                self.finish_stream();
+            }
+
+            IrStreamEvent::Error(err) => {
+                self.finish_stream();
+                let (exception_name, message) = bedrock_stream_exception_for(err);
+                out.push(exception_name, |buf| {
+                    let mut obj = Obj::open(buf);
+                    obj.str(keys::MESSAGE, message);
+                    obj.close();
+                });
+            }
         }
         Ok(())
     }
@@ -347,182 +484,6 @@ impl ProtocolWriter for BedrockWriter {
 }
 
 impl BedrockWriter {
-    /// One stream event written as the plane's tree (event name, data).
-    fn event_tree(
-        &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        ev: &IrStreamEvent,
-    ) -> Option<(&'static str, Value)> {
-        match ev {
-            IrStreamEvent::MessageStart { .. } => {
-                self.begin_stream();
-                Some((
-                    ET_MESSAGE_START,
-                    object(&mut [(keys::ROLE, Value::from(keys::ASSISTANT))]),
-                ))
-            }
-
-            IrStreamEvent::BlockStart {
-                index,
-                block,
-                refusal: _,
-            } => match block {
-                crate::codec::ir::IrBlockMeta::ToolUse { id, name } => {
-                    let index = self.mark_block_open(*index);
-                    Some((
-                        ET_CONTENT_BLOCK_START,
-                        object(&mut [
-                            (super::CONTENT_BLOCK_INDEX, Value::from(index as u64)),
-                            (
-                                keys::START,
-                                object(&mut [(
-                                    super::TOOL_USE_CAMEL,
-                                    object(&mut [
-                                        (super::TOOL_USE_ID, Value::from(id.as_str())),
-                                        (keys::NAME, Value::from(name.as_str())),
-                                    ]),
-                                )]),
-                            ),
-                        ]),
-                    ))
-                }
-
-                crate::codec::ir::IrBlockMeta::Text
-                | crate::codec::ir::IrBlockMeta::Thinking { .. }
-                | crate::codec::ir::IrBlockMeta::RedactedThinking
-                | crate::codec::ir::IrBlockMeta::Image => None,
-            },
-
-            IrStreamEvent::BlockDelta { index, delta } => {
-                let payload = match delta {
-                    IrDelta::TextDelta(text)
-                    | IrDelta::ThinkingDelta(text)
-                    | IrDelta::SignatureDelta(text)
-                    | IrDelta::RedactedReasoningDelta(text)
-                        if text.is_empty() =>
-                    {
-                        return None;
-                    }
-                    IrDelta::TextDelta(text) => {
-                        object(&mut [(keys::TEXT, Value::from(text.as_str()))])
-                    }
-                    IrDelta::InputJsonDelta(input) => object(&mut [(
-                        super::TOOL_USE_CAMEL,
-                        object(&mut [(keys::INPUT, Value::from(input.as_str()))]),
-                    )]),
-                    IrDelta::ThinkingDelta(text) => object(&mut [(
-                        super::REASONING_CONTENT,
-                        object(&mut [(keys::TEXT, Value::from(text.as_str()))]),
-                    )]),
-                    IrDelta::SignatureDelta(sig) => object(&mut [(
-                        super::REASONING_CONTENT,
-                        object(&mut [(keys::SIGNATURE, Value::from(sig.as_str()))]),
-                    )]),
-                    IrDelta::MediaDelta(block) => {
-                        crate::codec::drops::writer_drop!(
-                            crate::codec::drops::block(block.kind_name()),
-                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                            [],
-                            "dropping generated media on Bedrock streaming egress: no native media delta"
-                        );
-                        return None;
-                    }
-                    IrDelta::RedactedReasoningDelta(redacted) => object(&mut [(
-                        super::REASONING_CONTENT,
-                        object(&mut [(super::REDACTED_CONTENT, Value::from(redacted.as_str()))]),
-                    )]),
-                    // Each citation is its own frame, written straight from its projection
-                    // (`write_citation_frame`), never as a tree.
-                    IrDelta::CitationsDelta(_) => return None,
-
-                    IrDelta::LogprobsDelta(_) => return None,
-                };
-                let index = if matches!(delta, IrDelta::InputJsonDelta(_)) {
-                    self.wire_index(*index)
-                } else {
-                    self.implicit_block_index(*index)
-                };
-                Some((
-                    ET_CONTENT_BLOCK_DELTA,
-                    object(&mut [
-                        (super::CONTENT_BLOCK_INDEX, Value::from(index as u64)),
-                        (keys::DELTA, payload),
-                    ]),
-                ))
-            }
-
-            IrStreamEvent::BlockStop { index } => {
-                if self.take_block_open(*index) {
-                    Some((
-                        ET_CONTENT_BLOCK_STOP,
-                        object(&mut [(
-                            super::CONTENT_BLOCK_INDEX,
-                            Value::from(self.wire_index(*index) as u64),
-                        )]),
-                    ))
-                } else {
-                    None
-                }
-            }
-
-            IrStreamEvent::MessageDelta {
-                stop_reason,
-                usage,
-                stop_sequence: _,
-                stop_detail,
-            } => match stop_reason {
-                Some(reason) => Some((
-                    ET_MESSAGE_STOP,
-                    object(&mut [(
-                        super::STOP_REASON,
-                        Value::from(stop_reason_reverse_detailed(*reason, stop_detail.as_ref())),
-                    )]),
-                )),
-                None => {
-                    let mut usage_obj = Map::new();
-                    usage_obj.put(
-                        super::INPUT_TOKENS_CAMEL,
-                        super::wire_count(usage, "input", usage.input_tokens),
-                    );
-                    usage_obj.put(
-                        super::OUTPUT_TOKENS_CAMEL,
-                        super::wire_count(usage, "output", usage.output_tokens),
-                    );
-
-                    usage_obj.put(
-                        super::TOTAL_TOKENS_CAMEL,
-                        super::wire_total(
-                            usage,
-                            &["input", "output", "cache_read", "cache_write"],
-                            converse_total_tokens(usage),
-                        ),
-                    );
-                    write_cache_usage(&mut usage_obj, usage);
-                    let mut metadata = Map::new();
-                    metadata.put(keys::USAGE, Value::from(usage_obj));
-                    if let Some(tier) = super::served_tier_member(usage) {
-                        metadata.put(super::SERVICE_TIER_CAMEL, tier);
-                    }
-                    Some((ET_METADATA, Value::from(metadata)))
-                }
-            },
-
-            IrStreamEvent::MessageStop => {
-                self.finish_stream();
-                None
-            }
-
-            IrStreamEvent::Error(err) => {
-                self.finish_stream();
-                let (exception_name, message) = bedrock_stream_exception_for(err);
-                Some((
-                    exception_name,
-                    object(&mut [(keys::MESSAGE, Value::from(message))]),
-                ))
-            }
-        }
-    }
-
     /// One citation of a `citation` delta as its own frame at the block's `contentBlockIndex`,
     /// written straight from the borrowed projection (the tree writer's key order); a citation with
     /// no populated member is dropped with the seam's warn.
@@ -806,7 +767,7 @@ impl BedrockWriter {
             );
 
             if !text_arr.is_empty() {
-                out.put(keys::SYSTEM, Value::from(text_arr));
+                out.insert(keys::SYSTEM.to_owned(), Value::from(text_arr));
             }
         }
 
@@ -1140,13 +1101,13 @@ impl BedrockWriter {
                 content_arr.push(object(&mut [(keys::TEXT, Value::from(""))]));
             }
             let mut msg_obj = Map::new();
-            msg_obj.put(keys::ROLE, Value::from(role_str));
-            msg_obj.put(keys::CONTENT, Value::from(content_arr));
+            msg_obj.insert(keys::ROLE.to_owned(), Value::from(role_str));
+            msg_obj.insert(keys::CONTENT.to_owned(), Value::from(content_arr));
             msgs_arr.push(Value::from(msg_obj));
         }
 
         if !msgs_arr.is_empty() {
-            out.put(keys::MESSAGES, Value::from(msgs_arr));
+            out.insert(keys::MESSAGES.to_owned(), Value::from(msgs_arr));
         }
 
         if req.reasoning.is_some() {
@@ -1163,13 +1124,19 @@ impl BedrockWriter {
             .extra
             .get(super::INFERENCE_CONFIG)
             .and_then(legacy::to_contract)
-            .and_then(crate::codec::json::into_object)
+            .and_then(into_object)
             .unwrap_or_default();
         if let Some(max_tokens) = req.max_tokens {
-            inference_config.put(super::MAX_TOKENS_CAMEL, Value::from(u64::from(max_tokens)));
+            inference_config.insert(
+                super::MAX_TOKENS_CAMEL.to_owned(),
+                Value::from(u64::from(max_tokens)),
+            );
         }
 
-        out.put(super::INFERENCE_CONFIG, Value::from(inference_config));
+        out.insert(
+            super::INFERENCE_CONFIG.to_owned(),
+            Value::from(inference_config),
+        );
         // The carry table writes into the shared serde map: it fills its own, which merges into `out` here
         // by path (a bridge at that boundary, #13 F4 deletes it).
         let mut carried = Default::default();
@@ -1196,7 +1163,7 @@ impl BedrockWriter {
             .extra
             .get(super::OUTPUT_CONFIG_CAMEL)
             .and_then(legacy::to_contract)
-            .and_then(crate::codec::json::into_object)
+            .and_then(into_object)
             .unwrap_or_default();
 
         if let Some(rf) = &req.response_format {
@@ -1230,14 +1197,17 @@ impl BedrockWriter {
             }
         }
         if !output_config.is_empty() {
-            out.put(super::OUTPUT_CONFIG_CAMEL, Value::from(output_config));
+            out.insert(
+                super::OUTPUT_CONFIG_CAMEL.to_owned(),
+                Value::from(output_config),
+            );
         }
 
         let mut tool_config = req
             .extra
             .get(keys::TOOL_CONFIG)
             .and_then(legacy::to_contract)
-            .and_then(crate::codec::json::into_object)
+            .and_then(into_object)
             .unwrap_or_default();
 
         let is_sent = |t: &&crate::codec::ir::IrTool| {
@@ -1253,22 +1223,25 @@ impl BedrockWriter {
             let mut tools_arr = busbar_plugin_sdk::json::Array::new();
             for tool in sent_tools {
                 let mut tool_spec = Map::new();
-                tool_spec.put(keys::NAME, Value::from(tool.name.as_str()));
+                tool_spec.insert(keys::NAME.to_owned(), Value::from(tool.name.as_str()));
 
                 if let Some(desc) = &tool.description {
-                    tool_spec.put(keys::DESCRIPTION, Value::from(desc.as_str()));
+                    tool_spec.insert(keys::DESCRIPTION.to_owned(), Value::from(desc.as_str()));
                 }
 
                 if let Some(strict) = tool.strict {
-                    tool_spec.put(keys::STRICT, Value::from(strict));
+                    tool_spec.insert(keys::STRICT.to_owned(), Value::from(strict));
                 }
 
                 let mut input_schema = Map::new();
-                input_schema.put(keys::JSON, tool.input_schema.to_tree());
-                tool_spec.put(super::INPUT_SCHEMA_CAMEL, Value::from(input_schema));
+                input_schema.insert(keys::JSON.to_owned(), tool.input_schema.to_tree());
+                tool_spec.insert(
+                    super::INPUT_SCHEMA_CAMEL.to_owned(),
+                    Value::from(input_schema),
+                );
 
                 let mut tool_obj = Map::new();
-                tool_obj.put(super::TOOL_SPEC, Value::from(tool_spec));
+                tool_obj.insert(super::TOOL_SPEC.to_owned(), Value::from(tool_spec));
                 tools_arr.push(Value::from(tool_obj));
 
                 if let Some(cc) = &tool.cache_control {
@@ -1276,7 +1249,7 @@ impl BedrockWriter {
                 }
             }
 
-            tool_config.put(keys::TOOLS, Value::from(tools_arr));
+            tool_config.insert(keys::TOOLS.to_owned(), Value::from(tools_arr));
         }
 
         tool_config.remove(super::TOOL_CHOICE_CAMEL);
@@ -1285,7 +1258,7 @@ impl BedrockWriter {
             if let Some(tc) = &req.tool_choice {
                 match write_bedrock_tool_choice(tc) {
                     Some(v) => {
-                        tool_config.put(super::TOOL_CHOICE_CAMEL, v);
+                        tool_config.insert(super::TOOL_CHOICE_CAMEL.to_owned(), v);
                     }
 
                     None => {
@@ -1310,7 +1283,7 @@ impl BedrockWriter {
         }
 
         if tool_config.get(keys::TOOLS).is_some() {
-            out.put(keys::TOOL_CONFIG, Value::from(tool_config));
+            out.insert(keys::TOOL_CONFIG.to_owned(), Value::from(tool_config));
         }
 
         if req.parallel_tool_calls.is_some() {
@@ -1327,7 +1300,7 @@ impl BedrockWriter {
             .extra
             .get(super::ADDITIONAL_MODEL_REQUEST_FIELDS)
             .and_then(legacy::to_contract)
-            .and_then(crate::codec::json::into_object)
+            .and_then(into_object)
             .unwrap_or_default();
         if let Some(top_k) = req.top_k {
             let key = if req.extra.get(TOP_K_CAMEL_SENTINEL).is_some() {
@@ -1335,11 +1308,11 @@ impl BedrockWriter {
             } else {
                 super::TOP_K
             };
-            additional_fields.put(key, Value::from(u64::from(top_k)));
+            additional_fields.insert(key.to_owned(), Value::from(u64::from(top_k)));
         }
         if !additional_fields.is_empty() {
-            out.put(
-                super::ADDITIONAL_MODEL_REQUEST_FIELDS,
+            out.insert(
+                super::ADDITIONAL_MODEL_REQUEST_FIELDS.to_owned(),
                 Value::from(additional_fields),
             );
         }
@@ -1350,7 +1323,7 @@ impl BedrockWriter {
             .filter(|_| !req.extra.get(super::FIELD_REQUEST_METADATA).is_some())
         {
             if let Some(m) = super::write_bedrock_request_metadata(pairs) {
-                out.put(super::FIELD_REQUEST_METADATA, m);
+                out.insert(super::FIELD_REQUEST_METADATA.to_owned(), m);
             }
         }
 
@@ -1392,13 +1365,20 @@ impl BedrockWriter {
             if key == TOP_K_CAMEL_SENTINEL {
                 continue;
             }
-            out.put(key, legacy::to_contract(value).unwrap_or_default());
+            out.insert(key.clone(), legacy::to_contract(value).unwrap_or_default());
         }
 
         (
             Value::from(out),
             dropped_nonempty_turn && !wrote_nonempty_turn,
         )
+    }
+}
+
+fn into_object(value: Value) -> Option<Map> {
+    match value {
+        Value::Object(map) => Some(map),
+        _ => None,
     }
 }
 
@@ -1414,7 +1394,7 @@ fn merge_member(out: &mut Map, key: &str, value: Value) {
             }
         }
         _ => {
-            out.put(key, value);
+            out.insert(key.to_owned(), value);
         }
     }
 }
