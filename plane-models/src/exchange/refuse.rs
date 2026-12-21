@@ -28,7 +28,9 @@ pub fn write_agnostic_envelope_into(out: &mut Vec<u8>, kind: &str, message: &str
     if let Some(mut err) = root.obj("error") {
         err.str("message", message);
         err.str("type", kind);
+        err.close();
     }
+    root.close();
 }
 
 /// RENDER one refusal in `envelope`'s dialect (empty or unknown: the agnostic envelope).
@@ -133,7 +135,9 @@ pub(crate) fn openai_model_error(model: &str) -> Rendered {
             err.str("message", &message);
             err.str("param", "model");
             err.str("type", ERR_TYPE_INVALID_REQUEST);
+            err.close();
         }
+        root.close();
     }
     Rendered {
         status: 404,
