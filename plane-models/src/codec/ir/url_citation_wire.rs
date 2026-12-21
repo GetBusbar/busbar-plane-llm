@@ -8,6 +8,31 @@
 use crate::codec::wire::{DynJson, Json};
 use std::borrow::Cow;
 
+/// Write Responses `url_citation` annotations (flat `UrlCitationBody`) onto `list` in member name
+/// order, with no tree built.
+pub fn write_url_annotations(
+    list: &mut crate::codec::wire::Arr<'_>,
+    text: &str,
+    base: usize,
+    citations: &[crate::codec::ir::IrCitation],
+) {
+    for c in citations {
+        let Some(url) = c.url.as_deref().filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let Some((start, end)) = citation_span(text, base, c) else {
+            continue;
+        };
+        let mut entry = list.obj();
+        entry.i64("end_index", end);
+        entry.i64("start_index", start);
+        entry.str("title", citation_title(c, url));
+        entry.str("type", "url_citation");
+        entry.str("url", url);
+        entry.close();
+    }
+}
+
 /// Build a Responses `annotations` array from the IR citations annotating a span of assistant text
 /// (the flat `UrlCitationBody`).
 pub fn url_annotations(

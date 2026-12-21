@@ -129,26 +129,21 @@ pub fn context_length_prose_scan(text: &str) -> bool {
         || (text.contains("exceeds") && (text.contains("context") || text.contains("token limit")))
 }
 
+/// Map an OpenAI-family error `type` to its canonical `code` string, or `None` when the wire
+/// `code` is `null`.
+pub fn bearer_error_code_str(error_type: &str) -> Option<&'static str> {
+    match error_type {
+        ERR_TYPE_AUTHENTICATION => Some(CODE_INVALID_API_KEY),
+        ERR_TYPE_INSUFFICIENT_QUOTA => Some(ERR_TYPE_INSUFFICIENT_QUOTA),
+        _ => None,
+    }
+}
+
 /// Map an OpenAI-family error `type` to its canonical `code`, shared by the Chat and `/v1/responses`
 pub fn bearer_error_code(error_type: &str) -> serde_json::Value {
-    // TODO(cold): an error body names its canonical OpenAI code.
-    match error_type {
-        ERR_TYPE_AUTHENTICATION => serde_json::Value::String(CODE_INVALID_API_KEY.to_string()),
-
-        ERR_TYPE_INSUFFICIENT_QUOTA => {
-            serde_json::Value::String(ERR_TYPE_INSUFFICIENT_QUOTA.to_string())
-        }
-        ERR_TYPE_INVALID_REQUEST
-        | ERR_TYPE_PERMISSION
-        | ERR_TYPE_NOT_FOUND
-        | ERR_TYPE_RATE_LIMIT
-        | ERR_TYPE_SERVER_ERROR
-        | ERR_TYPE_API_ERROR => serde_json::Value::Null,
-        other => {
-            let _ = other;
-            serde_json::Value::Null
-        }
-    }
+    bearer_error_code_str(error_type).map_or(serde_json::Value::Null, |s| {
+        serde_json::Value::String(s.to_string())
+    })
 }
 
 /// The OpenAI-style SSE terminator sentinel (`data: [DONE]`). The bare token is matched by the
