@@ -74,36 +74,6 @@ pub(super) fn reasoning_kind(item: Raw<'_>) -> Option<crate::codec::ir::IrThinki
     }
 }
 
-/// IR-17 writer half: the `content` / `summary` members of a written `reasoning` item, in key order. A
-/// `Summary` fills `summary[]` alone; everything else is full reasoning: `content[]` with an empty
-/// `summary[]`.
-pub(super) fn write_reasoning_text(
-    text: &str,
-    kind: Option<crate::codec::ir::IrThinkingKind>,
-    obj: &mut Obj<'_, '_>,
-) {
-    if kind == Some(crate::codec::ir::IrThinkingKind::Summary) {
-        if let Some(mut summary) = obj.arr(SUMMARY) {
-            let mut part = summary.obj();
-            part.str(keys::TEXT, text);
-            part.str(keys::TYPE, SUMMARY_TEXT);
-            part.close();
-            summary.close();
-        }
-    } else {
-        if let Some(mut content) = obj.arr(keys::CONTENT) {
-            let mut part = content.obj();
-            part.str(keys::TEXT, text);
-            part.str(keys::TYPE, CONTENT_TYPE_REASONING_TEXT);
-            part.close();
-            content.close();
-        }
-        if let Some(summary) = obj.arr(SUMMARY) {
-            summary.close();
-        }
-    }
-}
-
 /// IR-18 (RSP-13). Whether a thinking signature may be written as `encrypted_content`: only a blob
 /// OpenAI minted (or of unknown origin, the pre-slot behaviour).
 pub(super) fn own_signature(origin: Option<crate::codec::ir::IrSignatureOrigin>) -> bool {

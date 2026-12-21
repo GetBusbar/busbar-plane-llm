@@ -35,6 +35,7 @@ pub fn write_url_annotations(
 
 /// Build a Responses `annotations` array from the IR citations annotating a span of assistant text
 /// (the flat `UrlCitationBody`).
+#[cfg(test)]
 pub fn url_annotations(
     text: &str,
     base: usize,

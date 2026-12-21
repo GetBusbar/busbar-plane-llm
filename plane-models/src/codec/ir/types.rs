@@ -972,27 +972,7 @@ impl IrResponseFormat {
 
     /// Inverse of [`Self::from_json_schema_members`]. OpenAI requires `name`, so one is synthesized
     /// when the source had none.
-    pub fn write_json_schema_members(
-        &self,
-        schema: &Value,
-        out: &mut serde_json::Map<String, Value>,
-    ) {
-        use crate::codec::keys;
-        let name = self.name.as_deref().unwrap_or(keys::RESPONSE);
-        out.insert(keys::NAME.to_string(), serde_json::Value::from(name));
-        out.insert(keys::SCHEMA.to_string(), schema.clone());
-        if let Some(s) = self.strict {
-            out.insert(keys::STRICT.to_string(), serde_json::Value::from(s));
-        }
-        if let Some(d) = &self.description {
-            out.insert(
-                keys::DESCRIPTION.to_string(),
-                serde_json::Value::from(d.as_str()),
-            );
-        }
-    }
-
-    /// [`Self::write_json_schema_members`] as bytes, in key order, onto `out` (the schema as the IR
+    /// [`Self::write_json_schema_members_into`] as bytes, in key order, onto `out` (the schema as the IR
     /// holds it, lexemes kept).
     pub fn write_json_schema_members_into(
         &self,

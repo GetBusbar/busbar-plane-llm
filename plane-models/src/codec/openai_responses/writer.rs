@@ -1,6 +1,6 @@
 use super::*;
 use crate::codec::json::object;
-use crate::codec::wire::{Arr, Obj};
+use crate::codec::wire::{Arr, Clash, Obj};
 
 impl ProtocolWriter for ResponsesWriter {
     fn upstream_path(&self) -> &str {
@@ -159,13 +159,18 @@ impl ProtocolWriter for ResponsesWriter {
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         req: &crate::codec::ir::IrRequest,
-        model: &str,
+        _model: &str,
         caps: &crate::codec::egress_prep::LaneCaps,
     ) -> serde_json::Value {
-        match self.request_tree(host, req, model, caps) {
-            Ok(tree) => legacy::from_contract(&tree).unwrap_or_default(),
-            Err(_) => self.encoding_failure(host),
+        let mut bytes = Vec::new();
+        if self
+            .write_request_bytes(host, req, caps, None, &mut bytes)
+            .is_err()
+        {
+            bytes.clear();
+            self.encoding_failure_into(host, &mut bytes);
         }
+        legacy::parse(&bytes).unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -173,11 +178,12 @@ impl ProtocolWriter for ResponsesWriter {
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         req: &crate::codec::ir::IrRequest,
-        model: &str,
+        _model: &str,
         caps: &crate::codec::egress_prep::LaneCaps,
     ) -> Result<serde_json::Value, IrError> {
-        self.request_tree(host, req, model, caps)
-            .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
+        let mut bytes = Vec::new();
+        self.write_request_bytes(host, req, caps, None, &mut bytes)?;
+        Ok(legacy::parse(&bytes).unwrap_or_default())
     }
 
     #[cfg(test)]
@@ -185,11 +191,12 @@ impl ProtocolWriter for ResponsesWriter {
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         req: &crate::codec::ir::IrRequest,
-        model: &str,
+        _model: &str,
         caps: &crate::codec::egress_prep::LaneCaps,
     ) -> Result<Option<Value>, IrError> {
-        self.request_tree(host, req, model, caps)
-            .map(crate::codec::json::to_contract)
+        let mut bytes = Vec::new();
+        self.write_request_bytes(host, req, caps, None, &mut bytes)?;
+        Ok(crate::codec::json::parse::<Value>(&bytes).ok())
     }
 
     #[cfg(test)]
@@ -294,12 +301,19 @@ impl ProtocolWriter for ResponsesWriter {
         lane: &EgressLane<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), WriteRefusal> {
-        let tree = self
-            .request_tree(host, req, lane.model, lane.caps)
-            .map_err(WriteRefusal::Ir)?;
-        let mut tree = crate::codec::json::to_contract(tree).ok_or(WriteRefusal::Unencodable)?;
-        shape_request_tree(&mut tree, lane);
-        write_document(out, &tree)
+        let mark = out.len();
+        if let Err(err) = self.write_request_bytes(host, req, lane.caps, Some(lane), out) {
+            out.truncate(mark);
+            return Err(WriteRefusal::Ir(err));
+        }
+        if busbar_plugin_sdk::spans::exceeds_max_depth(
+            &out[mark..],
+            crate::codec::json::MAX_JSON_DEPTH,
+        ) {
+            out.truncate(mark);
+            return Err(WriteRefusal::Unencodable);
+        }
+        Ok(())
     }
 
     fn write_response_into(
@@ -390,21 +404,18 @@ impl ProtocolWriter for ResponsesWriter {
 }
 
 impl ResponsesWriter {
-    /// The request body written as the plane's tree.
-    fn request_tree(
+    /// Write the `/v1/responses` request body straight into `out` in sorted key order, with no
+    /// intermediate DOM tree.
+    fn write_request_bytes(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         req: &crate::codec::ir::IrRequest,
-        _model: &str,
         caps: &crate::codec::egress_prep::LaneCaps,
-    ) -> Result<Value, IrError> {
-        let mut out = Map::new();
-        let mut input_arr: Vec<Value> = Vec::new();
-
+        lane: Option<&EgressLane<'_>>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IrError> {
+        let mut instructions = String::new();
         if !req.system.is_empty() {
-            // The text blocks joined by "\n", written straight into the one String the wire value
-            // owns (no per-block copies, no intermediate Vec).
-            let mut instructions = String::new();
             let mut first = true;
             for (block_index, block) in req.system.iter().enumerate() {
                 let _block_origin =
@@ -417,352 +428,369 @@ impl ResponsesWriter {
                     instructions.push_str(text);
                 }
             }
-
-            if !instructions.is_empty() {
-                if req.system_role == Some(crate::codec::ir::IrSystemRole::Developer) {
-                    input_arr.push(object(&mut [
-                        (
-                            keys::ROLE,
-                            Value::from(crate::codec::ir::IrSystemRole::Developer.as_str()),
-                        ),
-                        (keys::CONTENT, Value::from(instructions.as_str())),
-                    ]));
-                } else {
-                    out.insert(
-                        keys::INSTRUCTIONS.to_owned(),
-                        Value::from(instructions.as_str()),
-                    );
-                }
-            }
         }
+        let dev_instructions = !instructions.is_empty()
+            && req.system_role == Some(crate::codec::ir::IrSystemRole::Developer);
 
-        for (message_index, msg) in req.messages.iter().enumerate() {
-            let message_origins = req
-                .block_origins
-                .messages
-                .get(message_index)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+        let mut input_buf = Vec::new();
+        let mut input_empty = true;
+        {
+            let mut input_arr = Arr::open(&mut input_buf);
 
-            match msg.role {
-                crate::codec::ir::IrRole::User | crate::codec::ir::IrRole::Assistant => {
-                    let role_str = if msg.role == crate::codec::ir::IrRole::User {
-                        keys::USER
-                    } else {
-                        keys::ASSISTANT
-                    };
+            if dev_instructions {
+                let mut item = input_arr.obj();
+                item.str(keys::CONTENT, &instructions);
+                item.str(
+                    keys::ROLE,
+                    crate::codec::ir::IrSystemRole::Developer.as_str(),
+                );
+                item.close();
+                input_empty = false;
+            }
 
-                    let mut content_arr: Vec<Value> = Vec::new();
+            for (message_index, msg) in req.messages.iter().enumerate() {
+                let message_origins = req
+                    .block_origins
+                    .messages
+                    .get(message_index)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
 
-                    let mut assistant_output = false;
-                    let flush_content = |content: &mut Vec<Value>,
-                                         input: &mut Vec<Value>,
-                                         output|
-                     -> Result<(), IrError> {
-                        if !content.is_empty() {
-                            let parts = std::mem::take(content);
-                            let item = if output {
+                match msg.role {
+                    crate::codec::ir::IrRole::User | crate::codec::ir::IrRole::Assistant => {
+                        let role_str = if msg.role == crate::codec::ir::IrRole::User {
+                            keys::USER
+                        } else {
+                            keys::ASSISTANT
+                        };
+
+                        let mut parts_buf: Vec<Vec<u8>> = Vec::new();
+                        let mut assistant_output = false;
+
+                        let flush_content = |parts: &mut Vec<Vec<u8>>,
+                                             input_arr: &mut Arr<'_>,
+                                             input_empty: &mut bool,
+                                             output: bool|
+                         -> Result<(), IrError> {
+                            if parts.is_empty() {
+                                return Ok(());
+                            }
+                            if output {
                                 let id = synthesize_item_id(host, ITEM_ID_PREFIX_MSG)?;
-                                object(&mut [
-                                    (keys::TYPE, Value::from(ITEM_TYPE_MESSAGE)),
-                                    (keys::ID, Value::from(id.as_str())),
-                                    (keys::ROLE, Value::from(keys::ASSISTANT)),
-                                    (keys::STATUS, Value::from(STATUS_COMPLETED)),
-                                    (keys::CONTENT, Value::from(parts)),
-                                ])
+                                let mut item = input_arr.obj();
+                                if let Some(mut content) = item.arr(keys::CONTENT) {
+                                    for part in parts.drain(..) {
+                                        content.item().extend_from_slice(&part);
+                                    }
+                                    content.close();
+                                }
+                                item.str(keys::ID, &id);
+                                item.str(keys::ROLE, keys::ASSISTANT);
+                                item.str(keys::STATUS, STATUS_COMPLETED);
+                                item.str(keys::TYPE, ITEM_TYPE_MESSAGE);
+                                item.close();
                             } else {
-                                object(&mut [
-                                    (keys::ROLE, Value::from(role_str)),
-                                    (keys::CONTENT, Value::from(parts)),
-                                ])
-                            };
-                            input.push(item);
-                        }
-                        Ok(())
-                    };
-                    for (block_index, block) in msg.content.iter().enumerate() {
-                        let origin = message_origins.get(block_index);
-                        let _block_scope = crate::codec::drops::block_scope(origin);
+                                let mut item = input_arr.obj();
+                                if let Some(mut content) = item.arr(keys::CONTENT) {
+                                    for part in parts.drain(..) {
+                                        content.item().extend_from_slice(&part);
+                                    }
+                                    content.close();
+                                }
+                                item.str(keys::ROLE, role_str);
+                                item.close();
+                            }
+                            *input_empty = false;
+                            Ok(())
+                        };
 
-                        let (is_output, part) = match block {
-                            crate::codec::ir::IrBlock::Text {
-                                text,
-                                refusal: true,
-                                ..
-                            } if role_str == keys::ASSISTANT => (
-                                true,
-                                object(&mut [
-                                    (keys::TYPE, Value::from(keys::REFUSAL)),
-                                    (keys::REFUSAL, Value::from(text.as_str())),
-                                ]),
-                            ),
-                            crate::codec::ir::IrBlock::Text {
-                                text, citations, ..
-                            } if role_str == keys::ASSISTANT => {
-                                let mut annotations =
-                                    super::wire_url_annotations(text, 0, citations);
-                                annotations.extend(super::file_annotations(citations));
-                                (
-                                    true,
-                                    object(&mut [
-                                        (keys::TYPE, Value::from(CONTENT_TYPE_OUTPUT_TEXT)),
-                                        (keys::TEXT, Value::from(text.as_str())),
-                                        (keys::ANNOTATIONS, Value::from(annotations)),
-                                        (keys::LOGPROBS, Value::Array(Vec::new())),
-                                    ]),
-                                )
-                            }
-                            crate::codec::ir::IrBlock::Text { text, .. } => (
-                                false,
-                                object(&mut [
-                                    (keys::TYPE, Value::from(CONTENT_TYPE_INPUT_TEXT)),
-                                    (keys::TEXT, Value::from(text.as_str())),
-                                ]),
-                            ),
-                            crate::codec::ir::IrBlock::Image { source, detail, .. } => {
-                                let Some(part) = input_image_part(source, *detail) else {
+                        for (block_index, block) in msg.content.iter().enumerate() {
+                            let origin = message_origins.get(block_index);
+                            let _block_scope = crate::codec::drops::block_scope(origin);
+
+                            let mut part_bytes = Vec::new();
+                            let is_output = match block {
+                                crate::codec::ir::IrBlock::Text {
+                                    text,
+                                    refusal: true,
+                                    ..
+                                } if role_str == keys::ASSISTANT => {
+                                    let mut p = Obj::open(&mut part_bytes);
+                                    p.str(keys::REFUSAL, text);
+                                    p.str(keys::TYPE, keys::REFUSAL);
+                                    p.close();
+                                    true
+                                }
+                                crate::codec::ir::IrBlock::Text {
+                                    text, citations, ..
+                                } if role_str == keys::ASSISTANT => {
+                                    let mut p = Obj::open(&mut part_bytes);
+                                    if let Some(mut anns) = p.arr(keys::ANNOTATIONS) {
+                                        crate::codec::url_citation_wire::write_url_annotations(
+                                            &mut anns, text, 0, citations,
+                                        );
+                                        super::write_file_annotations(&mut anns, citations);
+                                        anns.close();
+                                    }
+                                    if let Some(lps) = p.arr(keys::LOGPROBS) {
+                                        lps.close();
+                                    }
+                                    p.str(keys::TEXT, text);
+                                    p.str(keys::TYPE, CONTENT_TYPE_OUTPUT_TEXT);
+                                    p.close();
+                                    true
+                                }
+                                crate::codec::ir::IrBlock::Text { text, .. } => {
+                                    let mut p = Obj::open(&mut part_bytes);
+                                    p.str(keys::TEXT, text);
+                                    p.str(keys::TYPE, CONTENT_TYPE_INPUT_TEXT);
+                                    p.close();
+                                    false
+                                }
+                                crate::codec::ir::IrBlock::Image { source, detail, .. } => {
+                                    if !write_input_image_part_into(
+                                        source,
+                                        *detail,
+                                        &mut part_bytes,
+                                    ) {
+                                        continue;
+                                    }
+                                    false
+                                }
+                                crate::codec::ir::IrBlock::Media {
+                                    kind, source, name, ..
+                                } => {
+                                    if !write_input_file_part_into(
+                                        *kind,
+                                        source,
+                                        name.as_deref(),
+                                        origin,
+                                        &mut part_bytes,
+                                    ) {
+                                        continue;
+                                    }
+                                    false
+                                }
+                                crate::codec::ir::IrBlock::Json(_)
+                                | crate::codec::ir::IrBlock::HostedToolRecord { .. } => continue,
+                                crate::codec::ir::IrBlock::ToolUse {
+                                    id, name, input, ..
+                                } => {
+                                    flush_content(
+                                        &mut parts_buf,
+                                        &mut input_arr,
+                                        &mut input_empty,
+                                        assistant_output,
+                                    )?;
+                                    let mut item = input_arr.obj();
+                                    crate::codec::dialect::write_tool_arguments(
+                                        &mut item,
+                                        keys::ARGUMENTS,
+                                        input,
+                                    );
+                                    item.str(CALL_ID, id);
+                                    item.str(keys::NAME, name);
+                                    item.str(keys::TYPE, ITEM_TYPE_FUNCTION_CALL);
+                                    item.close();
+                                    input_empty = false;
                                     continue;
-                                };
-                                (false, part)
-                            }
-                            crate::codec::ir::IrBlock::Media {
-                                kind, source, name, ..
-                            } => {
-                                let Some(part) =
-                                    input_file_part(*kind, source, name.as_deref(), origin)
-                                else {
+                                }
+                                crate::codec::ir::IrBlock::ToolResult {
+                                    tool_use_id,
+                                    content,
+                                    is_error,
+                                    ..
+                                } => {
+                                    flush_content(
+                                        &mut parts_buf,
+                                        &mut input_arr,
+                                        &mut input_empty,
+                                        assistant_output,
+                                    )?;
+                                    write_function_call_output_item_into(
+                                        tool_use_id,
+                                        content,
+                                        *is_error,
+                                        origin,
+                                        input_arr.item(),
+                                    );
+                                    input_empty = false;
                                     continue;
-                                };
-                                (false, part)
+                                }
+                                crate::codec::ir::IrBlock::Thinking {
+                                    text,
+                                    signature,
+                                    redacted,
+                                    kind,
+                                    signature_origin,
+                                    ..
+                                } if !*redacted
+                                    && msg.role == crate::codec::ir::IrRole::Assistant =>
+                                {
+                                    let emit_sig = signature
+                                        .as_deref()
+                                        .filter(|_| super::slots::own_signature(*signature_origin));
+                                    if signature.is_some() && emit_sig.is_none() {
+                                        crate::codec::drops::writer_drop!(
+                                            crate::codec::drops::THINKING,
+                                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                            [origin = ?signature_origin, ],
+                                            "dropping a foreign reasoning signature on Responses egress: \
+                                             `encrypted_content` accepts only an OpenAI-minted blob"
+                                        );
+                                    }
+
+                                    if !text.is_empty() || emit_sig.is_some() {
+                                        let id = synthesize_item_id(host, ITEM_ID_PREFIX_RS)?;
+                                        flush_content(
+                                            &mut parts_buf,
+                                            &mut input_arr,
+                                            &mut input_empty,
+                                            assistant_output,
+                                        )?;
+                                        write_reasoning_item_into(
+                                            input_arr.item(),
+                                            &id,
+                                            text,
+                                            *kind,
+                                            emit_sig,
+                                        );
+                                        input_empty = false;
+                                    }
+                                    continue;
+                                }
+                                crate::codec::ir::IrBlock::Thinking { redacted, .. }
+                                    if !*redacted =>
+                                {
+                                    crate::codec::drops::writer_drop!(
+                                        crate::codec::drops::THINKING,
+                                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                        [],
+                                        "dropping non-Assistant Thinking block on Responses egress: a \
+                                         `reasoning` input item asserts it is the model's own prior \
+                                         reasoning, which only an Assistant-role message can carry"
+                                    );
+                                    continue;
+                                }
+                                crate::codec::ir::IrBlock::Thinking { .. } => continue,
+                            };
+
+                            if assistant_output != is_output {
+                                flush_content(
+                                    &mut parts_buf,
+                                    &mut input_arr,
+                                    &mut input_empty,
+                                    assistant_output,
+                                )?;
+                                assistant_output = is_output;
                             }
-                            crate::codec::ir::IrBlock::Json(_)
-                            | crate::codec::ir::IrBlock::HostedToolRecord { .. } => continue,
-                            crate::codec::ir::IrBlock::ToolUse {
-                                id, name, input, ..
-                            } => {
-                                flush_content(&mut content_arr, &mut input_arr, assistant_output)?;
-                                input_arr.push(function_call_item(None, id, name, input));
-                                continue;
-                            }
-                            crate::codec::ir::IrBlock::ToolResult {
+                            parts_buf.push(part_bytes);
+                        }
+
+                        flush_content(
+                            &mut parts_buf,
+                            &mut input_arr,
+                            &mut input_empty,
+                            assistant_output,
+                        )?;
+                    }
+
+                    crate::codec::ir::IrRole::Tool => {
+                        for (block_index, block) in msg.content.iter().enumerate() {
+                            let origin = message_origins.get(block_index);
+                            let _block_scope = crate::codec::drops::block_scope(origin);
+
+                            if let crate::codec::ir::IrBlock::ToolResult {
                                 tool_use_id,
                                 content,
                                 is_error,
                                 ..
-                            } => {
-                                flush_content(&mut content_arr, &mut input_arr, assistant_output)?;
-                                input_arr.push(function_call_output_item(
+                            } = block
+                            {
+                                write_function_call_output_item_into(
                                     tool_use_id,
                                     content,
                                     *is_error,
                                     origin,
-                                ));
-                                continue;
-                            }
-
-                            crate::codec::ir::IrBlock::Thinking {
-                                text,
-                                signature,
-                                redacted,
-                                kind,
-                                signature_origin,
-                                ..
-                            } if !*redacted && msg.role == crate::codec::ir::IrRole::Assistant => {
-                                let emit_sig = signature
-                                    .as_deref()
-                                    .filter(|_| super::slots::own_signature(*signature_origin));
-                                if signature.is_some() && emit_sig.is_none() {
-                                    crate::codec::drops::writer_drop!(
-                                        crate::codec::drops::THINKING,
-                                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                        [origin = ?signature_origin, ],
-                                        "dropping a foreign reasoning signature on Responses egress: \
-                                         `encrypted_content` accepts only an OpenAI-minted blob");
-                                }
-
-                                if !text.is_empty() || emit_sig.is_some() {
-                                    let mut item = Map::new();
-                                    let id = synthesize_item_id(host, ITEM_ID_PREFIX_RS)?;
-                                    item.insert(
-                                        keys::TYPE.to_owned(),
-                                        Value::from(ITEM_TYPE_REASONING),
-                                    );
-                                    item.insert(keys::ID.to_owned(), Value::from(id.as_str()));
-
-                                    super::write_reasoning_text_tree(&mut item, text, *kind);
-                                    if let Some(sig) = emit_sig {
-                                        item.insert(ENCRYPTED_CONTENT.to_owned(), Value::from(sig));
-                                    }
-                                    flush_content(
-                                        &mut content_arr,
-                                        &mut input_arr,
-                                        assistant_output,
-                                    )?;
-                                    input_arr.push(Value::from(item));
-                                }
-                                continue;
-                            }
-
-                            crate::codec::ir::IrBlock::Thinking { redacted, .. } if !*redacted => {
-                                crate::codec::drops::writer_drop!(
-                                    crate::codec::drops::THINKING,
-                                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                    [],
-                                    "dropping non-Assistant Thinking block on Responses egress: a \
-                                     `reasoning` input item asserts it is the model's own prior \
-                                     reasoning, which only an Assistant-role message can carry"
+                                    input_arr.item(),
                                 );
-                                continue;
+                                input_empty = false;
                             }
-
-                            crate::codec::ir::IrBlock::Thinking { .. } => continue,
-                        };
-                        if assistant_output != is_output {
-                            flush_content(&mut content_arr, &mut input_arr, assistant_output)?;
-                            assistant_output = is_output;
-                        }
-                        content_arr.push(part);
-                    }
-
-                    flush_content(&mut content_arr, &mut input_arr, assistant_output)?;
-                }
-
-                crate::codec::ir::IrRole::Tool => {
-                    for (block_index, block) in msg.content.iter().enumerate() {
-                        let origin = message_origins.get(block_index);
-                        let _block_scope = crate::codec::drops::block_scope(origin);
-
-                        if let crate::codec::ir::IrBlock::ToolResult {
-                            tool_use_id,
-                            content,
-                            is_error,
-                            ..
-                        } = block
-                        {
-                            input_arr.push(function_call_output_item(
-                                tool_use_id,
-                                content,
-                                *is_error,
-                                origin,
-                            ));
                         }
                     }
+
+                    crate::codec::ir::IrRole::System => {}
                 }
-
-                crate::codec::ir::IrRole::System => {}
             }
+            input_arr.close();
         }
 
-        if !input_arr.is_empty() {
-            out.insert(keys::INPUT.to_owned(), Value::from(input_arr));
+        let mut tools_buf = Vec::new();
+        let has_tools;
+        {
+            let mut tools_arr = Arr::open(&mut tools_buf);
+            let mut count = 0usize;
+            for tool in &req.tools {
+                if let Some(hosted) = tool.hosted.as_ref().map(crate::codec::ir::IrJson::tree) {
+                    crate::codec::json::write_into(tools_arr.item(), hosted);
+                    count += 1;
+                    continue;
+                }
+                let mut tool_obj = tools_arr.obj();
+                if let Some(desc) = &tool.description {
+                    tool_obj.str(keys::DESCRIPTION, desc);
+                }
+                tool_obj.str(keys::NAME, &tool.name);
+                if !tool.input_schema.is_null() {
+                    tool_obj.canon(keys::PARAMETERS, tool.input_schema.canon());
+                } else if let Some(p) = tool_obj.obj(keys::PARAMETERS) {
+                    p.close();
+                }
+                match tool.strict {
+                    Some(b) => tool_obj.bool(keys::STRICT, b),
+                    None => tool_obj.null(keys::STRICT),
+                }
+                tool_obj.str(keys::TYPE, keys::FUNCTION);
+                tool_obj.close();
+                count += 1;
+            }
+            for hosted in &req.hosted_tools {
+                if super::slots::write_hosted_tool(hosted, &mut tools_arr) {
+                    count += 1;
+                }
+            }
+            tools_arr.close();
+            has_tools = count > 0;
         }
 
-        // Function tools then hosted tools, written into the one array the wire value owns; there
-        // are tools exactly when that array is non-empty.
-        let mut tools_arr: Vec<Value> = Vec::new();
-        for tool in &req.tools {
-            if let Some(hosted) = tool.hosted.as_ref().map(crate::codec::ir::IrJson::tree) {
-                tools_arr.extend(legacy::to_contract(hosted));
-                continue;
-            }
-            let mut tool_obj = Map::new();
-            tool_obj.insert(keys::TYPE.to_owned(), Value::from(keys::FUNCTION));
-            tool_obj.insert(keys::NAME.to_owned(), Value::from(tool.name.as_str()));
-
-            if let Some(desc) = &tool.description {
-                tool_obj.insert(keys::DESCRIPTION.to_owned(), Value::from(desc.as_str()));
-            }
-
-            let params = if !tool.input_schema.is_null() {
-                tool.input_schema.to_tree()
-            } else {
-                Value::Object(Map::new())
-            };
-            tool_obj.insert(keys::PARAMETERS.to_owned(), params);
-
-            // CreateResponse's FunctionTool requires `strict` (a boolean or null): a tool whose
-            // caller stated no strictness is written `null`, the far end's own default.
-            tool_obj.insert(
-                keys::STRICT.to_owned(),
-                tool.strict.map_or(Value::Null, Value::from),
+        if req.allowed_tools.is_some() && !has_tools {
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::TOOL_CHOICE,
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [],
+                "dropping allowed_tools tool_choice on Responses egress: tool_choice is only \
+                 allowed when tools are specified"
             );
-
-            tools_arr.push(Value::from(tool_obj));
-        }
-        tools_arr.extend(
-            req.hosted_tools
-                .iter()
-                .filter_map(super::write_hosted_tool_tree),
-        );
-        let has_tools = !tools_arr.is_empty();
-        if has_tools {
-            out.insert(keys::TOOLS.to_owned(), Value::from(tools_arr));
-        }
-
-        if let Some(names) = &req.allowed_tools {
-            if !has_tools {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::TOOL_CHOICE,
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [],
-                    "dropping allowed_tools tool_choice on Responses egress: tool_choice is only \
-                     allowed when tools are specified"
-                );
-            } else {
-                out.insert(
-                    keys::TOOL_CHOICE.to_owned(),
-                    super::write_allowed_tools_tree(names, req.tool_choice.as_ref()),
-                );
-            }
-        } else if let Some(tc) = &req.tool_choice {
-            if !has_tools {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::TOOL_CHOICE,
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [],
-                    "dropping tool_choice on Responses egress: tool_choice is only allowed when \
-                     tools are specified (likely because the hosted tools that carried it were \
-                     stripped on the cross-protocol seam)"
-                );
-            } else {
-                out.insert(
-                    keys::TOOL_CHOICE.to_owned(),
-                    write_responses_tool_choice(tc),
-                );
-            }
-        }
-
-        if let Some(parallel) = req.parallel_tool_calls {
-            if !has_tools {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::PARALLEL_TOOL_CALLS,
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [],
-                    "dropping parallel_tool_calls on Responses egress: it has no accompanying \
-                     tools (likely because the hosted tools that carried it were stripped on the \
-                     cross-protocol seam), so the backend's default parallelism applies"
-                );
-            } else {
-                out.insert(keys::PARALLEL_TOOL_CALLS.to_owned(), Value::from(parallel));
-            }
-        }
-
-        if let Some(max_tokens) = req.max_tokens {
-            out.insert(
-                INCOMPLETE_REASON_MAX_OUTPUT.to_owned(),
-                Value::from(u64::from(max_tokens)),
+        } else if req.allowed_tools.is_none() && req.tool_choice.is_some() && !has_tools {
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::TOOL_CHOICE,
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [],
+                "dropping tool_choice on Responses egress: tool_choice is only allowed when \
+                 tools are specified (likely because the hosted tools that carried it were \
+                 stripped on the cross-protocol seam)"
             );
         }
 
-        if let Some(top_logprobs) = req.top_logprobs {
-            out.insert(
-                keys::TOP_LOGPROBS.to_owned(),
-                Value::from(u64::from(top_logprobs)),
+        if req.parallel_tool_calls.is_some() && !has_tools {
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::PARALLEL_TOOL_CALLS,
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [],
+                "dropping parallel_tool_calls on Responses egress: it has no accompanying \
+                 tools (likely because the hosted tools that carried it were stripped on the \
+                 cross-protocol seam), so the backend's default parallelism applies"
             );
-        }
-
-        if let Some(user) = &req.user {
-            out.insert(keys::USER.to_owned(), Value::from(user.as_str()));
         }
 
         if crate::codec::carry::Slot::OutputModalities.carried(req) {
@@ -777,43 +805,12 @@ impl ResponsesWriter {
 
         crate::codec::carry::warn_drops(super::map::REQUEST, super::map::CONTROLS, None, req);
 
-        if let Some(rf) = &req.response_format {
-            let format = write_text_format(rf);
-
-            let mut text_obj = req
-                .extra
-                .get(keys::TEXT)
-                .and_then(legacy::to_contract)
-                .filter(|t| t.is_object())
-                .unwrap_or_else(|| Value::Object(Map::new()));
-            text_obj[keys::FORMAT] = format;
-            out.insert(keys::TEXT.to_owned(), text_obj);
-        }
-
-        // The carry table writes into the shared serde map: it fills its own, which joins `out` here
-        // (a bridge at that boundary, #13 F4 deletes it).
-        let mut carried = Default::default();
-        crate::codec::carry::write_fields(
-            super::map::REQUEST,
-            req,
-            crate::codec::carry::Egress::default(),
-            &mut carried,
-        );
-        for (key, value) in &carried {
-            if let Some(value) = legacy::to_contract(value) {
-                merge_member(&mut out, key, value);
-            }
-        }
-
-        out.insert(keys::STREAM.to_owned(), Value::from(req.stream));
-
-        if req.reasoning == Some(crate::codec::ir::IrReasoningAsk::Off) {
-            if !req.extra.contains_key(keys::REASONING) {
-                if caps.reasoning_none {
-                    out.insert(
-                        keys::REASONING.to_owned(),
-                        object(&mut [(keys::EFFORT, Value::from(keys::NONE_WORD))]),
-                    );
+        let reasoning_effort: Option<&'static str> =
+            if req.reasoning == Some(crate::codec::ir::IrReasoningAsk::Off) {
+                if req.extra.contains_key(keys::REASONING) {
+                    None
+                } else if caps.reasoning_none {
+                    Some(keys::NONE_WORD)
                 } else {
                     crate::codec::drops::writer_drop!(
                         crate::codec::drops::REASONING,
@@ -823,54 +820,163 @@ impl ResponsesWriter {
                          not accepted by every OpenAI reasoning model and this lane does not \
                          declare it"
                     );
+                    None
                 }
-            }
-        } else if let Some(ask) = req.reasoning {
-            if !req.extra.contains_key(keys::REASONING) {
-                let table = req
-                    .reasoning_budgets
-                    .unwrap_or(crate::codec::ir::REASONING_BUDGET_DEFAULTS);
-                match ask.to_effort(table) {
-                    Some(effort) => {
-                        out.insert(
-                            keys::REASONING.to_owned(),
-                            object(&mut [(keys::EFFORT, Value::from(effort.as_three_word_str()))]),
-                        );
+            } else if let Some(ask) = req.reasoning {
+                if req.extra.contains_key(keys::REASONING) {
+                    None
+                } else {
+                    let table = req
+                        .reasoning_budgets
+                        .unwrap_or(crate::codec::ir::REASONING_BUDGET_DEFAULTS);
+                    match ask.to_effort(table) {
+                        Some(effort) => Some(effort.as_three_word_str()),
+                        None => {
+                            crate::codec::drops::writer_drop!(
+                                crate::codec::drops::REASONING,
+                                &crate::codec::diagnostics::IR_DROP_REASONING,
+                                [],
+                                "dropping a \"model decides\" reasoning ask on Responses egress: \
+                                 reasoning.effort has no dynamic form"
+                            );
+                            None
+                        }
                     }
-
-                    None => crate::codec::drops::writer_drop!(
-                        crate::codec::drops::REASONING,
-                        &crate::codec::diagnostics::IR_DROP_REASONING,
-                        [],
-                        "dropping a \"model decides\" reasoning ask on Responses egress: \
-                         reasoning.effort has no dynamic form"
-                    ),
                 }
-            }
-        }
+            } else {
+                None
+            };
+
+        let mut scratch = crate::codec::wire::Scratch::default();
+        let mut text_record = crate::codec::carry::Record::new();
+        let mut rest = crate::codec::json::Extra::new();
+        crate::codec::carry::write_fields_split(
+            super::map::REQUEST,
+            req,
+            crate::codec::carry::Egress::default(),
+            &mut rest,
+            Some((keys::TEXT, &mut text_record)),
+            &mut scratch,
+        );
+
+        let rewrite_include =
+            req.logprobs == Some(true) && req.extra.get(INCLUDE).is_none_or(|v| v.is_array());
+        let extra_text_raw = if req.response_format.is_some() {
+            req.extra
+                .get(keys::TEXT)
+                .filter(|v| v.is_object())
+                .map(|v| legacy::raw(v, &mut scratch))
+        } else {
+            None
+        };
 
         for (key, value) in &req.extra {
             if key == keys::TEXT && req.response_format.is_some() {
                 continue;
             }
-            out.insert(key.clone(), legacy::to_contract(value).unwrap_or_default());
+            if key == INCLUDE && rewrite_include {
+                continue;
+            }
+            rest.insert(
+                std::borrow::Cow::Owned(key.clone()),
+                legacy::raw(value, &mut scratch),
+            );
         }
 
-        if req.logprobs == Some(true) {
-            let include = out
-                .entry(INCLUDE)
-                .or_insert_with(|| Value::Array(Vec::new()));
-            if let Some(arr) = include.as_array_mut() {
-                if !arr
-                    .iter()
-                    .any(|v| v.as_str() == Some(INCLUDE_OUTPUT_TEXT_LOGPROBS))
-                {
-                    arr.push(Value::from(INCLUDE_OUTPUT_TEXT_LOGPROBS));
+        if let Some(lane) = lane {
+            for dialect in crate::codec::DIALECTS {
+                if let Some(key) = dialect.decl.array_stream_shim_key {
+                    rest.remove(key);
                 }
+            }
+            if lane.shape.names_model {
+                rest.insert(
+                    std::borrow::Cow::Borrowed(keys::MODEL),
+                    crate::codec::json::RawJson::string(lane.model),
+                );
             }
         }
 
-        Ok(Value::from(out))
+        let mut obj = Obj::open_over_extra(out, &rest, &[], Clash::RestWins);
+        if rewrite_include {
+            if let Some(mut arr) = obj.arr(INCLUDE) {
+                let mut has_lp = false;
+                if let Some(existing) = req.extra.get(INCLUDE).and_then(|v| v.as_array()) {
+                    for v in existing {
+                        if v.as_str() == Some(INCLUDE_OUTPUT_TEXT_LOGPROBS) {
+                            has_lp = true;
+                        }
+                        crate::codec::json::write_into(arr.item(), v);
+                    }
+                }
+                if !has_lp {
+                    arr.str(INCLUDE_OUTPUT_TEXT_LOGPROBS);
+                }
+                arr.close();
+            }
+        }
+        if !input_empty {
+            if let Some(slot) = obj.key(keys::INPUT) {
+                slot.extend_from_slice(&input_buf);
+            }
+        }
+        if !instructions.is_empty() && !dev_instructions {
+            obj.str(keys::INSTRUCTIONS, &instructions);
+        }
+        if let Some(max_tokens) = req.max_tokens {
+            obj.u64(INCOMPLETE_REASON_MAX_OUTPUT, u64::from(max_tokens));
+        }
+        if has_tools {
+            if let Some(parallel) = req.parallel_tool_calls {
+                obj.bool(keys::PARALLEL_TOOL_CALLS, parallel);
+            }
+        }
+        if let Some(effort) = reasoning_effort {
+            if let Some(mut r) = obj.obj(keys::REASONING) {
+                r.str(keys::EFFORT, effort);
+                r.close();
+            }
+        }
+        obj.bool(keys::STREAM, req.stream);
+        if req.response_format.is_some() || !text_record.is_empty() {
+            let empty = crate::codec::json::RawJson::empty_object();
+            let over = extra_text_raw.as_ref().unwrap_or(&empty);
+            if let Some(mut text_obj) =
+                obj.obj_over(keys::TEXT, over.canon(), &[], Clash::FixedWins)
+            {
+                if let Some(rf) = &req.response_format {
+                    if let Some(slot) = text_obj.key(keys::FORMAT) {
+                        write_text_format_into(rf, slot);
+                    }
+                }
+                for (key, member) in &text_record {
+                    member.write_to(&mut text_obj, key);
+                }
+                text_obj.close();
+            }
+        }
+        if has_tools {
+            if let Some(names) = &req.allowed_tools {
+                if let Some(slot) = obj.key(keys::TOOL_CHOICE) {
+                    super::slots::write_allowed_tools(names, req.tool_choice.as_ref(), slot);
+                }
+            } else if let Some(tc) = &req.tool_choice {
+                if let Some(slot) = obj.key(keys::TOOL_CHOICE) {
+                    write_responses_tool_choice_into(tc, slot);
+                }
+            }
+            if let Some(slot) = obj.key(keys::TOOLS) {
+                slot.extend_from_slice(&tools_buf);
+            }
+        }
+        if let Some(top_logprobs) = req.top_logprobs {
+            obj.u64(keys::TOP_LOGPROBS, u64::from(top_logprobs));
+        }
+        if let Some(user) = &req.user {
+            obj.str(keys::USER, user);
+        }
+        obj.close();
+        Ok(())
     }
 
     /// Stream events written directly into `out` as canonical JSON frames, with no intermediate
@@ -1796,44 +1902,34 @@ impl ResponsesWriter {
     }
 }
 
-/// One IR image to a Responses `input_image` part, or `None` when the source has no Responses
-/// form.
-fn input_image_part(
+/// Write one IR image as a Responses `input_image` part straight into `out`, returning `true` when
+/// representable.
+fn write_input_image_part_into(
     source: &crate::codec::ir::IrImageSource,
     detail: Option<crate::codec::ir::IrImageDetail>,
-) -> Option<Value> {
-    let mut part = input_image_source_part(source)?;
-    // InputImageContent requires `detail`: an image whose caller stated none asks for `auto`, the
-    // far end's own default.
+    out: &mut Vec<u8>,
+) -> bool {
     let detail = detail.unwrap_or(crate::codec::ir::IrImageDetail::Auto);
-    if let Some(obj) = part.as_object_mut() {
-        obj.insert(keys::DETAIL.to_owned(), Value::from(detail.as_str()));
-    }
-    Some(part)
-}
-
-/// The source half of [`input_image_part`].
-fn input_image_source_part(source: &crate::codec::ir::IrImageSource) -> Option<Value> {
     if let Some(id) = super::super::url_citation_wire::files_api_id(source) {
-        return Some(object(&mut [
-            (keys::TYPE, Value::from(INPUT_IMAGE)),
-            (keys::FILE_ID, Value::from(id)),
-        ]));
+        let mut obj = Obj::open(out);
+        obj.str(keys::DETAIL, detail.as_str());
+        obj.str(keys::FILE_ID, id);
+        obj.str(keys::TYPE, INPUT_IMAGE);
+        obj.close();
+        return true;
     }
     match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            value
-                .tree()
-                .get(keys::FILE_ID)
-                .and_then(|i| i.as_str())
-                .map(|id| {
-                    object(&mut [
-                        (keys::TYPE, Value::from(INPUT_IMAGE)),
-                        (keys::FILE_ID, Value::from(id)),
-                    ])
-                })
+            let Some(id) = value.tree().get(keys::FILE_ID).and_then(|i| i.as_str()) else {
+                return false;
+            };
+            let mut obj = Obj::open(out);
+            obj.str(keys::DETAIL, detail.as_str());
+            obj.str(keys::FILE_ID, id);
+            obj.str(keys::TYPE, INPUT_IMAGE);
+            obj.close();
+            true
         }
-
         crate::codec::ir::IrImageSource::Vendor { .. } => {
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::IMAGE,
@@ -1842,25 +1938,31 @@ fn input_image_source_part(source: &crate::codec::ir::IrImageSource) -> Option<V
                 "dropping unresolvable foreign vendor image reference on Responses egress: no \
                  cross-vendor analog"
             );
-            None
+            false
         }
-
-        url_or_b64 => super::super::ir_encode::image_url_from_ir(url_or_b64).map(|image_url| {
-            object(&mut [
-                (keys::TYPE, Value::from(INPUT_IMAGE)),
-                (keys::IMAGE_URL, Value::from(image_url.as_str())),
-            ])
-        }),
+        url_or_b64 => match super::super::ir_encode::image_url_from_ir(url_or_b64) {
+            Some(image_url) => {
+                let mut obj = Obj::open(out);
+                obj.str(keys::DETAIL, detail.as_str());
+                obj.str(keys::IMAGE_URL, &image_url);
+                obj.str(keys::TYPE, INPUT_IMAGE);
+                obj.close();
+                true
+            }
+            None => false,
+        },
     }
 }
 
-/// One IR attachment to a Responses `input_file` part, or `None` when it has no Responses form.
-fn input_file_part(
+/// Write one IR attachment as a Responses `input_file` part straight into `out`, returning `true`
+/// when representable.
+fn write_input_file_part_into(
     kind: crate::codec::ir::IrMediaKind,
     source: &crate::codec::ir::IrImageSource,
     name: Option<&str>,
     origin: Option<&crate::codec::ir::IrBlockOrigin>,
-) -> Option<Value> {
+    out: &mut Vec<u8>,
+) -> bool {
     if kind != crate::codec::ir::IrMediaKind::Document && !origin::is_input_file(origin) {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::block(kind.as_str()),
@@ -1869,30 +1971,32 @@ fn input_file_part(
             "dropping attachment on Responses egress: the input surface has an `input_file` part \
              and no audio or video part; the block is NOT emitted"
         );
-        return None;
+        return false;
     }
-    let mut part = Map::new();
-    part.insert(keys::TYPE.to_owned(), Value::from(INPUT_FILE));
-    match source {
+    enum FileRef<'a> {
+        Data(String),
+        Id(&'a str),
+        Url(&'a str),
+    }
+    let file_ref = match source {
         crate::codec::ir::IrImageSource::Base64 { media_type, data } => {
-            let file_data = format!("data:{media_type};base64,{data}");
-            part.insert(keys::FILE_DATA.to_owned(), Value::from(file_data.as_str()));
+            FileRef::Data(format!("data:{media_type};base64,{data}"))
         }
         crate::codec::ir::IrImageSource::Url(url)
-        | crate::codec::ir::IrImageSource::UrlWithMime { url, .. } => {
-            part.insert(FILE_URL.to_owned(), Value::from(url.as_str()));
-        }
-
+        | crate::codec::ir::IrImageSource::UrlWithMime { url, .. } => FileRef::Url(url),
         crate::codec::ir::IrImageSource::Vendor { .. }
             if super::super::url_citation_wire::files_api_id(source).is_some() =>
         {
-            let id = super::super::url_citation_wire::files_api_id(source)?;
-            part.insert(keys::FILE_ID.to_owned(), Value::from(id));
+            let Some(id) = super::super::url_citation_wire::files_api_id(source) else {
+                return false;
+            };
+            FileRef::Id(id)
         }
-
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            let id = value.tree().get(keys::FILE_ID).and_then(|i| i.as_str())?;
-            part.insert(keys::FILE_ID.to_owned(), Value::from(id));
+            let Some(id) = value.tree().get(keys::FILE_ID).and_then(|i| i.as_str()) else {
+                return false;
+            };
+            FileRef::Id(id)
         }
         crate::codec::ir::IrImageSource::Vendor { vendor, .. } => {
             crate::codec::drops::writer_drop!(
@@ -1900,23 +2004,32 @@ fn input_file_part(
                 &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
                 [vendor = %vendor, ],
                 "dropping document attachment on Responses egress: the source is a foreign vendor \
-                 file handle this backend cannot resolve; the block is NOT emitted");
-            return None;
+                 file handle this backend cannot resolve; the block is NOT emitted"
+            );
+            return false;
         }
+    };
+    let mut obj = Obj::open(out);
+    match &file_ref {
+        FileRef::Data(data) => obj.str(keys::FILE_DATA, data),
+        FileRef::Id(id) => obj.str(keys::FILE_ID, id),
+        FileRef::Url(url) => obj.str(FILE_URL, url),
     }
     if let Some(n) = name {
-        part.insert(keys::FILENAME.to_owned(), Value::from(n));
+        obj.str(keys::FILENAME, n);
     }
-    Some(Value::from(part))
+    obj.str(keys::TYPE, INPUT_FILE);
+    obj.close();
+    true
 }
 
-fn function_call_output_item(
+fn write_function_call_output_item_into(
     tool_use_id: &str,
     content: &[crate::codec::ir::IrBlock],
     is_error: bool,
     origin: Option<&crate::codec::ir::IrBlockOrigin>,
-) -> Value {
-    // Gemini derives the IR flag from the error object, which still rides in the output text.
+    out: &mut Vec<u8>,
+) {
     let dialect = origin
         .and_then(|origin| origin.source)
         .map(|source| source.dialect);
@@ -1937,19 +2050,22 @@ fn function_call_output_item(
     let children = origin
         .map(|origin| origin.children.as_slice())
         .unwrap_or_default();
-    object(&mut [
-        (keys::TYPE, Value::from(FUNCTION_CALL_OUTPUT)),
-        (CALL_ID, Value::from(tool_use_id)),
-        (keys::OUTPUT, function_call_output_value(content, children)),
-    ])
+    let mut obj = Obj::open(out);
+    obj.str(CALL_ID, tool_use_id);
+    if let Some(slot) = obj.key(keys::OUTPUT) {
+        write_function_call_output_value_into(content, children, slot);
+    }
+    obj.str(keys::TYPE, FUNCTION_CALL_OUTPUT);
+    obj.close();
 }
 
-/// A `ToolResult`'s content as the `function_call_output.output` value (RSP-10): a string, or an
-/// array of `input_text` / `input_image` / `input_file` parts.
-fn function_call_output_value(
+/// Write a `ToolResult`'s content as `function_call_output.output` (RSP-10): a string, or an array
+/// of `input_text` / `input_image` / `input_file` parts.
+fn write_function_call_output_value_into(
     content: &[crate::codec::ir::IrBlock],
     origins: &[crate::codec::ir::IrBlockOrigin],
-) -> Value {
+    out: &mut Vec<u8>,
+) {
     let text_of = |b: &crate::codec::ir::IrBlock| -> Option<String> {
         match b {
             crate::codec::ir::IrBlock::Text { text, .. } => Some(text.clone()),
@@ -1965,38 +2081,52 @@ fn function_call_output_value(
     });
     if !has_attachment {
         let joined: String = content.iter().filter_map(text_of).collect();
-        return Value::from(joined.as_str());
+        crate::codec::wire::put_str(out, &joined);
+        return;
     }
-    let mut parts: Vec<Value> = Vec::new();
+    let mut parts: Vec<Vec<u8>> = Vec::new();
     for (block_index, block) in content.iter().enumerate() {
         let _block_origin = crate::codec::drops::child_scope(block_index);
-
+        let mut part = Vec::new();
         match block {
             crate::codec::ir::IrBlock::Image { source, detail, .. } => {
-                parts.extend(input_image_part(source, *detail))
+                if write_input_image_part_into(source, *detail, &mut part) {
+                    parts.push(part);
+                }
             }
             crate::codec::ir::IrBlock::Media {
                 kind, source, name, ..
-            } => parts.extend(input_file_part(
-                *kind,
-                source,
-                name.as_deref(),
-                origins.get(block_index),
-            )),
+            } => {
+                if write_input_file_part_into(
+                    *kind,
+                    source,
+                    name.as_deref(),
+                    origins.get(block_index),
+                    &mut part,
+                ) {
+                    parts.push(part);
+                }
+            }
             other => {
                 if let Some(text) = text_of(other) {
-                    parts.push(object(&mut [
-                        (keys::TYPE, Value::from(CONTENT_TYPE_INPUT_TEXT)),
-                        (keys::TEXT, Value::from(text.as_str())),
-                    ]));
+                    let mut p = Obj::open(&mut part);
+                    p.str(keys::TEXT, &text);
+                    p.str(keys::TYPE, CONTENT_TYPE_INPUT_TEXT);
+                    p.close();
+                    parts.push(part);
                 }
             }
         }
     }
     if parts.is_empty() {
-        return Value::from("");
+        crate::codec::wire::put_str(out, "");
+        return;
     }
-    Value::from(parts)
+    let mut arr = Arr::open(out);
+    for part in parts {
+        arr.item().extend_from_slice(&part);
+    }
+    arr.close();
 }
 
 /// The response surface cannot carry a generated attachment. The scoped source origin names the
@@ -2008,77 +2138,4 @@ fn drop_response_block(block: &crate::codec::ir::IrBlock) {
         [],
         "dropping an answer block on Responses egress: no native output item"
     );
-}
-
-/// A `function_call` item, with an item ID and status on output. Arguments are written through
-/// [`crate::codec::dialect::write_tool_arguments`] and read back as a tree for this writer, which
-/// still builds one. At F4 the writer opens the item in its own `Obj` and this goes.
-fn function_call_item(
-    output: Option<(&str, &str)>,
-    call_id: &str,
-    name: &str,
-    input: &crate::codec::json::RawJson,
-) -> Value {
-    let mut bytes = Vec::new();
-    let mut obj = crate::codec::wire::Obj::open(&mut bytes);
-    crate::codec::dialect::write_tool_arguments(&mut obj, keys::ARGUMENTS, input);
-    obj.str(CALL_ID, call_id);
-    if let Some((item_id, _)) = output {
-        obj.str(keys::ID, item_id);
-    }
-    obj.str(keys::NAME, name);
-    // Members go in key order: `status` sorts after `name` and before `type`.
-    if let Some((_, status)) = output {
-        obj.str(keys::STATUS, status);
-    }
-    obj.str(keys::TYPE, ITEM_TYPE_FUNCTION_CALL);
-    obj.close();
-    crate::codec::json::parse::<Value>(&bytes).unwrap_or_else(|_| {
-        // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
-        Value::Object(Map::new())
-    })
-}
-
-/// Put `value` under `key`, merging into an object already there (the carry table writes paths such as
-/// `text.verbosity` beside the `text.format` this writer made).
-fn merge_member(out: &mut Map, key: &str, value: Value) {
-    match (out.get_mut(key), value.as_object()) {
-        (Some(existing), Some(incoming)) if existing.is_object() => {
-            for (member, inner) in incoming.iter() {
-                if let Some(slot) = existing.as_object_mut() {
-                    merge_member(slot, member, inner.clone());
-                }
-            }
-        }
-        _ => {
-            out.insert(key.to_owned(), value);
-        }
-    }
-}
-
-/// The router's shaping of a request tree for its lane, in place: the dialect-foreign shim keys are
-/// never written, and the lane's wire `model` is written where the far end reads it from the body
-/// (this dialect has no `path_base` reshape and its body names no model in the URL).
-fn shape_request_tree(tree: &mut Value, lane: &EgressLane<'_>) {
-    let Some(obj) = tree.as_object_mut() else {
-        return;
-    };
-    for dialect in crate::codec::DIALECTS {
-        if let Some(key) = dialect.decl.array_stream_shim_key {
-            obj.remove(key);
-        }
-    }
-    if lane.shape.names_model {
-        obj.remove(keys::MODEL);
-        obj.insert(keys::MODEL.to_owned(), Value::from(lane.model));
-    }
-}
-
-/// Write a document onto `out`; a document that does not write leaves `out` as it was.
-fn write_document(out: &mut Vec<u8>, tree: &Value) -> Result<(), WriteRefusal> {
-    let mark = out.len();
-    busbar_plugin_sdk::json::to_writer(&mut *out, tree).map_err(|_| {
-        out.truncate(mark);
-        WriteRefusal::Internal
-    })
 }

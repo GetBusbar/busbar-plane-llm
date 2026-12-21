@@ -8,9 +8,9 @@
 
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::ir::IrStreamEvent;
-use crate::codec::json::{legacy, Map, MapExt, Value};
+use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
-use busbar_plugin_sdk::json::{json, JsonValueTrait};
+use busbar_plugin_sdk::json::json;
 use http::StatusCode;
 
 use crate::codec::dialect::{bearer_error_code_str, CODE_INVALID_API_KEY};
@@ -867,7 +867,7 @@ fn push_system_content(
         }
     };
     match content {
-        Some(text) if text.is_str() => {
+        Some(text) if text.is_string() => {
             push_text(text.as_str().unwrap_or(""), &origin::MESSAGE_STRING);
         }
         Some(parts) => {
@@ -890,7 +890,7 @@ fn message_content_blocks(
     Vec<crate::codec::ir::IrBlockOrigin>,
 )> {
     match content {
-        Some(text) if text.is_str() => Some((
+        Some(text) if text.is_string() => Some((
             vec![crate::codec::ir::IrBlock::text(
                 text.as_str().unwrap_or("").to_string(),
             )],
@@ -956,15 +956,20 @@ fn read_responses_tool_choice_directive(val: &Value) -> Option<crate::codec::ir:
     }
 }
 
-/// Emit the IR tool-choice union natively: strings for auto/none/required, the flat
-/// `{"type":"function","name":...}` for a targeted tool.
-fn write_responses_tool_choice(tc: &crate::codec::ir::IrToolChoice) -> Value {
+/// Write the IR tool-choice union natively onto `out`: strings for auto/none/required, the flat
+/// `{"name":...,"type":"function"}` for a targeted tool.
+fn write_responses_tool_choice_into(tc: &crate::codec::ir::IrToolChoice, out: &mut Vec<u8>) {
     match tc {
-        crate::codec::ir::IrToolChoice::Auto => json!(keys::AUTO),
-        crate::codec::ir::IrToolChoice::None => json!(keys::NONE_WORD),
-        crate::codec::ir::IrToolChoice::Required => json!(keys::REQUIRED),
+        crate::codec::ir::IrToolChoice::Auto => crate::codec::wire::put_str(out, keys::AUTO),
+        crate::codec::ir::IrToolChoice::None => crate::codec::wire::put_str(out, keys::NONE_WORD),
+        crate::codec::ir::IrToolChoice::Required => {
+            crate::codec::wire::put_str(out, keys::REQUIRED)
+        }
         crate::codec::ir::IrToolChoice::Tool { name } => {
-            json!({(keys::TYPE): keys::FUNCTION, (keys::NAME): name})
+            let mut obj = crate::codec::wire::Obj::open(out);
+            obj.str(keys::NAME, name);
+            obj.str(keys::TYPE, keys::FUNCTION);
+            obj.close();
         }
     }
 }
@@ -1569,22 +1574,19 @@ fn read_text_format(text_val: Option<&Value>) -> Option<crate::codec::ir::IrResp
     }
 }
 
-/// Project [`crate::codec::ir::IrResponseFormat`] into a `text.format` object (inverse of
-/// [`read_text_format`]); the json_schema form is flat.
-fn write_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Value {
+/// Write [`crate::codec::ir::IrResponseFormat`] as a `text.format` object straight into `out` in
+/// member name order (inverse of [`read_text_format`]); the `json_schema` form is flat.
+fn write_text_format_into(rf: &crate::codec::ir::IrResponseFormat, out: &mut Vec<u8>) {
+    let mut obj = crate::codec::wire::Obj::open(out);
     if !rf.json {
-        return json!({(keys::TYPE): keys::TEXT});
+        obj.str(keys::TYPE, keys::TEXT);
+    } else if let Some(schema) = &rf.schema {
+        rf.write_json_schema_members_into(schema, &mut obj);
+        obj.str(keys::TYPE, keys::JSON_SCHEMA);
+    } else {
+        obj.str(keys::TYPE, "json_object");
     }
-    match &rf.schema {
-        Some(schema) => {
-            // The IR writes the schema members into the shared serde map (a bridge at that boundary).
-            let mut f = serde_json::Map::new();
-            f.insert(keys::TYPE.to_string(), serde_json::json!(keys::JSON_SCHEMA));
-            rf.write_json_schema_members(schema.tree(), &mut f);
-            legacy::to_contract(&serde_json::Value::Object(f)).unwrap_or_default()
-        }
-        None => json!({(keys::TYPE): "json_object"}),
-    }
+    obj.close();
 }
 
 use crate::codec::ir::cache_writes;
@@ -2014,7 +2016,7 @@ impl ResponsesWriter {
             let mut members = Map::new();
             for &key in REQUEST_ECHO_MEMBERS {
                 if let Some(value) = body.get(key) {
-                    members.put(key, value.clone());
+                    members.insert(key.to_owned(), value.clone());
                 }
             }
             Value::from(members)
@@ -2615,30 +2617,6 @@ fn write_file_annotations(
     }
 }
 
-/// The IR file citations of a text block as Responses `file_citation` annotations (a citation that
-/// arrived as a container or path annotation keeps its own kind, from `raw`).
-fn file_annotations(citations: &[crate::codec::ir::IrCitation]) -> Vec<Value> {
-    citations
-        .iter()
-        .filter_map(|c| {
-            let f = c.file.as_ref()?;
-            if let Some(raw) = &c.raw {
-                return legacy::to_contract(raw.tree());
-            }
-            let mut a = Map::new();
-            a.put(keys::TYPE, json!(FILE_CITATION));
-            if let Some(id) = &f.file_id {
-                a.put(keys::FILE_ID, json!(id));
-            }
-            if let Some(name) = &f.filename {
-                a.put(keys::FILENAME, json!(name));
-            }
-            a.put(keys::INDEX, json!(f.index.unwrap_or(0)));
-            Some(Value::from(a))
-        })
-        .collect()
-}
-
 const MODERATION: &str = "moderation";
 const MODERATION_INPUT: &str = "input";
 const MODERATION_OUTPUT: &str = "output";
@@ -2682,23 +2660,10 @@ fn url_annotations(annotations: &Value) -> Vec<crate::codec::ir::IrCitation> {
     super::url_citation_wire::read_url_annotations(annotations)
 }
 
-/// The URL citations of an IR text block as `url_citation` annotations, as the plane's trees (the shared
-/// writer returns serde trees: a bridge at that boundary, #13 F4 deletes it).
-fn wire_url_annotations(
-    text: &str,
-    at: usize,
-    citations: &[crate::codec::ir::IrCitation],
-) -> Vec<Value> {
-    super::url_citation_wire::url_annotations(text, at, citations)
-        .iter()
-        .filter_map(legacy::to_contract)
-        .collect()
-}
-
 // ---------------------------------------------------------------------------------------------------
 // Adapters between this dialect's tree code and the tree-free `slots.rs` (marked): a tree is written to
-// its bytes and read in place, or a fragment is written and read back as a tree. Bridges at the
-// marked-file boundary (design 2.5); #13 F4, which flips the dialect to bytes, deletes them.
+// its bytes and read in place. Bridges at the marked-file boundary (design 2.5); #13 F4, which flips
+// the dialect to bytes, deletes them.
 // ---------------------------------------------------------------------------------------------------
 
 /// `f` on the document a tree writes as.
@@ -2727,44 +2692,4 @@ fn read_allowed_tools_tree(value: &Value) -> Option<(crate::codec::ir::IrToolCho
 fn read_hosted_tool_tree(tool: &Value) -> Option<crate::codec::ir::IrHostedTool> {
     let mut scratch = crate::codec::wire::Scratch::default();
     with_raw(tool, |raw| slots::read_hosted_tool(raw, &mut scratch)).flatten()
-}
-
-/// Write the `content` / `summary` members of a reasoning item into `item`.
-fn write_reasoning_text_tree(
-    item: &mut Map,
-    text: &str,
-    kind: Option<crate::codec::ir::IrThinkingKind>,
-) {
-    let mut bytes = Vec::new();
-    let mut obj = crate::codec::wire::Obj::open(&mut bytes);
-    slots::write_reasoning_text(text, kind, &mut obj);
-    obj.close();
-    if let Ok(fragment) = crate::codec::json::parse::<Value>(&bytes) {
-        for (member, value) in fragment.as_object().into_iter().flat_map(|o| o.iter()) {
-            item.put(member, value.clone());
-        }
-    }
-}
-
-/// A hosted tool in Responses spelling, or `None` for a kind with no tool here.
-fn write_hosted_tool_tree(tool: &crate::codec::ir::IrHostedTool) -> Option<Value> {
-    let mut bytes = Vec::new();
-    let mut arr = crate::codec::wire::Arr::open(&mut bytes);
-    let wrote = slots::write_hosted_tool(tool, &mut arr);
-    arr.close();
-    if !wrote {
-        return None;
-    }
-    let written = crate::codec::json::parse::<Value>(&bytes).ok()?;
-    written.as_array()?.first().cloned()
-}
-
-/// The `allowed_tools` tool choice.
-fn write_allowed_tools_tree(
-    names: &[String],
-    choice: Option<&crate::codec::ir::IrToolChoice>,
-) -> Value {
-    let mut bytes = Vec::new();
-    slots::write_allowed_tools(names, choice, &mut bytes);
-    crate::codec::json::parse::<Value>(&bytes).unwrap_or_default()
 }
