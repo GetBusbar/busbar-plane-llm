@@ -1264,7 +1264,7 @@ pub fn read_image_request(
 /// charge, so its counts are never read for billing. Logged once per answer, on the warning
 /// channel, so the ignored member is never silent.
 pub(crate) fn note_unbilled_usage_metadata() {
-    crate::plane_warn!(
+    crate::codec::plane_warn!(
         vendor = "gemini",
         "usageMetadata on an Imagen :predict answer is not a billing basis: billed per image, \
          its counts ignored"

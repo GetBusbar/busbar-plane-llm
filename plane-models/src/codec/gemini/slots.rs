@@ -68,7 +68,7 @@ pub(super) fn read_gemini_hosted_tools(
                 typed.push(hosted);
             }
             None => {
-                crate::plane_warn!(
+                crate::codec::plane_warn!(
                     hosted_tool = %name,
                     "gemini hosted tool read as a raw hosted IR tool: no neutral hosted-tool kind \
                      exists for it, so a cross-protocol hop drops it"

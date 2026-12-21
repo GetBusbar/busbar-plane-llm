@@ -254,7 +254,7 @@ macro_rules! writer_drop {
                 $crate::codec::drops::message(format_args!($($msg)+)),
             ));
         } else {
-            $crate::plane_warn!($($field)* $($msg)+);
+            $crate::codec::plane_warn!($($field)* $($msg)+);
         }
     }};
 }

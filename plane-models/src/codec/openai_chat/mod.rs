@@ -500,7 +500,7 @@ pub(crate) fn inspect_response_usage_only(
     };
 
     if !reader::valid_response_shape(choices_val) {
-        crate::plane_debug!(
+        crate::codec::plane_debug!(
             protocol = VENDOR_NAME,
             "usage tap: read_response failed to decode a same-protocol 2xx body; \
              billing 0 tokens for this request"

@@ -2354,6 +2354,7 @@ fn try_inject_stream_include_usage_indexed(
 
 /// Ask a streamed request for its usage: `stream_options.include_usage = true`, the object made when
 /// absent or null.
+#[cfg(test)]
 pub fn try_inject_stream_include_usage(payload: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
     match try_inject_stream_include_usage_indexed(&payload, None) {
         Ok(Some(edited)) => Ok(edited),

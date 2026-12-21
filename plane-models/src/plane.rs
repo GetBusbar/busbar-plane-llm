@@ -903,6 +903,10 @@ impl Llm {
             .settings
             .request_body_max_bytes
             .unwrap_or(crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT);
+        let requires_unique_json = crate::codec::registry::requires_unique_json(lane.dialect);
+        let arrived_ptr = relay.arrived.body.as_ptr();
+        let arrived_len = relay.arrived.body.len();
+        let arrived_unique = requires_unique_json && relay.arrived.unique_json();
         let built = attempt::build_for_lane(
             &host,
             &mut relay.arrived,
@@ -913,7 +917,6 @@ impl Llm {
             self.settings.reasoning_budgets,
             translate_cap,
         );
-        let requires_unique_json = crate::codec::registry::requires_unique_json(lane.dialect);
         relay.lane = Some(Arc::clone(&lane));
         relay.translate_cap = translate_cap;
         let built = match built {
@@ -951,10 +954,8 @@ impl Llm {
         }
         if requires_unique_json {
             let body_unique = built.unique_verified
-                || if built.body.as_ptr() == relay.arrived.body.as_ptr()
-                    && built.body.len() == relay.arrived.body.len()
-                {
-                    relay.arrived.unique_json()
+                || if built.body.as_ptr() == arrived_ptr && built.body.len() == arrived_len {
+                    arrived_unique
                 } else {
                     crate::codec::json::validate_unique_json(&built.body).is_ok()
                 };

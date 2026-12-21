@@ -35,7 +35,7 @@ pub struct Diagnostic {
 /// `warn!` carrying `diag = <number>`: the one spelling the codec's coded warns use.
 macro_rules! diag_warn {
     ($diag:expr, $($rest:tt)*) => {
-        $crate::plane_warn!(diag = u64::from($diag.code), $($rest)*)
+        $crate::codec::plane_warn!(diag = u64::from($diag.code), $($rest)*)
     };
 }
 pub(crate) use diag_warn;
@@ -43,7 +43,7 @@ pub(crate) use diag_warn;
 /// `debug!` carrying `diag = <number>` (the benign-recurring arm).
 macro_rules! diag_debug {
     ($diag:expr, $($rest:tt)*) => {
-        $crate::plane_debug!(diag = u64::from($diag.code), $($rest)*)
+        $crate::codec::plane_debug!(diag = u64::from($diag.code), $($rest)*)
     };
 }
 pub(crate) use diag_debug;
@@ -168,7 +168,7 @@ pub fn warn_error_map_class_unrecognized(value: &str) {
     };
 
     if fresh {
-        crate::plane_warn!(
+        crate::codec::plane_warn!(
             error_map_value = value,
             "error_map maps an error to an unrecognized status class; the mapping is IGNORED and \
              classification continues with the remaining provider and HTTP rules. Valid classes: rate_limit, overloaded, \

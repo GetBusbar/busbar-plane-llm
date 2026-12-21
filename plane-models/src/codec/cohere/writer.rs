@@ -1054,7 +1054,7 @@ impl CohereWriter {
                 let finish_reason = COHERE_FINISH_ERROR;
 
                 if err.provider_signal.is_some() {
-                    crate::plane_warn!(
+                    crate::codec::plane_warn!(
                         finish_reason,
                         "cohere: mid-stream error terminating with native message-end frame"
                     );

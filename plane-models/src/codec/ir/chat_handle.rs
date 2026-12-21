@@ -33,7 +33,7 @@ pub(crate) fn warn_dropped_image_details(ir: &IrRequest) {
                     detail: Some(d), ..
                 } if *d != crate::codec::ir::IrImageDetail::Auto => {
                     let detail = d.as_str();
-                    crate::plane_warn!(
+                    crate::codec::plane_warn!(
                         detail,
                         "dropping image_url.detail because the selected target cannot express this image fidelity hint"
                     );
@@ -808,7 +808,7 @@ fn inspect_response_usage_inner(
                     if let Some(usage) = recovered {
                         return Ok(Some(usage));
                     }
-                    crate::plane_debug!(
+                    crate::codec::plane_debug!(
                         protocol = ingress_protocol,
                         error = ?refusal,
                         "usage tap: read_response failed to decode a same-protocol 2xx body; \
@@ -843,7 +843,7 @@ fn inspect_response_usage_inner(
                 if let Some(usage) = p.reader().recover_response_usage_doc(answer) {
                     return Ok(Some(usage));
                 }
-                crate::plane_debug!(
+                crate::codec::plane_debug!(
                     protocol = ingress_protocol,
                     error = ?e,
                     "usage tap: read_response failed to decode a same-protocol 2xx body; \

@@ -160,7 +160,7 @@ fn sanitize_mime_type(raw: &str) -> Cow<'_, str> {
 fn decode_ir_b64(s: &str) -> Option<SlabBytes> {
     let decoded = base64_decode(s);
     if decoded.is_none() {
-        crate::plane_error!(
+        crate::codec::plane_error!(
             "B64 audio payload in the IR failed to decode at egress — a reader's base64 \
              validation invariant was violated; refusing the audio write"
         );
@@ -306,7 +306,7 @@ pub fn write_transcription_request(r: &TranscriptionReq) -> Bytes {
     .flatten()
     .any(|value| part_carries_delimiter(value.as_bytes(), boundary))
     {
-        crate::plane_warn!(
+        crate::codec::plane_warn!(
             "openai transcription egress: text field carries multipart delimiter; refusing request"
         );
         return Bytes::new();
@@ -351,7 +351,7 @@ pub fn write_transcription_request(r: &TranscriptionReq) -> Bytes {
         let safe_mime = sanitize_mime_type(&blob.mime_type);
 
         if part_carries_delimiter(&bytes, boundary) {
-            crate::plane_warn!(
+            crate::codec::plane_warn!(
                 "openai transcription egress: audio part carries the multipart delimiter; \
                  refusing the request rather than emitting a body it could inject parts into"
             );
