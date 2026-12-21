@@ -6,7 +6,6 @@
 //! tree or allocates (but [`Str::decode`], the one way a reader makes a `String`).
 
 use super::canon::{each_sorted, Scratch};
-use crate::codec::json;
 use busbar_plugin_sdk::spans::{scan, value_end};
 use std::borrow::Cow;
 
@@ -15,28 +14,20 @@ use std::borrow::Cow;
 pub enum Refused {
     /// The body is not UTF-8.
     NotUtf8,
-    /// The body nests deeper than [`json::MAX_JSON_DEPTH`].
+    /// The body nests deeper than [`crate::codec::json::MAX_JSON_DEPTH`].
     TooDeep,
     /// The body is not one JSON document.
     NotJson,
 }
 
 /// Check one document once. After this every span taken from it is valid UTF-8, valid JSON and
-/// nested no deeper than [`json::MAX_JSON_DEPTH`]. No reader checks again. Returns the document's
+/// nested no deeper than [`crate::codec::json::MAX_JSON_DEPTH`]. No reader checks again. Returns the document's
 /// one value, outer whitespace removed.
 ///
 /// # Errors
 /// [`Refused`], in the order: not UTF-8, too deep, not one JSON document.
 pub fn document(bytes: &[u8]) -> Result<Raw<'_>, Refused> {
-    if core::str::from_utf8(bytes).is_err() {
-        return Err(Refused::NotUtf8);
-    }
-    if busbar_plugin_sdk::json::exceeds_max_depth(bytes, json::MAX_JSON_DEPTH) {
-        return Err(Refused::TooDeep);
-    }
-    json::parse::<serde::de::IgnoredAny>(bytes).map_err(|_| Refused::NotJson)?;
-    let start = past_ws(bytes, 0);
-    let end = value_end(bytes, start).ok_or(Refused::NotJson)?;
+    let (start, end) = super::scan::document_span(bytes)?;
     bytes.get(start..end).map(Raw).ok_or(Refused::NotJson)
 }
 
@@ -339,8 +330,9 @@ impl<'a> Str<'a> {
     #[inline(never)]
     #[must_use]
     pub fn decode(self) -> String {
-        let mut reader = json::Deserializer::from_slice(self.0);
-        <String as serde::Deserialize>::deserialize(&mut reader).unwrap_or_default()
+        let mut out = String::with_capacity(self.0.len().saturating_sub(2));
+        self.decode_into(&mut out);
+        out
     }
 
     /// The decoded text appended to a buffer the caller owns (an IR field, the op's buffer).

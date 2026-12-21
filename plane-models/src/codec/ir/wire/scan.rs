@@ -42,16 +42,10 @@ impl TopMember {
     }
 
     /// Whether the member's decoded name equals `expected` (plain keys compare directly with no
-    /// allocation; escaped keys decode once).
+    /// allocation; escaped keys compare decoded bytes without allocating).
     #[must_use]
     pub fn is(&self, b: &[u8], expected: &str) -> bool {
-        let raw = self.raw_key(b);
-        let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default();
-        if inner.contains(&b'\\') {
-            serde_json::from_slice::<String>(raw).is_ok_and(|key| key == expected)
-        } else {
-            inner == expected.as_bytes()
-        }
+        raw_key_is(self.raw_key(b), expected)
     }
 }
 
@@ -110,7 +104,28 @@ pub fn valid_span(b: &[u8]) -> Option<(usize, usize)> {
         return None;
     }
     let mut none = NoTop;
-    grammar_with::<false, false, false>(b, &mut none)
+    grammar_with::<false, false, false, true>(b, &mut none).ok()
+}
+
+/// Validate `b` as one JSON document for `wire::document` in a single pass, distinguishing
+/// `NotUtf8`, `TooDeep`, and `NotJson` while keeping `IgnoredAny`'s compatibility surrogate
+/// policy (escaped lone surrogates accepted and decoded as `U+FFFD` by `Unescaped`).
+pub(super) fn document_span(b: &[u8]) -> Result<(usize, usize), super::read::Refused> {
+    if core::str::from_utf8(b).is_err() {
+        return Err(super::read::Refused::NotUtf8);
+    }
+    let mut none = NoTop;
+    match grammar_with::<false, false, false, false>(b, &mut none) {
+        Ok(span) => Ok(span),
+        Err(ScanErr::TooDeep) => Err(super::read::Refused::TooDeep),
+        Err(ScanErr::Syntax) => {
+            if busbar_plugin_sdk::spans::exceeds_max_depth(b, MAX_JSON_DEPTH) {
+                Err(super::read::Refused::TooDeep)
+            } else {
+                Err(super::read::Refused::NotJson)
+            }
+        }
+    }
 }
 
 /// Validate `b` as one JSON document and record its top-level object member spans, prompt-cache
@@ -121,7 +136,7 @@ pub fn validate_and_index(b: &[u8]) -> Option<ScanIndex> {
         return None;
     }
     let mut index = ScanIndex::default();
-    let span = grammar_with::<true, true, true>(b, &mut index)?;
+    let span = grammar_with::<true, true, true, true>(b, &mut index).ok()?;
     index.span = span;
     Some(index)
 }
@@ -134,7 +149,7 @@ pub fn validate_openai_response(b: &[u8]) -> Option<OpenAiResponseScan> {
         return None;
     }
     let mut scan = OpenAiResponseScan::default();
-    let _ = grammar_with::<true, false, false>(b, &mut scan)?;
+    let _ = grammar_with::<true, false, false, true>(b, &mut scan).ok()?;
     Some(scan)
 }
 
@@ -178,8 +193,9 @@ const fn has_string_special(w: u64) -> bool {
     ((lt20 | quote | slash) & HI) != 0
 }
 
-/// One past the string whose opening quote is at `i`, the string as a `String` reads it.
-fn string(b: &[u8], mut i: usize) -> Option<usize> {
+/// One past the string whose opening quote is at `i`, the string as a `String` reads it (when
+/// `STRICT_SURROGATES` is true) or as `IgnoredAny` reads it (when `STRICT_SURROGATES` is false).
+fn string<const STRICT_SURROGATES: bool>(b: &[u8], mut i: usize) -> Option<usize> {
     if b.get(i) != Some(&b'"') {
         return None;
     }
@@ -203,18 +219,20 @@ fn string(b: &[u8], mut i: usize) -> Option<usize> {
                     b'u' => {
                         let n = hex4(b, i + 1)?;
                         i += 5;
-                        if (0xDC00..=0xDFFF).contains(&n) {
-                            return None;
-                        }
-                        if (0xD800..=0xDBFF).contains(&n) {
-                            if b.get(i) != Some(&b'\\') || b.get(i + 1) != Some(&b'u') {
+                        if STRICT_SURROGATES {
+                            if (0xDC00..=0xDFFF).contains(&n) {
                                 return None;
                             }
-                            let low = hex4(b, i + 2)?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return None;
+                            if (0xD800..=0xDBFF).contains(&n) {
+                                if b.get(i) != Some(&b'\\') || b.get(i + 1) != Some(&b'u') {
+                                    return None;
+                                }
+                                let low = hex4(b, i + 2)?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                i += 6;
                             }
-                            i += 6;
                         }
                     }
                     _ => return None,
@@ -578,16 +596,23 @@ fn unique_check_key<'b>(
     inserted
 }
 
+/// Why [`grammar_with`] refused a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanErr {
+    TooDeep,
+    Syntax,
+}
+
 /// One past a key and its colon at `i` (whitespace before the key already passed), returning the
 /// key bounds and the byte offset of the value (whitespace after the colon passed).
 #[inline]
-fn key_colon_tracked<const TRACK_CACHE: bool>(
+fn key_colon_tracked<const TRACK_CACHE: bool, const STRICT_SURROGATES: bool>(
     b: &[u8],
     i: usize,
     may_cache: &mut bool,
 ) -> Option<(usize, usize, usize)> {
     let key_start = i;
-    let key_end = string(b, i)?;
+    let key_end = string::<STRICT_SURROGATES>(b, i)?;
     if TRACK_CACHE && !*may_cache {
         let inner = &b[key_start + 1..key_end - 1];
         if inner == OPTIONS.as_bytes()
@@ -616,16 +641,21 @@ fn record_top_member<S: TopSink>(
     }
 }
 
-/// The grammar walk: `Some((start, end))` when the whole of `b` is one value and whitespace.
+/// The grammar walk: `Ok((start, end))` when the whole of `b` is one value and whitespace.
 /// Iterative; the open containers are a bit stack (set: object), never deeper than
 /// [`MAX_JSON_DEPTH`]. When `TRACK_TOP` is true, top-level object members are reported to `out`
 /// in the same pass; when `TRACK_CACHE` is true, prompt-cache key presence is also tracked; when
 /// `CHECK_UNIQUE` is true, decoded sibling key uniqueness is checked across all depths up to
 /// [`MAX_JSON_DEPTH`] using wiped TLS scratch with `BTreeSet` spill past 16 keys.
-fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool, const CHECK_UNIQUE: bool>(
+fn grammar_with<
+    const TRACK_TOP: bool,
+    const TRACK_CACHE: bool,
+    const CHECK_UNIQUE: bool,
+    const STRICT_SURROGATES: bool,
+>(
     b: &[u8],
     out: &mut impl TopSink,
-) -> Option<(usize, usize)> {
+) -> Result<(usize, usize), ScanErr> {
     const _: () = assert!(MAX_JSON_DEPTH <= 128);
     let mut unique_guard = CHECK_UNIQUE.then(|| {
         let mut s = UNIQUE_SCRATCH.take();
@@ -645,10 +675,10 @@ fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool, const CHECK_UNIQ
     let mut may_cache = false;
     loop {
         // A value starts at `i`.
-        match *b.get(i)? {
+        match *b.get(i).ok_or(ScanErr::Syntax)? {
             open @ (b'{' | b'[') => {
                 if depth == MAX_JSON_DEPTH {
-                    return None;
+                    return Err(ScanErr::TooDeep);
                 }
                 let object = open == b'{';
                 if TRACK_TOP && depth == 0 && object {
@@ -666,7 +696,9 @@ fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool, const CHECK_UNIQ
                     depth -= 1;
                     i += 1;
                 } else if object {
-                    let (ks, ke, vs) = key_colon_tracked::<TRACK_CACHE>(b, i, &mut may_cache)?;
+                    let (ks, ke, vs) =
+                        key_colon_tracked::<TRACK_CACHE, STRICT_SURROGATES>(b, i, &mut may_cache)
+                            .ok_or(ScanErr::Syntax)?;
                     if CHECK_UNIQUE {
                         if let Some(guard) = unique_guard.as_mut() {
                             unique_push_object(&mut guard.0, spills.len());
@@ -687,12 +719,12 @@ fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool, const CHECK_UNIQ
                     continue;
                 }
             }
-            b'"' => i = string(b, i)?,
-            b't' => i = literal(b, i, b"true")?,
-            b'f' => i = literal(b, i, b"false")?,
-            b'n' => i = literal(b, i, b"null")?,
-            b'-' | b'0'..=b'9' => i = number(b, i)?,
-            _ => return None,
+            b'"' => i = string::<STRICT_SURROGATES>(b, i).ok_or(ScanErr::Syntax)?,
+            b't' => i = literal(b, i, b"true").ok_or(ScanErr::Syntax)?,
+            b'f' => i = literal(b, i, b"false").ok_or(ScanErr::Syntax)?,
+            b'n' => i = literal(b, i, b"null").ok_or(ScanErr::Syntax)?,
+            b'-' | b'0'..=b'9' => i = number(b, i).ok_or(ScanErr::Syntax)?,
+            _ => return Err(ScanErr::Syntax),
         }
         // A value ended at `i`: close containers until another value is due.
         let mut end = i;
@@ -703,7 +735,7 @@ fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool, const CHECK_UNIQ
             i = ws(b, i);
             if depth == 0 {
                 if i != b.len() {
-                    return None;
+                    return Err(ScanErr::Syntax);
                 }
                 if TRACK_CACHE {
                     out.set_may_cache(may_cache);
@@ -711,14 +743,19 @@ fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool, const CHECK_UNIQ
                 if CHECK_UNIQUE {
                     out.set_unique_keys(unique_keys);
                 }
-                return Some((start, end));
+                return Ok((start, end));
             }
             let object = objects & (1u128 << (depth - 1)) != 0;
-            match *b.get(i)? {
+            match *b.get(i).ok_or(ScanErr::Syntax)? {
                 b',' => {
                     i = ws(b, i + 1);
                     if object {
-                        let (ks, ke, vs) = key_colon_tracked::<TRACK_CACHE>(b, i, &mut may_cache)?;
+                        let (ks, ke, vs) = key_colon_tracked::<TRACK_CACHE, STRICT_SURROGATES>(
+                            b,
+                            i,
+                            &mut may_cache,
+                        )
+                        .ok_or(ScanErr::Syntax)?;
                         if CHECK_UNIQUE && unique_keys {
                             if let Some(guard) = unique_guard.as_mut() {
                                 if !unique_check_key(&mut guard.0, &mut spills, b, ks, ke) {
@@ -755,7 +792,7 @@ fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool, const CHECK_UNIQ
                         record_top_member(b, out, &mut pending_key, pending_val_start, i);
                     }
                 }
-                _ => return None,
+                _ => return Err(ScanErr::Syntax),
             }
         }
     }
