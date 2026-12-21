@@ -24,10 +24,10 @@ mod ids;
 mod slots;
 mod usage;
 use crate::codec::dialect::ir_parse_error;
-use crate::codec::json::{legacy, Map, Value};
+use crate::codec::json::{legacy, Map, MapExt, Value};
 use crate::codec::keys;
 use blocks::*;
-use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+use busbar_plugin_sdk::json::{json, JsonValueTrait};
 use citations::*;
 #[cfg(test)]
 pub use ids::request_id_from_entropy;
@@ -688,9 +688,9 @@ fn warn_hosted_record_dropped() {
 fn write_response_block(block: &crate::codec::ir::IrBlock) -> Value {
     let mut val = write_block_in_context(block, true);
     if let Some(obj) = val.as_object_mut() {
-        match obj.get(&keys::TYPE).and_then(|t| t.as_str()) {
+        match obj.get(keys::TYPE).and_then(|t| t.as_str()) {
             Some(keys::TEXT) => {
-                obj.entry(keys::CITATIONS).or_insert(Value::new());
+                obj.entry(keys::CITATIONS).or_insert(Value::Null);
             }
             Some(STOP_TOOL_USE) => {
                 obj.entry(W_CALLER)
@@ -736,9 +736,9 @@ fn write_cache_control(cc: &crate::codec::ir::CacheControl) -> Value {
         crate::codec::ir::CacheKind::Ephemeral => {
             let mut value = Map::new();
             if let Some(ttl) = cc.ttl {
-                value.insert(TTL, json!(ttl.as_str()));
+                value.put(TTL, json!(ttl.as_str()));
             }
-            value.insert(keys::TYPE, json!(CACHE_KIND_EPHEMERAL));
+            value.put(keys::TYPE, json!(CACHE_KIND_EPHEMERAL));
             Value::from(value)
         }
     }
@@ -861,7 +861,7 @@ fn write_anthropic_stop_details(
             (CATEGORY): category,
             (EXPLANATION): explanation,
         }),
-        _ => Value::new(),
+        _ => Value::Null,
     }
 }
 
@@ -885,10 +885,10 @@ fn write_block_prepared<'a>(
             refusal: _,
         } => {
             let mut obj = Map::new();
-            obj.insert(keys::TYPE, json!(keys::TEXT));
-            obj.insert(keys::TEXT, json!(text));
+            obj.put(keys::TYPE, json!(keys::TEXT));
+            obj.put(keys::TEXT, json!(text));
             if let Some(cc) = cache_control {
-                obj.insert(CACHE_CONTROL, write_cache_control(cc));
+                obj.put(CACHE_CONTROL, write_cache_control(cc));
             }
             if !citations.is_empty() {
                 let arr: Vec<Value> = citations
@@ -902,7 +902,7 @@ fn write_block_prepared<'a>(
                     })
                     .collect();
                 if !arr.is_empty() {
-                    obj.insert(keys::CITATIONS, Value::from(arr));
+                    obj.put(keys::CITATIONS, Value::from(arr));
                 }
             }
             Value::from(obj)
@@ -915,10 +915,10 @@ fn write_block_prepared<'a>(
             ..
         } => {
             let mut obj = Map::new();
-            obj.insert(keys::TYPE, json!(BLOCK_TYPE_REDACTED_THINKING));
-            obj.insert(keys::DATA, json!(text));
+            obj.put(keys::TYPE, json!(BLOCK_TYPE_REDACTED_THINKING));
+            obj.put(keys::DATA, json!(text));
             if let Some(cc) = cache_control {
-                obj.insert(CACHE_CONTROL, write_cache_control(cc));
+                obj.put(CACHE_CONTROL, write_cache_control(cc));
             }
             Value::from(obj)
         }
@@ -931,13 +931,13 @@ fn write_block_prepared<'a>(
             signature_origin: _,
         } => {
             let mut obj = Map::new();
-            obj.insert(keys::TYPE, json!(keys::THINKING));
-            obj.insert(keys::THINKING, json!(text));
+            obj.put(keys::TYPE, json!(keys::THINKING));
+            obj.put(keys::THINKING, json!(text));
             if let Some(sig) = signature {
-                obj.insert(keys::SIGNATURE, json!(sig));
+                obj.put(keys::SIGNATURE, json!(sig));
             }
             if let Some(cc) = cache_control {
-                obj.insert(CACHE_CONTROL, write_cache_control(cc));
+                obj.put(CACHE_CONTROL, write_cache_control(cc));
             }
             Value::from(obj)
         }
@@ -950,12 +950,12 @@ fn write_block_prepared<'a>(
             thought_signature: _,
         } => {
             let mut obj = Map::new();
-            obj.insert(keys::TYPE, json!(STOP_TOOL_USE));
-            obj.insert(keys::ID, json!(id));
-            obj.insert(keys::NAME, json!(name));
-            obj.insert(keys::INPUT, input.to_tree());
+            obj.put(keys::TYPE, json!(STOP_TOOL_USE));
+            obj.put(keys::ID, json!(id));
+            obj.put(keys::NAME, json!(name));
+            obj.put(keys::INPUT, input.to_tree());
             if let Some(cc) = cache_control {
-                obj.insert(CACHE_CONTROL, write_cache_control(cc));
+                obj.put(CACHE_CONTROL, write_cache_control(cc));
             }
             Value::from(obj)
         }
@@ -966,10 +966,10 @@ fn write_block_prepared<'a>(
             cache_control,
         } => {
             let mut obj = Map::new();
-            obj.insert(keys::TYPE, json!(TOOL_RESULT));
-            obj.insert(TOOL_USE_ID, json!(tool_use_id));
+            obj.put(keys::TYPE, json!(TOOL_RESULT));
+            obj.put(TOOL_USE_ID, json!(tool_use_id));
             if content.is_empty() {
-                obj.insert(keys::CONTENT, json!(""));
+                obj.put(keys::CONTENT, json!(""));
             } else {
                 let kept: Vec<Value> = content
                     .iter()
@@ -993,16 +993,16 @@ fn write_block_prepared<'a>(
                     }))
                     .collect();
                 if kept.is_empty() {
-                    obj.insert(keys::CONTENT, json!(""));
+                    obj.put(keys::CONTENT, json!(""));
                 } else {
-                    obj.insert(keys::CONTENT, Value::from(kept));
+                    obj.put(keys::CONTENT, Value::from(kept));
                 }
             }
             if *is_error {
-                obj.insert(IS_ERROR, Value::from(true));
+                obj.put(IS_ERROR, Value::from(true));
             }
             if let Some(cc) = cache_control {
-                obj.insert(CACHE_CONTROL, write_cache_control(cc));
+                obj.put(CACHE_CONTROL, write_cache_control(cc));
             }
             Value::from(obj)
         }
@@ -1046,7 +1046,7 @@ fn write_block_prepared<'a>(
             };
             if let Some(cc) = cache_control {
                 if let Some(obj) = img.as_object_mut() {
-                    obj.insert(CACHE_CONTROL, write_cache_control(cc));
+                    obj.put(CACHE_CONTROL, write_cache_control(cc));
                 }
             }
             img
@@ -1091,17 +1091,17 @@ fn write_block_prepared<'a>(
             let mut doc = json!({ (keys::TYPE): BLOCK_TYPE_DOCUMENT, (keys::SOURCE): src });
             if let Some(obj) = doc.as_object_mut() {
                 if let Some(n) = name {
-                    obj.insert(keys::TITLE, json!(n));
+                    obj.put(keys::TITLE, json!(n));
                 }
 
                 if let Some(c) = context {
-                    obj.insert(keys::CONTEXT, json!(c));
+                    obj.put(keys::CONTEXT, json!(c));
                 }
                 if let Some(enabled) = citations {
-                    obj.insert(keys::CITATIONS, json!({ (keys::ENABLED): enabled }));
+                    obj.put(keys::CITATIONS, json!({ (keys::ENABLED): enabled }));
                 }
                 if let Some(cc) = cache_control {
-                    obj.insert(CACHE_CONTROL, write_cache_control(cc));
+                    obj.put(CACHE_CONTROL, write_cache_control(cc));
                 }
             }
             doc
@@ -1267,17 +1267,17 @@ fn write_search_result(
     block: &crate::codec::ir::IrBlock,
 ) -> Value {
     let mut obj = Map::new();
-    obj.insert(keys::TYPE, json!(BLOCK_TYPE_SEARCH_RESULT));
-    obj.insert(keys::SOURCE, json!(sr.source));
-    obj.insert(keys::TITLE, json!(sr.title));
+    obj.put(keys::TYPE, json!(BLOCK_TYPE_SEARCH_RESULT));
+    obj.put(keys::SOURCE, json!(sr.source));
+    obj.put(keys::TITLE, json!(sr.title));
     let parts: Vec<Value> = sr
         .parts
         .iter()
         .map(|text| json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }))
         .collect();
-    obj.insert(keys::CONTENT, Value::from(parts));
+    obj.put(keys::CONTENT, Value::from(parts));
     if let Some(cfg) = sr.citations_config {
-        obj.insert(
+        obj.put(
             keys::CITATIONS,
             legacy::to_contract(cfg.tree()).unwrap_or_default(),
         );
@@ -1287,7 +1287,7 @@ fn write_search_result(
         ..
     } = block
     {
-        obj.insert(CACHE_CONTROL, write_cache_control(cc));
+        obj.put(CACHE_CONTROL, write_cache_control(cc));
     }
     Value::from(obj)
 }

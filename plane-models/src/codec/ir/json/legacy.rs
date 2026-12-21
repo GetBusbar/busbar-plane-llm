@@ -310,11 +310,11 @@ struct ContractKeyOrdered<'a>(&'a busbar_plugin_sdk::json::Value);
 
 impl serde::Serialize for ContractKeyOrdered<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _};
         use serde::ser::{Error as _, SerializeMap};
         let value = self.0;
         if let Some(members) = value.as_object() {
-            let mut sorted: Vec<(&str, &busbar_plugin_sdk::json::Value)> = members.iter().collect();
+            let mut sorted: Vec<(&str, &busbar_plugin_sdk::json::Value)> =
+                members.iter().map(|(k, v)| (k.as_str(), v)).collect();
             sorted.sort_by(|a, b| a.0.cmp(b.0));
             let mut map = serializer.serialize_map(Some(sorted.len()))?;
             for (key, member) in sorted {
@@ -334,7 +334,7 @@ impl serde::Serialize for ContractKeyOrdered<'_> {
         if !value.is_number() {
             return serializer.serialize_unit();
         }
-        if let Some(raw) = value.as_raw_number() {
+        if let Some(raw) = value.as_number() {
             let number = raw.as_str().parse::<serde_json::Number>();
             return number.map_err(S::Error::custom)?.serialize(serializer);
         }

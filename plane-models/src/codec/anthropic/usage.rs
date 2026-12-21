@@ -3,11 +3,11 @@
 
 //! Anthropic `usage` objects: the usage table and the buffered / `message_delta` usage writers.
 
-use super::{IrError, Map, Value};
+use super::{IrError, Map, MapExt, Value};
 use crate::codec::json::legacy;
 use crate::codec::keys;
 use crate::codec::usage_count::{read_usage, CountRead, CountSlot, UsageCount};
-use busbar_plugin_sdk::json::{json, JsonValueTrait};
+use busbar_plugin_sdk::json::json;
 
 /// Anthropic's usage counts, as data. The four totals come first, then the 5m/1h cache-creation
 /// tier split (slices of `cache_creation_input_tokens`, never additions to it), the separately
@@ -103,7 +103,7 @@ pub(super) fn write_cache_creation_object(usage: &crate::codec::ir::IrUsage) -> 
     let any_tier =
         d.cache_creation_5m_input_tokens.is_some() || d.cache_creation_1h_input_tokens.is_some();
     if !any_tier && usage.cache_creation_input_tokens.unwrap_or(0) > 0 {
-        return Value::new();
+        return Value::Null;
     }
     json!({
         (super::EPHEMERAL_5M_INPUT_TOKENS): d.cache_creation_5m_input_tokens.unwrap_or(0),
@@ -116,7 +116,7 @@ pub(super) fn write_cache_creation_object(usage: &crate::codec::ir::IrUsage) -> 
 pub(super) fn write_output_tokens_details(usage: &crate::codec::ir::IrUsage) -> Value {
     match usage.detail.reasoning_tokens {
         Some(t) => json!({ (super::THINKING_TOKENS): t }),
-        None => Value::new(),
+        None => Value::Null,
     }
 }
 
@@ -133,7 +133,7 @@ pub(super) fn write_server_tool_use(usage: &crate::codec::ir::IrUsage) -> Value 
                 || e.contains_key("code_execution_requests")
         })
     {
-        return Value::new();
+        return Value::Null;
     }
     let mut value = json!({
         (super::WEB_SEARCH_REQUESTS): wire_count(usage, "search_units", detail.web_search_requests.unwrap_or(0)),
@@ -160,15 +160,15 @@ pub(super) fn write_usage_object(usage: Option<&crate::codec::ir::IrUsage>) -> V
     let zero = crate::codec::ir::IrUsage::default();
     let usage = usage.unwrap_or(&zero);
     let mut usage_map = Map::new();
-    usage_map.insert(
+    usage_map.put(
         keys::INPUT_TOKENS,
         wire_count(usage, "input", usage.input_tokens),
     );
-    usage_map.insert(
+    usage_map.put(
         keys::OUTPUT_TOKENS,
         wire_count(usage, "output", usage.output_tokens),
     );
-    usage_map.insert(
+    usage_map.put(
         super::CACHE_CREATION_INPUT_TOKENS,
         wire_count(
             usage,
@@ -176,7 +176,7 @@ pub(super) fn write_usage_object(usage: Option<&crate::codec::ir::IrUsage>) -> V
             usage.cache_creation_input_tokens.unwrap_or(0),
         ),
     );
-    usage_map.insert(
+    usage_map.put(
         super::CACHE_READ_INPUT_TOKENS,
         wire_count(
             usage,
@@ -184,17 +184,17 @@ pub(super) fn write_usage_object(usage: Option<&crate::codec::ir::IrUsage>) -> V
             usage.cache_read_input_tokens.unwrap_or(0),
         ),
     );
-    usage_map.insert(super::CACHE_CREATION, write_cache_creation_object(usage));
-    usage_map.insert("inference_geo", Value::new());
-    usage_map.insert(
+    usage_map.put(super::CACHE_CREATION, write_cache_creation_object(usage));
+    usage_map.put("inference_geo", Value::Null);
+    usage_map.put(
         keys::OUTPUT_TOKENS_DETAILS,
         write_output_tokens_details(usage),
     );
-    usage_map.insert(super::SERVER_TOOL_USE, write_server_tool_use(usage));
+    usage_map.put(super::SERVER_TOOL_USE, write_server_tool_use(usage));
 
     let tier = anthropic_served_tier(usage.detail.service_tier.as_deref())
-        .map_or(Value::new(), |t| json!(t));
-    usage_map.insert(keys::SERVICE_TIER, tier);
+        .map_or(Value::Null, |t| json!(t));
+    usage_map.put(keys::SERVICE_TIER, tier);
     Value::from(usage_map)
 }
 
@@ -227,15 +227,15 @@ pub(super) fn anthropic_served_tier(tier: Option<&str>) -> Option<&'static str> 
 /// present, zero/null when unknown.
 pub(super) fn write_message_delta_usage(usage: &crate::codec::ir::IrUsage) -> Value {
     let mut usage_map = Map::new();
-    usage_map.insert(
+    usage_map.put(
         keys::INPUT_TOKENS,
         wire_count(usage, "input", usage.input_tokens),
     );
-    usage_map.insert(
+    usage_map.put(
         keys::OUTPUT_TOKENS,
         wire_count(usage, "output", usage.output_tokens),
     );
-    usage_map.insert(
+    usage_map.put(
         super::CACHE_CREATION_INPUT_TOKENS,
         wire_count(
             usage,
@@ -243,7 +243,7 @@ pub(super) fn write_message_delta_usage(usage: &crate::codec::ir::IrUsage) -> Va
             usage.cache_creation_input_tokens.unwrap_or(0),
         ),
     );
-    usage_map.insert(
+    usage_map.put(
         super::CACHE_READ_INPUT_TOKENS,
         wire_count(
             usage,
@@ -251,17 +251,17 @@ pub(super) fn write_message_delta_usage(usage: &crate::codec::ir::IrUsage) -> Va
             usage.cache_read_input_tokens.unwrap_or(0),
         ),
     );
-    usage_map.insert(
+    usage_map.put(
         keys::OUTPUT_TOKENS_DETAILS,
         write_output_tokens_details(usage),
     );
-    usage_map.insert(super::SERVER_TOOL_USE, write_server_tool_use(usage));
+    usage_map.put(super::SERVER_TOOL_USE, write_server_tool_use(usage));
     let d = &usage.detail;
     if d.cache_creation_5m_input_tokens.is_some() || d.cache_creation_1h_input_tokens.is_some() {
-        usage_map.insert(super::CACHE_CREATION, write_cache_creation_object(usage));
+        usage_map.put(super::CACHE_CREATION, write_cache_creation_object(usage));
     }
     if let Some(tier) = anthropic_served_tier(d.service_tier.as_deref()) {
-        usage_map.insert(keys::SERVICE_TIER, json!(tier));
+        usage_map.put(keys::SERVICE_TIER, json!(tier));
     }
     Value::from(usage_map)
 }

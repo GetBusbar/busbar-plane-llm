@@ -8,9 +8,9 @@
 
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::ir::IrStreamEvent;
-use crate::codec::json::{legacy, Map, Value};
+use crate::codec::json::{legacy, Map, MapExt, Value};
 use crate::codec::keys;
-use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+use busbar_plugin_sdk::json::{json, JsonValueTrait};
 use http::StatusCode;
 
 use crate::codec::dialect::{bearer_error_code, CODE_INVALID_API_KEY};
@@ -537,26 +537,26 @@ fn fill_required_response_members(
             .filter(|v| !v.is_null())
             .cloned()
     };
-    let status = obj.get(&keys::STATUS).and_then(Value::as_str);
+    let status = obj.get(keys::STATUS).and_then(Value::as_str);
     let unstated_sampling = unstated_sampling
         .or_else(|| (echo.is_some() && status != Some(STATUS_FAILED)).then_some(1.0));
-    let unstated = || unstated_sampling.map_or(Value::new(), |n| json!(n));
+    let unstated = || unstated_sampling.map_or(Value::Null, |n| json!(n));
     let mut tools = echoed(keys::TOOLS).unwrap_or_else(|| json!([]));
     if let Some(tools) = tools.as_array_mut().filter(|_| full_resource) {
         for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
-            if tool.get(&keys::TYPE).and_then(Value::as_str) == Some(keys::FUNCTION) {
+            if tool.get(keys::TYPE).and_then(Value::as_str) == Some(keys::FUNCTION) {
                 for key in [keys::DESCRIPTION, keys::PARAMETERS, keys::STRICT] {
-                    tool.entry(key).or_insert_with(Value::new);
+                    tool.entry(key).or_insert(Value::Null);
                 }
             }
         }
     }
     let completed = status == Some(STATUS_COMPLETED);
     let defaults = [
-        (INCOMPLETE_DETAILS, Value::new()),
+        (INCOMPLETE_DETAILS, Value::Null),
         (
             keys::INSTRUCTIONS,
-            echoed(keys::INSTRUCTIONS).unwrap_or(Value::new()),
+            echoed(keys::INSTRUCTIONS).unwrap_or(Value::Null),
         ),
         (keys::TOOLS, tools),
         (
@@ -1843,7 +1843,7 @@ impl ResponsesWriter {
             let mut members = Map::new();
             for &key in REQUEST_ECHO_MEMBERS {
                 if let Some(value) = body.get(key) {
-                    members.insert(key, value.clone());
+                    members.put(key, value.clone());
                 }
             }
             Value::from(members)
@@ -2410,14 +2410,14 @@ fn file_annotations(citations: &[crate::codec::ir::IrCitation]) -> Vec<Value> {
                 return legacy::to_contract(raw.tree());
             }
             let mut a = Map::new();
-            a.insert(keys::TYPE, json!(FILE_CITATION));
+            a.put(keys::TYPE, json!(FILE_CITATION));
             if let Some(id) = &f.file_id {
-                a.insert(keys::FILE_ID, json!(id));
+                a.put(keys::FILE_ID, json!(id));
             }
             if let Some(name) = &f.filename {
-                a.insert(keys::FILENAME, json!(name));
+                a.put(keys::FILENAME, json!(name));
             }
-            a.insert(keys::INDEX, json!(f.index.unwrap_or(0)));
+            a.put(keys::INDEX, json!(f.index.unwrap_or(0)));
             Some(Value::from(a))
         })
         .collect()
@@ -2536,7 +2536,7 @@ fn write_reasoning_text_tree(
     obj.close();
     if let Ok(fragment) = crate::codec::json::parse::<Value>(&bytes) {
         for (member, value) in fragment.as_object().into_iter().flat_map(|o| o.iter()) {
-            item.insert(member, value.clone());
+            item.put(member, value.clone());
         }
     }
 }

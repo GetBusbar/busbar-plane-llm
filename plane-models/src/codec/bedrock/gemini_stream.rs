@@ -4,6 +4,23 @@
 //! Gemini can attach citations after closing a text block. ConverseStream requires those deltas
 //! before its single block stop and emits blocks sequentially.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use crate::codec::ir::{IrBlockMeta, IrDelta, IrStopReason, IrStreamEvent};
 use std::mem::size_of;
 

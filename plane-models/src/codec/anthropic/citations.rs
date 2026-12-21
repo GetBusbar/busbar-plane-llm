@@ -116,7 +116,7 @@ pub(super) fn write_response_citation(c: &crate::codec::ir::IrCitation) -> Optio
         written
             .as_object_mut()?
             .entry(keys::FILE_ID)
-            .or_insert(Value::new());
+            .or_insert(Value::Null);
     }
     Some(written)
 }
@@ -129,7 +129,7 @@ fn representable_citation(c: &crate::codec::ir::IrCitation, response: bool) -> O
     }
     let mut obj = Map::new();
     let kind = c.kind.as_deref().unwrap_or(CITATION_TYPE_WEB_SEARCH);
-    obj.insert(keys::TYPE, json!(kind));
+    obj.put(keys::TYPE, json!(kind));
     let cited_text = c.cited_text.as_ref()?;
     match kind {
         CITATION_TYPE_PAGE => document_location(
@@ -151,11 +151,11 @@ fn representable_citation(c: &crate::codec::ir::IrCitation, response: bool) -> O
             let index = c.document_index.filter(|index| *index >= 0)?;
             let start = c.start_index.filter(|index| *index >= 0)?;
             let end = c.end_index.filter(|index| *index > start)?;
-            obj.insert(keys::SOURCE, json!(c.url.as_ref()?));
-            obj.insert(keys::TITLE, json!(c.title));
-            obj.insert(super::SEARCH_RESULT_INDEX, json!(index));
-            obj.insert(super::START_BLOCK_INDEX, json!(start));
-            obj.insert(super::END_BLOCK_INDEX, json!(end));
+            obj.put(keys::SOURCE, json!(c.url.as_ref()?));
+            obj.put(keys::TITLE, json!(c.title));
+            obj.put(super::SEARCH_RESULT_INDEX, json!(index));
+            obj.put(super::START_BLOCK_INDEX, json!(start));
+            obj.put(super::END_BLOCK_INDEX, json!(end));
         }
         CITATION_TYPE_WEB_SEARCH => {
             let encrypted_index = c.encrypted_index.as_ref()?;
@@ -169,9 +169,9 @@ fn representable_citation(c: &crate::codec::ir::IrCitation, response: bool) -> O
             if !response && url.is_empty() {
                 return None;
             }
-            obj.insert(keys::URL, json!(url));
-            obj.insert(keys::TITLE, json!(c.title));
-            obj.insert(super::ENCRYPTED_INDEX, json!(encrypted_index));
+            obj.put(keys::URL, json!(url));
+            obj.put(keys::TITLE, json!(c.title));
+            obj.put(super::ENCRYPTED_INDEX, json!(encrypted_index));
         }
         CITATION_TYPE_CHAR => document_location(
             c,
@@ -182,7 +182,7 @@ fn representable_citation(c: &crate::codec::ir::IrCitation, response: bool) -> O
         )?,
         _ => return None,
     }
-    obj.insert(super::CITED_TEXT, json!(cited_text));
+    obj.put(super::CITED_TEXT, json!(cited_text));
     Some(Value::from(obj))
 }
 
@@ -213,9 +213,9 @@ fn document_location(
     if start_key == super::START_BLOCK_INDEX && end <= start {
         return None;
     }
-    obj.insert(super::DOCUMENT_INDEX, json!(index));
-    obj.insert(super::DOCUMENT_TITLE, json!(c.title));
-    obj.insert(start_key, json!(start));
-    obj.insert(end_key, json!(end));
+    obj.put(super::DOCUMENT_INDEX, json!(index));
+    obj.put(super::DOCUMENT_TITLE, json!(c.title));
+    obj.put(start_key, json!(start));
+    obj.put(end_key, json!(end));
     Some(())
 }
