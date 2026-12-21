@@ -321,6 +321,90 @@ fn read_openai_usage_tokens_fast(
         return read_openai_usage_fallback(usage);
     }
 
+    // Max plain integer whose micro-unit Count (`n * 1_000_000`) fits a signed 64-bit column.
+    const MAX_PLAIN_WHOLE: u64 = 9_223_372_036_854;
+
+    #[inline]
+    fn parse_plain_whole_u64(val: Option<Raw<'_>>) -> Result<Option<u64>, ()> {
+        match val {
+            None => Ok(None),
+            Some(v) if v.is_null() => Ok(None),
+            Some(v) => {
+                if !v.is_number() {
+                    return Err(());
+                }
+                let bytes = v.bytes();
+                if bytes.is_empty() || bytes.len() > 13 {
+                    return Err(());
+                }
+                let mut n = 0u64;
+                for &b in bytes {
+                    let d = b.wrapping_sub(b'0');
+                    if d > 9 {
+                        return Err(());
+                    }
+                    n = n * 10 + u64::from(d);
+                }
+                (n <= MAX_PLAIN_WHOLE).then_some(Some(n)).ok_or(())
+            }
+        }
+    }
+
+    // Fast path: all present token counts are plain non-negative whole integers fitting in i64
+    // micro-units (avoids Count::parse and i128 division on 99.9%+ of responses).
+    if let (Ok(prompt), Ok(completion), Ok(cached), Ok(total)) = (
+        parse_plain_whole_u64(prompt_val),
+        parse_plain_whole_u64(completion_val),
+        parse_plain_whole_u64(cached_val),
+        parse_plain_whole_u64(total_val),
+    ) {
+        let ordinary = match (prompt, cached) {
+            (Some(p), Some(cr)) => match p.checked_sub(cr) {
+                Some(diff) => Some(diff),
+                None => return read_openai_usage_fallback(usage),
+            },
+            (Some(p), None) => Some(p),
+            (None, _) => None,
+        };
+        if let Some(reported_total) = total {
+            let summed = ordinary
+                .unwrap_or(0)
+                .checked_add(completion.unwrap_or(0))
+                .and_then(|s| s.checked_add(cached.unwrap_or(0)));
+            if summed != Some(reported_total) {
+                return read_openai_usage_fallback(usage);
+            }
+        }
+        let mut exact = BTreeMap::new();
+        let mut out = TokenUsage::default();
+        if let Some(inp) = ordinary {
+            if let Ok(c) = Count::from_integer(i128::from(inp)) {
+                exact.insert("input".to_owned(), c);
+                out.input = inp;
+            } else {
+                return read_openai_usage_fallback(usage);
+            }
+        }
+        if let Some(comp) = completion {
+            if let Ok(c) = Count::from_integer(i128::from(comp)) {
+                exact.insert("output".to_owned(), c);
+                out.output = comp;
+            } else {
+                return read_openai_usage_fallback(usage);
+            }
+        }
+        if let Some(cr) = cached {
+            if let Ok(c) = Count::from_integer(i128::from(cr)) {
+                exact.insert("cache_read".to_owned(), c);
+                out.cache_read = Some(cr);
+            } else {
+                return read_openai_usage_fallback(usage);
+            }
+        }
+        out.exact_counts = Some(exact);
+        return out;
+    }
+
     let parse_opt = |val: Option<Raw<'_>>| -> Result<Option<Count>, ()> {
         match val {
             None => Ok(None),

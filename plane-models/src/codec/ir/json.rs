@@ -485,3 +485,91 @@ impl<'de> KeySet<'de> {
         true
     }
 }
+
+/// Spilled `BTreeSet` for JSON objects exceeding [`INLINE_KEYS`] (16) members during the fused
+/// arrival scan, keeping wide objects `O(n log n)` while wiping any owned decoded keys on drop.
+struct SpillKeySet<'a> {
+    set: std::collections::BTreeSet<std::borrow::Cow<'a, [u8]>>,
+}
+
+impl<'a> SpillKeySet<'a> {
+    fn new() -> Self {
+        Self {
+            set: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn insert_key(
+        &mut self,
+        b: &'a [u8],
+        unescaped: &[u8],
+        (escaped, start, end): (bool, usize, usize),
+    ) -> bool {
+        let key = if escaped {
+            std::borrow::Cow::Owned(unescaped[start..end].to_vec())
+        } else {
+            std::borrow::Cow::Borrowed(&b[start..end])
+        };
+        self.set.insert(key)
+    }
+}
+
+impl Drop for SpillKeySet<'_> {
+    fn drop(&mut self) {
+        let keys = std::mem::take(&mut self.set);
+        for key in keys {
+            if let std::borrow::Cow::Owned(mut buf) = key {
+                crate::codec::wire::stage::wipe_bytes(buf.as_mut_slice());
+            }
+        }
+    }
+}
+
+/// Stack of spilled wide-object key sets indexed by open object depth during [`crate::codec::wire::scan`].
+pub(crate) struct SpillStack<'a> {
+    sets: Vec<SpillKeySet<'a>>,
+}
+
+impl<'a> SpillStack<'a> {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self { sets: Vec::new() }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.sets.len()
+    }
+
+    pub(crate) fn push_from_keys(
+        &mut self,
+        b: &'a [u8],
+        unescaped: &[u8],
+        existing: &[(bool, usize, usize)],
+        next: (bool, usize, usize),
+    ) -> (usize, bool) {
+        let mut set = SpillKeySet::new();
+        for &key in existing {
+            let _ = set.insert_key(b, unescaped, key);
+        }
+        let inserted = set.insert_key(b, unescaped, next);
+        let idx = self.sets.len();
+        self.sets.push(set);
+        (idx, inserted)
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        idx: usize,
+        b: &'a [u8],
+        unescaped: &[u8],
+        key: (bool, usize, usize),
+    ) -> bool {
+        self.sets[idx].insert_key(b, unescaped, key)
+    }
+
+    #[inline]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.sets.truncate(len);
+    }
+}

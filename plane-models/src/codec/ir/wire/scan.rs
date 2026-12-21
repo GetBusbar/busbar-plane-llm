@@ -55,8 +55,9 @@ impl TopMember {
     }
 }
 
-/// Top-level member spans and cache-control presence recorded in one pass during validation.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Top-level member spans, cache-control presence, and L17-04 object-key uniqueness recorded in
+/// one pass during validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanIndex {
     /// Exact `(start, end)` bounds of the single validated JSON value (whitespace trimmed).
     pub span: (usize, usize),
@@ -66,6 +67,20 @@ pub struct ScanIndex {
     pub members: Vec<TopMember>,
     /// True when any object key at any depth carries an escape or spells a prompt-cache control.
     pub may_carry_cache_controls: bool,
+    /// True when every JSON object at every depth (up to `MAX_JSON_DEPTH`) has unique decoded keys.
+    pub unique_keys: bool,
+}
+
+impl Default for ScanIndex {
+    fn default() -> Self {
+        Self {
+            span: (0, 0),
+            object: false,
+            members: Vec::new(),
+            may_carry_cache_controls: false,
+            unique_keys: true,
+        }
+    }
 }
 
 /// Top-level `choices` and `usage` spans captured in the same single pass as JSON validation.
@@ -95,18 +110,18 @@ pub fn valid_span(b: &[u8]) -> Option<(usize, usize)> {
         return None;
     }
     let mut none = NoTop;
-    grammar_with::<false, false>(b, &mut none)
+    grammar_with::<false, false, false>(b, &mut none)
 }
 
-/// Validate `b` as one JSON document and record its top-level object member spans and prompt-cache
-/// key presence in the same single pass.
+/// Validate `b` as one JSON document and record its top-level object member spans, prompt-cache
+/// key presence, and L17-04 decoded-key uniqueness across all depths in the same single pass.
 #[must_use]
 pub fn validate_and_index(b: &[u8]) -> Option<ScanIndex> {
     if std::str::from_utf8(b).is_err() {
         return None;
     }
     let mut index = ScanIndex::default();
-    let span = grammar_with::<true, true>(b, &mut index)?;
+    let span = grammar_with::<true, true, true>(b, &mut index)?;
     index.span = span;
     Some(index)
 }
@@ -119,7 +134,7 @@ pub fn validate_openai_response(b: &[u8]) -> Option<OpenAiResponseScan> {
         return None;
     }
     let mut scan = OpenAiResponseScan::default();
-    let _ = grammar_with::<true, false>(b, &mut scan)?;
+    let _ = grammar_with::<true, false, false>(b, &mut scan)?;
     Some(scan)
 }
 
@@ -149,6 +164,20 @@ fn hex4(b: &[u8], i: usize) -> Option<u16> {
     Some(n)
 }
 
+/// SWAR check for any byte `< 0x20`, `b'"'` (`0x22`), or `b'\\'` (`0x5C`) in an 8-byte word.
+/// Zero false negatives; any rare borrow false positive falls through to the exact byte loop.
+#[inline]
+const fn has_string_special(w: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let lt20 = w.wrapping_sub(0x2020_2020_2020_2020) & !w;
+    let q = w ^ 0x2222_2222_2222_2222;
+    let quote = q.wrapping_sub(LO) & !q;
+    let s = w ^ 0x5C5C_5C5C_5C5C_5C5C;
+    let slash = s.wrapping_sub(LO) & !s;
+    ((lt20 | quote | slash) & HI) != 0
+}
+
 /// One past the string whose opening quote is at `i`, the string as a `String` reads it.
 fn string(b: &[u8], mut i: usize) -> Option<usize> {
     if b.get(i) != Some(&b'"') {
@@ -156,6 +185,15 @@ fn string(b: &[u8], mut i: usize) -> Option<usize> {
     }
     i += 1;
     loop {
+        while let Some(chunk) = b.get(i..i + 8) {
+            let w = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            if has_string_special(w) {
+                break;
+            }
+            i += 8;
+        }
         match *b.get(i)? {
             b'"' => return Some(i + 1),
             b'\\' => {
@@ -251,6 +289,7 @@ trait TopSink {
         value_end: usize,
     );
     fn set_may_cache(&mut self, may_cache: bool);
+    fn set_unique_keys(&mut self, unique: bool);
 }
 
 struct NoTop;
@@ -262,6 +301,8 @@ impl TopSink for NoTop {
     fn record_member(&mut self, _: &[u8], _: usize, _: usize, _: usize, _: usize) {}
     #[inline]
     fn set_may_cache(&mut self, _: bool) {}
+    #[inline]
+    fn set_unique_keys(&mut self, _: bool) {}
 }
 
 impl TopSink for ScanIndex {
@@ -290,6 +331,11 @@ impl TopSink for ScanIndex {
     #[inline]
     fn set_may_cache(&mut self, may_cache: bool) {
         self.may_carry_cache_controls = may_cache;
+    }
+
+    #[inline]
+    fn set_unique_keys(&mut self, unique: bool) {
+        self.unique_keys = unique;
     }
 }
 
@@ -329,6 +375,207 @@ impl TopSink for OpenAiResponseScan {
 
     #[inline]
     fn set_may_cache(&mut self, _: bool) {}
+
+    #[inline]
+    fn set_unique_keys(&mut self, _: bool) {}
+}
+
+const INLINE_UNIQUE_KEYS: usize = 16;
+const SCRATCH_KEEP_SLOTS: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct ObjFrame {
+    key_base: usize,
+    unescaped_base: usize,
+    spill_base: usize,
+    spill_idx: Option<usize>,
+}
+
+/// Thread-local scratch for fused L17-04 decoded-key uniqueness checks across nested JSON objects.
+#[derive(Default)]
+struct UniqueScratch {
+    unescaped: Vec<u8>,
+    keys: Vec<(bool, usize, usize)>,
+    frames: Vec<ObjFrame>,
+}
+
+impl UniqueScratch {
+    const fn new() -> Self {
+        Self {
+            unescaped: Vec::new(),
+            keys: Vec::new(),
+            frames: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static UNIQUE_SCRATCH: std::cell::Cell<UniqueScratch> =
+        const { std::cell::Cell::new(UniqueScratch::new()) };
+}
+
+struct UniqueGuard(UniqueScratch);
+
+impl Drop for UniqueGuard {
+    fn drop(&mut self) {
+        super::stage::release_scratch_vec(&mut self.0.unescaped);
+        self.0.keys.clear();
+        if self.0.keys.capacity() > SCRATCH_KEEP_SLOTS {
+            self.0.keys = Vec::new();
+        }
+        self.0.frames.clear();
+        if self.0.frames.capacity() > SCRATCH_KEEP_SLOTS {
+            self.0.frames = Vec::new();
+        }
+        let scratch = std::mem::replace(&mut self.0, UniqueScratch::new());
+        let _ = UNIQUE_SCRATCH.try_with(|slot| slot.set(scratch));
+    }
+}
+
+/// Decode a validated JSON string inner slice (which contains at least one `\`) into `out`,
+/// including UTF-16 surrogate pairs.
+fn unescape_validated_into(inner: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0usize;
+    let mut run = 0usize;
+    while i < inner.len() {
+        if inner[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        if run < i {
+            out.extend_from_slice(&inner[run..i]);
+        }
+        i += 1;
+        match inner[i] {
+            b'"' => {
+                out.push(b'"');
+                i += 1;
+            }
+            b'\\' => {
+                out.push(b'\\');
+                i += 1;
+            }
+            b'/' => {
+                out.push(b'/');
+                i += 1;
+            }
+            b'b' => {
+                out.push(0x08);
+                i += 1;
+            }
+            b'f' => {
+                out.push(0x0C);
+                i += 1;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b't' => {
+                out.push(b'\t');
+                i += 1;
+            }
+            b'u' => {
+                let Some(u) = hex4(inner, i + 1) else {
+                    return;
+                };
+                i += 5;
+                let cp = if (0xD800..=0xDBFF).contains(&u) {
+                    let Some(low) = hex4(inner, i + 2) else {
+                        return;
+                    };
+                    i += 6;
+                    0x1_0000 + (((u32::from(u) - 0xD800) << 10) | (u32::from(low) - 0xDC00))
+                } else {
+                    u32::from(u)
+                };
+                if let Some(ch) = char::from_u32(cp) {
+                    let mut utf8 = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+                }
+            }
+            _ => return,
+        }
+        run = i;
+    }
+    if run < inner.len() {
+        out.extend_from_slice(&inner[run..]);
+    }
+}
+
+#[inline]
+fn key_slice<'a>(
+    b: &'a [u8],
+    unescaped: &'a [u8],
+    (escaped, start, end): (bool, usize, usize),
+) -> &'a [u8] {
+    if escaped {
+        &unescaped[start..end]
+    } else {
+        &b[start..end]
+    }
+}
+
+fn unique_push_object(scratch: &mut UniqueScratch, spill_len: usize) {
+    scratch.frames.push(ObjFrame {
+        key_base: scratch.keys.len(),
+        unescaped_base: scratch.unescaped.len(),
+        spill_base: spill_len,
+        spill_idx: None,
+    });
+}
+
+fn unique_pop_object(scratch: &mut UniqueScratch, spills: &mut crate::codec::json::SpillStack<'_>) {
+    if let Some(frame) = scratch.frames.pop() {
+        scratch.keys.truncate(frame.key_base);
+        if frame.unescaped_base < scratch.unescaped.len() {
+            super::stage::wipe_bytes(&mut scratch.unescaped[frame.unescaped_base..]);
+            scratch.unescaped.truncate(frame.unescaped_base);
+        }
+        spills.truncate(frame.spill_base);
+    }
+}
+
+fn unique_check_key<'b>(
+    scratch: &mut UniqueScratch,
+    spills: &mut crate::codec::json::SpillStack<'b>,
+    b: &'b [u8],
+    ks: usize,
+    ke: usize,
+) -> bool {
+    let Some(frame) = scratch.frames.last_mut() else {
+        return true;
+    };
+    let inner = &b[ks + 1..ke - 1];
+    let key = if inner.contains(&b'\\') {
+        let start = scratch.unescaped.len();
+        unescape_validated_into(inner, &mut scratch.unescaped);
+        (true, start, scratch.unescaped.len())
+    } else {
+        (false, ks + 1, ke - 1)
+    };
+    if let Some(idx) = frame.spill_idx {
+        return spills.insert(idx, b, &scratch.unescaped, key);
+    }
+    let needle = key_slice(b, &scratch.unescaped, key);
+    let existing = &scratch.keys[frame.key_base..];
+    for &prev in existing {
+        if key_slice(b, &scratch.unescaped, prev) == needle {
+            return false;
+        }
+    }
+    if existing.len() < INLINE_UNIQUE_KEYS {
+        scratch.keys.push(key);
+        return true;
+    }
+    let (idx, inserted) = spills.push_from_keys(b, &scratch.unescaped, existing, key);
+    frame.spill_idx = Some(idx);
+    scratch.keys.truncate(frame.key_base);
+    inserted
 }
 
 /// One past a key and its colon at `i` (whitespace before the key already passed), returning the
@@ -372,12 +619,23 @@ fn record_top_member<S: TopSink>(
 /// The grammar walk: `Some((start, end))` when the whole of `b` is one value and whitespace.
 /// Iterative; the open containers are a bit stack (set: object), never deeper than
 /// [`MAX_JSON_DEPTH`]. When `TRACK_TOP` is true, top-level object members are reported to `out`
-/// in the same pass; when `TRACK_CACHE` is true, prompt-cache key presence is also tracked.
-fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool>(
+/// in the same pass; when `TRACK_CACHE` is true, prompt-cache key presence is also tracked; when
+/// `CHECK_UNIQUE` is true, decoded sibling key uniqueness is checked across all depths up to
+/// [`MAX_JSON_DEPTH`] using wiped TLS scratch with `BTreeSet` spill past 16 keys.
+fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool, const CHECK_UNIQUE: bool>(
     b: &[u8],
     out: &mut impl TopSink,
 ) -> Option<(usize, usize)> {
     const _: () = assert!(MAX_JSON_DEPTH <= 128);
+    let mut unique_guard = CHECK_UNIQUE.then(|| {
+        let mut s = UNIQUE_SCRATCH.take();
+        s.unescaped.clear();
+        s.keys.clear();
+        s.frames.clear();
+        UniqueGuard(s)
+    });
+    let mut spills = crate::codec::json::SpillStack::new();
+    let mut unique_keys = true;
     let mut objects: u128 = 0;
     let mut depth: usize = 0;
     let start = ws(b, 0);
@@ -409,6 +667,16 @@ fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool>(
                     i += 1;
                 } else if object {
                     let (ks, ke, vs) = key_colon_tracked::<TRACK_CACHE>(b, i, &mut may_cache)?;
+                    if CHECK_UNIQUE {
+                        if let Some(guard) = unique_guard.as_mut() {
+                            unique_push_object(&mut guard.0, spills.len());
+                            if unique_keys
+                                && !unique_check_key(&mut guard.0, &mut spills, b, ks, ke)
+                            {
+                                unique_keys = false;
+                            }
+                        }
+                    }
                     if TRACK_TOP && depth == 1 {
                         pending_key = Some((ks, ke));
                         pending_val_start = vs;
@@ -440,6 +708,9 @@ fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool>(
                 if TRACK_CACHE {
                     out.set_may_cache(may_cache);
                 }
+                if CHECK_UNIQUE {
+                    out.set_unique_keys(unique_keys);
+                }
                 return Some((start, end));
             }
             let object = objects & (1u128 << (depth - 1)) != 0;
@@ -448,6 +719,13 @@ fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool>(
                     i = ws(b, i + 1);
                     if object {
                         let (ks, ke, vs) = key_colon_tracked::<TRACK_CACHE>(b, i, &mut may_cache)?;
+                        if CHECK_UNIQUE && unique_keys {
+                            if let Some(guard) = unique_guard.as_mut() {
+                                if !unique_check_key(&mut guard.0, &mut spills, b, ks, ke) {
+                                    unique_keys = false;
+                                }
+                            }
+                        }
                         if TRACK_TOP && depth == 1 {
                             pending_key = Some((ks, ke));
                             pending_val_start = vs;
@@ -457,6 +735,11 @@ fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool>(
                     break;
                 }
                 b'}' if object => {
+                    if CHECK_UNIQUE {
+                        if let Some(guard) = unique_guard.as_mut() {
+                            unique_pop_object(&mut guard.0, &mut spills);
+                        }
+                    }
                     depth -= 1;
                     i += 1;
                     end = i;
@@ -478,19 +761,21 @@ fn grammar_with<const TRACK_TOP: bool, const TRACK_CACHE: bool>(
     }
 }
 
-/// Read the last `model` member directly from an already-indexed document without re-scanning.
+/// Read the raw quoted byte span of the last `model` member directly from an already-indexed
+/// document without allocating or re-scanning.
 #[must_use]
-pub fn model_from_index(b: &[u8], index: &ScanIndex) -> Option<Option<String>> {
+pub fn model_span_from_index<'a>(b: &'a [u8], index: &ScanIndex) -> Option<Option<&'a [u8]>> {
     let mut model = None;
     for m in &index.members {
         if m.is(b, "model") {
             let value = &b[m.value_start..m.value_end];
-            model = Some(if value.first() == Some(&b'"') {
-                serde_json::from_slice::<String>(value).ok()
-            } else {
-                None
-            });
+            model = Some((value.first() == Some(&b'"')).then_some(value));
         }
     }
     model
+}
+
+#[cfg(test)]
+pub(crate) fn swar_has_string_special(w: u64) -> bool {
+    has_string_special(w)
 }

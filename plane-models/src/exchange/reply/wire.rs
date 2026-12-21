@@ -36,7 +36,12 @@ fn stream_ct(d: &ProtocolDecl) -> Option<&'static str> {
 /// declares for a streamed answer.
 #[must_use]
 pub fn is_stream_content_type(ct: &str) -> bool {
-    let media_type = ct.split(';').next().unwrap_or_default().trim();
+    let media_type = ct
+        .as_bytes()
+        .iter()
+        .position(|&b| b == b';')
+        .map_or(ct, |i| &ct[..i])
+        .trim();
     DECLS
         .iter()
         .filter_map(|d| stream_ct(d))
@@ -126,9 +131,38 @@ pub fn head_text(value: &[u8]) -> Option<&str> {
         .flatten()
 }
 
+const NAME_BYTE_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        lut[b] = c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            );
+        b += 1;
+    }
+    lut
+};
+
 /// Whether `b` may appear in a head field name (a token character).
+#[inline]
 fn name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+    NAME_BYTE_LUT[usize::from(b)]
 }
 
 /// Whether `name` is a valid non-empty HTTP header token name.
