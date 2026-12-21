@@ -91,13 +91,41 @@ pub fn stream_intent(handler: &dyn OperationHandler, body: Option<Raw<'_>>) -> S
     }
 }
 
+/// The caller's stream intent under `handler`, using `arrived`'s recorded top-level member index
+/// when available instead of rescanning the full request body.
+#[must_use]
+pub(crate) fn stream_intent_arrived(
+    handler: &dyn OperationHandler,
+    arrived: &Arrived,
+) -> StreamIntent {
+    let wants_stream = match handler.stream_member() {
+        Some(member) => arrived
+            .top_member(member)
+            .and_then(Raw::as_bool)
+            .unwrap_or(false),
+        None => arrived
+            .intent_view()
+            .is_some_and(|v| handler.wants_stream(v)),
+    };
+    let client_include_usage = wants_stream
+        && arrived
+            .top_member(STREAM_OPTIONS)
+            .and_then(|v| v.member(INCLUDE_USAGE))
+            .and_then(Raw::as_bool)
+            .unwrap_or(false);
+    StreamIntent {
+        wants_stream,
+        client_include_usage,
+    }
+}
+
 /// The stream intent of one arrival, read by its operation's handler (none: no stream). Builds no
 /// tree of a scanned body ([`Arrived::intent_view`]).
 #[must_use]
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn intent_of(arrived: &Arrived) -> StreamIntent {
     super::handler_of(arrived)
-        .map(|h| stream_intent(h, arrived.intent_view()))
+        .map(|h| stream_intent_arrived(h, arrived))
         .unwrap_or_default()
 }
 
@@ -631,7 +659,10 @@ pub fn relay_request<'a>(
     content_type: &str,
     hop_bytes: &'a [u8],
 ) -> Result<Translated<'a>, Answer> {
-    relay_request_indexed(lane, content_type, hop_bytes, None)
+    relay_request_indexed(lane, content_type, hop_bytes, None, || {
+        crate::codec::json::validate_unique_json(hop_bytes).is_ok()
+    })
+    .map(|(translated, _)| translated)
 }
 
 fn relay_request_indexed<'a>(
@@ -639,13 +670,14 @@ fn relay_request_indexed<'a>(
     content_type: &str,
     hop_bytes: &'a [u8],
     scan_index: Option<&crate::codec::wire::scan::ScanIndex>,
-) -> Result<Translated<'a>, Answer> {
+    unique_check: impl FnOnce() -> bool,
+) -> Result<(Translated<'a>, bool), Answer> {
     let unchanged = Translated {
         bytes: Cow::Borrowed(hop_bytes),
         pristine: true,
     };
     let Some(far) = decl(lane.dialect) else {
-        return Ok(unchanged);
+        return Ok((unchanged, false));
     };
     if !relays_json(lane.dialect, content_type) {
         if crate::codec::registry::multipart_transcription(lane.dialect)
@@ -656,7 +688,7 @@ fn relay_request_indexed<'a>(
         {
             // The rewritten body is the hop's own: written once, straight into the bytes it sends.
             let mut bytes = Vec::new();
-            return Ok(
+            return Ok((
                 match super::multipart::rewrite_model(
                     content_type,
                     hop_bytes,
@@ -675,9 +707,10 @@ fn relay_request_indexed<'a>(
                     // arrival already refused a repeated `model` field.)
                     None => unchanged,
                 },
-            );
+                false,
+            ));
         }
-        return Ok(unchanged);
+        return Ok((unchanged, false));
     }
     let scan = match scan_index {
         Some(idx) => RelayScan::of_index(lane.wire_model, hop_bytes, idx),
@@ -686,7 +719,7 @@ fn relay_request_indexed<'a>(
     if let Some(path) = scan.shadowed {
         return Err(shadowed_decision(far.name, path));
     }
-    if scan.object && crate::codec::json::validate_unique_json(hop_bytes).is_err() {
+    if scan.object && !unique_check() {
         return Err(Answer {
             audit: Some(Cow::Borrowed("ambiguous or malformed request JSON")),
             ..answer(
@@ -697,8 +730,9 @@ fn relay_request_indexed<'a>(
             )
         });
     }
+    let unique_verified = scan.object && lane.path_base.is_none();
     if !far.has_model_in_url && lane.path_base.is_none() && scan.needs_no_splice() {
-        return Ok(unchanged);
+        return Ok((unchanged, unique_verified));
     }
     let mut inline = [0u8; INLINE_MODEL];
     let model: Cow<'_, [u8]> = match spell_inline(lane.wire_model, &mut inline) {
@@ -711,13 +745,16 @@ fn relay_request_indexed<'a>(
     };
     if !far.has_model_in_url && lane.path_base.is_none() {
         if let Some(spliced) = splice_model_only(hop_bytes, &model, scan_index) {
-            return Ok(match spliced {
-                Some(bytes) => Translated {
-                    bytes: Cow::Owned(bytes),
-                    pristine: false,
+            return Ok((
+                match spliced {
+                    Some(bytes) => Translated {
+                        bytes: Cow::Owned(bytes),
+                        pristine: false,
+                    },
+                    None => unchanged,
                 },
-                None => unchanged,
-            });
+                unique_verified,
+            ));
         }
     }
     let reshape: &[(String, Option<Vec<u8>>)] = if lane.path_base.is_some() {
@@ -742,13 +779,16 @@ fn relay_request_indexed<'a>(
             None => Edit::Remove(k),
         });
     }
-    Ok(match spans::apply_top(hop_bytes, &edits) {
-        Some(bytes) => Translated {
-            bytes: Cow::Owned(bytes),
-            pristine: false,
+    Ok((
+        match spans::apply_top(hop_bytes, &edits) {
+            Some(bytes) => Translated {
+                bytes: Cow::Owned(bytes),
+                pristine: false,
+            },
+            None => unchanged,
         },
-        None => unchanged,
-    })
+        unique_verified,
+    ))
 }
 
 /// The governed edits of a body-model relay with no path base (each router key removed, `model`
@@ -897,7 +937,9 @@ pub fn translate_request<'a>(
         content_type,
         hop_bytes,
         None,
+        || crate::codec::json::validate_unique_json(hop_bytes).is_ok(),
     )
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -914,7 +956,8 @@ fn translate_request_indexed<'a>(
     content_type: &str,
     hop_bytes: &'a [u8],
     scan_index: Option<&crate::codec::wire::scan::ScanIndex>,
-) -> Translation<'a> {
+    unique_check: impl FnOnce() -> bool,
+) -> (Translation<'a>, bool) {
     let envelope = static_name(ingress);
     let audio_translation = ingress == PROTO_OPENAI
         && operation == OpVerb::TRANSCRIPTION
@@ -926,6 +969,7 @@ fn translate_request_indexed<'a>(
         audio_translation,
         gemini_batch: false,
     };
+    let mut unique_verified = false;
     t.outcome = translate_into(
         host,
         &mut t,
@@ -940,8 +984,10 @@ fn translate_request_indexed<'a>(
         content_type,
         hop_bytes,
         scan_index,
+        unique_check,
+        &mut unique_verified,
     );
-    t
+    (t, unique_verified)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -959,6 +1005,8 @@ fn translate_into<'a>(
     content_type: &str,
     hop_bytes: &'a [u8],
     scan_index: Option<&crate::codec::wire::scan::ScanIndex>,
+    unique_check: impl FnOnce() -> bool,
+    unique_verified: &mut bool,
 ) -> Result<Translated<'a>, Answer> {
     let egress = lane.dialect;
     if ingress == egress {
@@ -975,7 +1023,8 @@ fn translate_into<'a>(
                 ..answer(envelope, 400, KIND_INVALID_REQUEST, message)
             })?;
         }
-        let relayed = relay_request_indexed(lane, content_type, hop_bytes, scan_index)?;
+        let (relayed, verified) =
+            relay_request_indexed(lane, content_type, hop_bytes, scan_index, unique_check)?;
         if relayed.bytes.is_empty() && !hop_bytes.is_empty() {
             return Err(translate_reject(
                 envelope,
@@ -984,6 +1033,7 @@ fn translate_into<'a>(
                 ),
             ));
         }
+        *unique_verified = verified;
         return Ok(relayed);
     }
     let far = decl(egress);
@@ -1965,6 +2015,9 @@ pub(crate) struct BuiltRequest<'a> {
     pub target: String,
     pub body: bytes::Bytes,
     pub pristine: bool,
+    /// True when `body` came from a same-dialect JSON object relay whose unique-key check already
+    /// succeeded and every subsequent splice preserved uniqueness.
+    pub unique_verified: bool,
     pub dropped_controls: Vec<String>,
     head: HeadPlan<'a>,
     wants_stream: bool,
@@ -2010,9 +2063,11 @@ impl<'a> BuiltRequest<'a> {
 
 /// Build one attempt's far-end request for a resolved [`Lane`] directly, without constructing a
 /// temporary one-lane [`Shaping`] table or copying upstream header names/values.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_for_lane<'a>(
     host: &dyn crate::codec::cells::CodecHost,
-    arrived: &'a Arrived,
+    arrived: &'a mut Arrived,
+    intent: StreamIntent,
     lane: &Lane,
     reasoning: bool,
     default_max_tokens: u32,
@@ -2025,6 +2080,7 @@ pub(crate) fn build_for_lane<'a>(
         lane.dialect,
         lane.invoke || lane.path.is_some() || lane.path_base.is_some(),
     ) {
+        arrived.release_tree();
         // A count goes only where the far end counts it; no member's dialect stands in for it.
         return Err(Answer {
             audit: Some(audit.into()),
@@ -2036,43 +2092,68 @@ pub(crate) fn build_for_lane<'a>(
         .and_then(|rh| rh.operation_handler(arrived.operation))
         .ok_or_else(|| internal(ingress))?;
     let body_is_json = arrived.is_json();
-    let intent = stream_intent(handler, arrived.intent_view());
     // The caller's checked document: a crossing reads it, a same-dialect relay reads only its prompt
     // cache controls off it in place (SR5: its body goes out as byte-level splices, no tree).
-    let hop_v = arrived.doc();
-    let t = translate_request_indexed(
-        host,
-        ingress,
-        &arrived.path,
-        arrived.operation,
-        lane.shape(),
-        default_max_tokens,
-        reasoning_budgets,
-        reasoning,
-        hop_v,
-        &arrived.content_type,
-        &arrived.body,
-        arrived.scan_index(),
-    );
-    let (mut translated, dropped_controls) = (t.outcome?, t.dropped_controls);
-    if t.gemini_batch && translated.bytes.len() > translate_cap {
-        return Err(gemini_batch_over_cap(ingress));
-    }
-    if relays_gemini_batch(arrived, lane) {
-        relay_gemini_batch_models(
-            &mut translated,
-            &arrived.model,
-            lane.wire_model(),
-            translate_cap,
-        )?;
-    }
-    let pristine = translated.pristine;
-    let body = match translated.bytes {
-        // The relay borrows only the arrival's own body: share it rather than copy it.
-        Cow::Borrowed(_) => arrived.body.clone(),
-        Cow::Owned(bytes) => bytes.into(),
+    // Convert the translated bytes to owned `bytes::Bytes` inside the block so every borrow of
+    // `arrived` ends before we drop and wipe the bridge tree right after translation finishes.
+    let (translated_body, dropped_controls, audio_translation, gemini_batch, unique_verified) = {
+        let hop_v = arrived.doc();
+        let (t, unique_verified) = translate_request_indexed(
+            host,
+            ingress,
+            &arrived.path,
+            arrived.operation,
+            lane.shape(),
+            default_max_tokens,
+            reasoning_budgets,
+            reasoning,
+            hop_v,
+            &arrived.content_type,
+            &arrived.body,
+            arrived.scan_index(),
+            || arrived.unique_json(),
+        );
+        let gemini_batch = t.gemini_batch;
+        let audio_translation = t.audio_translation;
+        let dropped_controls = t.dropped_controls;
+        let translated_body = t.outcome.and_then(|mut translated| {
+            if gemini_batch && translated.bytes.len() > translate_cap {
+                return Err(gemini_batch_over_cap(ingress));
+            }
+            if relays_gemini_batch(arrived, lane) {
+                relay_gemini_batch_models(
+                    &mut translated,
+                    &arrived.model,
+                    lane.wire_model(),
+                    translate_cap,
+                )?;
+            }
+            let pristine = translated.pristine;
+            let body = match translated.bytes {
+                // The relay borrows only the arrival's own body: share it rather than copy it.
+                Cow::Borrowed(_) => arrived.body.clone(),
+                Cow::Owned(bytes) => bytes.into(),
+            };
+            Ok((body, pristine))
+        });
+        (
+            translated_body,
+            dropped_controls,
+            audio_translation,
+            gemini_batch,
+            unique_verified,
+        )
     };
-    let body = inject_stream_usage(ingress, lane, &intent, body_is_json, body)?;
+    arrived.release_tree();
+    let (body, pristine) = translated_body?;
+    let body = inject_stream_usage(
+        ingress,
+        lane,
+        &intent,
+        body_is_json,
+        body,
+        pristine.then(|| arrived.scan_index()).flatten(),
+    )?;
     if let Err(detail) = validate_path_model(lane) {
         return Err(answer(ingress, 400, KIND_INVALID_REQUEST, detail));
     }
@@ -2094,8 +2175,8 @@ pub(crate) fn build_for_lane<'a>(
                 arrived,
                 lane,
                 path,
-                t.audio_translation,
-                t.gemini_batch,
+                audio_translation,
+                gemini_batch,
             ))
         };
     if ingress == lane.dialect {
@@ -2114,6 +2195,7 @@ pub(crate) fn build_for_lane<'a>(
         target,
         body,
         pristine,
+        unique_verified,
         dropped_controls,
         head,
         wants_stream: intent.wants_stream,
@@ -2134,9 +2216,14 @@ pub fn build(
     let ingress = arrived.dialect;
     let lane = shaping.lane(member).ok_or_else(|| internal(ingress))?;
     let reasoning = shaping.reasoning(pool, member).unwrap_or(lane.reasoning);
+    let mut arrived = arrived.clone();
+    let intent = super::handler_of(&arrived)
+        .map(|h| stream_intent_arrived(h, &arrived))
+        .unwrap_or_default();
     let built = build_for_lane(
         host,
-        arrived,
+        &mut arrived,
+        intent,
         lane,
         reasoning,
         shaping.default_max_tokens,
@@ -2158,6 +2245,7 @@ fn inject_stream_usage(
     intent: &StreamIntent,
     body_is_json: bool,
     payload: bytes::Bytes,
+    scan_index: Option<&crate::codec::wire::scan::ScanIndex>,
 ) -> Result<bytes::Bytes, Answer> {
     let already_opted_in = ingress == lane.dialect && intent.client_include_usage;
     if !(intent.wants_stream
@@ -2167,16 +2255,16 @@ fn inject_stream_usage(
     {
         return Ok(payload);
     }
-    try_inject_stream_include_usage(payload.into())
-        .map(bytes::Bytes::from)
-        .map_err(|_unmeterable| {
-            answer(
-                ingress,
-                400,
-                KIND_INVALID_REQUEST,
-                DETAIL_STREAM_OPTIONS_NOT_OBJECT,
-            )
-        })
+    match try_inject_stream_include_usage_indexed(&payload, scan_index) {
+        Ok(Some(edited)) => Ok(bytes::Bytes::from(edited)),
+        Ok(None) => Ok(payload),
+        Err(()) => Err(answer(
+            ingress,
+            400,
+            KIND_INVALID_REQUEST,
+            DETAIL_STREAM_OPTIONS_NOT_OBJECT,
+        )),
+    }
 }
 
 /// The member a streamed request is asked for its usage with, and the object it lives in.
@@ -2184,38 +2272,95 @@ const STREAM_OPTIONS: &str = "stream_options";
 /// The opt-in member itself.
 const INCLUDE_USAGE: &str = "include_usage";
 
-/// Ask a streamed request for its usage: `stream_options.include_usage = true`, the object made when
-/// absent or null.
-pub fn try_inject_stream_include_usage(payload: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
-    let Some(top) = spans::members(&payload, 0) else {
-        return Err(payload);
-    };
-    let value: Cow<'_, [u8]> = match top.last(STREAM_OPTIONS) {
-        None => Cow::Borrowed(br#"{"include_usage":true}"#),
-        Some(m) if &payload[m.value_start..m.value_end] == b"null" => {
-            Cow::Borrowed(br#"{"include_usage":true}"#)
+/// Ask a streamed request for its usage without taking ownership of `payload`: returns `Ok(None)`
+/// when already opted in, `Ok(Some(edited))` with a single output allocation when modified, and
+/// `Err(())` when `payload` is not a JSON object or `stream_options` is not an object/null.
+/// Uses `scan_index` when available on a pristine body to avoid rescanning the full request body.
+fn try_inject_stream_include_usage_indexed(
+    payload: &[u8],
+    scan_index: Option<&crate::codec::wire::scan::ScanIndex>,
+) -> Result<Option<Vec<u8>>, ()> {
+    const STREAM_OPTIONS_OBJ: &[u8] = br#"{"include_usage":true}"#;
+    if let Some(index) = scan_index {
+        if !index.object {
+            return Err(());
         }
-        Some(m) => {
-            let Some(inner) = spans::members(&payload[..m.value_end], m.value_start) else {
-                return Err(payload);
+        let mut found = None;
+        let mut count = 0usize;
+        for &m in &index.members {
+            if m.is(payload, STREAM_OPTIONS) {
+                found = Some(m);
+                count += 1;
+            }
+        }
+        if count == 0 && payload.get(index.span.0) == Some(&b'{') {
+            let insert: &[u8] = if index.members.is_empty() {
+                br#""stream_options":{"include_usage":true}"#
+            } else {
+                br#""stream_options":{"include_usage":true},"#
             };
+            let at = index.span.0 + 1;
+            let mut out = Vec::with_capacity(payload.len() + insert.len());
+            out.extend_from_slice(&payload[..at]);
+            out.extend_from_slice(insert);
+            out.extend_from_slice(&payload[at..]);
+            return Ok(Some(out));
+        }
+        if let (1, Some(m)) = (count, found) {
+            if &payload[m.value_start..m.value_end] == b"null" {
+                let mut out = Vec::with_capacity(
+                    payload.len() - (m.value_end - m.value_start) + STREAM_OPTIONS_OBJ.len(),
+                );
+                out.extend_from_slice(&payload[..m.value_start]);
+                out.extend_from_slice(STREAM_OPTIONS_OBJ);
+                out.extend_from_slice(&payload[m.value_end..]);
+                return Ok(Some(out));
+            }
+            let inner = spans::members(&payload[..m.value_end], m.value_start).ok_or(())?;
             if inner
                 .last(INCLUDE_USAGE)
                 .is_some_and(|inc| payload[inc.value_start..inc.value_end].trim_ascii() == b"true")
             {
-                return Ok(payload);
+                return Ok(None);
             }
             let set = [Edit::Set(INCLUDE_USAGE, Cow::Borrowed(b"true"))];
-            match spans::apply(&payload[..m.value_end], &inner, &set) {
-                Some(edited) => Cow::Owned(edited[m.value_start..].to_vec()),
-                None => return Err(payload),
+            let mut out = spans::apply(&payload[..m.value_end], &inner, &set).ok_or(())?;
+            out.extend_from_slice(&payload[m.value_end..]);
+            return Ok(Some(out));
+        }
+    }
+    let top = spans::members(payload, 0).ok_or(())?;
+    let value: Cow<'_, [u8]> = match top.last(STREAM_OPTIONS) {
+        None => Cow::Borrowed(STREAM_OPTIONS_OBJ),
+        Some(m) if &payload[m.value_start..m.value_end] == b"null" => {
+            Cow::Borrowed(STREAM_OPTIONS_OBJ)
+        }
+        Some(m) => {
+            let inner = spans::members(&payload[..m.value_end], m.value_start).ok_or(())?;
+            if inner
+                .last(INCLUDE_USAGE)
+                .is_some_and(|inc| payload[inc.value_start..inc.value_end].trim_ascii() == b"true")
+            {
+                return Ok(None);
             }
+            let set = [Edit::Set(INCLUDE_USAGE, Cow::Borrowed(b"true"))];
+            let edited = spans::apply(&payload[..m.value_end], &inner, &set).ok_or(())?;
+            Cow::Owned(edited[m.value_start..].to_vec())
         }
     };
     let set = [Edit::Set(STREAM_OPTIONS, value)];
-    let out = spans::apply(&payload, &top, &set);
-    drop(set);
-    out.ok_or(payload)
+    spans::apply(payload, &top, &set).map(Some).ok_or(())
+}
+
+/// Ask a streamed request for its usage: `stream_options.include_usage = true`, the object made when
+/// absent or null.
+#[cfg(test)]
+pub fn try_inject_stream_include_usage(payload: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
+    match try_inject_stream_include_usage_indexed(&payload, None) {
+        Ok(Some(edited)) => Ok(edited),
+        Ok(None) => Ok(payload),
+        Err(()) => Err(payload),
+    }
 }
 
 #[cfg(test)]

@@ -565,7 +565,7 @@ impl ResponsesReader {
 
                             if role_str == keys::SYSTEM || role_str == keys::DEVELOPER {
                                 if !messages.is_empty() {
-                                    tracing::warn!(
+                                    crate::codec::plane_warn!(
                                         role = role_str,
                                         "a Responses `{role_str}` item appeared AFTER an earlier \
                                          conversational turn; busbar hoists it to apply from the \
@@ -669,7 +669,7 @@ impl ResponsesReader {
 
                         if role_str == keys::SYSTEM || role_str == keys::DEVELOPER {
                             if !messages.is_empty() {
-                                tracing::warn!(
+                                crate::codec::plane_warn!(
                                     role = role_str,
                                     "a Responses `{role_str}` item appeared AFTER an earlier \
                                      conversational turn; busbar hoists it to apply from the \

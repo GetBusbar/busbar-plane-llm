@@ -1248,3 +1248,420 @@ fn openai_single_pass_usage_matches_dom_across_edge_cases() {
     let cut_piece = cut_reply.cut(HOST, &stream_ctx, true);
     assert_eq!(cut_piece.head.as_ref().map(|h| h.status), Some(502));
 }
+
+#[test]
+fn thread_local_stage_wipes_and_caps_at_64kib_including_on_panic() {
+    use crate::codec::wire::stage::{stage_capacity, with_stage, SCRATCH_KEEP_BYTES};
+
+    // Within 64 KiB: capacity is retained, cleared, and wiped before reuse.
+    with_stage(|out| out.extend_from_slice(&[b'A'; 1024]));
+    let small_cap = stage_capacity();
+    assert!((1024..=SCRATCH_KEEP_BYTES).contains(&small_cap));
+    with_stage(|out| assert!(out.is_empty()));
+
+    // Over 64 KiB: allocation is wiped and dropped rather than retained by the thread.
+    with_stage(|out| out.resize(SCRATCH_KEEP_BYTES + 4096, b'B'));
+    assert_eq!(stage_capacity(), 0);
+
+    // Unwind/panic: RAII guard still wipes, drops oversized capacity, and restores TLS cleanly.
+    let panicked = std::panic::catch_unwind(|| {
+        with_stage(|out| {
+            out.resize(SCRATCH_KEEP_BYTES + 4096, b'C');
+            panic!("simulated writer panic");
+        });
+    });
+    assert!(panicked.is_err());
+    assert_eq!(stage_capacity(), 0);
+    with_stage(|out| {
+        assert!(out.is_empty());
+        out.extend_from_slice(b"ok");
+    });
+    assert!(stage_capacity() <= SCRATCH_KEEP_BYTES);
+}
+
+#[test]
+fn thread_local_bridge_wipes_and_caps_at_64kib() {
+    use crate::codec::proto_codec::{bridge_capacity, read_bridge_answer, AnswerDoc, TreeCell};
+    use crate::codec::wire::stage::SCRATCH_KEEP_BYTES;
+
+    let big_payload = "x".repeat(SCRATCH_KEEP_BYTES + 8192);
+    let body = format!(r#"{{"text":"{big_payload}"}}"#);
+    let cell = TreeCell::new();
+    let answer = AnswerDoc::read(body.as_bytes(), &cell).expect("valid answer doc");
+    let seen = read_bridge_answer(answer, |bytes| bytes.len()).expect("bridge read");
+    assert!(seen > SCRATCH_KEEP_BYTES);
+    assert_eq!(
+        bridge_capacity(),
+        0,
+        "oversized BRIDGE scratch must be dropped after wiping"
+    );
+
+    let small_cell = TreeCell::new();
+    let small = AnswerDoc::read(br#"{"text":"hi"}"#, &small_cell).expect("valid small doc");
+    let small_len = read_bridge_answer(small, |bytes| bytes.len()).expect("small bridge read");
+    assert!(small_len > 0);
+    assert!(bridge_capacity() <= SCRATCH_KEEP_BYTES);
+}
+
+#[test]
+fn thread_local_openai_chat_request_stage_wipes_and_caps_at_64kib() {
+    use crate::codec::egress_prep::LaneCaps;
+    use crate::codec::ir::{IrBlock, IrMessage, IrRequest, IrRole};
+    use crate::codec::openai_chat::writer::request_stage_capacities;
+    use crate::codec::proto_codec::EgressLane;
+    use crate::codec::wire::stage::SCRATCH_KEEP_BYTES;
+
+    let req = IrRequest {
+        messages: vec![IrMessage {
+            role: IrRole::User,
+            content: vec![IrBlock::text("z".repeat(SCRATCH_KEEP_BYTES + 8192))],
+        }],
+        ..IrRequest::default()
+    };
+    let caps = LaneCaps::default();
+    let lane = EgressLane {
+        egress: "openai",
+        model: "gpt-4o",
+        caps: &caps,
+        shape: crate::sdk::codec::EgressShape {
+            names_model: true,
+            path_base: false,
+        },
+    };
+    let mut out = Vec::new();
+    crate::codec::openai_chat::protocol()
+        .writer()
+        .write_request_into(HOST, &req, &lane, &mut out)
+        .expect("openai chat request writes");
+    assert!(out.len() > SCRATCH_KEEP_BYTES);
+
+    let caps = request_stage_capacities();
+    for (idx, cap) in caps.into_iter().enumerate() {
+        assert!(
+            cap <= SCRATCH_KEEP_BYTES,
+            "REQUEST_STAGE buffer {idx} kept {cap} bytes (> {SCRATCH_KEEP_BYTES})"
+        );
+    }
+    assert_eq!(
+        caps[0], 0,
+        "oversized messages buffer must be dropped after wiping"
+    );
+}
+
+#[test]
+fn thread_local_gemini_citation_work_wipes_and_caps_at_64kib() {
+    use crate::codec::gemini::citations::citation_work_capacities;
+    use crate::codec::proto_codec::{AnswerDoc, TreeCell};
+    use crate::codec::wire::stage::SCRATCH_KEEP_BYTES;
+
+    let big_text = "g".repeat(SCRATCH_KEEP_BYTES + 8192);
+    let body = format!(
+        r#"{{"candidates":[{{"content":{{"role":"model","parts":[{{"text":"{big_text}"}}]}},"finishReason":"STOP","groundingMetadata":{{"groundingChunks":[{{"web":{{"uri":"https://example.invalid/a","title":"A"}}}}],"groundingSupports":[{{"segment":{{"startIndex":0,"endIndex":10,"text":"gggggggggg"}},"groundingChunkIndices":[0]}}]}}}}]}}"#
+    );
+    let cell = TreeCell::new();
+    let answer = AnswerDoc::read(body.as_bytes(), &cell).expect("valid gemini answer");
+    let ir = crate::codec::gemini::protocol()
+        .reader()
+        .read_response_doc(HOST, answer)
+        .expect("gemini response parses");
+    assert!(!ir.content.is_empty());
+
+    let (text_cap, citations_cap, kept_cap, starts_cap, cited_by_cap) = citation_work_capacities();
+    assert_eq!(
+        text_cap, 0,
+        "oversized ANSWER_WORK.text must be dropped after wiping"
+    );
+    assert!(citations_cap <= SCRATCH_KEEP_BYTES);
+    assert!(kept_cap <= SCRATCH_KEEP_BYTES);
+    assert!(starts_cap <= SCRATCH_KEEP_BYTES);
+    assert!(cited_by_cap <= SCRATCH_KEEP_BYTES);
+}
+
+#[test]
+fn crossing_stream_releases_arrived_dom_tree_after_translation_and_supports_failover() {
+    use crate::exchange::attempt::build_for_lane;
+
+    let shaping = shaping();
+    let caller: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let body = br#"{"model":"gpt-4o","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"secret prompt payload"}]}"#;
+    let mut arrived =
+        crate::exchange::arrive::arrive("POST", "/v1/messages", caller, body, &shaping)
+            .expect("anthropic request arrives");
+    let lane = shaping.lane("gpt-4o").expect("openai lane");
+    let intent = intent_of(&arrived);
+
+    // Cross-dialect Anthropic -> OpenAI builds the bridge DOM inside `translate_request_indexed`
+    // and must immediately drop and wipe `Arrived.dom.tree` before upstream I/O or streaming.
+    let built = build_for_lane(
+        HOST,
+        &mut arrived,
+        intent,
+        lane,
+        lane.reasoning,
+        shaping.default_max_tokens,
+        shaping.reasoning_budgets,
+        shaping.translate_cap(),
+    )
+    .expect("first crossing attempt succeeds");
+    assert!(!built.body.is_empty());
+    drop(built);
+    assert!(
+        !arrived.has_dom_tree(),
+        "Arrived.dom.tree must be dropped immediately after request translation"
+    );
+
+    // Failover: a second attempt lazily rebuilds the DOM from `arrived.body` and drops it again.
+    let retry = build_for_lane(
+        HOST,
+        &mut arrived,
+        intent,
+        lane,
+        lane.reasoning,
+        shaping.default_max_tokens,
+        shaping.reasoning_budgets,
+        shaping.translate_cap(),
+    )
+    .expect("failover crossing attempt succeeds");
+    assert!(!retry.body.is_empty());
+    drop(retry);
+    assert!(
+        !arrived.has_dom_tree(),
+        "Arrived.dom.tree must be dropped after failover translation as well"
+    );
+
+    // Streaming reply open (`Reply::new`) for Anthropic ingress does not re-materialize `dom.tree`.
+    let head: &[(&[u8], &[u8])] = &[(b"content-type", b"text/event-stream")];
+    let ctx = ReplyCtx {
+        arrived: &arrived,
+        lane,
+        intent,
+        caller_owned: false,
+        translate_cap: shaping.translate_cap(),
+    };
+    let _reply = Reply::new(HOST, &ctx, 200, head);
+    assert!(
+        !arrived.has_dom_tree(),
+        "Anthropic streaming Reply::new must not retain Arrived.dom.tree during streaming"
+    );
+}
+
+#[test]
+fn top_member_and_unique_json_match_full_scan_and_reset_on_replace_body() {
+    let shaping = shaping();
+    let caller: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+
+    let dup_body =
+        br#"{"model":"gpt-4o","stream":false,"\u0073tream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let mut arrived =
+        crate::exchange::arrive::arrive("POST", "/v1/chat/completions", caller, dup_body, &shaping)
+            .expect("valid JSON arrives");
+    assert_eq!(
+        arrived.top_member("stream").and_then(|r| r.as_bool()),
+        Some(true),
+        "last-wins top_member must match escaped duplicate key"
+    );
+    assert!(arrived.top_member("missing").is_none());
+    assert!(!arrived.unique_json(), "duplicate stream key is not unique");
+    assert!(!arrived.unique_json(), "cached false result is stable");
+
+    let unique_body =
+        bytes::Bytes::from_static(br#"{"model":"gpt-4o","stream":false,"messages":[]}"#);
+    let _ = arrived.replace_body(unique_body);
+    assert!(
+        arrived.unique_json(),
+        "replace_body must reset cached unique_json state"
+    );
+    assert_eq!(
+        arrived.top_member("stream").and_then(|r| r.as_bool()),
+        Some(false)
+    );
+}
+
+#[test]
+fn indexed_stream_include_usage_matches_unindexed_byte_for_byte() {
+    use crate::exchange::attempt::try_inject_stream_include_usage;
+
+    let shaping = shaping();
+    let caller: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+
+    for raw in [
+        r#"{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        r#"{"model":"gpt-4o","stream":true,"stream_options":null,"messages":[]}"#,
+        r#"{"model":"gpt-4o","stream":true,"stream_options":{"foo":1,"include_usage":false},"messages":[]}"#,
+        r#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":true},"messages":[]}"#,
+    ] {
+        let arrived = crate::exchange::arrive::arrive(
+            "POST",
+            "/v1/chat/completions",
+            caller,
+            raw.as_bytes(),
+            &shaping,
+        )
+        .expect("arrives");
+        let built = build(HOST, &arrived, caller, &shaping, "p", "gpt-4o").expect("built");
+        let expected = try_inject_stream_include_usage(raw.as_bytes().to_vec()).expect("injected");
+        assert_eq!(built.body.as_ref(), expected.as_slice(), "body={raw}");
+    }
+
+    let bad = r#"{"model":"gpt-4o","stream":true,"stream_options":"invalid","messages":[]}"#;
+    let arrived = crate::exchange::arrive::arrive(
+        "POST",
+        "/v1/chat/completions",
+        caller,
+        bad.as_bytes(),
+        &shaping,
+    )
+    .expect("arrives");
+    let err = build(HOST, &arrived, caller, &shaping, "p", "gpt-4o").expect_err("must refuse");
+    assert_eq!(err.status, 400);
+}
+
+#[test]
+fn tls_log_bridge_routes_inside_enter_and_restores_ambient_subscriber() {
+    use std::sync::{Arc, Mutex};
+
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Msg(String);
+            impl tracing::field::Visit for Msg {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write as _;
+                    if field.name() == "message" {
+                        let _ = write!(self.0, "{value:?}");
+                    }
+                }
+            }
+            let mut m = Msg(String::new());
+            event.record(&mut m);
+            self.0.lock().expect("lock").push(m.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    let ambient_log = Arc::new(Mutex::new(Vec::new()));
+    let outer_log = Arc::new(Mutex::new(Vec::new()));
+    let inner_log = Arc::new(Mutex::new(Vec::new()));
+    let ambient = tracing::Dispatch::new(Capture(ambient_log.clone()));
+    let outer = tracing::Dispatch::new(Capture(outer_log.clone()));
+    let inner = tracing::Dispatch::new(Capture(inner_log.clone()));
+    let id_a = crate::host::next_bridge_id();
+    let id_b = crate::host::next_bridge_id();
+
+    tracing::dispatcher::with_default(&ambient, || {
+        crate::plane_warn!("before");
+        {
+            let _a = crate::host::enter(id_a, &outer);
+            crate::plane_warn!("in-a-1");
+            {
+                let _b = crate::host::enter(id_b, &inner);
+                crate::plane_warn!("in-b");
+            }
+            crate::plane_warn!("in-a-2");
+        }
+        crate::plane_warn!("after");
+    });
+
+    assert_eq!(
+        ambient_log.lock().expect("lock").as_slice(),
+        ["before", "after"]
+    );
+    assert_eq!(
+        outer_log.lock().expect("lock").as_slice(),
+        ["in-a-1", "in-a-2"]
+    );
+    assert_eq!(inner_log.lock().expect("lock").as_slice(), ["in-b"]);
+}
+
+#[test]
+fn openai_leaf_op_usage_taps_extract_without_full_dom_and_preserve_edge_cases() {
+    use crate::codec::cells::UsageTapFault;
+    use crate::sdk::operation::OpVerb;
+    use busbar_plugin_sdk::billing::Billing;
+
+    let openai = crate::codec::decl_of("openai")
+        .and_then(|d| d.handler)
+        .expect("openai handler");
+
+    // 1. Embeddings: large float vector + usage, duplicate usage (last wins), and malformed JSON.
+    let emb = openai
+        .operation_handler(OpVerb::EMBEDDINGS)
+        .expect("embeddings handler");
+    let emb_body = br#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2,0.3,0.4]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":11,"total_tokens":11}}"#;
+    let u = emb
+        .extract_usage(HOST, "openai", emb_body)
+        .expect("ok")
+        .expect("usage");
+    assert_eq!(u.input, 11);
+    let emb_dup = br#"{"data":[],"usage":{"prompt_tokens":1,"total_tokens":1},"usage":{"prompt_tokens":9,"total_tokens":9}}"#;
+    let u = emb
+        .extract_usage(HOST, "openai", emb_dup)
+        .expect("ok")
+        .expect("last usage wins");
+    assert_eq!(u.input, 9);
+    assert_eq!(
+        emb.extract_usage(HOST, "openai", b"{bad"),
+        Err(UsageTapFault::Decode)
+    );
+    assert!(matches!(
+        emb.recover_response_billing(HOST, emb_body),
+        Some(Billing::Tokens(t)) if t.input == 11
+    ));
+
+    // 2. Image: gpt-image-1 token usage, DALL-E without usage, and malformed data recovery.
+    let img = openai
+        .operation_handler(OpVerb::IMAGE)
+        .expect("image handler");
+    let gpt_img = br#"{"created":1,"data":[{"b64_json":"AAAA"}],"usage":{"input_tokens":15,"output_tokens":40,"total_tokens":55}}"#;
+    let u = img
+        .extract_usage(HOST, "openai", gpt_img)
+        .expect("ok")
+        .expect("gpt-image-1 usage");
+    assert_eq!((u.input, u.output), (15, 40));
+
+    let dalle_img = br#"{"created":1,"data":[{"url":"https://example.invalid/a.png"}]}"#;
+    assert_eq!(img.extract_usage(HOST, "openai", dalle_img), Ok(None));
+
+    let bad_data_with_usage =
+        br#"{"created":1,"data":"oops","usage":{"input_tokens":7,"output_tokens":3}}"#;
+    assert_eq!(
+        img.extract_usage(HOST, "openai", bad_data_with_usage),
+        Err(UsageTapFault::Decode)
+    );
+    assert!(matches!(
+        img.recover_response_billing(HOST, bad_data_with_usage),
+        Some(Billing::Tokens(t)) if t.input == 7 && t.output == 3
+    ));
+
+    // 3. Transcription: token usage, duration usage, and plain-text response.
+    let tr = openai
+        .operation_handler(OpVerb::TRANSCRIPTION)
+        .expect("transcription handler");
+    let tr_tokens = br#"{"text":"hello","segments":[{"id":0,"start":0.0,"end":1.0,"text":"hello"}],"usage":{"type":"tokens","input_tokens":12,"output_tokens":4,"total_tokens":16}}"#;
+    let u = tr
+        .extract_usage(HOST, "openai", tr_tokens)
+        .expect("ok")
+        .expect("token usage");
+    assert_eq!((u.input, u.output), (12, 4));
+
+    let tr_duration = br#"{"text":"hello","usage":{"type":"duration","seconds":42}}"#;
+    assert_eq!(tr.extract_usage(HOST, "openai", tr_duration), Ok(None));
+    assert!(matches!(
+        tr.recover_response_billing(HOST, tr_duration),
+        Some(Billing::Duration { .. })
+    ));
+    assert_eq!(tr.extract_usage(HOST, "openai", b"plain text"), Ok(None));
+}

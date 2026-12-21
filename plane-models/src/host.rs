@@ -11,6 +11,8 @@ use std::fmt::{self, Write as _};
 use busbar_plugin_sdk::host::{level, HostExt as _};
 use busbar_plugin_sdk::typed::Ctx;
 
+pub(crate) use crate::codec::log_bridge::{enter, next_bridge_id, plane_debug, plane_warn};
+
 /// The most bytes one `random_into` call fills (IF §5.1).
 const RANDOM_CHUNK: usize = 65_536;
 
@@ -50,10 +52,11 @@ impl crate::codec::cells::CodecHost for PlaneHost<'_> {
     }
 }
 
-/// THE LOG BRIDGE: a `tracing` subscriber over the host the instance was opened with. The plane runs
-/// each call inside it (`tracing::dispatcher::with_default`), so a codec warn reaches core's log under the
-/// calling instance, and a coded one (`diag = <number>`, a number of [`crate::describe::ERRORS`])
-/// carries that number. Spans are not kept.
+/// THE LOG BRIDGE: a `tracing` subscriber over the host the instance was opened with. The plane
+/// binds its bridge in a zero-atomic thread-local slot on each call ([`enter`]) and installs it via
+/// `tracing::dispatcher::with_default` only inside cold log emission ([`with_logs`]), so a codec
+/// warn reaches core's log under the calling instance, and a coded one (`diag = <number>`, a number
+/// of [`crate::describe::ERRORS`]) carries that number. Spans are not kept.
 pub struct LogBridge {
     cx: Ctx<'static>,
 }
@@ -135,6 +138,24 @@ fn bounded(text: &str) -> &str {
 impl tracing::Subscriber for LogBridge {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         self.cx.services().log_enabled(level_of(metadata.level()))
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::metadata::LevelFilter> {
+        use tracing::metadata::LevelFilter;
+        let services = self.cx.services();
+        if services.log_enabled(level::TRACE) {
+            Some(LevelFilter::TRACE)
+        } else if services.log_enabled(level::DEBUG) {
+            Some(LevelFilter::DEBUG)
+        } else if services.log_enabled(level::INFO) {
+            Some(LevelFilter::INFO)
+        } else if services.log_enabled(level::WARN) {
+            Some(LevelFilter::WARN)
+        } else if services.log_enabled(level::ERROR) {
+            Some(LevelFilter::ERROR)
+        } else {
+            Some(LevelFilter::OFF)
+        }
     }
 
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {

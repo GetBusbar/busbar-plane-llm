@@ -73,9 +73,19 @@ pub trait OperationHandler: Send + Sync {
     fn taps_usage(&self) -> bool {
         false
     }
+    /// Top-level JSON member name read by [`Self::wants_stream`] when stream intent is decided by a
+    /// single boolean member (e.g. `"stream"` for chat). Enables index-backed lookup on arrival.
+    fn stream_member(&self) -> Option<&'static str> {
+        None
+    }
     /// The caller's stream intent, read off the caller's checked document. Chat reads its top-level
     fn wants_stream(&self, _body: Raw<'_>) -> bool {
         false
+    }
+    /// Top-level JSON member name read by [`Self::body_affinity_key`] when affinity is derived from
+    /// a single non-empty string member (e.g. `"system"` for chat). Enables index-backed lookup.
+    fn affinity_member(&self) -> Option<&'static str> {
+        None
     }
     /// A body-derived session-affinity key (used only when no affinity header is present), read off
     /// the caller's checked document. Chat uses

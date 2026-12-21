@@ -1514,7 +1514,7 @@ fn write_bedrock_tool_choice(tc: &crate::codec::ir::IrToolChoice) -> Option<Valu
         crate::codec::ir::IrToolChoice::Auto => Some(json!({(keys::AUTO): {}})),
         crate::codec::ir::IrToolChoice::Required => Some(json!({(keys::ANY): {}})),
         crate::codec::ir::IrToolChoice::Tool { name } => {
-            tracing::warn!(
+            crate::codec::plane_warn!(
                 "emitting toolChoice.tool (force a SPECIFIC tool) on Bedrock egress: this directive \
                  is documented Anthropic-Claude-only on Converse and Bedrock model families that are \
                  not Claude will reject it; the writer has no way to know which model this request \

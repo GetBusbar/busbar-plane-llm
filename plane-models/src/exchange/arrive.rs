@@ -108,6 +108,8 @@ pub struct LazyDom {
     scan: Option<scan::ScanIndex>,
     /// The tree, once read.
     tree: std::sync::OnceLock<Option<Value>>,
+    /// Cached result of `codec::json::validate_unique_json` for the current body bytes.
+    unique: std::sync::OnceLock<bool>,
 }
 
 impl LazyDom {
@@ -117,6 +119,7 @@ impl LazyDom {
             validated: true,
             scan: None,
             tree: std::sync::OnceLock::new(),
+            unique: std::sync::OnceLock::new(),
         }
     }
 
@@ -126,6 +129,7 @@ impl LazyDom {
             validated: true,
             scan: Some(index),
             tree: std::sync::OnceLock::new(),
+            unique: std::sync::OnceLock::new(),
         }
     }
 
@@ -135,11 +139,38 @@ impl LazyDom {
             validated: true,
             scan: None,
             tree: std::sync::OnceLock::from(Some(tree)),
+            unique: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Drop and wipe any cached bridge tree. A subsequent [`Arrived::doc`] consumer that still
+    /// needs a tree (such as failover or response echo) rebuilds it lazily from `body`.
+    pub(crate) fn release_tree(&mut self) {
+        if let Some(Some(tree)) = self.tree.take() {
+            crate::codec::ir::ir_json::wipe_json_value(tree);
         }
     }
 }
 
+impl Drop for LazyDom {
+    fn drop(&mut self) {
+        self.release_tree();
+    }
+}
+
 impl Arrived {
+    /// Drop and wipe the cached bridge tree once request translation no longer needs it.
+    pub(crate) fn release_tree(&mut self) {
+        self.dom.release_tree();
+    }
+
+    /// Test-only: whether the lazy bridge tree is currently populated.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn has_dom_tree(&self) -> bool {
+        self.dom.tree.get().is_some()
+    }
+
     /// Whether the body is JSON (the scan validated it, or the door read it).
     #[must_use]
     pub fn is_json(&self) -> bool {
@@ -151,6 +182,32 @@ impl Arrived {
     #[must_use]
     pub(crate) fn scan_index(&self) -> Option<&scan::ScanIndex> {
         self.dom.scan.as_ref()
+    }
+
+    /// The value of the last top-level member named `name`, read from the arrival's recorded
+    /// member index when present (avoiding a full body scan), else via [`Self::intent_view`].
+    #[must_use]
+    pub(crate) fn top_member(&self, name: &str) -> Option<Raw<'_>> {
+        match self.dom.scan.as_ref() {
+            Some(index) if index.object => index
+                .members
+                .iter()
+                .rev()
+                .find(|m| m.is(&self.body, name))
+                .and_then(|m| self.body.get(m.value_start..m.value_end).map(Raw::new)),
+            Some(_) => None,
+            None => self.intent_view()?.member(name),
+        }
+    }
+
+    /// Whether `self.body` has unique object keys at every nesting level, computed at most once
+    /// per body revision so repeated relay/upstream checks and retries reuse the result.
+    #[must_use]
+    pub(crate) fn unique_json(&self) -> bool {
+        *self
+            .dom
+            .unique
+            .get_or_init(|| crate::codec::json::validate_unique_json(&self.body).is_ok())
     }
 
     /// The body as the caller's checked document, its bridge tree shared by every reader that

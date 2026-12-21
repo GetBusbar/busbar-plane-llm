@@ -531,6 +531,9 @@ impl ProtocolReader for OpenAiReader {
     /// `finish_reason` STRING on `choices[0]` (the finish chunk's usage, zero or real, and its
     /// serving tier); the content chunks between carry none.
     fn same_proto_reads(&self, _event_type: &str, payload: &[u8]) -> bool {
+        if chat_frame_is_plain(payload) {
+            return false;
+        }
         use crate::codec::json_splice::{any_member, first_element};
         any_member(payload, |m, v| {
             ((m.is(keys::ERROR_WORD) || m.is(keys::USAGE)) && v.starts_with(b"{"))
@@ -573,6 +576,67 @@ impl ProtocolReader for OpenAiReader {
     ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
         read_response_doc(doc).map_err(crate::codec::proto_codec::BodyRefused::Ir)
     }
+}
+
+/// True when `rest` begins with optional JSON whitespace, `:`, optional JSON whitespace, and `null`.
+#[inline]
+fn followed_by_colon_null(mut rest: &[u8]) -> bool {
+    while let Some((&b, tail)) = rest.split_first() {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    let Some(mut rest) = rest.strip_prefix(b":") else {
+        return false;
+    };
+    while let Some((&b, tail)) = rest.split_first() {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest.starts_with(b"null")
+}
+
+/// Safe-fail single-pass pre-filter for [`OpenAiReader::same_proto_reads`].
+///
+/// Returns `true` only when `payload` cannot hold a top-level `error` object, a `usage` object, or
+/// a string `finish_reason` on `choices[0]`. Any `\u` escape (which could spell one of those keys),
+/// any `"error"`, or any `"usage"` / `"finish_reason"` not immediately followed by `: null` returns
+/// `false` so the caller falls through to the exact structural scan.
+pub(super) fn chat_frame_is_plain(payload: &[u8]) -> bool {
+    let mut i = 0;
+    let len = payload.len();
+    while i < len {
+        match payload[i] {
+            b'\\' => {
+                if payload.get(i + 1) == Some(&b'u') {
+                    return false;
+                }
+            }
+            b'"' => {
+                let rest = &payload[i..];
+                if rest.starts_with(b"\"error\"") {
+                    return false;
+                }
+                if let Some(after) = rest.strip_prefix(b"\"usage\"") {
+                    if !followed_by_colon_null(after) {
+                        return false;
+                    }
+                } else if let Some(after) = rest.strip_prefix(b"\"finish_reason\"") {
+                    if !followed_by_colon_null(after) {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Zero-DOM check matching [`read_openai_part`]'s exact `Ok(_)` / `Err(_)` decision.

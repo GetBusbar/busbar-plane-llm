@@ -324,7 +324,7 @@ pub(crate) fn copy_prompt_counts(usage: &mut IrUsage, settled: &IrUsage) {
 }
 
 fn note_projection_refusal(usage: &mut IrUsage, reason: &'static str) {
-    tracing::warn!(reason, "OpenAI usage prompt counts are unresolved");
+    crate::codec::plane_warn!(reason, "OpenAI usage prompt counts are unresolved");
     add_prompt_refusal(usage, OpenAiPromptRefusalScope::Projection, reason);
 }
 

@@ -448,7 +448,7 @@ impl AnthropicReader {
                 {
                     state.open_tools.insert(index);
                     if malformed_tool {
-                        tracing::warn!(index, "dropping malformed upstream tool block and its deltas: missing tool identity");
+                        crate::codec::plane_warn!(index, "dropping malformed upstream tool block and its deltas: missing tool identity");
                     }
                     return vec![];
                 }

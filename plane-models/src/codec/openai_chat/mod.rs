@@ -38,7 +38,10 @@ mod reader;
 pub(super) mod routes;
 pub(crate) mod slots;
 mod stream_tools;
+#[cfg(not(test))]
 mod writer;
+#[cfg(test)]
+pub(crate) mod writer;
 
 pub(crate) use reader::{read_native_stream_error, read_native_stream_usage, read_stream_done};
 pub(crate) use stream_tools::StreamTools;
@@ -497,7 +500,7 @@ pub(crate) fn inspect_response_usage_only(
     };
 
     if !reader::valid_response_shape(choices_val) {
-        ::tracing::debug!(
+        crate::codec::plane_debug!(
             protocol = VENDOR_NAME,
             "usage tap: read_response failed to decode a same-protocol 2xx body; \
              billing 0 tokens for this request"
@@ -1342,7 +1345,7 @@ impl StreamFraming for OpenAiStreamFraming {
     /// Same-protocol edit. OpenAI to OpenAI re-emits upstream frames byte-for-byte and never calls
     /// `edit_frame_bytes`, so the opted-out strip above cannot fire.
     fn same_proto_edit(&self, payload: &[u8]) -> SameProtoEdit {
-        if self.client_include_usage {
+        if self.client_include_usage || !may_contain_usage_key(payload) {
             return SameProtoEdit::Keep;
         }
 
@@ -1442,6 +1445,22 @@ impl OpenAiStreamFraming {
         }
         list.close();
     }
+}
+
+/// Safe-fail single-pass pre-filter for [`OpenAiStreamFraming::same_proto_edit`]: returns `false`
+/// when `payload` cannot contain a `"usage"` member (literal or `\u`-escaped).
+fn may_contain_usage_key(payload: &[u8]) -> bool {
+    let mut i = 0;
+    let len = payload.len();
+    while i < len {
+        match payload[i] {
+            b'\\' if payload.get(i + 1) == Some(&b'u') => return true,
+            b'"' if payload[i..].starts_with(b"\"usage\"") => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The tree forms of the framing edits: the reference the byte edit is tested against.

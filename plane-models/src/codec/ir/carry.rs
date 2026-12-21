@@ -929,7 +929,7 @@ pub fn warn_drops(
         match (handled(controls, slot), drop_warn) {
             (Some(Handled::Warn(text, value)), _) => warn_slot(slot, text, value, req),
             (_, Some(drop_warn)) => crate::codec::dialect::warn_dropped([slot.name()], drop_warn),
-            (_, None) => tracing::warn!(
+            (_, None) => crate::codec::plane_warn!(
                 control = slot.name(),
                 path = %crate::codec::drops::caller_path(slot.name()),
                 "dropping a request control on egress: the dialect has no form for it"
@@ -945,7 +945,7 @@ fn warn_slot(slot: Slot, text: &str, value: bool, req: &IrRequest) {
     match (slot, value) {
         (Slot::FrequencyPenalty, true) => {
             if let Some(frequency_penalty) = req.frequency_penalty {
-                tracing::warn!(
+                crate::codec::plane_warn!(
                     path = %path,
                     parameter = "frequency_penalty",
                     frequency_penalty,
@@ -956,7 +956,7 @@ fn warn_slot(slot: Slot, text: &str, value: bool, req: &IrRequest) {
         }
         (Slot::PresencePenalty, true) => {
             if let Some(presence_penalty) = req.presence_penalty {
-                tracing::warn!(
+                crate::codec::plane_warn!(
                     parameter = "presence_penalty",
                     presence_penalty,
                     path = %path,
@@ -967,29 +967,29 @@ fn warn_slot(slot: Slot, text: &str, value: bool, req: &IrRequest) {
         }
         (Slot::Seed, true) => {
             if let Some(seed) = req.seed {
-                tracing::warn!(parameter = "seed", seed, path = %path, "{}", text);
+                crate::codec::plane_warn!(parameter = "seed", seed, path = %path, "{}", text);
             }
         }
         (Slot::N, true) => {
             if let Some(n) = req.n {
-                tracing::warn!(parameter = "n", n, path = %path, "{}", text);
+                crate::codec::plane_warn!(parameter = "n", n, path = %path, "{}", text);
             }
         }
         (Slot::ServiceTier, true) => {
             if let Some(tier) = req.service_tier {
-                tracing::warn!(service_tier = tier.as_str(), path = %path, "{}", text);
+                crate::codec::plane_warn!(service_tier = tier.as_str(), path = %path, "{}", text);
             }
         }
         (Slot::Stop, true) => {
             let stop_count = req.stop.len();
-            tracing::warn!(
+            crate::codec::plane_warn!(
                     path = %path,
                 stop_count,
                 "{}",
                 text.replace("{count}", &stop_count.to_string())
             );
         }
-        _ => tracing::warn!(path = %path, "{}", text),
+        _ => crate::codec::plane_warn!(path = %path, "{}", text),
     }
 }
 

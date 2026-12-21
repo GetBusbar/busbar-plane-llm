@@ -202,6 +202,14 @@ impl RawJson {
         Canon::from_canonical(&self.0)
     }
 
+    /// Wipe owned canonical JSON bytes in place and clear them (Ruling 2 custody cleanup).
+    pub(crate) fn wipe(&mut self) {
+        if let std::borrow::Cow::Owned(bytes) = &mut self.0 {
+            wire::stage::wipe_bytes(bytes.as_mut_slice());
+            bytes.clear();
+        }
+    }
+
     /// The text as a `String`, taking over the allocation the IR kept (a static constant is copied);
     /// empty when it is not UTF-8, which canonical text always is.
     #[must_use]
