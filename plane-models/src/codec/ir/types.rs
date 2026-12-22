@@ -1247,14 +1247,7 @@ pub enum StatedTokenTotal {
 }
 
 impl StatedTokenTotal {
-    pub(crate) fn wire_total(
-        self,
-        tokens: &busbar_plugin_sdk::billing::TokenUsage,
-    ) -> serde_json::Value {
-        num_value(self.wire_total_out(tokens))
-    }
-
-    /// [`StatedTokenTotal::wire_total`] as the number a writer writes (no tree).
+    /// The stated total as the number a writer writes (no tree).
     pub(crate) fn wire_total_out(
         self,
         tokens: &busbar_plugin_sdk::billing::TokenUsage,
