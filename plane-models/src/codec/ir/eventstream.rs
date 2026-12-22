@@ -408,14 +408,11 @@ fn close_written_frame(out: &mut Vec<u8>, start: usize, headers_len: u64) {
 /// `{"message": ...}` body. A Bedrock-ingress stream must emit this on a mid-stream upstream failure,
 /// not SSE `event: error` text, which makes an undecodable prelude/CRC for the SDK.
 pub fn encode_exception_frame(exception_type: &str, message: &str) -> Vec<u8> {
-    /// The modeled-exception JSON body, serialized straight from the borrowed message.
-    #[derive(serde::Serialize)]
-    struct ExceptionBody<'a> {
-        message: &'a str,
-    }
-    const FALLBACK_BODY: &[u8] = b"{\"message\":\"An internal server error occurred.\"}";
-    let payload = crate::codec::json::legacy::to_vec(&ExceptionBody { message });
-    let payload = payload.as_deref().unwrap_or(FALLBACK_BODY);
+    let mut payload = Vec::with_capacity(message.len().saturating_add(16));
+    let mut obj = crate::codec::wire::Obj::open(&mut payload);
+    obj.str(crate::codec::keys::MESSAGE, message);
+    obj.close();
+    let payload = payload.as_slice();
 
     let mut frame = frame_open();
     let exception_pushed = push_string_header(&mut frame, HDR_EXCEPTION_TYPE, exception_type);

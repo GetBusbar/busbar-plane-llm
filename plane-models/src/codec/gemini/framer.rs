@@ -115,15 +115,14 @@ impl GeminiJsonArrayFramer {
             out.push(b'[');
             self.started = true;
         }
-        let err = ErrorElement {
-            error: ErrorStatus {
-                code,
-                message,
-                status,
-            },
-        };
-        // Serializing two borrowed structs of a u16 and two strs into a Vec cannot fail.
-        let _ = serde_json::to_writer(&mut *out, &err);
+        let mut elem = crate::codec::wire::Obj::open(out);
+        if let Some(mut err) = elem.obj(crate::codec::keys::ERROR_WORD) {
+            err.u64("code", u64::from(code));
+            err.str(crate::codec::keys::MESSAGE, message);
+            err.str(crate::codec::keys::STATUS, status);
+            err.close();
+        }
+        elem.close();
         out.push(b']');
     }
 }
@@ -180,20 +179,6 @@ fn write_array_frame(
     }
     *started = true;
     Ok(())
-}
-
-/// The in-band `{"error":{"code","message","status"}}` element (`google.rpc.Status`), written
-/// straight into the framer's output in the key order the wire carries.
-#[derive(serde::Serialize)]
-struct ErrorElement<'a> {
-    error: ErrorStatus<'a>,
-}
-
-#[derive(serde::Serialize)]
-struct ErrorStatus<'a> {
-    code: u16,
-    message: &'a str,
-    status: &'a str,
 }
 
 impl crate::codec::protocol::ArrayStreamFramer for GeminiJsonArrayFramer {

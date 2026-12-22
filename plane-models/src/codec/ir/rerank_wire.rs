@@ -7,7 +7,6 @@
 use crate::codec::ir::rerank::RerankResult;
 use crate::codec::keys;
 use crate::codec::wire::{DynJson, Json, Kind};
-use serde_json::Value;
 
 /// A ranked text as the wire states it: a bare string, or a `{text}` object.
 #[inline(never)]
@@ -142,9 +141,9 @@ pub fn extract_usage(
     body: &[u8],
     protocol: &'static str,
 ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
-    let value: Value = crate::codec::json::legacy::parse(body)
+    let value = crate::codec::wire::document(body)
         .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
-    Ok(read_usage(&value, protocol))
+    Ok(read_usage(value, protocol))
 }
 
 /// The usage tap's complete carrier, including whole and fractional search units and refusals.
