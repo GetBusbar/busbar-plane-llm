@@ -8,7 +8,9 @@
 //! path here, core composes none) and the route's configured parameters (`Target.params`). Nothing here reads a pool, a provider host or a credential:
 //! those are core's.
 
+use std::cell::RefCell;
 use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde_json::Map;
@@ -279,6 +281,70 @@ fn lane_key_hash(target: &TargetView<'_>, ingress: &'static str, asked: &str) ->
     ))
 }
 
+const THREAD_LANE_CACHE_CAP: usize = 16;
+
+static NEXT_LANE_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ThreadLaneEntry {
+    cache_id: u64,
+    hash: u64,
+    key: LaneKey,
+    lane: Arc<Lane>,
+}
+
+struct ThreadLaneCache {
+    entries: Vec<ThreadLaneEntry>,
+    next_evict: usize,
+}
+
+impl ThreadLaneCache {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_evict: 0,
+        }
+    }
+
+    fn get(
+        &self,
+        cache_id: u64,
+        hash: u64,
+        target: &TargetView<'_>,
+        ingress: &'static str,
+        asked: &str,
+    ) -> Option<Arc<Lane>> {
+        for entry in &self.entries {
+            if entry.cache_id == cache_id
+                && entry.hash == hash
+                && entry.key.matches(target, ingress, asked)
+            {
+                return Some(Arc::clone(&entry.lane));
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, cache_id: u64, hash: u64, key: LaneKey, lane: Arc<Lane>) {
+        let entry = ThreadLaneEntry {
+            cache_id,
+            hash,
+            key,
+            lane,
+        };
+        if self.entries.len() < THREAD_LANE_CACHE_CAP {
+            self.entries.push(entry);
+        } else {
+            let slot = self.next_evict % THREAD_LANE_CACHE_CAP;
+            self.entries[slot] = entry;
+            self.next_evict = self.next_evict.wrapping_add(1);
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_LANE_CACHE: RefCell<ThreadLaneCache> = const { RefCell::new(ThreadLaneCache::new()) };
+}
+
 #[derive(Default)]
 struct LaneCacheInner {
     buckets: foldhash::HashMap<u64, Vec<(LaneKey, Arc<Lane>)>>,
@@ -286,11 +352,22 @@ struct LaneCacheInner {
 }
 
 /// Per-instance bounded cache of parsed [`Lane`] configurations keyed by the full target inputs.
+/// Uses a bounded 16-entry worker-local front cache with thread-private `Arc<Lane>` clones to
+/// eliminate global `RwLock` acquisition and cross-core refcount bouncing on hot requests.
 /// Compares every key field byte-for-byte on lookup so one member can never read another's lane,
 /// and drops with the owning [`crate::Llm`] instance.
-#[derive(Default)]
 pub struct LaneCache {
+    id: u64,
     inner: RwLock<LaneCacheInner>,
+}
+
+impl Default for LaneCache {
+    fn default() -> Self {
+        Self {
+            id: NEXT_LANE_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            inner: RwLock::new(LaneCacheInner::default()),
+        }
+    }
 }
 
 impl LaneCache {
@@ -305,6 +382,33 @@ impl LaneCache {
         asked: &str,
     ) -> Result<Arc<Lane>, Unservable> {
         let hash = lane_key_hash(target, ingress, asked);
+        if let Ok(Some(hit)) =
+            THREAD_LANE_CACHE.try_with(|c| c.borrow().get(self.id, hash, target, ingress, asked))
+        {
+            return Ok(hit);
+        }
+        let global = self.get_or_build_global(hash, target, ingress, asked)?;
+        // Clone into a thread-private `Arc<Lane>` so worker hits never bounce a shared refcount
+        // cacheline across cores while still keeping `Session: Send`.
+        let local = Arc::new((*global).clone());
+        let _ = THREAD_LANE_CACHE.try_with(|c| {
+            c.borrow_mut().insert(
+                self.id,
+                hash,
+                LaneKey::from_view(target, ingress, asked),
+                Arc::clone(&local),
+            );
+        });
+        Ok(local)
+    }
+
+    fn get_or_build_global(
+        &self,
+        hash: u64,
+        target: &TargetView<'_>,
+        ingress: &'static str,
+        asked: &str,
+    ) -> Result<Arc<Lane>, Unservable> {
         {
             let guard = self
                 .inner

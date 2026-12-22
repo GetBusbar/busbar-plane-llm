@@ -76,7 +76,7 @@ pub struct Arrived {
     /// The model it names.
     pub model: String,
     /// Its `Content-Type`, or empty.
-    pub content_type: String,
+    pub content_type: Cow<'static, str>,
     /// The bytes a unit forwards: the caller's, or (for a path-model body) the caller's object with
     /// the model and the stream flag spliced in as byte-level members ([`splice_path_facts`]).
     /// Shared: an attempt that relays it untouched (and a hook's retry copy) hands it on without
@@ -89,7 +89,7 @@ pub struct Arrived {
     pub dom: LazyDom,
     /// The request path (a same-dialect relay keeps it where the dialect serves one operation on two
     /// paths: [`super::attempt::caller_operation_path`]).
-    pub path: String,
+    pub path: Cow<'static, str>,
     /// The query, without its `?`.
     pub query: Option<String>,
     /// Set when the URL names the model.
@@ -160,6 +160,22 @@ impl Drop for LazyDom {
 }
 
 impl Arrived {
+    /// An empty zero-allocation placeholder used when resetting a recycled `Relay` slot.
+    pub(crate) fn empty() -> Self {
+        Self {
+            adhoc_provider: None,
+            dialect: "",
+            operation: OpVerb::CHAT,
+            model: String::new(),
+            content_type: Cow::Borrowed(""),
+            body: bytes::Bytes::new(),
+            dom: LazyDom::default(),
+            path: Cow::Borrowed(""),
+            query: None,
+            path_model: None,
+        }
+    }
+
     /// Drop and wipe the cached bridge tree once request translation no longer needs it.
     pub(crate) fn release_tree(&mut self) {
         self.dom.release_tree();
@@ -365,14 +381,46 @@ fn method_not_allowed(path: &str) -> Declined {
     )
 }
 
+/// Intern common `Content-Type` header values without heap allocation.
+fn intern_content_type(text: &str) -> Cow<'static, str> {
+    match text {
+        "" => Cow::Borrowed(""),
+        "application/json" => Cow::Borrowed("application/json"),
+        "application/json; charset=utf-8" => Cow::Borrowed("application/json; charset=utf-8"),
+        "application/json;charset=utf-8" => Cow::Borrowed("application/json;charset=utf-8"),
+        "application/json; charset=UTF-8" => Cow::Borrowed("application/json; charset=UTF-8"),
+        other => Cow::Owned(other.to_string()),
+    }
+}
+
+/// Intern common dialect request paths without heap allocation.
+fn intern_path(path: &str) -> Cow<'static, str> {
+    match path {
+        "/v1/chat/completions" => Cow::Borrowed("/v1/chat/completions"),
+        "/v1/responses" => Cow::Borrowed("/v1/responses"),
+        "/v1/messages" => Cow::Borrowed("/v1/messages"),
+        "/v2/chat" => Cow::Borrowed("/v2/chat"),
+        "/v1/embeddings" => Cow::Borrowed("/v1/embeddings"),
+        "/v2/embed" => Cow::Borrowed("/v2/embed"),
+        "/v2/rerank" => Cow::Borrowed("/v2/rerank"),
+        "/v1/images/generations" => Cow::Borrowed("/v1/images/generations"),
+        "/v1/audio/transcriptions" => Cow::Borrowed("/v1/audio/transcriptions"),
+        "/v1/audio/translations" => Cow::Borrowed("/v1/audio/translations"),
+        "/v1/audio/speech" => Cow::Borrowed("/v1/audio/speech"),
+        "/v1/moderations" => Cow::Borrowed("/v1/moderations"),
+        "/v1/messages/count_tokens" => Cow::Borrowed("/v1/messages/count_tokens"),
+        other => Cow::Owned(other.to_string()),
+    }
+}
+
 /// The first `content-type` field's text, or empty.
-fn content_type(fields: HeadFields<'_>) -> String {
-    fields
+fn content_type(fields: HeadFields<'_>) -> Cow<'static, str> {
+    let text = fields
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(b"content-type"))
         .and_then(|(_, v)| super::reply::wire::head_text(v))
-        .unwrap_or("")
-        .to_string()
+        .unwrap_or("");
+    intern_content_type(text)
 }
 
 /// Recover a body-selected model from a core refusal's lent request without copying the body.
@@ -727,7 +775,7 @@ fn body_arrival(
             (None, Some(index)) => LazyDom::scanned_with(index),
             (None, None) => LazyDom::default(),
         },
-        path: path.to_string(),
+        path: intern_path(path),
         query: query.map(str::to_string),
         adhoc_provider: None,
         path_model: None,
@@ -888,7 +936,7 @@ fn path_model_arrival(
         content_type: content_type(fields),
         body: spliced.into(),
         dom: LazyDom::held(v),
-        path: path.to_string(),
+        path: intern_path(path),
         query: query.map(str::to_string),
         adhoc_provider: None,
         path_model: Some(facts),

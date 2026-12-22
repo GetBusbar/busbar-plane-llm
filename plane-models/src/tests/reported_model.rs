@@ -45,7 +45,7 @@ fn arrived(dialect: &'static str, asked: &str, stream: bool, json_array: bool) -
         content_type: "application/json".into(),
         body: tree::bytes(&request).into(),
         dom: crate::exchange::arrive::LazyDom::held(tree::shared(&request)),
-        path: String::new(),
+        path: "".into(),
         query: None,
         adhoc_provider: None,
         path_model: matches!(dialect, "gemini" | "bedrock").then_some(PathModel {

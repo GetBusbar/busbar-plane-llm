@@ -16,12 +16,12 @@ fn arrived(dialect: &'static str, body: &[u8], parsed: Option<Value>) -> Arrived
         dialect,
         operation: crate::sdk::operation::OpVerb::EMBEDDINGS,
         model: "m0".to_string(),
-        content_type: "application/json".to_string(),
+        content_type: "application/json".into(),
         body: body.to_vec().into(),
         dom: parsed.as_ref().map_or_else(Default::default, |parsed| {
             crate::exchange::arrive::LazyDom::held(tree::shared(parsed))
         }),
-        path: "/v1/embeddings".to_string(),
+        path: "/v1/embeddings".into(),
         query: None,
         adhoc_provider: None,
         path_model: None,

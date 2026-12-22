@@ -68,6 +68,30 @@ pub fn governed_response(dialect: &str, name: &str) -> bool {
         })
 }
 
+/// Visit every far-end head field that relays onto a same-dialect answer (valid header token name,
+/// not governed for `dialect`, and not already present in `own_names`).
+pub(crate) fn for_each_relayed_far_head<'a>(
+    dialect: &str,
+    own_names: &[&str],
+    far_head: HeadFields<'a>,
+    mut f: impl FnMut(&'a str, &'a [u8]),
+) {
+    for (name, value) in far_head {
+        let Ok(name) = std::str::from_utf8(name) else {
+            continue;
+        };
+        if !is_valid_head_name(name)
+            || governed_response(dialect, name)
+            || own_names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        f(name, value);
+    }
+}
+
 /// Relay the far end's head onto a same-dialect answer (busbar is invisible to the caller too): each
 /// far field in order, under a name the answer's own `fields` do not already carry, except those the
 /// dialect governs ([`governed_response`]).

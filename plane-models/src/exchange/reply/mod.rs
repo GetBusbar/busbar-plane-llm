@@ -59,6 +59,213 @@ pub struct Head {
     pub fields: Vec<(String, Vec<u8>)>,
 }
 
+const COMPACT_HEAD_BYTES: usize = 184;
+const COMPACT_HEAD_PAIRS: usize = 6;
+
+struct CompactHeadOverflow {
+    buf: Vec<u8>,
+    pairs: Vec<(usize, usize)>,
+}
+
+/// Filtered same-dialect response head stored inline for common heads (<= 6 pairs, <= 184 bytes)
+/// so the fast non-stream reply path allocates neither `Vec<(String, Vec<u8>)>` nor per-field
+/// `String`/`Vec<u8>`. Wipes its stored header bytes on drop.
+pub(crate) struct CompactHead {
+    status: u16,
+    inline_buf: [u8; COMPACT_HEAD_BYTES],
+    inline_len: u16,
+    inline_pairs: [(u16, u16); COMPACT_HEAD_PAIRS],
+    inline_count: u8,
+    overflow: Option<Box<CompactHeadOverflow>>,
+}
+
+impl CompactHead {
+    fn new(status: u16) -> Self {
+        Self {
+            status,
+            inline_buf: [0u8; COMPACT_HEAD_BYTES],
+            inline_len: 0,
+            inline_pairs: [(0, 0); COMPACT_HEAD_PAIRS],
+            inline_count: 0,
+            overflow: None,
+        }
+    }
+
+    fn from_same_dialect(
+        host: &dyn crate::codec::cells::CodecHost,
+        ingress: &'static str,
+        status: u16,
+        far_ct: Option<&[u8]>,
+        head: HeadFields<'_>,
+    ) -> Self {
+        let mut compact = Self::new(status);
+        let mut own_names: [&str; 2] = [""; 2];
+        let mut own_count = 0usize;
+        if let Some(ct) = far_ct {
+            compact.push_pair("content-type", ct);
+            own_names[own_count] = "content-type";
+            own_count += 1;
+        }
+        let rid = failure::request_id_field(host, ingress, head);
+        if let Some((ref name, ref val)) = rid {
+            compact.push_pair(name, val);
+            own_names[own_count] = name.as_str();
+            own_count += 1;
+        }
+        wire::for_each_relayed_far_head(ingress, &own_names[..own_count], head, |name, val| {
+            compact.push_pair(name, val);
+        });
+        compact
+    }
+
+    fn push_pair(&mut self, name: &str, value: &[u8]) {
+        if self.overflow.is_none() {
+            let start = usize::from(self.inline_len);
+            let count = usize::from(self.inline_count);
+            if count < COMPACT_HEAD_PAIRS {
+                if let Some(val_end) = start
+                    .checked_add(name.len())
+                    .and_then(|n| n.checked_add(value.len()))
+                {
+                    if val_end <= COMPACT_HEAD_BYTES {
+                        let name_end = start + name.len();
+                        for (dst, src) in self.inline_buf[start..name_end]
+                            .iter_mut()
+                            .zip(name.bytes())
+                        {
+                            *dst = src.to_ascii_lowercase();
+                        }
+                        self.inline_buf[name_end..val_end].copy_from_slice(value);
+                        self.inline_pairs[count] = (name_end as u16, val_end as u16);
+                        self.inline_len = val_end as u16;
+                        self.inline_count = (count + 1) as u8;
+                        return;
+                    }
+                }
+            }
+            let cur_len = usize::from(self.inline_len);
+            let cur_count = usize::from(self.inline_count);
+            let mut buf = Vec::with_capacity(
+                cur_len
+                    .saturating_add(name.len())
+                    .saturating_add(value.len()),
+            );
+            buf.extend_from_slice(&self.inline_buf[..cur_len]);
+            let mut pairs = Vec::with_capacity(cur_count + 1);
+            for &(ne, ve) in &self.inline_pairs[..cur_count] {
+                pairs.push((usize::from(ne), usize::from(ve)));
+            }
+            crate::codec::wire::stage::wipe_bytes(&mut self.inline_buf[..cur_len]);
+            self.inline_len = 0;
+            self.inline_count = 0;
+            self.overflow = Some(Box::new(CompactHeadOverflow { buf, pairs }));
+        }
+        if let Some(boxed) = &mut self.overflow {
+            boxed.buf.reserve(name.len().saturating_add(value.len()));
+            for b in name.bytes() {
+                boxed.buf.push(b.to_ascii_lowercase());
+            }
+            let name_end = boxed.buf.len();
+            boxed.buf.extend_from_slice(value);
+            boxed.pairs.push((name_end, boxed.buf.len()));
+        }
+    }
+
+    pub(crate) fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub(crate) fn for_each_pair<E>(
+        &self,
+        mut f: impl FnMut(&str, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(boxed) = &self.overflow {
+            let mut start = 0usize;
+            for &(name_end, val_end) in &boxed.pairs {
+                let name = std::str::from_utf8(&boxed.buf[start..name_end]).unwrap_or("");
+                f(name, &boxed.buf[name_end..val_end])?;
+                start = val_end;
+            }
+            return Ok(());
+        }
+        let count = usize::from(self.inline_count);
+        let mut start = 0usize;
+        for &(name_end, val_end) in &self.inline_pairs[..count] {
+            let name_end = usize::from(name_end);
+            let val_end = usize::from(val_end);
+            let name = std::str::from_utf8(&self.inline_buf[start..name_end]).unwrap_or("");
+            f(name, &self.inline_buf[name_end..val_end])?;
+            start = val_end;
+        }
+        Ok(())
+    }
+
+    fn into_head(self) -> Head {
+        let status = self.status;
+        let len = match &self.overflow {
+            Some(boxed) => boxed.pairs.len(),
+            None => usize::from(self.inline_count),
+        };
+        let mut fields = Vec::with_capacity(len);
+        let _ = self.for_each_pair::<std::convert::Infallible>(|name, val| {
+            fields.push((name.to_owned(), val.to_vec()));
+            Ok(())
+        });
+        Head { status, fields }
+    }
+}
+
+impl Drop for CompactHead {
+    fn drop(&mut self) {
+        let len = usize::from(self.inline_len);
+        if len > 0 {
+            crate::codec::wire::stage::wipe_bytes(&mut self.inline_buf[..len]);
+            self.inline_len = 0;
+        }
+        if let Some(mut boxed) = self.overflow.take() {
+            crate::codec::wire::stage::wipe_bytes(boxed.buf.as_mut_slice());
+        }
+    }
+}
+
+/// Response head handed to `plane.rs`: either a compact inline head (zero heap allocations on the
+/// fast same-dialect non-stream path) or an owned [`Head`].
+pub(crate) enum PlaneHead {
+    Owned(Head),
+    Compact(CompactHead),
+}
+
+impl PlaneHead {
+    pub(crate) fn status(&self) -> u16 {
+        match self {
+            Self::Owned(h) => h.status,
+            Self::Compact(h) => h.status(),
+        }
+    }
+
+    pub(crate) fn for_each_pair<E>(
+        &self,
+        mut f: impl FnMut(&str, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Owned(h) => {
+                for (name, val) in &h.fields {
+                    f(name.as_str(), val.as_slice())?;
+                }
+                Ok(())
+            }
+            Self::Compact(h) => h.for_each_pair(f),
+        }
+    }
+
+    pub(crate) fn into_fields(self) -> Vec<(String, Vec<u8>)> {
+        match self {
+            Self::Owned(h) => h.fields,
+            Self::Compact(h) => h.into_head().fields,
+        }
+    }
+}
+
 /// What the answer means for the walk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Verdict {
@@ -280,6 +487,10 @@ enum State {
         leading: Vec<u8>,
         head: Vec<(Vec<u8>, Vec<u8>)>,
     },
+    FastSameDialect {
+        head: CompactHead,
+        op: &'static dyn crate::codec::cells::OperationHandler,
+    },
     Relay {
         relay: Box<relay::Relay>,
         head: Option<Head>,
@@ -319,6 +530,7 @@ impl std::fmt::Debug for Reply {
             State::Error { .. } => "error",
             State::Whole { .. } => "whole",
             State::GeminiArrayProbe { .. } => "gemini array probe",
+            State::FastSameDialect { .. } => "fast same-dialect",
             State::Relay { .. } => "relay",
             State::Done => "done",
         };
@@ -493,6 +705,19 @@ impl Reply {
                 output: Output::Off,
             };
         }
+        if !invoke_stream
+            && !far_is_stream
+            && ingress == egress
+            && !json_array(ctx)
+            && op.taps_usage()
+        {
+            let head = CompactHead::from_same_dialect(host, ingress, status, far_ct, head);
+            return Reply {
+                state: State::FastSameDialect { head, op },
+                invoke: None,
+                output: Output::Off,
+            };
+        }
         let mut fields = Vec::with_capacity(head.len().min(8));
         match relay::content_type(ingress, egress, far_is_stream, json_array(ctx)) {
             relay::ContentType::Json => fields.push((
@@ -563,6 +788,127 @@ impl Reply {
             invoke: invoke_stream.then(invoke::Transcoder::new),
             output: Output::Off,
         }
+    }
+
+    /// FEED one far-end piece for the plane door, returning a [`PlaneHead`] so single-chunk
+    /// same-dialect non-stream replies emit borrowed headers directly without allocating
+    /// `Vec<(String, Vec<u8>)>` or `Box<relay::Relay>`.
+    pub(crate) fn feed_for_plane<'a>(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ctx: &ReplyCtx<'_>,
+        bytes: &'a [u8],
+        last: bool,
+        at: At,
+    ) -> (Option<PlaneHead>, Piece<'a>) {
+        if self.invoke.is_none()
+            && last
+            && bytes.len() <= ctx.translate_cap
+            && matches!(self.state, State::FastSameDialect { .. })
+        {
+            let State::FastSameDialect { head, op } =
+                std::mem::replace(&mut self.state, State::Done)
+            else {
+                unreachable!("checked FastSameDialect")
+            };
+            let mut piece = self.finish_fast_same_dialect(host, ctx, op, None, bytes);
+            super::cache::enforce_usage(ctx, &mut piece);
+            speech_characters(ctx, &mut piece);
+            return (Some(PlaneHead::Compact(head)), piece);
+        }
+        let mut piece = self.feed(host, ctx, bytes, last, at);
+        let head = piece.head.take().map(PlaneHead::Owned);
+        (head, piece)
+    }
+
+    fn finish_fast_same_dialect<'a>(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ctx: &ReplyCtx<'_>,
+        op: &'static dyn crate::codec::cells::OperationHandler,
+        head: Option<Head>,
+        bytes: &'a [u8],
+    ) -> Piece<'a> {
+        let keeps_output = matches!(self.output, Output::Wanted);
+        let (fed, end) = relay::inspect_single_whole(
+            host,
+            ctx.arrived.dialect,
+            op,
+            ctx.arrived.operation,
+            ctx.translate_cap,
+            keeps_output,
+            bytes,
+        );
+        let out: Cow<'a, [u8]> = match fed {
+            relay::Fed::Bytes(b) => b,
+            relay::Fed::Nothing => Cow::Borrowed(&[]),
+        };
+        if let Some(document) = end.output {
+            self.output = Output::Stated(document);
+        }
+        let fault = end
+            .generation_failed
+            .then_some(Fault::Transient(FAILED_GENERATION));
+        let units = Units::of_owned(end.usage, end.open_units);
+        let usage_update = if units.exact_counts.is_some() {
+            UsageUpdate::Snapshot
+        } else {
+            UsageUpdate::Retain
+        };
+        Piece {
+            head,
+            bytes: out,
+            units,
+            usage_update,
+            verdict: if fault.is_some() {
+                Verdict::Hard
+            } else {
+                Verdict::Ok
+            },
+            fault,
+            done: true,
+            dropped: end.dropped,
+            synthesized: false,
+            tap_fault: end.tap_fault,
+            unread: end.unread,
+        }
+    }
+
+    fn promote_fast_to_relay(&mut self, ctx: &ReplyCtx<'_>) {
+        let State::FastSameDialect { head, op } = std::mem::replace(&mut self.state, State::Done)
+        else {
+            return;
+        };
+        let ingress = ctx.arrived.dialect;
+        let mut relay = relay::Relay::new_for_operation(
+            relay::RelayCtx {
+                ingress,
+                egress: ingress,
+                far_is_stream: false,
+                json_array: false,
+                client_include_usage: ctx.intent.client_include_usage,
+                request: if ingress == crate::codec::registry::PROTO_RESPONSES {
+                    ctx.arrived.doc()
+                } else {
+                    None
+                },
+                handler: op,
+                meter: true,
+                translate_cap: ctx.translate_cap,
+                reported_model: "",
+            },
+            ctx.arrived.operation,
+        );
+        relay.defer_nonstream();
+        if matches!(self.output, Output::Wanted) {
+            relay.keep_output();
+        }
+        self.state = State::Relay {
+            relay: Box::new(relay),
+            head: Some(head.into_head()),
+            units: Units::default(),
+            refunded: false,
+        };
     }
 
     /// FEED one far-end piece; `last` says no piece follows.
@@ -670,6 +1016,24 @@ impl Reply {
                     self.output = Output::Stated(document);
                 }
                 after_array_head(piece, committed)
+            }
+            State::FastSameDialect { .. } => {
+                if last && bytes.len() <= ctx.translate_cap {
+                    let State::FastSameDialect { head, op } =
+                        std::mem::replace(&mut self.state, State::Done)
+                    else {
+                        unreachable!("checked FastSameDialect")
+                    };
+                    return self.finish_fast_same_dialect(
+                        host,
+                        ctx,
+                        op,
+                        Some(head.into_head()),
+                        bytes,
+                    );
+                }
+                self.promote_fast_to_relay(ctx);
+                self.read(host, ctx, bytes, last, at)
             }
             State::Relay {
                 relay,
@@ -1050,8 +1414,11 @@ impl Reply {
             return self.feed(host, ctx, &[], true, At::default());
         }
 
+        if matches!(self.state, State::FastSameDialect { .. }) {
+            self.promote_fast_to_relay(ctx);
+        }
         let mut piece = match std::mem::replace(&mut self.state, State::Done) {
-            State::Done => pending(),
+            State::Done | State::FastSameDialect { .. } => pending(),
             state @ State::Error { .. } => {
                 self.state = state;
                 self.judge(host, ctx)

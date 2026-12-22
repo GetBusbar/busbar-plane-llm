@@ -716,10 +716,10 @@ fn arrival(dialect: &'static str, stream: bool) -> Arrived {
         dialect,
         operation: OpVerb::CHAT,
         model: "p".to_string(),
-        content_type: "application/json".to_string(),
+        content_type: "application/json".into(),
         body: tree::bytes(&body).into(),
         dom: crate::exchange::arrive::LazyDom::held(tree::shared(&body)),
-        path: "/v1/chat/completions".to_string(),
+        path: "/v1/chat/completions".into(),
         query: None,
         adhoc_provider: None,
         path_model: None,
@@ -1609,10 +1609,10 @@ mod rehomed_answers {
             dialect,
             operation: OpVerb::CHAT,
             model: "p".to_string(),
-            content_type: "application/json".to_string(),
+            content_type: "application/json".into(),
             body: tree::bytes(&request).into(),
             dom: crate::exchange::arrive::LazyDom::held(tree::shared(&request)),
-            path: String::new(),
+            path: "".into(),
             query: None,
             adhoc_provider: None,
             path_model: matches!(dialect, "gemini" | "bedrock").then_some(PathModel {
@@ -3770,7 +3770,7 @@ fn a_stream_cut_after_its_first_byte_ends_in_1_5_5s_bytes_for_every_caller_diale
 #[test]
 fn a_responses_stream_that_fails_bills_no_tokens_and_agrees_with_its_buffered_twin() {
     let mut arrived = arrival("responses", true);
-    arrived.path = "/v1/responses".to_string();
+    arrived.path = "/v1/responses".into();
     let body = json!({"model": "p", "stream": true, "input": "hi"});
     arrived.replace_body(tree::bytes(&body).into());
     let lane = lane("responses");
@@ -3802,7 +3802,7 @@ fn a_responses_stream_that_fails_bills_no_tokens_and_agrees_with_its_buffered_tw
 
     let arrived = {
         let mut a = arrival("responses", false);
-        a.path = "/v1/responses".to_string();
+        a.path = "/v1/responses".into();
         let body = json!({"model": "p", "input": "hi"});
         a.replace_body(tree::bytes(&body).into());
         a
@@ -3830,7 +3830,7 @@ fn a_responses_stream_that_fails_bills_no_tokens_and_agrees_with_its_buffered_tw
 #[test]
 fn a_responses_streams_top_level_error_event_fails_the_exchange_without_changing_native_bytes() {
     let mut arrived = arrival("responses", true);
-    arrived.path = "/v1/responses".to_string();
+    arrived.path = "/v1/responses".into();
     let body = json!({"model": "p", "stream": true, "input": "hi"});
     arrived.replace_body(tree::bytes(&body).into());
     let lane = lane("responses");
@@ -3908,12 +3908,12 @@ mod rehomed_metering {
             dialect,
             operation,
             model: "p".to_string(),
-            content_type: "application/json".to_string(),
+            content_type: "application/json".into(),
             body: request.as_ref().map(tree::bytes).unwrap_or_default().into(),
             dom: request.as_ref().map_or_else(Default::default, |request| {
                 crate::exchange::arrive::LazyDom::held(tree::shared(request))
             }),
-            path: String::new(),
+            path: "".into(),
             query: None,
             adhoc_provider: None,
             path_model: matches!(dialect, "gemini" | "bedrock").then_some(PathModel {
@@ -5724,7 +5724,7 @@ mod rehomed_metering {
             Some(json!({"model": "p", "stream": true, "input": "hi"})),
             false,
         );
-        arrived.path = "/v1/responses".to_string();
+        arrived.path = "/v1/responses".into();
         let responses = super::lane("responses");
         let ctx = reply_ctx(&arrived, &responses);
         let failed = concat!(
@@ -6306,7 +6306,7 @@ mod stream_identity {
             "responses" => "/v1/responses",
             _ => "/v1/chat/completions",
         }
-        .to_string();
+        .into();
         arrived
     }
 
@@ -6558,5 +6558,158 @@ mod stream_identity {
             .map(|f| f["sequence_number"].as_u64().expect("numbered"))
             .collect();
         assert!(numbers.windows(2).all(|w| w[0] < w[1]), "{numbers:?}");
+    }
+}
+
+mod fast_same_dialect_reply_tests {
+    use super::*;
+    use crate::exchange::attempt::StreamIntent;
+    use std::borrow::Cow;
+
+    #[test]
+    fn openai_same_dialect_nonstream_2xx_uses_fast_reply_and_preserves_parity() {
+        let arrived = arrival("openai", false);
+        let lane = lane("openai");
+        let ctx = ReplyCtx {
+            arrived: &arrived,
+            lane: &lane,
+            intent: StreamIntent::default(),
+            caller_owned: false,
+            translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        };
+        let far_head: &[(&[u8], &[u8])] = &[
+            (b"Content-Type", b"application/json"),
+            (b"x-request-id", b"req-fast-1"),
+            (b"x-ratelimit-remaining-requests", b"99"),
+            (b"X-Custom-Trace", b"ok"),
+        ];
+        let mut reply = Reply::new(HOST, &ctx, 200, far_head);
+        assert!(
+            format!("{reply:?}").contains("fast same-dialect"),
+            "same-dialect non-stream 2xx must open in fast same-dialect state, got {reply:?}"
+        );
+
+        let body = br#"{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}"#;
+        let piece = reply.feed(HOST, &ctx, body, true, AT);
+        assert!(piece.done);
+        assert_eq!(piece.verdict, Verdict::Ok);
+        assert!(piece.fault.is_none());
+        assert!(piece.unread.is_none());
+        assert!(matches!(piece.bytes, Cow::Borrowed(_)));
+        assert_eq!(piece.bytes.as_ref(), body);
+        assert_eq!(piece.units.tokens_in, 11);
+        assert_eq!(piece.units.tokens_out, 7);
+
+        let head = piece.head.expect("head must be present on final piece");
+        assert_eq!(head.status, 200);
+        assert!(head
+            .fields
+            .iter()
+            .any(|(k, v)| k == "content-type" && v == b"application/json"));
+        assert!(head
+            .fields
+            .iter()
+            .any(|(k, v)| k == "x-request-id" && v == b"req-fast-1"));
+        assert!(head
+            .fields
+            .iter()
+            .any(|(k, v)| k == "x-custom-trace" && v == b"ok"));
+        assert!(
+            !head
+                .fields
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-ratelimit-remaining-requests")),
+            "governed response header must be stripped: {:?}",
+            head.fields
+        );
+    }
+
+    #[test]
+    fn fast_same_dialect_reply_promotes_cleanly_on_multi_chunk_and_cut() {
+        let arrived = arrival("openai", false);
+        let lane = lane("openai");
+        let ctx = ReplyCtx {
+            arrived: &arrived,
+            lane: &lane,
+            intent: StreamIntent::default(),
+            caller_owned: false,
+            translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        };
+        let far_head: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+
+        let mut reply = Reply::new(HOST, &ctx, 200, far_head);
+        assert!(format!("{reply:?}").contains("fast same-dialect"));
+        let body = br#"{"id":"chatcmpl-2","object":"chat.completion","created":1700000000,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"split"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}"#;
+        let mid = body.len() / 2;
+        let p1 = reply.feed(HOST, &ctx, &body[..mid], false, AT);
+        assert!(!p1.done);
+        assert!(p1.head.is_none());
+        assert!(p1.bytes.is_empty());
+        assert!(
+            format!("{reply:?}").contains("relay"),
+            "multi-chunk feed must promote to full relay state, got {reply:?}"
+        );
+        let p2 = reply.feed(HOST, &ctx, &body[mid..], true, AT);
+        assert!(p2.done);
+        assert_eq!(p2.verdict, Verdict::Ok);
+        assert_eq!(p2.bytes.as_ref(), body);
+        assert_eq!(p2.units.tokens_in, 5);
+        assert_eq!(p2.units.tokens_out, 3);
+
+        let mut cut_reply = Reply::new(HOST, &ctx, 200, far_head);
+        assert!(format!("{cut_reply:?}").contains("fast same-dialect"));
+        let cut = cut_reply.cut(HOST, &ctx, true);
+        assert!(cut.done);
+        assert_eq!(cut.verdict, Verdict::Hard);
+        assert_eq!(
+            cut.fault,
+            Some(Fault::Transient("pre-first-byte-transport"))
+        );
+    }
+
+    #[test]
+    fn fast_same_dialect_compact_head_handles_overflow_and_dedup() {
+        let arrived = arrival("openai", false);
+        let lane = lane("openai");
+        let ctx = ReplyCtx {
+            arrived: &arrived,
+            lane: &lane,
+            intent: StreamIntent::default(),
+            caller_owned: false,
+            translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        };
+        let big_val = vec![b'x'; 300];
+        let far_head: &[(&[u8], &[u8])] = &[
+            (b"Content-Type", b"application/json"),
+            (b"content-type", b"text/plain"),
+            (b"x-h1", b"v1"),
+            (b"x-h2", b"v2"),
+            (b"x-h3", b"v3"),
+            (b"x-h4", b"v4"),
+            (b"x-h5", b"v5"),
+            (b"x-h6", b"v6"),
+            (b"x-h7", b"v7"),
+            (b"X-H8", b"v8"),
+            (b"X-Big", big_val.as_slice()),
+        ];
+        let mut reply = Reply::new(HOST, &ctx, 200, far_head);
+        let body = br#"{"id":"chatcmpl-3","object":"chat.completion","created":1700000000,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}"#;
+        let (plane_head, piece) = reply.feed_for_plane(HOST, &ctx, body, true, AT);
+        assert!(piece.done);
+        assert!(piece.head.is_none());
+        let plane_head = plane_head.expect("plane head present");
+        assert_eq!(plane_head.status(), 200);
+        let mut pairs = Vec::new();
+        let _ = plane_head.for_each_pair::<std::convert::Infallible>(|k, v| {
+            pairs.push((k.to_owned(), v.to_vec()));
+            Ok(())
+        });
+        assert_eq!(
+            pairs.iter().filter(|(k, _)| k == "content-type").count(),
+            1,
+            "duplicate content-type must not be relayed: {pairs:?}"
+        );
+        assert!(pairs.iter().any(|(k, v)| k == "x-h8" && v == b"v8"));
+        assert!(pairs.iter().any(|(k, v)| k == "x-big" && v == &big_val));
     }
 }
