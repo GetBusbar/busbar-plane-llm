@@ -477,7 +477,10 @@ pub(crate) struct Formats {
 /// Write everything the plane declares after its schema (the SDK writes `INSTANCE_SCHEMA` first). A row that
 /// does not fit makes the whole answer FAILED F_LIMIT (the SDK's rule), never a short one.
 pub(crate) fn describe(d: &mut Describe<'_>) {
-    d.methods(METHODS).facts(plane::FB_PROBES).errors(ERRORS);
+    d.methods(METHODS)
+        .facts(plane::FB_PROBES)
+        .errors(ERRORS)
+        .single_ask();
     d.stated_formats(
         FORMATS.settings,
         FORMATS.data,

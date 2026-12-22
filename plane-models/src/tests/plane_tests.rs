@@ -658,3 +658,71 @@ fn with_far_head_handles_inline_and_large_header_fallback() {
         assert_eq!(seen, count);
     }
 }
+
+/// `candidate_target_view` translates a decoded `CandidateTarget` into the same `TargetView`
+/// (including `Params`) used by `LaneCache` and `upstream_in`, and `pools::Block::has_pool`
+/// distinguishes configured pools from models and reserved keys.
+#[test]
+fn candidate_target_view_and_pool_matching_preserve_target_semantics() {
+    use busbar_plugin_sdk::plane::{decode_candidate_target, encode_candidate_target, Target};
+    use busbar_plugin_sdk::types::{Bytes, Pair, Slice, Str};
+
+    let params = [
+        Pair {
+            name: Str::new("default_max_tokens"),
+            value: Bytes::new(b"4096"),
+        },
+        Pair {
+            name: Str::new("reasoning"),
+            value: Bytes::new(b"true"),
+        },
+        Pair {
+            name: Str::new("prompt_caching"),
+            value: Bytes::new(b"true"),
+        },
+        Pair {
+            name: Str::new("context_max"),
+            value: Bytes::new(b"128000"),
+        },
+    ];
+    let raw_target = Target {
+        attempt: 1,
+        flags: 0,
+        protocol: Str::new("openai"),
+        member: Str::new("gpt-4o-2024-08-06"),
+        base_path: Str::new("/v1"),
+        upstream: Str::new("gpt-4o-alias"),
+        provider: Str::new("{}"),
+        params: Slice::new(&params),
+        admission: Bytes::new(&[]),
+    };
+    let mut rec = Reply::new();
+    encode_candidate_target(&mut rec, &raw_target).expect("encode candidate");
+    let body = busbar_plugin_sdk::records::Records::new(rec.as_bytes())
+        .map(|r| r.expect("framed"))
+        .find(|r| r.tag == tag::CANDIDATE_TARGET)
+        .expect("CANDIDATE_TARGET record")
+        .body;
+    let cand = decode_candidate_target(body).expect("decode candidate");
+    let view = candidate_target_view(&cand);
+    assert_eq!(view.protocol, "openai");
+    assert_eq!(view.member, "gpt-4o-2024-08-06");
+    assert_eq!(view.base_path, "/v1");
+    assert_eq!(view.upstream, "gpt-4o-alias");
+    assert_eq!(view.provider, "{}");
+    assert_eq!(view.params.default_max_tokens, Some(4096));
+    assert!(view.params.reasoning);
+    assert!(view.params.prompt_caching);
+    assert_eq!(view.params.context_max, Some(128_000));
+
+    let settings_json: serde_json::Value = serde_json::from_slice(
+        br#"{"format":5,"models":{"m1":{"provider":"p1"}},"fast":{"members":["m1"]}}"#,
+    )
+    .expect("json");
+    let settings = Settings::read(settings_json).expect("settings");
+    assert!(settings.pools.has_pool("fast"));
+    assert!(!settings.pools.has_pool("m1"));
+    assert!(!settings.pools.has_pool("models"));
+    assert!(!settings.pools.has_pool("limits"));
+    assert!(!settings.pools.has_pool("missing"));
+}
