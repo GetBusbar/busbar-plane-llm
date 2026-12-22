@@ -53,7 +53,7 @@ fn drop_bounds_bytes_and_oversized_paths_are_not_retained() {
 fn drop_bounds_all_walk_collections_are_bounded_and_ordered() {
     let mut members = tree::Map::new();
     for n in 0..10000 {
-        members.insert(&format!("unknown_{n:05}"), json!(1));
+        members.insert(format!("unknown_{n:05}"), json!(1));
     }
     let body = json!(members);
     let carried = Carried {

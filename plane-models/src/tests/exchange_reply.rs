@@ -6,9 +6,7 @@
 
 use foldhash::{HashMap, HashMapExt as _};
 
-use crate::common::tree::{
-    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value,
-};
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 use crate::exchange::reply::failure::{auth_failure, judge, normalize, relay_verbatim, FarError};
 use crate::exchange::reply::wire::head_field;
 use crate::sdk::operation::OpVerb;
@@ -1835,7 +1833,7 @@ mod rehomed_answers {
     /// An envelope with the request id its writer mints taken out.
     fn without_minted_id(mut envelope: Value) -> Value {
         if let Some(obj) = envelope.as_object_mut() {
-            obj.remove(&"request_id");
+            obj.remove("request_id");
         }
         envelope
     }
@@ -3691,14 +3689,14 @@ fn without_run_ids(frame: &[u8]) -> (Vec<u8>, Value) {
     let (event, data) = text.split_once("\ndata: ").expect("an event and its data");
     let mut v: Value = tree::read_str(data.trim_end());
     if let Some(top) = v.as_object_mut() {
-        top.remove(&"sequence_number");
+        top.remove("sequence_number");
     }
     if let Some(r) = v.get_mut("response").and_then(Value::as_object_mut) {
-        r.remove(&"id");
-        r.remove(&"created_at");
-        r.remove(&"model");
+        r.remove("id");
+        r.remove("created_at");
+        r.remove("model");
         for member in S6_RESPONSE_MEMBERS {
-            r.remove(member);
+            r.remove(*member);
         }
     }
     (event.as_bytes().to_vec(), v)

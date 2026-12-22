@@ -3,9 +3,7 @@
 
 //! `arrive`: the dialect, operation and model an arrival names, and the previous release's refusals.
 
-use crate::common::tree::{
-    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Map, Value,
-};
+use crate::common::tree::{self, json, Map, Value};
 use crate::exchange::arrive::*;
 
 fn head(pairs: &[(&'static str, &'static str)]) -> Vec<(&'static [u8], &'static [u8])> {
@@ -225,7 +223,7 @@ fn rendered(d: &Declined) -> (u16, Vec<String>, Value) {
 /// One openai far end `member` (pool `p`), for the routes that reach a far end.
 fn openai_lane(member: &str) -> Shaping {
     let mut models = Map::new();
-    models.insert(member, json!({ "provider": "far" }));
+    models.insert(member.to_owned(), json!({ "provider": "far" }));
     Shaping::from_settings(&tree::shared(&json!({
         "providers": { "far": { "protocol": "openai", "base_url": "https://far.example" } },
         "models": json!(models),
@@ -1114,10 +1112,10 @@ fn the_url_facts_land_on_the_live_splice_and_the_live_handler() {
         assert_eq!(a.body, live, "{target}: the bytes are the live splice");
         let mut doc = body_json(body);
         let obj = doc.as_object_mut().expect("a document");
-        obj.insert("model", json!("p"));
-        obj.insert("stream", json!(stream));
+        obj.insert("model".to_owned(), json!("p"));
+        obj.insert("stream".to_owned(), json!(stream));
         if shim {
-            obj.insert(&shim_key(), json!(true));
+            obj.insert(shim_key().to_owned(), json!(true));
         }
         assert_eq!(body_json(&a.body), doc, "{target}");
         assert_eq!(a.json().map(tree::own).as_ref(), Some(&doc), "{target}");
@@ -1160,9 +1158,9 @@ fn every_recorded_request_keeps_its_bytes_under_the_path_model_splice() {
             let obj = doc
                 .as_object_mut()
                 .expect("a recorded request is a document");
-            let names_neither = !obj.contains_key(&"model") && !obj.contains_key(&"stream");
-            obj.insert("model", json!("pinned-model"));
-            obj.insert("stream", json!(true));
+            let names_neither = !obj.contains_key("model") && !obj.contains_key("stream");
+            obj.insert("model".to_owned(), json!("pinned-model"));
+            obj.insert("stream".to_owned(), json!(true));
             assert_eq!(body_json(&a.body), doc, "{name} {target}");
             assert_eq!(
                 a.json().map(tree::own).as_ref(),

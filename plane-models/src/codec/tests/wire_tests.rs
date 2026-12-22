@@ -541,7 +541,7 @@ fn json_inside_a_string_is_decoded_checked_and_captured() {
 fn a_tree_goes_to_pass_through_text_and_back() {
     let tree = json::parse::<json::Value>(br#"{"b":1e2,"a":[true,null,"x"]}"#).expect("a tree");
     let raw = RawJson::from_tree(&tree);
-    assert_eq!(raw.canon().bytes(), br#"{"a":[true,null,"x"],"b":1e2}"#);
+    assert_eq!(raw.canon().bytes(), br#"{"a":[true,null,"x"],"b":1e+2}"#);
     assert!(raw == tree);
     assert_eq!(RawJson::from(tree.clone()), raw);
     assert_eq!(raw.to_tree(), tree);

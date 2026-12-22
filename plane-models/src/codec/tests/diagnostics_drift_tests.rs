@@ -7,7 +7,7 @@
 //! declares (`describe::ERRORS`) are exactly its live rows, ascending. No text of a row is in the binary.
 
 use super::DIAGNOSTICS;
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 
 /// The repo's catalog, as written.
 const CATALOG: &str = include_str!("../../../../docs/diagnostics.json");
@@ -16,9 +16,7 @@ fn catalog() -> Vec<Value> {
     tree::read_str(CATALOG)
         .as_array()
         .expect("the catalog is an array")
-        .iter()
-        .cloned()
-        .collect()
+        .to_vec()
 }
 
 #[test]

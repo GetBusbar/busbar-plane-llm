@@ -4,7 +4,7 @@ use crate::codec::cells::CodecHost;
 use crate::codec::ir::{IrStreamEvent, StreamDecodeState};
 use crate::codec::proto_codec::protocol_for;
 use crate::codec::proto_stream::StreamTranslate;
-use crate::common::tree::{self, json, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Fault, Piece, Reply, ReplyCtx, Verdict};

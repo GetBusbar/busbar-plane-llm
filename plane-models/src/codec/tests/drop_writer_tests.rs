@@ -11,7 +11,7 @@ use crate::codec::translate::{TranslateCodec as _, TranslateReqInput};
 use crate::codec_diagnostics::{diagnostic_texts, warnings, DiagnosticEvents};
 use crate::sdk::operation::OpVerb;
 
-use crate::common::tree::{self, json, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 
 /// Translate `body` from `ingress` onto `egress`: what the seam audits, and the warns.
 fn translate(ingress: &str, egress: &str, body: &Value) -> (Vec<String>, DiagnosticEvents) {

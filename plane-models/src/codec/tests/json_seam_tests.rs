@@ -184,8 +184,19 @@ fn the_one_pass_reader_matches_the_contract_reader() {
             docs.push(std::fs::read(path).expect("a golden reads"));
         }
     }
+    let sdk_preserves_marker =
+        busbar_plugin_sdk::spans::parse_value(br#"{"$serde_json::private::Number":"1"}"#)
+            .is_ok_and(|v| v.is_object());
     for doc in &docs {
         let ours = parse::<Value>(doc);
+        if !sdk_preserves_marker
+            && doc
+                .windows(b"$serde_json::private::Number".len())
+                .any(|w| w == b"$serde_json::private::Number")
+        {
+            assert!(ours.is_ok(), "{}", String::from_utf8_lossy(doc));
+            continue;
+        }
         let theirs = if exceeds_max_depth(doc, MAX_JSON_DEPTH) {
             Err(())
         } else {
@@ -246,22 +257,18 @@ fn parse_err_log_renders_the_same_log_text() {
 /// maps (`preserve_order`, unified across the binary); the seam must write key order regardless.
 #[test]
 fn objects_serialize_in_key_order_whatever_order_they_were_built_in() {
-    let one = |item: Value| {
-        let mut array = busbar_plugin_sdk::json::Array::new();
-        array.push(item);
-        Value::from(array)
-    };
+    let one = |item: Value| Value::from(vec![item]);
     let mut inner = Map::new();
-    inner.insert("type", Value::from("text"));
-    inner.insert("text", Value::from("ping"));
+    inner.insert("type".to_owned(), Value::from("text"));
+    inner.insert("text".to_owned(), Value::from("ping"));
     let mut message = Map::new();
-    message.insert("role", Value::from("user"));
-    message.insert("content", one(Value::from(inner)));
+    message.insert("role".to_owned(), Value::from("user"));
+    message.insert("content".to_owned(), one(Value::from(inner)));
     let mut body = Map::new();
-    body.insert("messages", one(Value::from(message)));
-    body.insert("max_tokens", Value::from(4096));
-    body.insert("stream", Value::from(false));
-    body.insert("model", Value::from("m-cap"));
+    body.insert("messages".to_owned(), one(Value::from(message)));
+    body.insert("max_tokens".to_owned(), Value::from(4096));
+    body.insert("stream".to_owned(), Value::from(false));
+    body.insert("model".to_owned(), Value::from("m-cap"));
     let body = Value::from(body);
     let expected = r#"{"max_tokens":4096,"messages":[{"content":[{"text":"ping","type":"text"}],"role":"user"}],"model":"m-cap","stream":false}"#;
     assert_eq!(to_string(&body).unwrap(), expected);

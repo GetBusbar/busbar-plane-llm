@@ -5,9 +5,7 @@
 //! shared OpenAI annotation mapping keep.
 
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
-use crate::common::tree::{
-    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value,
-};
+use crate::common::tree::{self, json, Value};
 
 #[test]
 fn chat_file_character_encoding_survives_a_responses_request() {
@@ -995,7 +993,9 @@ fn cohere_requests_refuse_malformed_output_and_tool_controls() {
         let mut body = json!({"model":"m","messages":[{"role":"user","content":"q"}]});
         body.as_object_mut().unwrap();
         for (key, member) in control.as_object().unwrap().iter() {
-            body.as_object_mut().unwrap().insert(key, member.clone());
+            body.as_object_mut()
+                .unwrap()
+                .insert(key.to_owned(), member.clone());
         }
         assert!(
             protocol

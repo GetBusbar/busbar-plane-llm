@@ -4,12 +4,12 @@
 //! Cohere v2 protocol reader/writer implementation.
 
 use crate::codec::ir::{IrCohereCitation, IrStreamEvent};
-use crate::codec::json::{legacy, Map, Value};
+use crate::codec::json::{legacy, Map, MapExt, Value};
 use crate::codec::keys;
 use crate::codec::protocol::*;
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+use busbar_plugin_sdk::json::{json, JsonValueTrait};
 #[cfg(test)]
 use busbar_plugin_sdk::upstream::StatusClass;
 use http::StatusCode;
@@ -604,18 +604,18 @@ fn write_cohere_citation(
         let mut raw = legacy::to_contract(raw.tree())?;
         let span = span.filter(|_| raw.get(CITATION_CONTENT_INDEX).is_none());
         if let (Some(object), Some((start, end))) = (raw.as_object_mut(), span) {
-            object.insert(keys::START, json!(start));
-            object.insert(keys::END, json!(end));
+            object.put(keys::START, json!(start));
+            object.put(keys::END, json!(end));
             if let Some(text) = &c.cited_text {
-                object.insert(keys::TEXT, json!(text));
+                object.put(keys::TEXT, json!(text));
             }
         }
         return Some(raw);
     }
     let mut obj = Map::new();
     if let Some((start, end)) = span {
-        obj.insert(keys::START, json!(start));
-        obj.insert(keys::END, json!(end));
+        obj.put(keys::START, json!(start));
+        obj.put(keys::END, json!(end));
     } else if c.start_index.is_some() || c.end_index.is_some() {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::member("citations"),
@@ -625,17 +625,17 @@ fn write_cohere_citation(
         );
     }
     if let Some(t) = &c.cited_text {
-        obj.insert(keys::TEXT, json!(t));
+        obj.put(keys::TEXT, json!(t));
     }
     let mut source = Map::new();
     if let Some(u) = &c.url {
-        source.insert(keys::URL, json!(u));
+        source.put(keys::URL, json!(u));
     }
     if let Some(t) = &c.title {
-        source.insert(keys::TITLE, json!(t));
+        source.put(keys::TITLE, json!(t));
     }
     if !source.is_empty() {
-        obj.insert(
+        obj.put(
             SOURCES,
             json!([{ (keys::TYPE): keys::DOCUMENT, (keys::DOCUMENT): Value::from(source) }]),
         );
@@ -1039,7 +1039,7 @@ fn read_cohere_document(doc: &Value) -> crate::codec::ir::IrBlock {
             .filter(|s| !s.is_empty());
         let name = title.or(id);
         let plain = d.as_object().is_some_and(|members| {
-            members.iter().all(|(k, v)| match k {
+            members.iter().all(|(k, v)| match k.as_str() {
                 keys::TEXT | keys::TITLE => v.is_str(),
                 _ => false,
             })
@@ -1123,9 +1123,9 @@ fn write_cohere_document(
             let bytes = busbar_plugin_sdk::media::base64_decode(data)?;
             let text = std::str::from_utf8(&bytes).ok()?;
             let mut d = Map::new();
-            d.insert(keys::TEXT, json!(text));
+            d.put(keys::TEXT, json!(text));
             if let Some(n) = name.filter(|s| !s.is_empty()) {
-                d.insert(keys::TITLE, json!(n));
+                d.put(keys::TITLE, json!(n));
             }
             Some(json!({ (keys::DATA): Value::from(d) }))
         }

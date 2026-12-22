@@ -1,7 +1,7 @@
 //! Provider projection and refusal accounting through the production Reply boundary.
 
 use crate::codec::cells::CodecHost;
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Piece, Reply, ReplyCtx};

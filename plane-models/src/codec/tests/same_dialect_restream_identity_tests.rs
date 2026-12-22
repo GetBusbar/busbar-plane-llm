@@ -8,7 +8,7 @@
 //! of the same dialect do. A cross-dialect re-stream still carries the caller-dialect identity the
 //! writer mints (the controls T6/T6b).
 
-use crate::common::tree::{self, json, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 use crate::exchange::reply::whole::{translate, WholeCtx, WholeEnd};
 use crate::sdk::operation::OpVerb;
 

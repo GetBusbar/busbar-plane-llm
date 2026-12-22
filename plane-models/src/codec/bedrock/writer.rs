@@ -159,10 +159,10 @@ impl ProtocolWriter for BedrockWriter {
         };
         if let Some(members) = body.as_object_mut() {
             for key in crate::codec::wire_shim::ROUTER_SHIM_KEYS {
-                members.remove(key);
+                members.remove(*key);
             }
             if crate::codec::decl_of(lane.egress).is_some_and(|decl| decl.has_model_in_url) {
-                members.remove(&"stream");
+                members.remove("stream");
             }
         }
         crate::codec::json::write_into(out, &body);
@@ -480,16 +480,16 @@ impl BedrockWriter {
                 )),
                 None => {
                     let mut usage_obj = Map::new();
-                    usage_obj.insert(
+                    usage_obj.put(
                         super::INPUT_TOKENS_CAMEL,
                         super::wire_count(usage, "input", usage.input_tokens),
                     );
-                    usage_obj.insert(
+                    usage_obj.put(
                         super::OUTPUT_TOKENS_CAMEL,
                         super::wire_count(usage, "output", usage.output_tokens),
                     );
 
-                    usage_obj.insert(
+                    usage_obj.put(
                         super::TOTAL_TOKENS_CAMEL,
                         super::wire_total(
                             usage,
@@ -499,9 +499,9 @@ impl BedrockWriter {
                     );
                     write_cache_usage(&mut usage_obj, usage);
                     let mut metadata = Map::new();
-                    metadata.insert(keys::USAGE, Value::from(usage_obj));
+                    metadata.put(keys::USAGE, Value::from(usage_obj));
                     if let Some(tier) = super::served_tier_member(usage) {
-                        metadata.insert(super::SERVICE_TIER_CAMEL, tier);
+                        metadata.put(super::SERVICE_TIER_CAMEL, tier);
                     }
                     Some((ET_METADATA, Value::from(metadata)))
                 }
@@ -806,7 +806,7 @@ impl BedrockWriter {
             );
 
             if !text_arr.is_empty() {
-                out.insert(keys::SYSTEM, Value::from(text_arr));
+                out.put(keys::SYSTEM, Value::from(text_arr));
             }
         }
 
@@ -915,9 +915,8 @@ impl BedrockWriter {
                                 content_arr
                                     .push(object(&mut [(keys::TEXT, Value::from(text.as_str()))]));
                             } else {
-                                let mut text_content = busbar_plugin_sdk::json::Array::new();
-                                text_content
-                                    .push(object(&mut [(keys::TEXT, Value::from(text.as_str()))]));
+                                let text_content =
+                                    vec![object(&mut [(keys::TEXT, Value::from(text.as_str()))])];
                                 content_arr.push(object(&mut [(
                                     super::CITATIONS_CONTENT,
                                     object(&mut [
@@ -1141,13 +1140,13 @@ impl BedrockWriter {
                 content_arr.push(object(&mut [(keys::TEXT, Value::from(""))]));
             }
             let mut msg_obj = Map::new();
-            msg_obj.insert(keys::ROLE, Value::from(role_str));
-            msg_obj.insert(keys::CONTENT, Value::from(content_arr));
+            msg_obj.put(keys::ROLE, Value::from(role_str));
+            msg_obj.put(keys::CONTENT, Value::from(content_arr));
             msgs_arr.push(Value::from(msg_obj));
         }
 
         if !msgs_arr.is_empty() {
-            out.insert(keys::MESSAGES, Value::from(msgs_arr));
+            out.put(keys::MESSAGES, Value::from(msgs_arr));
         }
 
         if req.reasoning.is_some() {
@@ -1164,13 +1163,13 @@ impl BedrockWriter {
             .extra
             .get(super::INFERENCE_CONFIG)
             .and_then(legacy::to_contract)
-            .and_then(Value::into_object)
+            .and_then(crate::codec::json::into_object)
             .unwrap_or_default();
         if let Some(max_tokens) = req.max_tokens {
-            inference_config.insert(super::MAX_TOKENS_CAMEL, Value::from(u64::from(max_tokens)));
+            inference_config.put(super::MAX_TOKENS_CAMEL, Value::from(u64::from(max_tokens)));
         }
 
-        out.insert(super::INFERENCE_CONFIG, Value::from(inference_config));
+        out.put(super::INFERENCE_CONFIG, Value::from(inference_config));
         // The carry table writes into the shared serde map: it fills its own, which merges into `out` here
         // by path (a bridge at that boundary, #13 F4 deletes it).
         let mut carried = Default::default();
@@ -1186,26 +1185,26 @@ impl BedrockWriter {
             }
         }
         if out
-            .get(&super::INFERENCE_CONFIG)
+            .get(super::INFERENCE_CONFIG)
             .and_then(|v| v.as_object())
             .is_some_and(|members| members.is_empty())
         {
-            out.remove(&super::INFERENCE_CONFIG);
+            out.remove(super::INFERENCE_CONFIG);
         }
 
         let mut output_config = req
             .extra
             .get(super::OUTPUT_CONFIG_CAMEL)
             .and_then(legacy::to_contract)
-            .and_then(Value::into_object)
+            .and_then(crate::codec::json::into_object)
             .unwrap_or_default();
 
         if let Some(rf) = &req.response_format {
             match super::bedrock_text_format_representable(rf) {
-                _ if output_config.get(&super::TEXT_FORMAT).is_some() => {}
+                _ if output_config.get(super::TEXT_FORMAT).is_some() => {}
                 true if caps.native_structured_output => {
                     if let Some(tf) = super::write_bedrock_text_format(rf, scratch) {
-                        output_config.entry(&super::TEXT_FORMAT).or_insert(tf);
+                        output_config.entry(super::TEXT_FORMAT).or_insert(tf);
                     }
                 }
                 true => {
@@ -1231,14 +1230,14 @@ impl BedrockWriter {
             }
         }
         if !output_config.is_empty() {
-            out.insert(super::OUTPUT_CONFIG_CAMEL, Value::from(output_config));
+            out.put(super::OUTPUT_CONFIG_CAMEL, Value::from(output_config));
         }
 
         let mut tool_config = req
             .extra
             .get(keys::TOOL_CONFIG)
             .and_then(legacy::to_contract)
-            .and_then(Value::into_object)
+            .and_then(crate::codec::json::into_object)
             .unwrap_or_default();
 
         let is_sent = |t: &&crate::codec::ir::IrTool| {
@@ -1247,29 +1246,29 @@ impl BedrockWriter {
                 .is_none_or(|allowed| allowed.contains(&t.name))
         };
         if req.allowed_tools.is_some() || !req.tools.is_empty() {
-            tool_config.remove(&keys::TOOLS);
+            tool_config.remove(keys::TOOLS);
         }
         let mut sent_tools = req.tools.iter().filter(is_sent).peekable();
         if sent_tools.peek().is_some() {
             let mut tools_arr = busbar_plugin_sdk::json::Array::new();
             for tool in sent_tools {
                 let mut tool_spec = Map::new();
-                tool_spec.insert(keys::NAME, Value::from(tool.name.as_str()));
+                tool_spec.put(keys::NAME, Value::from(tool.name.as_str()));
 
                 if let Some(desc) = &tool.description {
-                    tool_spec.insert(keys::DESCRIPTION, Value::from(desc.as_str()));
+                    tool_spec.put(keys::DESCRIPTION, Value::from(desc.as_str()));
                 }
 
                 if let Some(strict) = tool.strict {
-                    tool_spec.insert(keys::STRICT, Value::from(strict));
+                    tool_spec.put(keys::STRICT, Value::from(strict));
                 }
 
                 let mut input_schema = Map::new();
-                input_schema.insert(keys::JSON, tool.input_schema.to_tree());
-                tool_spec.insert(super::INPUT_SCHEMA_CAMEL, Value::from(input_schema));
+                input_schema.put(keys::JSON, tool.input_schema.to_tree());
+                tool_spec.put(super::INPUT_SCHEMA_CAMEL, Value::from(input_schema));
 
                 let mut tool_obj = Map::new();
-                tool_obj.insert(super::TOOL_SPEC, Value::from(tool_spec));
+                tool_obj.put(super::TOOL_SPEC, Value::from(tool_spec));
                 tools_arr.push(Value::from(tool_obj));
 
                 if let Some(cc) = &tool.cache_control {
@@ -1277,16 +1276,16 @@ impl BedrockWriter {
                 }
             }
 
-            tool_config.insert(keys::TOOLS, Value::from(tools_arr));
+            tool_config.put(keys::TOOLS, Value::from(tools_arr));
         }
 
-        tool_config.remove(&super::TOOL_CHOICE_CAMEL);
+        tool_config.remove(super::TOOL_CHOICE_CAMEL);
 
-        if tool_config.get(&keys::TOOLS).is_some() {
+        if tool_config.get(keys::TOOLS).is_some() {
             if let Some(tc) = &req.tool_choice {
                 match write_bedrock_tool_choice(tc) {
                     Some(v) => {
-                        tool_config.insert(super::TOOL_CHOICE_CAMEL, v);
+                        tool_config.put(super::TOOL_CHOICE_CAMEL, v);
                     }
 
                     None => {
@@ -1310,8 +1309,8 @@ impl BedrockWriter {
             );
         }
 
-        if tool_config.get(&keys::TOOLS).is_some() {
-            out.insert(keys::TOOL_CONFIG, Value::from(tool_config));
+        if tool_config.get(keys::TOOLS).is_some() {
+            out.put(keys::TOOL_CONFIG, Value::from(tool_config));
         }
 
         if req.parallel_tool_calls.is_some() {
@@ -1328,7 +1327,7 @@ impl BedrockWriter {
             .extra
             .get(super::ADDITIONAL_MODEL_REQUEST_FIELDS)
             .and_then(legacy::to_contract)
-            .and_then(Value::into_object)
+            .and_then(crate::codec::json::into_object)
             .unwrap_or_default();
         if let Some(top_k) = req.top_k {
             let key = if req.extra.get(TOP_K_CAMEL_SENTINEL).is_some() {
@@ -1336,10 +1335,10 @@ impl BedrockWriter {
             } else {
                 super::TOP_K
             };
-            additional_fields.insert(key, Value::from(u64::from(top_k)));
+            additional_fields.put(key, Value::from(u64::from(top_k)));
         }
         if !additional_fields.is_empty() {
-            out.insert(
+            out.put(
                 super::ADDITIONAL_MODEL_REQUEST_FIELDS,
                 Value::from(additional_fields),
             );
@@ -1351,7 +1350,7 @@ impl BedrockWriter {
             .filter(|_| !req.extra.get(super::FIELD_REQUEST_METADATA).is_some())
         {
             if let Some(m) = super::write_bedrock_request_metadata(pairs) {
-                out.insert(super::FIELD_REQUEST_METADATA, m);
+                out.put(super::FIELD_REQUEST_METADATA, m);
             }
         }
 
@@ -1393,7 +1392,7 @@ impl BedrockWriter {
             if key == TOP_K_CAMEL_SENTINEL {
                 continue;
             }
-            out.insert(key, legacy::to_contract(value).unwrap_or_default());
+            out.put(key, legacy::to_contract(value).unwrap_or_default());
         }
 
         (
@@ -1406,7 +1405,7 @@ impl BedrockWriter {
 /// Put `value` under `key`, merging into an object already there (the carry table writes paths such as
 /// `inferenceConfig.temperature` beside the members this writer made).
 fn merge_member(out: &mut Map, key: &str, value: Value) {
-    match (out.get_mut(&key), value.as_object()) {
+    match (out.get_mut(key), value.as_object()) {
         (Some(existing), Some(incoming)) if existing.is_object() => {
             for (member, inner) in incoming.iter() {
                 if let Some(slot) = existing.as_object_mut() {
@@ -1415,7 +1414,7 @@ fn merge_member(out: &mut Map, key: &str, value: Value) {
             }
         }
         _ => {
-            out.insert(&key, value);
+            out.put(key, value);
         }
     }
 }

@@ -5,7 +5,7 @@ use crate::codec::json::object;
 /// once per frame here; `sequence_number` is stamped by `write_response_events`).
 fn event(name: &'static str, mut data: Value) -> (String, Value) {
     if let Some(obj) = data.as_object_mut() {
-        obj.insert(keys::TYPE, Value::from(name));
+        obj.put(keys::TYPE, Value::from(name));
     }
     (name.to_string(), data)
 }
@@ -14,7 +14,7 @@ fn event(name: &'static str, mut data: Value) -> (String, Value) {
 /// (`json!` would re-serialize, i.e. deep-copy, the whole response with its output items).
 fn response_data(resp: Map) -> Value {
     let mut data = Map::new();
-    data.insert(keys::RESPONSE, Value::from(resp));
+    data.put(keys::RESPONSE, Value::from(resp));
     Value::from(data)
 }
 
@@ -403,7 +403,7 @@ impl ResponsesWriter {
                         (keys::CONTENT, Value::from(instructions.as_str())),
                     ]));
                 } else {
-                    out.insert(keys::INSTRUCTIONS, Value::from(instructions.as_str()));
+                    out.put(keys::INSTRUCTIONS, Value::from(instructions.as_str()));
                 }
             }
         }
@@ -480,7 +480,7 @@ impl ResponsesWriter {
                                         (keys::TYPE, Value::from(CONTENT_TYPE_OUTPUT_TEXT)),
                                         (keys::TEXT, Value::from(text.as_str())),
                                         (keys::ANNOTATIONS, Value::from(annotations)),
-                                        (keys::LOGPROBS, Value::new_array()),
+                                        (keys::LOGPROBS, crate::codec::json::empty_array()),
                                     ]),
                                 )
                             }
@@ -555,12 +555,12 @@ impl ResponsesWriter {
                                 if !text.is_empty() || emit_sig.is_some() {
                                     let mut item = Map::new();
                                     let id = synthesize_item_id(host, ITEM_ID_PREFIX_RS)?;
-                                    item.insert(keys::TYPE, Value::from(ITEM_TYPE_REASONING));
-                                    item.insert(keys::ID, Value::from(id.as_str()));
+                                    item.put(keys::TYPE, Value::from(ITEM_TYPE_REASONING));
+                                    item.put(keys::ID, Value::from(id.as_str()));
 
                                     super::write_reasoning_text_tree(&mut item, text, *kind);
                                     if let Some(sig) = emit_sig {
-                                        item.insert(ENCRYPTED_CONTENT, Value::from(sig));
+                                        item.put(ENCRYPTED_CONTENT, Value::from(sig));
                                     }
                                     flush_content(
                                         &mut content_arr,
@@ -623,7 +623,7 @@ impl ResponsesWriter {
         }
 
         if !input_arr.is_empty() {
-            out.insert(keys::INPUT, Value::from(input_arr));
+            out.put(keys::INPUT, Value::from(input_arr));
         }
 
         // Function tools then hosted tools, written into the one array the wire value owns; there
@@ -635,26 +635,23 @@ impl ResponsesWriter {
                 continue;
             }
             let mut tool_obj = Map::new();
-            tool_obj.insert(keys::TYPE, Value::from(keys::FUNCTION));
-            tool_obj.insert(keys::NAME, Value::from(tool.name.as_str()));
+            tool_obj.put(keys::TYPE, Value::from(keys::FUNCTION));
+            tool_obj.put(keys::NAME, Value::from(tool.name.as_str()));
 
             if let Some(desc) = &tool.description {
-                tool_obj.insert(keys::DESCRIPTION, Value::from(desc.as_str()));
+                tool_obj.put(keys::DESCRIPTION, Value::from(desc.as_str()));
             }
 
             let params = if !tool.input_schema.is_null() {
                 tool.input_schema.to_tree()
             } else {
-                Value::new_object()
+                crate::codec::json::empty_object()
             };
-            tool_obj.insert(keys::PARAMETERS, params);
+            tool_obj.put(keys::PARAMETERS, params);
 
             // CreateResponse's FunctionTool requires `strict` (a boolean or null): a tool whose
             // caller stated no strictness is written `null`, the far end's own default.
-            tool_obj.insert(
-                keys::STRICT,
-                tool.strict.map_or_else(Value::new, Value::from),
-            );
+            tool_obj.put(keys::STRICT, tool.strict.map_or(Value::Null, Value::from));
 
             tools_arr.push(Value::from(tool_obj));
         }
@@ -665,7 +662,7 @@ impl ResponsesWriter {
         );
         let has_tools = !tools_arr.is_empty();
         if has_tools {
-            out.insert(keys::TOOLS, Value::from(tools_arr));
+            out.put(keys::TOOLS, Value::from(tools_arr));
         }
 
         if let Some(names) = &req.allowed_tools {
@@ -678,7 +675,7 @@ impl ResponsesWriter {
                      allowed when tools are specified"
                 );
             } else {
-                out.insert(
+                out.put(
                     keys::TOOL_CHOICE,
                     super::write_allowed_tools_tree(names, req.tool_choice.as_ref()),
                 );
@@ -694,7 +691,7 @@ impl ResponsesWriter {
                      stripped on the cross-protocol seam)"
                 );
             } else {
-                out.insert(keys::TOOL_CHOICE, write_responses_tool_choice(tc));
+                out.put(keys::TOOL_CHOICE, write_responses_tool_choice(tc));
             }
         }
 
@@ -709,23 +706,23 @@ impl ResponsesWriter {
                      cross-protocol seam), so the backend's default parallelism applies"
                 );
             } else {
-                out.insert(keys::PARALLEL_TOOL_CALLS, Value::from(parallel));
+                out.put(keys::PARALLEL_TOOL_CALLS, Value::from(parallel));
             }
         }
 
         if let Some(max_tokens) = req.max_tokens {
-            out.insert(
+            out.put(
                 INCOMPLETE_REASON_MAX_OUTPUT,
                 Value::from(u64::from(max_tokens)),
             );
         }
 
         if let Some(top_logprobs) = req.top_logprobs {
-            out.insert(keys::TOP_LOGPROBS, Value::from(u64::from(top_logprobs)));
+            out.put(keys::TOP_LOGPROBS, Value::from(u64::from(top_logprobs)));
         }
 
         if let Some(user) = &req.user {
-            out.insert(keys::USER, Value::from(user.as_str()));
+            out.put(keys::USER, Value::from(user.as_str()));
         }
 
         if crate::codec::carry::Slot::OutputModalities.carried(req) {
@@ -748,9 +745,9 @@ impl ResponsesWriter {
                 .get(keys::TEXT)
                 .and_then(legacy::to_contract)
                 .filter(|t| t.is_object())
-                .unwrap_or_else(Value::new_object);
+                .unwrap_or_else(crate::codec::json::empty_object);
             text_obj[keys::FORMAT] = format;
-            out.insert(keys::TEXT, text_obj);
+            out.put(keys::TEXT, text_obj);
         }
 
         // The carry table writes into the shared serde map: it fills its own, which joins `out` here
@@ -768,12 +765,12 @@ impl ResponsesWriter {
             }
         }
 
-        out.insert(keys::STREAM, Value::from(req.stream));
+        out.put(keys::STREAM, Value::from(req.stream));
 
         if req.reasoning == Some(crate::codec::ir::IrReasoningAsk::Off) {
             if !req.extra.contains_key(keys::REASONING) {
                 if caps.reasoning_none {
-                    out.insert(
+                    out.put(
                         keys::REASONING,
                         object(&mut [(keys::EFFORT, Value::from(keys::NONE_WORD))]),
                     );
@@ -795,7 +792,7 @@ impl ResponsesWriter {
                     .unwrap_or(crate::codec::ir::REASONING_BUDGET_DEFAULTS);
                 match ask.to_effort(table) {
                     Some(effort) => {
-                        out.insert(
+                        out.put(
                             keys::REASONING,
                             object(&mut [(keys::EFFORT, Value::from(effort.as_three_word_str()))]),
                         );
@@ -816,11 +813,13 @@ impl ResponsesWriter {
             if key == keys::TEXT && req.response_format.is_some() {
                 continue;
             }
-            out.insert(key, legacy::to_contract(value).unwrap_or_default());
+            out.put(key, legacy::to_contract(value).unwrap_or_default());
         }
 
         if req.logprobs == Some(true) {
-            let include = out.entry(INCLUDE).or_insert_with(Value::new_array);
+            let include = out
+                .entry(INCLUDE)
+                .or_insert_with(crate::codec::json::empty_array);
             if let Some(arr) = include.as_array_mut() {
                 if !arr
                     .iter()
@@ -878,19 +877,19 @@ impl ResponsesWriter {
                     let created_at = created.unwrap_or_else(|| self.default_created_at(host));
 
                     self.set_created_at(created_at);
-                    resp_obj.insert(keys::ID, Value::from(id.as_str()));
-                    resp_obj.insert(keys::OBJECT, Value::from(OBJ_RESPONSE));
-                    resp_obj.insert(keys::CREATED_AT, Value::from(created_at));
-                    resp_obj.insert(keys::STATUS, Value::from(STATUS_IN_PROGRESS));
+                    resp_obj.put(keys::ID, Value::from(id.as_str()));
+                    resp_obj.put(keys::OBJECT, Value::from(OBJ_RESPONSE));
+                    resp_obj.put(keys::CREATED_AT, Value::from(created_at));
+                    resp_obj.put(keys::STATUS, Value::from(STATUS_IN_PROGRESS));
 
                     let model_name = model.as_deref().unwrap_or(DEFAULT_MODEL);
 
                     self.set_model(model_name);
-                    resp_obj.insert(keys::MODEL, Value::from(model_name));
+                    resp_obj.put(keys::MODEL, Value::from(model_name));
 
-                    resp_obj.insert(keys::OUTPUT, Value::new_array());
-                    resp_obj.insert(keys::ERROR_WORD, Value::new());
-                    resp_obj.insert(
+                    resp_obj.put(keys::OUTPUT, crate::codec::json::empty_array());
+                    resp_obj.put(keys::ERROR_WORD, Value::Null);
+                    resp_obj.put(
                         keys::USAGE,
                         usage
                             .as_ref()
@@ -931,8 +930,8 @@ impl ResponsesWriter {
                             object(&mut [
                                 (keys::TYPE, Value::from(CONTENT_TYPE_OUTPUT_TEXT)),
                                 (keys::TEXT, Value::from("")),
-                                (keys::ANNOTATIONS, Value::new_array()),
-                                (keys::LOGPROBS, Value::new_array()),
+                                (keys::ANNOTATIONS, crate::codec::json::empty_array()),
+                                (keys::LOGPROBS, crate::codec::json::empty_array()),
                             ])
                         };
                         vec![
@@ -948,7 +947,7 @@ impl ResponsesWriter {
                                             (keys::ID, Value::from(item_id.as_str())),
                                             (keys::ROLE, Value::from(keys::ASSISTANT)),
                                             (keys::STATUS, Value::from(STATUS_IN_PROGRESS)),
-                                            (keys::CONTENT, Value::new_array()),
+                                            (keys::CONTENT, crate::codec::json::empty_array()),
                                         ]),
                                     ),
                                 ]),
@@ -1017,7 +1016,7 @@ impl ResponsesWriter {
                                             object(&mut [
                                                 (keys::TYPE, Value::from(ITEM_TYPE_REASONING)),
                                                 (keys::ID, Value::from(item_id.as_str())),
-                                                (SUMMARY, Value::new_array()),
+                                                (SUMMARY, crate::codec::json::empty_array()),
                                             ]),
                                         ),
                                     ]),
@@ -1049,8 +1048,8 @@ impl ResponsesWriter {
                                         object(&mut [
                                             (keys::TYPE, Value::from(ITEM_TYPE_REASONING)),
                                             (keys::ID, Value::from(item_id.as_str())),
-                                            (SUMMARY, Value::new_array()),
-                                            (keys::CONTENT, Value::new_array()),
+                                            (SUMMARY, crate::codec::json::empty_array()),
+                                            (keys::CONTENT, crate::codec::json::empty_array()),
                                         ]),
                                     ),
                                 ]),
@@ -1087,7 +1086,7 @@ impl ResponsesWriter {
                                 (ITEM_ID, Value::from(item_id.as_str())),
                                 (CONTENT_INDEX, Value::from(0_u64)),
                                 (keys::DELTA, Value::from(text.as_str())),
-                                (keys::LOGPROBS, Value::new_array()),
+                                (keys::LOGPROBS, crate::codec::json::empty_array()),
                             ]),
                         )]
                     }
@@ -1156,15 +1155,15 @@ impl ResponsesWriter {
                         let summary = self.take_summary_reasoning(*index);
 
                         let mut item_obj = Map::new();
-                        item_obj.insert(keys::TYPE, Value::from(ITEM_TYPE_REASONING));
-                        item_obj.insert(keys::ID, Value::from(item_id.as_str()));
+                        item_obj.put(keys::TYPE, Value::from(ITEM_TYPE_REASONING));
+                        item_obj.put(keys::ID, Value::from(item_id.as_str()));
                         super::write_reasoning_text_tree(
                             &mut item_obj,
                             &text,
                             summary.then_some(crate::codec::ir::IrThinkingKind::Summary),
                         );
                         if let Some(sig) = self.take_reasoning_signature(*index) {
-                            item_obj.insert(ENCRYPTED_CONTENT, Value::from(sig.as_str()));
+                            item_obj.put(ENCRYPTED_CONTENT, Value::from(sig.as_str()));
                         }
                         let item = Value::from(item_obj);
                         self.record_output_item(*index, &item)?;
@@ -1377,27 +1376,27 @@ impl ResponsesWriter {
                     let mut resp_obj = Map::new();
 
                     let response_id = self.carried_or_mint_response_id(host)?;
-                    resp_obj.insert(keys::ID, Value::from(response_id.as_str()));
-                    resp_obj.insert(keys::OBJECT, Value::from(OBJ_RESPONSE));
+                    resp_obj.put(keys::ID, Value::from(response_id.as_str()));
+                    resp_obj.put(keys::OBJECT, Value::from(OBJ_RESPONSE));
 
-                    resp_obj.insert(keys::CREATED_AT, Value::from(self.carried_created_at(host)));
-                    resp_obj.insert(keys::STATUS, Value::from(status));
+                    resp_obj.put(keys::CREATED_AT, Value::from(self.carried_created_at(host)));
+                    resp_obj.put(keys::STATUS, Value::from(status));
 
-                    resp_obj.insert(keys::MODEL, Value::from(self.carried_model().as_str()));
+                    resp_obj.put(keys::MODEL, Value::from(self.carried_model().as_str()));
 
                     if status == STATUS_INCOMPLETE {
                         let reason = write_responses_incomplete_reason(*stop_reason);
                         let mut incomplete_details = Map::new();
-                        incomplete_details.insert(keys::REASON, Value::from(reason));
-                        resp_obj.insert(INCOMPLETE_DETAILS, Value::from(incomplete_details));
+                        incomplete_details.put(keys::REASON, Value::from(reason));
+                        resp_obj.put(INCOMPLETE_DETAILS, Value::from(incomplete_details));
                     }
 
-                    resp_obj.insert(keys::USAGE, build_responses_usage(usage));
+                    resp_obj.put(keys::USAGE, build_responses_usage(usage));
 
-                    resp_obj.insert(keys::OUTPUT, Value::from(self.drain_output_items()));
+                    resp_obj.put(keys::OUTPUT, Value::from(self.drain_output_items()));
                     if generation_failed {
                         self.failed.store(true, Ordering::Relaxed);
-                        resp_obj.insert(
+                        resp_obj.put(
                             keys::ERROR_WORD,
                             object(&mut [
                                 (keys::CODE, Value::from(ERR_TYPE_SERVER_ERROR)),
@@ -1405,13 +1404,13 @@ impl ResponsesWriter {
                             ]),
                         );
                     } else {
-                        resp_obj.insert(keys::ERROR_WORD, Value::new());
+                        resp_obj.put(keys::ERROR_WORD, Value::Null);
                     }
 
                     if let Some(tier) = usage.detail.service_tier.as_deref().and_then(|t| {
                         crate::codec::carry::word_out(super::map::WORDS_SERVED_TIER, t)
                     }) {
-                        resp_obj.insert(keys::SERVICE_TIER, Value::from(tier));
+                        resp_obj.put(keys::SERVICE_TIER, Value::from(tier));
                     }
 
                     fill_required_response_members(
@@ -1442,16 +1441,16 @@ impl ResponsesWriter {
 
                     let response_id = self.carried_or_mint_response_id(host)?;
                     let mut resp_obj = Map::new();
-                    resp_obj.insert(keys::ID, Value::from(response_id.as_str()));
-                    resp_obj.insert(keys::OBJECT, Value::from(OBJ_RESPONSE));
+                    resp_obj.put(keys::ID, Value::from(response_id.as_str()));
+                    resp_obj.put(keys::OBJECT, Value::from(OBJ_RESPONSE));
 
-                    resp_obj.insert(keys::CREATED_AT, Value::from(self.carried_created_at(host)));
+                    resp_obj.put(keys::CREATED_AT, Value::from(self.carried_created_at(host)));
 
-                    resp_obj.insert(keys::MODEL, Value::from(self.carried_model().as_str()));
-                    resp_obj.insert(keys::STATUS, Value::from(STATUS_FAILED));
+                    resp_obj.put(keys::MODEL, Value::from(self.carried_model().as_str()));
+                    resp_obj.put(keys::STATUS, Value::from(STATUS_FAILED));
 
-                    resp_obj.insert(keys::OUTPUT, Value::new_array());
-                    resp_obj.insert(
+                    resp_obj.put(keys::OUTPUT, crate::codec::json::empty_array());
+                    resp_obj.put(
                         keys::ERROR_WORD,
                         object(&mut [
                             (keys::CODE, Value::from(code)),
@@ -1476,7 +1475,7 @@ impl ResponsesWriter {
             .map(|(event_name, mut data)| {
                 self.compact_output_index(&event_name, &mut data);
                 if let Some(obj) = data.as_object_mut() {
-                    obj.insert("sequence_number", Value::from(self.next_sequence_number()));
+                    obj.put("sequence_number", Value::from(self.next_sequence_number()));
                 }
                 (event_name, data)
             })
@@ -1599,12 +1598,12 @@ impl ResponsesWriter {
                     }
                     let mut item = Map::new();
                     let id = synthesize_item_id(host, ITEM_ID_PREFIX_RS)?;
-                    item.insert(keys::TYPE, Value::from(ITEM_TYPE_REASONING));
-                    item.insert(keys::ID, Value::from(id.as_str()));
+                    item.put(keys::TYPE, Value::from(ITEM_TYPE_REASONING));
+                    item.put(keys::ID, Value::from(id.as_str()));
 
                     super::write_reasoning_text_tree(&mut item, text, *kind);
                     if let Some(sig) = emit_sig {
-                        item.insert(ENCRYPTED_CONTENT, Value::from(sig));
+                        item.put(ENCRYPTED_CONTENT, Value::from(sig));
                     }
                     output_arr.push(Value::from(item));
                 }
@@ -1638,18 +1637,18 @@ impl ResponsesWriter {
         let created_at = resp
             .created
             .unwrap_or_else(|| self.default_created_at(host));
-        obj.insert(keys::ID, Value::from(id.as_str()));
-        obj.insert(keys::OBJECT, Value::from(OBJ_RESPONSE));
-        obj.insert(keys::CREATED_AT, Value::from(created_at));
-        obj.insert(keys::STATUS, Value::from(status));
+        obj.put(keys::ID, Value::from(id.as_str()));
+        obj.put(keys::OBJECT, Value::from(OBJ_RESPONSE));
+        obj.put(keys::CREATED_AT, Value::from(created_at));
+        obj.put(keys::STATUS, Value::from(status));
 
-        obj.insert(
+        obj.put(
             keys::MODEL,
             Value::from(resp.model.as_deref().unwrap_or(DEFAULT_MODEL)),
         );
-        obj.insert(keys::OUTPUT, Value::from(output_arr));
+        obj.put(keys::OUTPUT, Value::from(output_arr));
 
-        obj.insert(keys::USAGE, usage_value);
+        obj.put(keys::USAGE, usage_value);
 
         if let Some(tier) = resp
             .usage
@@ -1658,10 +1657,10 @@ impl ResponsesWriter {
             .as_deref()
             .and_then(|t| crate::codec::carry::word_out(super::map::WORDS_SERVED_TIER, t))
         {
-            obj.insert(keys::SERVICE_TIER, Value::from(tier));
+            obj.put(keys::SERVICE_TIER, Value::from(tier));
         }
 
-        obj.insert(
+        obj.put(
             keys::ERROR_WORD,
             if status == STATUS_FAILED {
                 object(&mut [
@@ -1669,7 +1668,7 @@ impl ResponsesWriter {
                     (keys::MESSAGE, Value::from(keys::ERROR_WORD)),
                 ])
             } else {
-                Value::new()
+                Value::Null
             },
         );
 
@@ -1679,8 +1678,8 @@ impl ResponsesWriter {
                 .map(write_responses_incomplete_reason)
                 .unwrap_or(INCOMPLETE_REASON_OTHER);
             let mut incomplete_details = Map::new();
-            incomplete_details.insert(keys::REASON, Value::from(reason));
-            obj.insert(INCOMPLETE_DETAILS, Value::from(incomplete_details));
+            incomplete_details.put(keys::REASON, Value::from(reason));
+            obj.put(INCOMPLETE_DETAILS, Value::from(incomplete_details));
         }
 
         // A whole body keeps the spec default for a sampling member nobody stated.
@@ -1734,7 +1733,7 @@ impl ResponsesWriter {
                     keys::CODE,
                     legacy::to_contract(&bearer_error_code(error_type)).unwrap_or_default(),
                 ),
-                ("param", Value::new()),
+                ("param", Value::Null),
             ]),
         )])
     }
@@ -1751,7 +1750,7 @@ fn input_image_part(
     // far end's own default.
     let detail = detail.unwrap_or(crate::codec::ir::IrImageDetail::Auto);
     if let Some(obj) = part.as_object_mut() {
-        obj.insert(keys::DETAIL, Value::from(detail.as_str()));
+        obj.put(keys::DETAIL, Value::from(detail.as_str()));
     }
     Some(part)
 }
@@ -1816,27 +1815,27 @@ fn input_file_part(
         return None;
     }
     let mut part = Map::new();
-    part.insert(keys::TYPE, Value::from(INPUT_FILE));
+    part.put(keys::TYPE, Value::from(INPUT_FILE));
     match source {
         crate::codec::ir::IrImageSource::Base64 { media_type, data } => {
             let file_data = format!("data:{media_type};base64,{data}");
-            part.insert(keys::FILE_DATA, Value::from(file_data.as_str()));
+            part.put(keys::FILE_DATA, Value::from(file_data.as_str()));
         }
         crate::codec::ir::IrImageSource::Url(url)
         | crate::codec::ir::IrImageSource::UrlWithMime { url, .. } => {
-            part.insert(FILE_URL, Value::from(url.as_str()));
+            part.put(FILE_URL, Value::from(url.as_str()));
         }
 
         crate::codec::ir::IrImageSource::Vendor { .. }
             if super::super::url_citation_wire::files_api_id(source).is_some() =>
         {
             let id = super::super::url_citation_wire::files_api_id(source)?;
-            part.insert(keys::FILE_ID, Value::from(id));
+            part.put(keys::FILE_ID, Value::from(id));
         }
 
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
             let id = value.tree().get(keys::FILE_ID).and_then(|i| i.as_str())?;
-            part.insert(keys::FILE_ID, Value::from(id));
+            part.put(keys::FILE_ID, Value::from(id));
         }
         crate::codec::ir::IrImageSource::Vendor { vendor, .. } => {
             crate::codec::drops::writer_drop!(
@@ -1849,7 +1848,7 @@ fn input_file_part(
         }
     }
     if let Some(n) = name {
-        part.insert(keys::FILENAME, Value::from(n));
+        part.put(keys::FILENAME, Value::from(n));
     }
     Some(Value::from(part))
 }
@@ -1979,14 +1978,14 @@ fn function_call_item(
     obj.close();
     crate::codec::json::parse::<Value>(&bytes).unwrap_or_else(|_| {
         // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
-        Value::new_object()
+        crate::codec::json::empty_object()
     })
 }
 
 /// Put `value` under `key`, merging into an object already there (the carry table writes paths such as
 /// `text.verbosity` beside the `text.format` this writer made).
 fn merge_member(out: &mut Map, key: &str, value: Value) {
-    match (out.get_mut(&key), value.as_object()) {
+    match (out.get_mut(key), value.as_object()) {
         (Some(existing), Some(incoming)) if existing.is_object() => {
             for (member, inner) in incoming.iter() {
                 if let Some(slot) = existing.as_object_mut() {
@@ -1995,7 +1994,7 @@ fn merge_member(out: &mut Map, key: &str, value: Value) {
             }
         }
         _ => {
-            out.insert(&key, value);
+            out.put(key, value);
         }
     }
 }
@@ -2009,12 +2008,12 @@ fn shape_request_tree(tree: &mut Value, lane: &EgressLane<'_>) {
     };
     for dialect in crate::codec::DIALECTS {
         if let Some(key) = dialect.decl.array_stream_shim_key {
-            obj.remove(&key);
+            obj.remove(key);
         }
     }
     if lane.shape.names_model {
-        obj.remove(&keys::MODEL);
-        obj.insert(keys::MODEL, lane.model);
+        obj.remove(keys::MODEL);
+        obj.put(keys::MODEL, lane.model);
     }
 }
 

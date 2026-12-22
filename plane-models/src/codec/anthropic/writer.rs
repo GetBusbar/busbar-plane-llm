@@ -60,11 +60,11 @@ impl ProtocolWriter for AnthropicWriter {
     ) -> serde_json::Value {
         let mut envelope = self.error_tree(host, status, kind, message);
         if let Some(obj) = envelope.as_object_mut() {
-            if obj.contains_key(&super::REQUEST_ID) {
-                obj.insert(
+            if obj.contains_key(super::REQUEST_ID) {
+                obj.put(
                     super::REQUEST_ID,
                     super::request_id_from_entropy(entropy)
-                        .map_or(Value::new(), |id| Value::from(id.as_str())),
+                        .map_or(Value::Null, |id| Value::from(id.as_str())),
                 );
             }
         }
@@ -122,8 +122,8 @@ impl ProtocolWriter for AnthropicWriter {
         let Some(obj) = tree.as_object_mut() else {
             return false;
         };
-        obj.remove(&keys::MODEL);
-        obj.insert("anthropic_version", VERTEX_ANTHROPIC_VERSION);
+        obj.remove(keys::MODEL);
+        obj.put("anthropic_version", VERTEX_ANTHROPIC_VERSION);
         match legacy::from_contract(&tree) {
             Some(shaped) => {
                 *body = shaped;
@@ -404,24 +404,24 @@ impl AnthropicWriter {
                 let msg_id = self.carried_message_id(|| {
                     id.clone().map(Ok).unwrap_or_else(|| synth_message_id(host))
                 })?;
-                msg_obj.insert(keys::ID, Value::from(msg_id.as_str()));
-                msg_obj.insert(keys::TYPE, Value::from(keys::MESSAGE));
-                msg_obj.insert(keys::ROLE, Value::from(role_str));
+                msg_obj.put(keys::ID, Value::from(msg_id.as_str()));
+                msg_obj.put(keys::TYPE, Value::from(keys::MESSAGE));
+                msg_obj.put(keys::ROLE, Value::from(role_str));
 
                 let model_str = model.as_deref().unwrap_or("");
-                msg_obj.insert(keys::MODEL, Value::from(model_str));
-                msg_obj.insert(keys::CONTENT, Value::new_array());
-                msg_obj.insert(super::STOP_REASON, Value::new());
-                msg_obj.insert(keys::STOP_SEQUENCE, Value::new());
+                msg_obj.put(keys::MODEL, Value::from(model_str));
+                msg_obj.put(keys::CONTENT, crate::codec::json::empty_array());
+                msg_obj.put(super::STOP_REASON, Value::Null);
+                msg_obj.put(keys::STOP_SEQUENCE, Value::Null);
 
-                msg_obj.insert(super::STOP_DETAILS, Value::new());
-                msg_obj.insert(keys::CONTAINER, Value::new());
+                msg_obj.put(super::STOP_DETAILS, Value::Null);
+                msg_obj.put(keys::CONTAINER, Value::Null);
 
-                msg_obj.insert(keys::USAGE, write_usage_object(usage.as_ref()));
+                msg_obj.put(keys::USAGE, write_usage_object(usage.as_ref()));
                 let mut data_obj = Map::new();
 
-                data_obj.insert(keys::TYPE, Value::from(EVT_MESSAGE_START));
-                data_obj.insert(keys::MESSAGE, Value::from(msg_obj));
+                data_obj.put(keys::TYPE, Value::from(EVT_MESSAGE_START));
+                data_obj.put(keys::MESSAGE, Value::from(msg_obj));
                 Some((EVT_MESSAGE_START.to_string(), Value::from(data_obj)))
             }
             IrStreamEvent::BlockStart {
@@ -433,7 +433,7 @@ impl AnthropicWriter {
                     IrBlockMeta::Text => object(&mut [
                         (keys::TYPE, Value::from(keys::TEXT)),
                         (keys::TEXT, Value::from("")),
-                        (keys::CITATIONS, Value::new()),
+                        (keys::CITATIONS, Value::Null),
                     ]),
                     IrBlockMeta::Thinking { .. } => object(&mut [
                         (keys::TYPE, Value::from(keys::THINKING)),
@@ -446,7 +446,7 @@ impl AnthropicWriter {
                         (keys::TYPE, Value::from(STOP_TOOL_USE)),
                         (keys::ID, Value::from(id.as_str())),
                         (keys::NAME, Value::from(name.as_str())),
-                        (keys::INPUT, Value::new_object()),
+                        (keys::INPUT, crate::codec::json::empty_object()),
                         (
                             super::W_CALLER,
                             object(&mut [(keys::TYPE, Value::from(super::DIRECT))]),
@@ -470,9 +470,9 @@ impl AnthropicWriter {
                     self.stream.lock().tool_input_started.remove(index);
                 }
                 let mut data_obj = Map::new();
-                data_obj.insert(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_START));
-                data_obj.insert(keys::INDEX, Value::from(*index as u64));
-                data_obj.insert(super::CONTENT_BLOCK, content_block);
+                data_obj.put(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_START));
+                data_obj.put(keys::INDEX, Value::from(*index as u64));
+                data_obj.put(super::CONTENT_BLOCK, content_block);
                 Some((EVT_CONTENT_BLOCK_START.to_string(), Value::from(data_obj)))
             }
             IrStreamEvent::BlockDelta { index, delta } => {
@@ -515,9 +515,9 @@ impl AnthropicWriter {
                             return Ok(Vec::new());
                         }
                         let mut data_obj = Map::new();
-                        data_obj.insert(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_START));
-                        data_obj.insert(keys::INDEX, Value::from(*index as u64));
-                        data_obj.insert(
+                        data_obj.put(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_START));
+                        data_obj.put(keys::INDEX, Value::from(*index as u64));
+                        data_obj.put(
                             super::CONTENT_BLOCK,
                             object(&mut [
                                 (keys::TYPE, Value::from(BLOCK_TYPE_REDACTED_THINKING)),
@@ -540,9 +540,9 @@ impl AnthropicWriter {
                             return Ok(Vec::new());
                         };
                         let mut data_obj = Map::new();
-                        data_obj.insert(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_DELTA));
-                        data_obj.insert(keys::INDEX, Value::from(*index as u64));
-                        data_obj.insert(
+                        data_obj.put(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_DELTA));
+                        data_obj.put(keys::INDEX, Value::from(*index as u64));
+                        data_obj.put(
                             keys::DELTA,
                             object(&mut [
                                 (keys::TYPE, Value::from(DELTA_TYPE_CITATIONS)),
@@ -556,9 +556,9 @@ impl AnthropicWriter {
                     }
                 };
                 let mut data_obj = Map::new();
-                data_obj.insert(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_DELTA));
-                data_obj.insert(keys::INDEX, Value::from(*index as u64));
-                data_obj.insert(keys::DELTA, delta_val);
+                data_obj.put(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_DELTA));
+                data_obj.put(keys::INDEX, Value::from(*index as u64));
+                data_obj.put(keys::DELTA, delta_val);
                 Some((EVT_CONTENT_BLOCK_DELTA.to_string(), Value::from(data_obj)))
             }
 
@@ -568,8 +568,8 @@ impl AnthropicWriter {
                     return Ok(Vec::new());
                 }
                 let mut data_obj = Map::new();
-                data_obj.insert(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_STOP));
-                data_obj.insert(keys::INDEX, Value::from(*index as u64));
+                data_obj.put(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_STOP));
+                data_obj.put(keys::INDEX, Value::from(*index as u64));
                 Some((EVT_CONTENT_BLOCK_STOP.to_string(), Value::from(data_obj)))
             }
             IrStreamEvent::MessageDelta {
@@ -580,7 +580,7 @@ impl AnthropicWriter {
             } => {
                 let mut delta_obj = Map::new();
                 if let Some(reason) = stop_reason {
-                    delta_obj.insert(
+                    delta_obj.put(
                         super::STOP_REASON,
                         Value::from(write_anthropic_stop_reason_detailed(
                             *reason,
@@ -588,10 +588,10 @@ impl AnthropicWriter {
                         )),
                     );
                 } else {
-                    delta_obj.insert(super::STOP_REASON, Value::new());
+                    delta_obj.put(super::STOP_REASON, Value::Null);
                 }
 
-                delta_obj.insert(
+                delta_obj.put(
                     keys::STOP_SEQUENCE,
                     stop_sequence
                         .as_deref()
@@ -599,16 +599,16 @@ impl AnthropicWriter {
                         .unwrap_or_default(),
                 );
 
-                delta_obj.insert(
+                delta_obj.put(
                     super::STOP_DETAILS,
                     write_anthropic_stop_details(*stop_reason, stop_detail.as_ref()),
                 );
-                delta_obj.insert(keys::CONTAINER, Value::new());
+                delta_obj.put(keys::CONTAINER, Value::Null);
 
                 let mut data_obj = Map::new();
-                data_obj.insert(keys::TYPE, Value::from(EVT_MESSAGE_DELTA));
-                data_obj.insert(keys::DELTA, Value::from(delta_obj));
-                data_obj.insert(keys::USAGE, write_message_delta_usage(usage));
+                data_obj.put(keys::TYPE, Value::from(EVT_MESSAGE_DELTA));
+                data_obj.put(keys::DELTA, Value::from(delta_obj));
+                data_obj.put(keys::USAGE, write_message_delta_usage(usage));
                 Some((EVT_MESSAGE_DELTA.to_string(), Value::from(data_obj)))
             }
             IrStreamEvent::MessageStop => Some((
@@ -627,17 +627,17 @@ impl AnthropicWriter {
                 };
 
                 let mut error_obj = Map::new();
-                error_obj.insert(keys::TYPE, Value::from(err_type));
-                error_obj.insert(keys::MESSAGE, Value::from(message.as_str()));
+                error_obj.put(keys::TYPE, Value::from(err_type));
+                error_obj.put(keys::MESSAGE, Value::from(message.as_str()));
                 let mut data_obj = Map::new();
 
-                data_obj.insert(keys::TYPE, Value::from(keys::ERROR_WORD));
-                data_obj.insert(keys::ERROR_WORD, Value::from(error_obj));
+                data_obj.put(keys::TYPE, Value::from(keys::ERROR_WORD));
+                data_obj.put(keys::ERROR_WORD, Value::from(error_obj));
 
-                data_obj.insert(
+                data_obj.put(
                     super::REQUEST_ID,
                     self.carried_request_id(host)
-                        .map_or_else(Value::new, |id| Value::from(id.as_str())),
+                        .map_or(Value::Null, |id| Value::from(id.as_str())),
                 );
                 Some((keys::ERROR_WORD.to_string(), Value::from(data_obj)))
             }
@@ -659,13 +659,13 @@ impl AnthropicWriter {
             .clone()
             .map(Ok)
             .unwrap_or_else(|| synth_message_id(host))?;
-        obj.insert(keys::ID, Value::from(id.as_str()));
+        obj.put(keys::ID, Value::from(id.as_str()));
 
-        obj.insert(keys::TYPE, Value::from(keys::MESSAGE));
-        obj.insert(keys::ROLE, Value::from(keys::ASSISTANT));
+        obj.put(keys::TYPE, Value::from(keys::MESSAGE));
+        obj.put(keys::ROLE, Value::from(keys::ASSISTANT));
 
         let model = resp.model.as_deref().unwrap_or("");
-        obj.insert(keys::MODEL, Value::from(model));
+        obj.put(keys::MODEL, Value::from(model));
 
         let content_array: Vec<Value> = resp
             .content
@@ -693,7 +693,7 @@ impl AnthropicWriter {
                         Some(object(&mut [
                             (keys::TYPE, Value::from(keys::TEXT)),
                             (keys::TEXT, Value::from(text.as_str())),
-                            (keys::CITATIONS, Value::new()),
+                            (keys::CITATIONS, Value::Null),
                         ]))
                     }
                     crate::codec::ir::IrBlock::HostedToolRecord { .. } => {
@@ -704,9 +704,9 @@ impl AnthropicWriter {
                 }
             })
             .collect();
-        obj.insert(keys::CONTENT, Value::from(content_array));
+        obj.put(keys::CONTENT, Value::from(content_array));
 
-        obj.insert(
+        obj.put(
             super::STOP_REASON,
             resp.stop_reason
                 .map(|reason| {
@@ -720,20 +720,20 @@ impl AnthropicWriter {
 
         match &resp.stop_sequence {
             Some(seq) => {
-                obj.insert(keys::STOP_SEQUENCE, Value::from(seq.as_str()));
+                obj.put(keys::STOP_SEQUENCE, Value::from(seq.as_str()));
             }
             None => {
-                obj.insert(keys::STOP_SEQUENCE, Value::new());
+                obj.put(keys::STOP_SEQUENCE, Value::Null);
             }
         }
 
-        obj.insert(
+        obj.put(
             super::STOP_DETAILS,
             write_anthropic_stop_details(resp.stop_reason, resp.stop_detail.as_ref()),
         );
-        obj.insert(keys::CONTAINER, Value::new());
+        obj.put(keys::CONTAINER, Value::Null);
 
-        obj.insert(keys::USAGE, write_usage_object(Some(&resp.usage)));
+        obj.put(keys::USAGE, write_usage_object(Some(&resp.usage)));
 
         Ok(Value::from(obj))
     }

@@ -3,7 +3,7 @@
 use crate::common;
 
 use crate::codec::{decl_of, proto_codec::protocol_for};
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 use crate::exchange::attempt::{translate_request, Translation};
 use crate::exchange::refuse::answered;
 use crate::exchange::shaping::FarShape;

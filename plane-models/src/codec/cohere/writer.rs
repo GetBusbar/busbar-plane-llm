@@ -307,10 +307,10 @@ impl CohereWriter {
                             Some(url) => {
                                 has_image = true;
                                 let mut image_url = Map::new();
-                                image_url.insert(keys::URL, Value::from(url.as_str()));
+                                image_url.put(keys::URL, Value::from(url.as_str()));
 
                                 if let Some(d) = detail {
-                                    image_url.insert(keys::DETAIL, Value::from(d.as_str()));
+                                    image_url.put(keys::DETAIL, Value::from(d.as_str()));
                                 }
                                 parts.push(object(&mut [
                                     (keys::TYPE, Value::from(keys::IMAGE_URL)),
@@ -368,7 +368,7 @@ impl CohereWriter {
             // A user message still requires content when its document moved to `documents`.
             let content_val = content_val.or_else(|| {
                 (msg.role == crate::codec::ir::IrRole::User && documents.len() > documents_before)
-                    .then(Value::new_array)
+                    .then(crate::codec::json::empty_array)
             });
 
             let has_tool_result = msg
@@ -390,9 +390,8 @@ impl CohereWriter {
                     } = block
                     {
                         let mut tool_result_obj = Map::new();
-                        tool_result_obj.insert(keys::ROLE, Value::from(keys::TOOL));
-                        tool_result_obj
-                            .insert(keys::TOOL_CALL_ID, Value::from(tool_use_id.as_str()));
+                        tool_result_obj.put(keys::ROLE, Value::from(keys::TOOL));
+                        tool_result_obj.put(keys::TOOL_CALL_ID, Value::from(tool_use_id.as_str()));
                         let mut text_run = String::new();
                         if fold_text_into_tool && !emitted_tool_result {
                             for text in &text_blocks {
@@ -474,7 +473,7 @@ impl CohereWriter {
                             }
                             Value::from(parts)
                         };
-                        tool_result_obj.insert(keys::CONTENT, content_value);
+                        tool_result_obj.put(keys::CONTENT, content_value);
                         messages_arr.push(Value::from(tool_result_obj));
                         emitted_tool_result = true;
                     }
@@ -482,14 +481,14 @@ impl CohereWriter {
                 if carrier_is_user {
                     if let Some(user_content) = content_val {
                         let mut user_obj = Map::new();
-                        user_obj.insert(keys::ROLE, Value::from(keys::USER));
-                        user_obj.insert(keys::CONTENT, user_content);
+                        user_obj.put(keys::ROLE, Value::from(keys::USER));
+                        user_obj.put(keys::CONTENT, user_content);
                         messages_arr.push(Value::from(user_obj));
                     }
                 } else if !emitted_tool_result && !text_blocks.is_empty() {
                     let mut tool_obj = Map::new();
-                    tool_obj.insert(keys::ROLE, Value::from(keys::TOOL));
-                    tool_obj.insert(
+                    tool_obj.put(keys::ROLE, Value::from(keys::TOOL));
+                    tool_obj.put(
                         keys::CONTENT,
                         Value::from(
                             text_blocks
@@ -506,18 +505,18 @@ impl CohereWriter {
             }
 
             let mut msg_obj = Map::new();
-            msg_obj.insert(keys::ROLE, Value::from(role_str));
+            msg_obj.put(keys::ROLE, Value::from(role_str));
             if let Some(content_val) = content_val {
-                msg_obj.insert(keys::CONTENT, content_val);
+                msg_obj.put(keys::CONTENT, content_val);
             }
 
             if !tool_plan.is_empty() {
-                msg_obj.insert(TOOL_PLAN, Value::from(tool_plan.as_str()));
+                msg_obj.put(TOOL_PLAN, Value::from(tool_plan.as_str()));
             }
 
             let msg_citations = write_cohere_citations(&msg.content);
             if !msg_citations.is_empty() {
-                msg_obj.insert(keys::CITATIONS, Value::from(msg_citations));
+                msg_obj.put(keys::CITATIONS, Value::from(msg_citations));
             }
 
             if msg.role == crate::codec::ir::IrRole::Assistant {
@@ -541,14 +540,14 @@ impl CohereWriter {
                     }
                 }
                 if !tool_calls_arr.is_empty() {
-                    msg_obj.insert(keys::TOOL_CALLS, Value::from(tool_calls_arr));
+                    msg_obj.put(keys::TOOL_CALLS, Value::from(tool_calls_arr));
                 }
             }
 
             messages_arr.push(Value::from(msg_obj));
         }
 
-        out.insert(keys::MESSAGES, Value::from(messages_arr));
+        out.put(keys::MESSAGES, Value::from(messages_arr));
 
         let tools: Vec<&crate::codec::ir::IrTool> = match &req.allowed_tools {
             Some(allowed) => req
@@ -561,7 +560,7 @@ impl CohereWriter {
         let strict: Vec<Option<bool>> = tools.iter().map(|t| t.strict).collect();
         match strict.first() {
             Some(Some(first)) if strict.iter().all(|s| *s == Some(*first)) => {
-                out.insert(STRICT_TOOLS, Value::from(*first));
+                out.put(STRICT_TOOLS, Value::from(*first));
             }
             _ => super::super::ir_encode::warn_dropped_tool_strict(
                 tools.iter().copied(),
@@ -572,22 +571,22 @@ impl CohereWriter {
             let mut tools_arr: Vec<Value> = Vec::new();
             for tool in &tools {
                 let mut func_obj = Map::new();
-                func_obj.insert(keys::NAME, Value::from(tool.name.as_str()));
+                func_obj.put(keys::NAME, Value::from(tool.name.as_str()));
                 if let Some(desc) = &tool.description {
-                    func_obj.insert(keys::DESCRIPTION, Value::from(desc.as_str()));
+                    func_obj.put(keys::DESCRIPTION, Value::from(desc.as_str()));
                 }
                 let params = if !tool.input_schema.is_null() {
                     tool.input_schema.to_tree()
                 } else {
-                    Value::new_object()
+                    crate::codec::json::empty_object()
                 };
-                func_obj.insert(keys::PARAMETERS, params);
+                func_obj.put(keys::PARAMETERS, params);
                 let mut tool_obj = Map::new();
-                tool_obj.insert(keys::TYPE, Value::from(keys::FUNCTION));
-                tool_obj.insert(keys::FUNCTION, Value::from(func_obj));
+                tool_obj.put(keys::TYPE, Value::from(keys::FUNCTION));
+                tool_obj.put(keys::FUNCTION, Value::from(func_obj));
                 tools_arr.push(Value::from(tool_obj));
             }
-            out.insert(keys::TOOLS, Value::from(tools_arr));
+            out.put(keys::TOOLS, Value::from(tools_arr));
         }
 
         if let Some(tc) = &req.tool_choice {
@@ -617,7 +616,7 @@ impl CohereWriter {
                     crate::codec::ir::IrToolChoice::Auto => None,
                 };
                 if let Some(s) = v {
-                    out.insert(keys::TOOL_CHOICE, Value::from(s));
+                    out.put(keys::TOOL_CHOICE, Value::from(s));
                 }
             }
         }
@@ -644,7 +643,7 @@ impl CohereWriter {
         );
 
         if let Some(max_tokens) = req.max_tokens {
-            out.insert(keys::MAX_TOKENS, Value::from(u64::from(max_tokens)));
+            out.put(keys::MAX_TOKENS, Value::from(u64::from(max_tokens)));
         }
 
         // The carry table writes into the shared serde map: it fills its own, which joins `out` here
@@ -658,27 +657,27 @@ impl CohereWriter {
         );
         for (key, value) in &carried {
             if let Some(value) = legacy::to_contract(value) {
-                out.insert(key, value);
+                out.put(key, value);
             }
         }
 
         if let Some(logprobs) = req.logprobs {
-            out.insert(keys::LOGPROBS, Value::from(logprobs));
+            out.put(keys::LOGPROBS, Value::from(logprobs));
         }
 
         if let Some(response_format) = &req.response_format {
-            out.insert(
+            out.put(
                 keys::RESPONSE_FORMAT,
                 write_cohere_response_format(response_format),
             );
         }
 
         if req.stream {
-            out.insert(keys::STREAM, Value::from(true));
+            out.put(keys::STREAM, Value::from(true));
         }
 
         if let Some(ask) = req.reasoning {
-            out.insert(
+            out.put(
                 keys::THINKING,
                 write_cohere_reasoning(
                     ask,
@@ -688,16 +687,16 @@ impl CohereWriter {
             );
         }
         for (key, value) in &req.extra {
-            out.insert(key, legacy::to_contract(value).unwrap_or_default());
+            out.put(key, legacy::to_contract(value).unwrap_or_default());
         }
 
         if !documents.is_empty() {
-            match out.get_mut(&keys::DOCUMENTS).and_then(|d| d.as_array_mut()) {
+            match out.get_mut(keys::DOCUMENTS).and_then(|d| d.as_array_mut()) {
                 Some(existing) => documents
                     .into_iter()
                     .for_each(|document| existing.push(document)),
                 None => {
-                    out.insert(keys::DOCUMENTS, Value::from(documents));
+                    out.put(keys::DOCUMENTS, Value::from(documents));
                 }
             }
         }
@@ -984,7 +983,7 @@ impl CohereWriter {
                     .unwrap_or(COHERE_FINISH_COMPLETE);
 
                 let mut usage_obj = Map::new();
-                usage_obj.insert(
+                usage_obj.put(
                     keys::TOKENS,
                     object(&mut [
                         (
@@ -1003,31 +1002,31 @@ impl CohereWriter {
                 );
 
                 if let Some(cached) = usage.cache_read_input_tokens.filter(|n| *n > 0) {
-                    usage_obj.insert(keys::CACHED_TOKENS, Value::from(cached));
+                    usage_obj.put(keys::CACHED_TOKENS, Value::from(cached));
                 }
 
                 let mut billed_units = Map::new();
                 if let Some(v) = usage.detail.billed_input_tokens {
-                    billed_units.insert(keys::INPUT_TOKENS, Value::from(v));
+                    billed_units.put(keys::INPUT_TOKENS, Value::from(v));
                 }
                 if let Some(v) = usage.detail.billed_output_tokens {
-                    billed_units.insert(keys::OUTPUT_TOKENS, Value::from(v));
+                    billed_units.put(keys::OUTPUT_TOKENS, Value::from(v));
                 }
                 if let Some(su) = usage.detail.search_units {
-                    billed_units.insert(keys::SEARCH_UNITS, Value::from(su));
+                    billed_units.put(keys::SEARCH_UNITS, Value::from(su));
                 }
                 if let Some(v) = usage.detail.billed_classifications {
-                    billed_units.insert(CLASSIFICATIONS, Value::from(v));
+                    billed_units.put(CLASSIFICATIONS, Value::from(v));
                 }
                 if let Some(exact) = &usage.detail.exact_counts {
                     for class in ["search_units", "classifications"] {
                         if let Some(n) = exact.get(class) {
-                            billed_units.insert(class, json!(n));
+                            billed_units.put(class, json!(n));
                         }
                     }
                 }
                 if !billed_units.is_empty() {
-                    usage_obj.insert(keys::BILLED_UNITS, Value::from(billed_units));
+                    usage_obj.put(keys::BILLED_UNITS, Value::from(billed_units));
                 }
                 Some((
                     "".to_string(),
@@ -1273,7 +1272,7 @@ impl CohereWriter {
 
         let mut tokens_map = Map::new();
 
-        tokens_map.insert(
+        tokens_map.put(
             keys::INPUT_TOKENS,
             wire_total(
                 &resp.usage,
@@ -1281,7 +1280,7 @@ impl CohereWriter {
                 cohere_prompt_tokens(&resp.usage),
             ),
         );
-        tokens_map.insert(
+        tokens_map.put(
             keys::OUTPUT_TOKENS,
             wire_count(&resp.usage, "output", resp.usage.output_tokens),
         );
@@ -1292,57 +1291,57 @@ impl CohereWriter {
             .filter(|id| !id.is_empty())
             .map(Ok)
             .unwrap_or_else(|| synthesize_cohere_id(host))?;
-        out.insert(keys::ID, Value::from(id.as_str()));
+        out.put(keys::ID, Value::from(id.as_str()));
 
         if let Some(ref model) = resp.model {
-            out.insert(keys::MODEL, Value::from(model.as_str()));
+            out.put(keys::MODEL, Value::from(model.as_str()));
         }
-        out.insert(keys::FINISH_REASON, Value::from(cohere_finish_reason));
+        out.put(keys::FINISH_REASON, Value::from(cohere_finish_reason));
 
         let mut message_obj = Map::new();
-        message_obj.insert(keys::ROLE, Value::from(keys::ASSISTANT));
-        message_obj.insert(keys::CONTENT, Value::from(content_arr));
+        message_obj.put(keys::ROLE, Value::from(keys::ASSISTANT));
+        message_obj.put(keys::CONTENT, Value::from(content_arr));
 
         let citations_arr = write_cohere_citations(&resp.content);
         if !citations_arr.is_empty() {
-            message_obj.insert(keys::CITATIONS, Value::from(citations_arr));
+            message_obj.put(keys::CITATIONS, Value::from(citations_arr));
         }
         if !tool_calls_arr.is_empty() {
-            message_obj.insert(keys::TOOL_CALLS, Value::from(tool_calls_arr));
+            message_obj.put(keys::TOOL_CALLS, Value::from(tool_calls_arr));
         }
-        out.insert(keys::MESSAGE, Value::from(message_obj));
+        out.put(keys::MESSAGE, Value::from(message_obj));
 
         let mut usage_map = Map::new();
-        usage_map.insert(keys::TOKENS, Value::from(tokens_map));
+        usage_map.put(keys::TOKENS, Value::from(tokens_map));
 
         if let Some(cached) = resp.usage.cache_read_input_tokens.filter(|n| *n > 0) {
-            usage_map.insert(keys::CACHED_TOKENS, Value::from(cached));
+            usage_map.put(keys::CACHED_TOKENS, Value::from(cached));
         }
 
         let mut billed_units = Map::new();
         if let Some(v) = resp.usage.detail.billed_input_tokens {
-            billed_units.insert(keys::INPUT_TOKENS, Value::from(v));
+            billed_units.put(keys::INPUT_TOKENS, Value::from(v));
         }
         if let Some(v) = resp.usage.detail.billed_output_tokens {
-            billed_units.insert(keys::OUTPUT_TOKENS, Value::from(v));
+            billed_units.put(keys::OUTPUT_TOKENS, Value::from(v));
         }
         if let Some(su) = resp.usage.detail.search_units {
-            billed_units.insert(keys::SEARCH_UNITS, Value::from(su));
+            billed_units.put(keys::SEARCH_UNITS, Value::from(su));
         }
         if let Some(v) = resp.usage.detail.billed_classifications {
-            billed_units.insert(CLASSIFICATIONS, Value::from(v));
+            billed_units.put(CLASSIFICATIONS, Value::from(v));
         }
         if let Some(exact) = &resp.usage.detail.exact_counts {
             for class in ["search_units", "classifications"] {
                 if let Some(n) = exact.get(class) {
-                    billed_units.insert(class, json!(n));
+                    billed_units.put(class, json!(n));
                 }
             }
         }
         if !billed_units.is_empty() {
-            usage_map.insert(keys::BILLED_UNITS, Value::from(billed_units));
+            usage_map.put(keys::BILLED_UNITS, Value::from(billed_units));
         }
-        out.insert(keys::USAGE, Value::from(usage_map));
+        out.put(keys::USAGE, Value::from(usage_map));
 
         Ok(Value::from(out))
     }
@@ -1357,12 +1356,12 @@ fn shape_request_tree(tree: &mut Value, lane: &EgressLane<'_>) {
     };
     for dialect in crate::codec::DIALECTS {
         if let Some(key) = dialect.decl.array_stream_shim_key {
-            obj.remove(&key);
+            obj.remove(key);
         }
     }
     if lane.shape.names_model {
-        obj.remove(&keys::MODEL);
-        obj.insert(keys::MODEL, lane.model);
+        obj.remove(keys::MODEL);
+        obj.put(keys::MODEL, lane.model);
     }
 }
 

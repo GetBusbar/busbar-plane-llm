@@ -9,7 +9,7 @@
 use super::*;
 use crate::codec::cells::RequestHandler;
 use crate::codec::protocol::KIND_INVALID_REQUEST;
-use crate::common::tree::{self, json, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 use crate::common::TestHost;
 use crate::exchange::arrive::{arrive, Arrived, Decline};
 use crate::exchange::attempt::{build, stream_intent};

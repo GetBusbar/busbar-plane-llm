@@ -4,7 +4,7 @@
 //! Codecs read only the host supplied to them.
 
 use crate::codec::cells::CodecHost;
-use crate::common::tree::{self, json, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 
 /// A host whose entropy is one repeated byte and whose clock is one fixed second.
 struct Fixed;

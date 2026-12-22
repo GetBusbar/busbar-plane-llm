@@ -1,8 +1,6 @@
 use super::*;
 use crate::codec::ir::{IrBlockMeta, IrStreamEvent};
-use crate::common::tree::{
-    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value,
-};
+use crate::common::tree::{self, json, Value};
 use http::StatusCode;
 
 /// The canonical IR text stream: start → open text block → `text` delta → close → terminal delta

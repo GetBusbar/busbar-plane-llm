@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::codec::ir::{IrBlock, IrResponse, IrTokenLogprob, IrUsage};
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait};
+use crate::common::tree::{self, json};
 
 /// A minimal assistant response carrying `text`, the given stop reason and the given logprobs —
 /// the smallest IR a writer will project into a full native response body.

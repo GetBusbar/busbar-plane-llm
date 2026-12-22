@@ -6,7 +6,7 @@
 //! codec's own seam and never reach the host crate.
 
 use crate::codec::cells::CodecHost;
-use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, Value};
 use crate::sdk::upstream::{CanonicalSignal, RawUpstreamError};
 use busbar_plugin_sdk::upstream::StatusClass;
 

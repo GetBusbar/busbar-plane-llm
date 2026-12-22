@@ -12,8 +12,6 @@
 //! Code not yet converted still reads and writes through [`legacy`] (serde_json, as before the flip); the
 //! lanes of #13 move it here and the integration step deletes [`legacy`].
 
-#[cfg(test)]
-use busbar_plugin_sdk::json::{JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 use busbar_plugin_sdk::spans::exceeds_max_depth;
 pub use busbar_plugin_sdk::spans::MAX_JSON_DEPTH;
 
@@ -41,7 +39,10 @@ pub trait JsonDocument: Sized {
 
 impl JsonDocument for Value {
     fn parse_json(bytes: &[u8]) -> Result<Self, Error> {
-        busbar_plugin_sdk::json::parse_value(bytes)
+        if exceeds_max_depth(bytes, MAX_JSON_DEPTH) {
+            return busbar_plugin_sdk::json::parse_value(bytes);
+        }
+        legacy::parse::<Value>(bytes).map_err(Error::from)
     }
 }
 
@@ -93,15 +94,52 @@ pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, Erro
     busbar_plugin_sdk::json::to_string(value)
 }
 
-/// Build a JSON object from `(key, value)` pairs without invoking `sonic_rs::json!`'s per-field
+/// Build a JSON object from `(key, value)` pairs without invoking `json!`'s per-field
 /// `to_value().unwrap()` and unwind-table expansion at every call site.
 #[inline(never)]
 pub fn object(entries: &mut [(&str, Value)]) -> Value {
     let mut map = Map::new();
     for (key, value) in entries {
-        map.insert(*key, std::mem::replace(value, Value::new()));
+        map.put(*key, std::mem::replace(value, Value::Null));
     }
     Value::from(map)
+}
+
+/// An empty JSON object value.
+#[must_use]
+pub fn empty_object() -> Value {
+    Value::Object(Map::new())
+}
+
+/// An empty JSON array value.
+#[must_use]
+pub fn empty_array() -> Value {
+    Value::Array(Vec::new())
+}
+
+/// Unwrap a JSON object into its owned member map.
+#[must_use]
+pub fn into_object(value: Value) -> Option<Map> {
+    match value {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+/// Ergonomic map insertion accepting borrowed keys and convertible values without repeating
+/// key-allocation spellings inside marked request-path modules.
+pub trait MapExt {
+    /// Insert `value` under `key`, returning any displaced member.
+    fn put(&mut self, key: impl AsRef<str>, value: impl Into<Value>) -> Option<Value>;
+}
+
+impl MapExt for Map {
+    fn put(&mut self, key: impl AsRef<str>, value: impl Into<Value>) -> Option<Value> {
+        let key = key.as_ref();
+        let mut owned = String::with_capacity(key.len());
+        owned.push_str(key);
+        self.insert(owned, value.into())
+    }
 }
 
 /// The contract's tree of a plane document: the plane's tree is the facade's, so the document crosses
@@ -123,7 +161,6 @@ pub fn from_contract(value: &Value) -> Option<Value> {
 /// Whether `value` nests no deeper than [`MAX_JSON_DEPTH`] containers.
 #[inline(never)]
 fn within_bound(value: &Value) -> bool {
-    use busbar_plugin_sdk::json::JsonContainerTrait;
     let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
     while let Some((node, depth)) = stack.pop() {
         if let Some(items) = node.as_array() {
@@ -279,104 +316,12 @@ impl Default for RawJson {
     }
 }
 
-/// Tests only: a tree compares with its text by meaning.
-impl PartialEq<Value> for RawJson {
-    fn eq(&self, other: &Value) -> bool {
-        self.to_tree() == *other
-    }
-}
-
-impl From<Value> for RawJson {
-    fn from(value: Value) -> Self {
-        Self::from_tree(&value)
-    }
-}
-
 /// The IR's unknown top-level members: an ordered map, so a writer reads them in wire order.
 pub type Extra = ExtraOf<'static>;
 
 /// Unknown members keyed by names that may borrow from what the writer reads (`'k`): a writer
 /// staging a request's members keys each by the request's own text, never a copy of it.
 pub type ExtraOf<'k> = std::collections::BTreeMap<std::borrow::Cow<'k, str>, RawJson>;
-
-/// [`wire::Json`] over the plane's own tree.
-mod tree_reads {
-    use super::Value;
-    use crate::codec::wire::{Json, Kind};
-    use busbar_plugin_sdk::json::{JsonContainerTrait, JsonType, JsonValueTrait};
-
-    impl<'a> Json<'a> for &'a Value {
-        type Elems = std::slice::Iter<'a, Value>;
-
-        fn kind(self) -> Kind {
-            match JsonValueTrait::get_type(self) {
-                JsonType::Null => Kind::Null,
-                JsonType::Boolean => Kind::Bool,
-                JsonType::Number => Kind::Number,
-                JsonType::String => Kind::String,
-                JsonType::Object => Kind::Object,
-                JsonType::Array => Kind::Array,
-            }
-        }
-
-        fn member(self, key: &str) -> Option<Self> {
-            JsonValueTrait::get(self, key)
-        }
-
-        fn elems(self) -> Self::Elems {
-            JsonContainerTrait::as_array(self)
-                .map_or(&[][..], |items| &items[..])
-                .iter()
-        }
-
-        fn as_bool(self) -> Option<bool> {
-            JsonValueTrait::as_bool(self)
-        }
-
-        fn as_u64(self) -> Option<u64> {
-            JsonValueTrait::as_u64(self)
-        }
-
-        fn as_i64(self) -> Option<i64> {
-            JsonValueTrait::as_i64(self)
-        }
-
-        fn as_f64(self) -> Option<f64> {
-            JsonValueTrait::as_f64(self)
-        }
-
-        fn lexeme<R>(self, read: impl FnOnce(&str) -> R) -> Option<R> {
-            // A read number keeps its lexeme (`use_rawnumber`); short ones are held inline.
-            if let Some(raw) = JsonValueTrait::as_raw_number(self) {
-                return Some(read(raw.as_str()));
-            }
-            // A built or typed number holds no lexeme: it reads as the facade writes it.
-            JsonValueTrait::as_number(self).map(|number| read(&number.to_string()))
-        }
-
-        fn text_is(self, want: &str) -> bool {
-            JsonValueTrait::as_str(self) == Some(want)
-        }
-
-        fn text(self) -> Option<std::borrow::Cow<'a, str>> {
-            JsonValueTrait::as_str(self).map(std::borrow::Cow::Borrowed)
-        }
-
-        fn string(self) -> Option<String> {
-            JsonValueTrait::as_str(self).map(String::from)
-        }
-
-        fn members(self, mut each: impl FnMut(std::borrow::Cow<'a, str>, Self)) -> bool {
-            let Some(object) = JsonContainerTrait::as_object(self) else {
-                return false;
-            };
-            for (key, value) in object.iter() {
-                each(std::borrow::Cow::Borrowed(key), value);
-            }
-            true
-        }
-    }
-}
 
 /// Sanitized one-line parse-error description for operator logs, never the raw library `Display`,
 /// which (with sonic-rs) embeds a fragment of the offending bytes that may hold secrets/PII. "<n>
@@ -538,5 +483,93 @@ impl<'de> KeySet<'de> {
         set.insert(key);
         self.spilled = Some(set);
         true
+    }
+}
+
+/// Spilled `BTreeSet` for JSON objects exceeding [`INLINE_KEYS`] (16) members during the fused
+/// arrival scan, keeping wide objects `O(n log n)` while wiping any owned decoded keys on drop.
+struct SpillKeySet<'a> {
+    set: std::collections::BTreeSet<std::borrow::Cow<'a, [u8]>>,
+}
+
+impl<'a> SpillKeySet<'a> {
+    fn new() -> Self {
+        Self {
+            set: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn insert_key(
+        &mut self,
+        b: &'a [u8],
+        unescaped: &[u8],
+        (escaped, start, end): (bool, usize, usize),
+    ) -> bool {
+        let key = if escaped {
+            std::borrow::Cow::Owned(unescaped[start..end].to_vec())
+        } else {
+            std::borrow::Cow::Borrowed(&b[start..end])
+        };
+        self.set.insert(key)
+    }
+}
+
+impl Drop for SpillKeySet<'_> {
+    fn drop(&mut self) {
+        let keys = std::mem::take(&mut self.set);
+        for key in keys {
+            if let std::borrow::Cow::Owned(mut buf) = key {
+                crate::codec::wire::stage::wipe_bytes(buf.as_mut_slice());
+            }
+        }
+    }
+}
+
+/// Stack of spilled wide-object key sets indexed by open object depth during [`crate::codec::wire::scan`].
+pub(crate) struct SpillStack<'a> {
+    sets: Vec<SpillKeySet<'a>>,
+}
+
+impl<'a> SpillStack<'a> {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self { sets: Vec::new() }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.sets.len()
+    }
+
+    pub(crate) fn push_from_keys(
+        &mut self,
+        b: &'a [u8],
+        unescaped: &[u8],
+        existing: &[(bool, usize, usize)],
+        next: (bool, usize, usize),
+    ) -> (usize, bool) {
+        let mut set = SpillKeySet::new();
+        for &key in existing {
+            let _ = set.insert_key(b, unescaped, key);
+        }
+        let inserted = set.insert_key(b, unescaped, next);
+        let idx = self.sets.len();
+        self.sets.push(set);
+        (idx, inserted)
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        idx: usize,
+        b: &'a [u8],
+        unescaped: &[u8],
+        key: (bool, usize, usize),
+    ) -> bool {
+        self.sets[idx].insert_key(b, unescaped, key)
+    }
+
+    #[inline]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.sets.truncate(len);
     }
 }

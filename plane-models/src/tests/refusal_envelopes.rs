@@ -1,7 +1,7 @@
 //! A refusal wears the dialect's own shape.
 
 use crate::common;
-use crate::common::tree::{self, JsonValueMutTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, Value};
 
 use common::SevensHost;
 
@@ -21,7 +21,7 @@ fn without_minted_id(bytes: &[u8]) -> String {
         return String::from_utf8_lossy(bytes).into_owned();
     };
     if let Some(obj) = value.as_object_mut() {
-        obj.remove(&"request_id");
+        obj.remove("request_id");
     }
     crate::codec::json::to_string(&value)
         .unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())

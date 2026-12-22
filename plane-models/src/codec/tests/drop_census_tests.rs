@@ -4,7 +4,7 @@
 //! THE DROP-NAMES CENSUS: how many (dialect, IR name) drops are named by the IR name because the
 //! dialect's map file has no row for the member (design F3 "Drops"; never silent, driven to 0).
 
-use crate::common::tree::{self, JsonContainerTrait, Value};
+use crate::common::tree::{self, Value};
 
 /// The IR members a seam gate or a writer drops by name, with the rows each is looked up by.
 const NAMED: &[(&str, &[&str])] = &[

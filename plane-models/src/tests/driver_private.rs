@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Private assertions split out of the assembled driver fixtures.
 
-use crate::common::tree::{self, json, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 
 /// The chat-completions caller's own spelling of busbar's overloaded 503 kind, read off the plane's
 /// own refusal renderer, so the test pins "the same kind as every other busbar 503" and no literal.

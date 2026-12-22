@@ -193,7 +193,7 @@ pub(super) fn read_message_with_origins(
         _ => return Err(ir_parse_error()),
     };
 
-    let null = Value::new();
+    let null = Value::Null;
     let content_val = obj.get(keys::CONTENT).unwrap_or(&null);
 
     if !content_val.is_null() && !content_val.is_str() && !content_val.is_array() {
@@ -334,7 +334,7 @@ pub(super) fn read_block_with_origin(
                 .filter(|id| !id.is_empty())
                 .ok_or_else(ir_parse_error)?
                 .to_string();
-            let null = Value::new();
+            let null = Value::Null;
             let content_val = obj.get(keys::CONTENT).unwrap_or(&null);
             let content = if let Some(arr) = content_val.as_array() {
                 let (blocks, origins) = read_blocks_with_origins(arr, OriginSite::ToolResult)?;

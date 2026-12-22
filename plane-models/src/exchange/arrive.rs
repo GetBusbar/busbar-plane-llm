@@ -125,11 +125,12 @@ impl LazyDom {
 
     /// A scanned body's lazy tree together with the index recorded during validation.
     fn scanned_with(index: scan::ScanIndex) -> Self {
+        let unique_keys = index.unique_keys;
         Self {
             validated: true,
             scan: Some(index),
             tree: std::sync::OnceLock::new(),
-            unique: std::sync::OnceLock::new(),
+            unique: std::sync::OnceLock::from(unique_keys),
         }
     }
 
@@ -265,6 +266,40 @@ impl Catalogue for () {}
 /// to the earlier declaration.
 #[must_use]
 pub fn detect(path: &str, fields: HeadFields<'_>) -> Option<&'static str> {
+    // Fast path for exact `/v1/chat/completions` (ClaimStrength 7): scan the 5 higher-priority
+    // headers (ClaimStrength 1..4) in a single pass first, matching `head_field` validation and
+    // first-valid-header precedence identically to the full fold.
+    if path == "/v1/chat/completions" {
+        let mut best: Option<(u16, &'static str)> = None;
+        let mut saw_auth = false;
+        for &(name, value) in fields {
+            if !value
+                .iter()
+                .all(|&b| (b >= 0x20 && b != 0x7f) || b == b'\t')
+            {
+                continue;
+            }
+            if !saw_auth && name.eq_ignore_ascii_case(b"authorization") {
+                saw_auth = true;
+                if value.is_ascii() && value.starts_with(b"AWS4-HMAC-SHA256") {
+                    return Some(crate::codec::registry::PROTO_BEDROCK);
+                }
+            } else if name.eq_ignore_ascii_case(b"anthropic-version")
+                || name.eq_ignore_ascii_case(b"anthropic-beta")
+            {
+                if best.is_none_or(|(s, _)| 2 < s) {
+                    best = Some((2, crate::codec::registry::PROTO_ANTHROPIC));
+                }
+            } else if name.eq_ignore_ascii_case(b"x-goog-api-key") {
+                if best.is_none_or(|(s, _)| 3 < s) {
+                    best = Some((3, crate::codec::registry::PROTO_GEMINI));
+                }
+            } else if name.eq_ignore_ascii_case(b"x-api-key") && best.is_none() {
+                best = Some((4, crate::codec::registry::PROTO_ANTHROPIC));
+            }
+        }
+        return Some(best.map_or(crate::codec::registry::PROTO_OPENAI, |(_, name)| name));
+    }
     crate::codec::registry::arrivals()
         .filter_map(|d| d.claim_over(path, fields).map(|s| (s, d.name)))
         .min_by(|a, b| a.0.cmp(&b.0))
@@ -374,8 +409,16 @@ fn scanned_model(
     index: &scan::ScanIndex,
     default_model: Option<&str>,
 ) -> Option<String> {
-    match scan::model_from_index(body, index) {
-        Some(named) => named,
+    match scan::model_span_from_index(body, index) {
+        Some(Some(raw)) => {
+            let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default();
+            if inner.contains(&b'\\') {
+                serde_json::from_slice::<String>(raw).ok()
+            } else {
+                std::str::from_utf8(inner).ok().map(str::to_string)
+            }
+        }
+        Some(None) => None,
         None if index.object => default_model.map(str::to_string),
         None => None,
     }

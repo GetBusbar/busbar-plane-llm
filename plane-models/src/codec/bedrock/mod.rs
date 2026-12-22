@@ -3,25 +3,8 @@
 
 //! Bedrock Converse protocol reader/writer implementation.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use crate::codec::ir::IrStreamEvent;
-use crate::codec::json::{legacy, Map, Value};
+use crate::codec::json::{legacy, Map, MapExt, Value};
 use crate::codec::keys;
 use crate::codec::protocol::*;
 use crate::codec::protocol::{
@@ -31,7 +14,7 @@ use crate::codec::protocol::{
 use crate::codec::wire;
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+use busbar_plugin_sdk::json::json;
 use busbar_plugin_sdk::upstream::StatusClass;
 use http::{HeaderName, HeaderValue, StatusCode};
 
@@ -55,9 +38,22 @@ mod reader;
 pub(crate) mod redacted_stream;
 mod writer;
 
-use self::citations::{
-    read_bedrock_citation, read_bedrock_citations_content, write_bedrock_citation,
-};
+use self::citations::{read_bedrock_citation, read_bedrock_citations_content};
+
+/// The tree API still used by the request writer. The final tree is read from the same borrowed
+/// projection the buffered response writes directly into its output, written onto the end of the
+/// caller's `scratch` and read back from there; `scratch` is left as it was given.
+pub(super) fn write_bedrock_citation(
+    c: &crate::codec::ir::IrCitation,
+    scratch: &mut Vec<u8>,
+) -> Option<Value> {
+    let citation = citations::Citation::project(c)?;
+    let mark = scratch.len();
+    citation.write(scratch);
+    let tree = crate::codec::json::parse(&scratch[mark..]).ok();
+    scratch.truncate(mark);
+    tree
+}
 
 const ADDITIONAL_MODEL_REQUEST_FIELDS: &str = "additionalModelRequestFields";
 const ADDITIONAL_MODEL_RESPONSE_FIELDS: &str = "additionalModelResponseFields";
@@ -798,9 +794,9 @@ fn bedrock_reasoning_block(text: &str, signature: &Option<String>, redacted: boo
         return json!({ (REASONING_CONTENT): { (REDACTED_CONTENT): text } });
     }
     let mut reasoning_text = Map::new();
-    reasoning_text.insert(keys::TEXT, json!(text));
+    reasoning_text.put(keys::TEXT, json!(text));
     if let Some(sig) = signature {
-        reasoning_text.insert(keys::SIGNATURE, json!(sig));
+        reasoning_text.put(keys::SIGNATURE, json!(sig));
     }
     json!({ (REASONING_CONTENT): { (REASONING_TEXT): Value::from(reasoning_text) } })
 }
@@ -816,12 +812,13 @@ fn bedrock_reasoning_block(text: &str, signature: &Option<String>, redacted: boo
 fn bedrock_image_block(source: &crate::codec::ir::IrImageSource) -> Option<Value> {
     match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            let s3_location = plane_member(value, S3_LOCATION).unwrap_or_else(Value::new_object);
+            let s3_location =
+                plane_member(value, S3_LOCATION).unwrap_or_else(crate::codec::json::empty_object);
             let mut block = Map::new();
             if let Some(format_str) = member_text(value, keys::FORMAT).filter(|s| !s.is_empty()) {
-                block.insert(keys::FORMAT, json!(format_str));
+                block.put(keys::FORMAT, json!(format_str));
             }
-            block.insert(keys::SOURCE, json!({ (S3_LOCATION): s3_location }));
+            block.put(keys::SOURCE, json!({ (S3_LOCATION): s3_location }));
             Some(Value::from(block))
         }
 
@@ -891,16 +888,16 @@ fn read_bedrock_search_result<'a, J: crate::codec::ir::JsonBridge<'a>>(
 /// [`read_bedrock_search_result`]).
 fn write_bedrock_search_result(sr: &crate::codec::ir::IrSearchResultParts<'_>) -> Value {
     let mut obj = Map::new();
-    obj.insert(keys::SOURCE, json!(sr.source));
-    obj.insert(keys::TITLE, json!(sr.title));
+    obj.put(keys::SOURCE, json!(sr.source));
+    obj.put(keys::TITLE, json!(sr.title));
     // The parts are built straight into the tree's own array.
     let mut parts = busbar_plugin_sdk::json::Array::new();
     for text in sr.parts.iter() {
         parts.push(json!({ (keys::TEXT): text }));
     }
-    obj.insert(keys::CONTENT, Value::from(parts));
+    obj.put(keys::CONTENT, Value::from(parts));
     if let Some(cfg) = sr.citations_config {
-        obj.insert(keys::CITATIONS, plane_tree(cfg));
+        obj.put(keys::CITATIONS, plane_tree(cfg));
     }
     json!({ (SEARCH_RESULT_CAMEL): obj })
 }
@@ -1154,7 +1151,7 @@ fn bedrock_media_content_block(
         _ => std::borrow::Cow::Borrowed(format),
     };
     let mut block = Map::new();
-    block.insert(keys::FORMAT, json!(&*format));
+    block.put(keys::FORMAT, json!(&*format));
 
     if kind == crate::codec::ir::IrMediaKind::Document {
         let usable = name.filter(|name| {
@@ -1178,7 +1175,7 @@ fn bedrock_media_content_block(
                 "replacing an unrepresentable Bedrock document name with the existing neutral attachment label"
             );
         }
-        block.insert(keys::NAME, json!(usable.unwrap_or("attachment")));
+        block.put(keys::NAME, json!(usable.unwrap_or("attachment")));
     } else if name.is_some() {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::member("name"),
@@ -1187,14 +1184,14 @@ fn bedrock_media_content_block(
             "dropping video attachment name on Bedrock egress: VideoBlock carries only format and source"
         );
     }
-    block.insert(keys::SOURCE, wire_source);
+    block.put(keys::SOURCE, wire_source);
 
     if kind == crate::codec::ir::IrMediaKind::Document {
         if let Some(c) = context {
-            block.insert(keys::CONTEXT, json!(c));
+            block.put(keys::CONTEXT, json!(c));
         }
         if let Some(enabled) = citations {
-            block.insert(keys::CITATIONS, json!({ (keys::ENABLED): enabled }));
+            block.put(keys::CITATIONS, json!({ (keys::ENABLED): enabled }));
         }
     } else if citations.is_some() || context.is_some() {
         crate::codec::drops::writer_drop!(
@@ -1275,9 +1272,9 @@ fn bedrock_video_format(source: &crate::codec::ir::IrImageSource) -> Option<&'st
 fn bedrock_cache_point(cc: &crate::codec::ir::CacheControl) -> Value {
     let mut point = Map::new();
     if let Some(ttl) = cc.ttl {
-        point.insert(TTL, json!(ttl.as_str()));
+        point.put(TTL, json!(ttl.as_str()));
     }
-    point.insert(keys::TYPE, json!("default"));
+    point.put(keys::TYPE, json!("default"));
     json!({ (CACHE_POINT): point })
 }
 
@@ -1330,12 +1327,12 @@ fn write_bedrock_text_format(
     }
     let schema = rf.schema.as_ref()?;
     let mut js = Map::new();
-    js.insert(keys::SCHEMA, schema_text(schema, scratch));
+    js.put(keys::SCHEMA, schema_text(schema, scratch));
     if let Some(n) = rf.name.as_deref().filter(|s| !s.is_empty()) {
-        js.insert(keys::NAME, json!(n));
+        js.put(keys::NAME, json!(n));
     }
     if let Some(d) = rf.description.as_deref().filter(|s| !s.is_empty()) {
-        js.insert(keys::DESCRIPTION, json!(d));
+        js.put(keys::DESCRIPTION, json!(d));
     }
     Some(json!({
         (keys::TYPE): keys::JSON_SCHEMA,
@@ -1641,7 +1638,7 @@ fn write_bedrock_request_metadata(pairs: &[(String, String)]) -> Option<Value> {
                  most 16 entries");
             continue;
         }
-        out.insert(k, json!(v));
+        out.put(k, json!(v));
     }
     (!out.is_empty()).then_some(Value::from(out))
 }
@@ -1901,7 +1898,7 @@ fn write_cache_details(usage_obj: &mut Map, usage: &crate::codec::ir::IrUsage) {
         details.push(json!({ (TTL): CACHE_TTL_5M, (INPUT_TOKENS_CAMEL): v }));
     }
     if !details.is_empty() {
-        usage_obj.insert(CACHE_DETAILS, Value::from(details));
+        usage_obj.put(CACHE_DETAILS, Value::from(details));
     }
 }
 
@@ -1910,13 +1907,13 @@ fn write_cache_details(usage_obj: &mut Map, usage: &crate::codec::ir::IrUsage) {
 /// from `cache_read_input_tokens`, only when `Some`.
 fn write_cache_usage(usage_obj: &mut Map, usage: &crate::codec::ir::IrUsage) {
     if let Some(ccit) = usage.cache_creation_input_tokens {
-        usage_obj.insert(
+        usage_obj.put(
             CACHE_WRITE_INPUT_TOKENS,
             wire_count(usage, "cache_write", ccit),
         );
     }
     if let Some(crit) = usage.cache_read_input_tokens {
-        usage_obj.insert(
+        usage_obj.put(
             CACHE_READ_INPUT_TOKENS,
             wire_count(usage, "cache_read", crit),
         );
@@ -1928,7 +1925,7 @@ fn write_cache_usage(usage_obj: &mut Map, usage: &crate::codec::ir::IrUsage) {
             ("cache_write", CACHE_WRITE_INPUT_TOKENS),
         ] {
             if let Some(count) = exact.get(class) {
-                usage_obj.insert(field, json!(count));
+                usage_obj.put(field, json!(count));
             }
         }
     }

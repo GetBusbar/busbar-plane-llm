@@ -6,7 +6,7 @@
 //! citations a STREAMED Cohere or Responses upstream sent; its buffered answers kept them.
 
 use super::*;
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 
 /// These URL sources have a native representation without an Anthropic encrypted search index.
 const CITING_CLIENTS: [&str; 4] = ["bedrock", "gemini", "responses", "cohere"];

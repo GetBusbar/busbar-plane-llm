@@ -5,7 +5,7 @@
 //! path runs `extract_error` + the host's `normalize_raw_error`).
 
 use crate::codec::keys;
-use crate::common::tree::{JsonValueTrait, Value};
+use crate::common::tree::Value;
 use crate::sdk::upstream::CanonicalSignal;
 use busbar_plugin_sdk::upstream::StatusClass;
 use http::StatusCode;

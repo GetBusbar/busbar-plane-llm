@@ -5,7 +5,7 @@
 //! core would refuse at `add` is caught here first.
 
 use super::*;
-use crate::common::tree::{self, JsonContainerTrait, Value};
+use crate::common::tree::{self, Value};
 use busbar_plugin_sdk::plane::tag;
 use busbar_plugin_sdk::records::tag as rec;
 use std::collections::BTreeSet;
@@ -393,7 +393,7 @@ fn the_provider_schema_owns_the_entry_keys_but_protocol() {
     assert!(!owned.contains("protocol"));
     // docs/providers.md: `error_map` is optional (default `{}`), so a catalog entry without one loads.
     assert!(
-        schema.as_object().unwrap().get(&"required").is_none(),
+        schema.as_object().unwrap().get("required").is_none(),
         "the plane requires no provider key"
     );
     let row = &schema["properties"]["model_capabilities"]["items"];
@@ -720,7 +720,7 @@ fn the_admin_views_are_declared_with_their_fragment() {
         .as_object()
         .expect("an object")
         .iter()
-        .map(|(key, _)| key)
+        .map(|(key, _)| key.as_str())
         .filter(|key| *key != "components")
         .collect();
     assert_eq!(paths, admin);

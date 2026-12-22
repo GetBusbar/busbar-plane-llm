@@ -30,7 +30,7 @@
 //! clamped index.
 
 use super::*;
-use crate::common::tree::{self, json, JsonValueMutTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 
 /// The six chat dialects reachable through the neutral registry.
 const DIALECTS: [&str; 6] = [
