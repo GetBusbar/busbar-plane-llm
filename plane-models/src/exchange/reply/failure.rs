@@ -4,6 +4,7 @@
 
 use crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH;
 use crate::codec::protocol::{HeadFields, KIND_AUTHENTICATION};
+use crate::codec::wire::stage::wipe_string;
 use crate::sdk::operation::OpVerb;
 use crate::sdk::upstream::{CanonicalSignal, RawUpstreamError};
 use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
@@ -157,8 +158,11 @@ pub fn relay(
         } else {
             far.status
         };
-        let (kind, msg) = wire::cross_protocol_error(status, far.body);
-        return render(host, ingress, status, kind, &msg, retry_after_s);
+        let (kind, mut msg) = wire::cross_protocol_error(status, far.body);
+        let rendered = render(host, ingress, status, kind, &msg, retry_after_s);
+        // The far end's own words can quote the prompt; the rendered answer is the one copy kept.
+        wipe_string(&mut msg);
+        return rendered;
     }
     relay_verbatim(ingress, far)
 }
@@ -176,9 +180,9 @@ fn client_fault(
     retry_after_s: u32,
 ) -> Rendered {
     if ingress != egress {
-        let msg = wire::extract_error_message(far.body)
+        let mut msg = wire::extract_error_message(far.body)
             .unwrap_or_else(|| wire::GENERIC_REJECTED_DETAIL.to_string());
-        return render(
+        let rendered = render(
             host,
             ingress,
             far.status,
@@ -186,6 +190,8 @@ fn client_fault(
             &msg,
             retry_after_s,
         );
+        wipe_string(&mut msg);
+        return rendered;
     }
     relay_verbatim(ingress, far)
 }

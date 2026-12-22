@@ -184,7 +184,8 @@ impl ProtocolReader for ResponsesReader {
         &self,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let body = answer.tree();
+        // The recovery of a refused answer (cold) still reads the whole answer as a tree.
+        let body = crate::codec::proto_codec::whole_answer_tree(answer.tree());
         let usage = body.get(keys::USAGE);
         if usage.is_none() && body.get("tool_usage").is_none() && body.get("output").is_none() {
             return None;
@@ -315,7 +316,7 @@ impl ProtocolReader for ResponsesReader {
         _host: &dyn crate::codec::cells::CodecHost,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        self.answer_from(crate::codec::proto_codec::whole_answer_tree(answer.tree()))
+        self.answer_in_place(answer.bytes(), answer.raw())
     }
 
     /// The answer with its ambiguous tool-usage members masked (`tool_usage::mask_ambiguous`: the
@@ -1528,17 +1529,9 @@ impl ResponsesReader {
         }
     }
 
-    /// A whole answer read from its document (the trait's `read_response`): the plane's tree, its
-    /// ambiguous tool-usage members already masked.
-    fn answer_from(&self, body: &Value) -> Result<crate::codec::ir::IrResponse, IrError> {
-        let mut ir = Self::answer_parts(body, |key| body.get(key))?;
-        ir.usage = read_responses_usage(body.get(keys::USAGE), Some(body))?;
-        Ok(ir)
-    }
-
-    /// SR5 ASK-1: [`Self::answer_from`] over the checked document where it lies (`body` its bytes):
-    /// no tree of the whole answer and no copy of it. The members `tool_usage::mask_ambiguous` masks
-    /// in the tree read are read as `false` here, so every read below sees what the tree read sees.
+    /// SR5 ASK-1: a whole answer read from its checked document where it lies (`body` its bytes): no
+    /// tree of the whole answer and no copy of it. The members `tool_usage::mask_ambiguous` masks in
+    /// a tree are read as `false` here, so every read below sees what a masked tree holds.
     fn answer_in_place(
         &self,
         body: &[u8],

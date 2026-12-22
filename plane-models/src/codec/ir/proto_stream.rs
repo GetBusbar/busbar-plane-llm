@@ -930,6 +930,43 @@ impl StreamTranslate {
         self.capture_responses_frame(frame, saw_stop);
     }
 
+    /// A same-protocol frame its view refused, relayed verbatim all the same: when only its nesting
+    /// was past the bound, read it again with the containers past the bound as `null`
+    /// ([`crate::codec::json::prune_past_depth`]), so its usage and terminal are accounted for by the
+    /// dialect's own reader, wherever in the frame that dialect reports them. A frame that is not
+    /// well formed reports nothing, as before.
+    #[cold]
+    #[inline(never)]
+    fn recover_deep_frame_usage(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        event_type: &str,
+        data: &str,
+    ) {
+        // The deepest nesting each view reads: an event-stream payload's parser stops one short.
+        let bound = crate::codec::json::MAX_JSON_DEPTH;
+        let keep = bound - usize::from(self.egress_eventstream);
+        let Some(mut pruned) = crate::codec::json::prune_past_depth(data, keep) else {
+            return;
+        };
+        let egress = self.egress.name_static();
+        // The duplicate-key check could not read the whole frame either.
+        let unambiguous = !registry::requires_unique_json(egress)
+            || crate::codec::json::validate_unique_json(pruned.as_bytes()).is_ok();
+        if unambiguous {
+            let tree = super::proto_codec::TreeCell::new();
+            let view = if self.egress_eventstream {
+                super::proto_codec::StreamFrame::eventstream(event_type, pruned.as_bytes(), &tree)
+            } else {
+                super::proto_codec::StreamFrame::sse(egress, event_type, &pruned, &tree)
+            };
+            if let Some(view) = view {
+                self.extract_usage_only(host, view);
+            }
+        }
+        crate::codec::wire::stage::wipe_string(&mut pruned);
+    }
+
     /// Test-only: count the frame whose bridge tree `tree` holds, when a consumer built it.
     #[cfg(test)]
     fn count_tree_build(&self, tree: &super::proto_codec::TreeCell) {
@@ -1200,6 +1237,7 @@ impl StreamTranslate {
         };
 
         if self.aborted {
+            crate::codec::wire::stage::wipe_vec(&mut buf);
             return out;
         }
         if fresh {
@@ -1304,6 +1342,9 @@ impl StreamTranslate {
                 if !self.same_proto {
                     self.abort();
                     break;
+                }
+                if let Ok(data) = std::str::from_utf8(&payload) {
+                    self.recover_deep_frame_usage(host, &event_type, data);
                 }
                 continue;
             };
@@ -1445,6 +1486,8 @@ impl StreamTranslate {
                     &data,
                     &tree,
                 ) else {
+                    // Relayed all the same, so the usage it reports is still owed.
+                    self.recover_deep_frame_usage(host, event_type, &data);
                     continue;
                 };
                 self.extract_usage_only(host, view);
@@ -1453,11 +1496,16 @@ impl StreamTranslate {
             }
 
             let edit = self.framing.same_proto_edit(data.as_bytes());
+            // A frame not read above is checked before it is edited: one scan of its bytes, which
+            // allocates nothing. Every chunk of an opted-out caller's stream comes through here.
             if edit == SameProtoEdit::Keep
-                || (!reads
-                    && crate::codec::json::parse_str::<serde::de::IgnoredAny>(&data).is_err())
+                || (!reads && crate::codec::wire::document(data.as_bytes()).is_err())
             {
                 continue;
+            }
+            if !edited {
+                // One allocation for the piece's edited frames: an edit only ever removes bytes.
+                out.reserve(src.len() - emit_from);
             }
             edited = true;
             out.extend_from_slice(&src[emit_from..frame_start]);
@@ -1579,15 +1627,16 @@ impl StreamTranslate {
         self.ingress.writer().write_error_frame_into(host, err, out)
     }
 
-    /// Abandon the stream as unrecoverable: release the reassembly buffer, set `aborted` so further
-    /// `feed()` is a no-op, and let `finish()` emit the ingress-native terminal error frame.
+    /// Abandon the stream as unrecoverable: wipe and release the reassembly buffer, set `aborted`
+    /// so further `feed()` is a no-op, and let `finish()` emit the ingress-native terminal error
+    /// frame.
     fn abort(&mut self) {
         self.aborted = true;
         self.decode.chat_stream_tools.discard();
         self.bedrock_gemini = None;
         self.bedrock_redacted = None;
-        self.buf.clear();
-        self.buf.shrink_to_fit();
+        crate::codec::wire::stage::wipe_vec(&mut self.buf);
+        self.buf = Vec::new();
         self.scanned = 0;
         self.forwarded_ahead = 0;
     }
@@ -1601,17 +1650,18 @@ impl StreamTranslate {
         {
             // Read the final event once. An unedited native relay has already delivered
             // its pending bytes, including the terminator, as each piece arrived.
-            let pending = std::mem::take(&mut self.buf);
+            let mut pending = std::mem::take(&mut self.buf);
             let ahead = std::mem::take(&mut self.forwarded_ahead);
             let (consumed, edited) = self.drain_sse(host, &pending, true);
             debug_assert_eq!(consumed, pending.len());
             if let Some(frames) = edited {
                 out = frames;
             } else if ahead == 0 {
-                out = pending;
+                out = std::mem::take(&mut pending);
             } else {
                 out.extend_from_slice(&pending[ahead..consumed]);
             }
+            crate::codec::wire::stage::wipe_vec(&mut pending);
             self.scanned = 0;
         }
 
@@ -1786,6 +1836,37 @@ impl StreamTranslate {
             out.extend_from_slice(SSE_DONE_FRAME);
         }
         out
+    }
+}
+
+/// A stream's buffers hold the answer it carried: each is wiped whole (`0..capacity`) before its
+/// allocation is freed. Kept JSON ([`crate::codec::json::RawJson`]) wipes itself.
+impl Drop for StreamTranslate {
+    fn drop(&mut self) {
+        use crate::codec::wire::stage::{wipe_string, wipe_vec};
+        wipe_vec(&mut self.buf);
+        wipe_vec(&mut self.frame_edit);
+        wipe_vec(&mut self.frame_trailing);
+        // The frames lend their buffer to one more frame, which writes nothing but the wipe.
+        self.frames.clear();
+        self.frames.push("", wipe_vec);
+        for event in &mut self.frame_events {
+            if let IrStreamEvent::BlockDelta {
+                delta:
+                    IrDelta::TextDelta(text)
+                    | IrDelta::ThinkingDelta(text)
+                    | IrDelta::InputJsonDelta(text)
+                    | IrDelta::SignatureDelta(text)
+                    | IrDelta::RedactedReasoningDelta(text),
+                ..
+            } = event
+            {
+                wipe_string(text);
+            }
+        }
+        if let Some((_, Some(stop_sequence), _, _)) = &mut self.pending_terminal {
+            wipe_string(stop_sequence);
+        }
     }
 }
 
@@ -2474,3 +2555,62 @@ mod block_origin_synthesis_tests;
 #[cfg(test)]
 #[path = "../tests/audit_malformed_stream_tests.rs"]
 mod audit_malformed_stream_tests;
+
+/// CRIT-06: a same-protocol frame refused for its nesting alone still reports its usage.
+#[cfg(test)]
+mod deep_frame_tests {
+    use super::StreamTranslate;
+
+    const HOST: &dyn crate::codec::cells::CodecHost = crate::codec::test_host::HOST;
+
+    fn nested(depth: usize, inside: &str) -> String {
+        format!("{}{inside}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    #[test]
+    fn only_a_well_formed_frame_past_the_bound_is_recovered() {
+        // The frame is one container itself, so 127 more reach the bound and 128 pass it.
+        for (x, reads) in [
+            (nested(127, ""), false),
+            (nested(128, ""), true),
+            (nested(150, ""), true),
+            (nested(150, "[}"), false),
+            (nested(150, "\"open"), false),
+            (format!("[bad,{}]", nested(150, "")), false),
+        ] {
+            let data =
+                format!(r#"{{"x":{x},"usage":{{"prompt_tokens":10,"completion_tokens":20}}}}"#);
+            let mut stream = StreamTranslate::new_same_proto("openai").expect("a dialect");
+            stream.recover_deep_frame_usage(HOST, "", &data);
+            assert_eq!(stream.usage().is_some(), reads, "{x}");
+        }
+    }
+
+    #[test]
+    fn a_deep_anthropic_frame_with_a_repeated_member_is_not_measured() {
+        let deep = nested(150, "");
+        let counted = r#""usage":{"output_tokens":7}"#;
+        for (rest, output) in [(String::new(), Some(7)), (format!(",{counted}"), None)] {
+            let data = format!(
+                r#"{{"type":"message_delta","delta":{{"stop_reason":"end_turn"}},"x":{deep},{counted}{rest}}}"#
+            );
+            let mut stream = StreamTranslate::new_same_proto("anthropic").expect("a dialect");
+            stream.recover_deep_frame_usage(HOST, "message_delta", &data);
+            assert_eq!(stream.usage().map(|usage| usage.output_tokens), output);
+        }
+    }
+
+    #[test]
+    fn an_aborted_or_finished_stream_holds_no_buffered_answer() {
+        let mut stream = StreamTranslate::new_same_proto("openai").expect("a dialect");
+        let _ = stream.feed(HOST, b"data: {\"choices\":[");
+        assert!(!stream.buf.is_empty());
+        stream.abort();
+        assert_eq!(stream.buf.capacity(), 0);
+
+        let mut stream = StreamTranslate::new_same_proto("openai").expect("a dialect");
+        let _ = stream.feed(HOST, b"data: {\"choices\":[]}\n\r");
+        let _ = stream.finish(HOST);
+        assert_eq!(stream.buf.capacity(), 0);
+    }
+}

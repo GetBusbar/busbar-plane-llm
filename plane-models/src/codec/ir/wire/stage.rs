@@ -17,31 +17,40 @@ pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
     zeroize::optimization_barrier(&*bytes);
 }
 
-/// Wipe the used bytes of `buf`, clear it, and drop its allocation when capacity exceeds
-/// [`SCRATCH_KEEP_BYTES`].
-pub(crate) fn release_scratch_vec(buf: &mut Vec<u8>) {
+/// Wipe the whole allocation of `buf` (`0..capacity`, so bytes a `clear`, `truncate` or `drain`
+/// left past its length go too) and leave it empty, its allocation kept.
+pub(crate) fn wipe_vec(buf: &mut Vec<u8>) {
+    // Emptied first, then grown to exactly its capacity: every byte is written, none is copied and
+    // nothing is allocated.
+    buf.clear();
+    buf.resize(buf.capacity(), 0);
     wipe_bytes(buf.as_mut_slice());
     buf.clear();
+}
+
+/// Wipe the whole allocation of `buf`, clear it, and drop its allocation when capacity exceeds
+/// [`SCRATCH_KEEP_BYTES`].
+pub(crate) fn release_scratch_vec(buf: &mut Vec<u8>) {
+    wipe_vec(buf);
     if buf.capacity() > SCRATCH_KEEP_BYTES {
         *buf = Vec::new();
     }
 }
 
-/// Wipe the used UTF-8 bytes of `buf`, clear it, and drop its allocation when capacity exceeds
+/// Wipe the whole allocation of `buf`, clear it, and drop its allocation when capacity exceeds
 /// [`SCRATCH_KEEP_BYTES`]. Keeps the allocation without copying when within the cap.
 pub(crate) fn release_scratch_string(buf: &mut String) {
     let mut bytes = std::mem::take(buf).into_bytes();
-    wipe_bytes(bytes.as_mut_slice());
-    bytes.clear();
+    wipe_vec(&mut bytes);
     if bytes.capacity() <= SCRATCH_KEEP_BYTES {
         *buf = String::from_utf8(bytes).unwrap_or_default();
     }
 }
 
-/// Wipe the used UTF-8 bytes of `buf` in place and drop its allocation.
+/// Wipe the whole allocation of `buf` in place and drop it.
 pub(crate) fn wipe_string(buf: &mut String) {
     let mut bytes = std::mem::take(buf).into_bytes();
-    wipe_bytes(bytes.as_mut_slice());
+    wipe_vec(&mut bytes);
 }
 
 thread_local! {
@@ -50,7 +59,7 @@ thread_local! {
     static STAGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
-/// RAII borrow of [`STAGE`]: wipes used bytes, drops oversized buffers (`> SCRATCH_KEEP_BYTES`),
+/// RAII borrow of [`STAGE`]: wipes the whole allocation, drops oversized buffers (`> SCRATCH_KEEP_BYTES`),
 /// and returns the stage to TLS on normal completion, early return, or unwind.
 struct StageGuard(Vec<u8>);
 
@@ -80,11 +89,12 @@ pub(crate) fn stage_capacity() -> usize {
     })
 }
 
-/// A request body `write` puts on the stage, as the bytes the seam owns.
+/// A request body `write` puts on the stage, as the bytes the seam owns: wiped when its last handle
+/// drops.
 pub fn request_bytes(write: impl FnOnce(&mut Vec<u8>)) -> bytes::Bytes {
     with_stage(|out| {
         write(out);
-        bytes::Bytes::copy_from_slice(out)
+        bytes::Bytes::from_owner(busbar_plugin_sdk::secure::SecureVec::from(out.as_slice()))
     })
 }
 
@@ -100,4 +110,68 @@ pub fn answer_slab(
             busbar_plugin_sdk::bounded::SlabBytes::default()
         }
     })
+}
+
+#[cfg(test)]
+mod wipe_tests {
+    use super::{
+        release_scratch_string, release_scratch_vec, request_bytes, stage_capacity, wipe_string,
+        wipe_vec, with_stage, SCRATCH_KEEP_BYTES,
+    };
+
+    #[test]
+    fn wipe_vec_empties_the_buffer_and_keeps_its_allocation() {
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(&[0xAA; 300]);
+        buf.truncate(10);
+        let (capacity, at) = (buf.capacity(), buf.as_ptr());
+        wipe_vec(&mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), capacity, "wiped in place, never regrown");
+        assert_eq!(buf.as_ptr(), at, "the same allocation");
+        let mut none = Vec::new();
+        wipe_vec(&mut none);
+        assert_eq!(none.capacity(), 0, "nothing was allocated");
+    }
+
+    #[test]
+    fn released_scratch_is_kept_within_the_cap_and_dropped_past_it() {
+        let mut small = Vec::with_capacity(1024);
+        small.extend_from_slice(b"prompt text");
+        let kept = small.capacity();
+        release_scratch_vec(&mut small);
+        assert!(small.is_empty());
+        assert_eq!(small.capacity(), kept);
+
+        let mut large = vec![7u8; SCRATCH_KEEP_BYTES + 1];
+        large.truncate(1);
+        release_scratch_vec(&mut large);
+        assert_eq!(large.capacity(), 0);
+
+        let mut text = String::with_capacity(1024);
+        text.push_str("an answer: \u{e9}");
+        let kept = text.capacity();
+        release_scratch_string(&mut text);
+        assert!(text.is_empty());
+        assert_eq!(text.capacity(), kept);
+
+        let mut long = "x".repeat(SCRATCH_KEEP_BYTES + 1);
+        release_scratch_string(&mut long);
+        assert_eq!(long.capacity(), 0);
+
+        let mut gone = String::from("secret");
+        wipe_string(&mut gone);
+        assert_eq!(gone.capacity(), 0);
+    }
+
+    #[test]
+    fn a_request_body_is_its_own_copy_and_the_stage_comes_back_empty() {
+        let body = request_bytes(|out| out.extend_from_slice(b"{\"input\":\"hi\"}"));
+        assert_eq!(&body[..], b"{\"input\":\"hi\"}");
+        assert!(!body.is_unique(), "owned by the wiping buffer");
+        assert!(stage_capacity() <= SCRATCH_KEEP_BYTES);
+        with_stage(|out| assert!(out.is_empty()));
+        assert_eq!(&body[..], b"{\"input\":\"hi\"}", "unchanged by reuse");
+        assert!(request_bytes(|_| {}).is_empty());
+    }
 }

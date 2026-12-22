@@ -28,10 +28,15 @@ fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// The longest boundary RFC 2046 section 5.1.1 admits. Every `--` in the body is compared with the
+/// boundary, so its length bounds the work a body can ask for.
+const MAX_BOUNDARY_LEN: usize = 70;
+
 /// The boundary, off the `Content-Type`: the one thing that says where a part begins. Every
 /// delimiter in the body is spelled from it, so a reader without it reads bytes that resemble parts.
+/// `None` for one that is absent, malformed or not a boundary ([`ParamValue::is_boundary`]).
 fn multipart_boundary(content_type: &str) -> Option<ParamValue<'_>> {
-    parameter(content_type, "boundary").filter(|value| !value.is_empty())
+    parameter(content_type, "boundary").filter(|value| value.is_boundary())
 }
 
 /// Split a header value on `;`, ignoring separators inside a quoted string (a naive `split(';')` cuts
@@ -75,10 +80,21 @@ impl<'a> ParamValue<'a> {
         })
     }
 
-    /// Whether the decoded value is empty (exactly when the text is: an escape decodes to its
-    /// character).
-    fn is_empty(self) -> bool {
-        self.0.is_empty()
+    /// Whether the decoded value can delimit a body: 1 to [`MAX_BOUNDARY_LEN`] visible ASCII
+    /// characters or spaces, the last not a space (a reader that trims the delimiter line would
+    /// find other parts than one that does not).
+    fn is_boundary(self) -> bool {
+        let mut len = 0usize;
+        let mut last = b' ';
+        for b in self.bytes() {
+            len += 1;
+            let printable = b == b' ' || b.is_ascii_graphic();
+            if !printable || len > MAX_BOUNDARY_LEN {
+                return false;
+            }
+            last = b;
+        }
+        last != b' '
     }
 
     /// The decoded value's length in bytes.
@@ -167,18 +183,33 @@ fn parameter<'a>(value: &'a str, attribute: &str) -> Option<ParamValue<'a>> {
     found
 }
 
+/// The value of a Content-Disposition header line; `None` for any other line.
+fn disposition(line: &str) -> Option<&str> {
+    let (name, value) = line.split_once(':')?;
+    name.trim()
+        .eq_ignore_ascii_case("content-disposition")
+        .then_some(value)
+}
+
+/// Whether a part states its Content-Disposition more than once. This reader would name the field
+/// by the first and the far end may name it by the last, so such a part is malformed. A bare CR or
+/// LF ends a line here: a far end may read one so.
+fn repeats_disposition(headers: &str) -> bool {
+    headers
+        .split(['\r', '\n'])
+        .filter_map(disposition)
+        .nth(1)
+        .is_some()
+}
+
 /// Only the whole `name` parameter of Content-Disposition names a field. A filename, quoted
-/// semicolon or another header cannot supply it.
+/// semicolon or another header cannot supply it, and a repeated Content-Disposition names nothing.
 pub(crate) fn multipart_field_name(headers: &str) -> Option<ParamValue<'_>> {
-    for line in headers.split("\r\n") {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("content-disposition") {
-            return parameter(value, "name");
-        }
+    if repeats_disposition(headers) {
+        return None;
     }
-    None
+    let value = headers.split("\r\n").find_map(disposition)?;
+    parameter(value, "name")
 }
 
 /// Borrowed multipart segments, excluding delimiter lines but retaining the CRLF before each
@@ -313,7 +344,8 @@ pub(crate) fn multipart_field<'a>(
 
 /// Visit the bounded named fields without collecting their names, content types or values.
 /// Header text is borrowed for each visit; values borrow the request. On a false return the
-/// caller must discard every visited value: the body did not reach its closing delimiter.
+/// caller must discard every visited value: the body did not reach its closing delimiter, or a part
+/// repeats its Content-Disposition.
 pub(crate) fn visit_transcription_fields<'a>(
     content_type: &str,
     body: &'a [u8],
@@ -331,6 +363,9 @@ pub(crate) fn visit_transcription_fields<'a>(
             continue;
         };
         let headers = String::from_utf8_lossy(&segment[..hpos]);
+        if repeats_disposition(&headers) {
+            return false;
+        }
         let Some(name) = multipart_field_name(&headers) else {
             continue;
         };

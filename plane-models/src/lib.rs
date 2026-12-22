@@ -256,3 +256,35 @@ mod perf_harness;
 #[cfg(test)]
 #[path = "tests/dialect_matrix_36_pairs.rs"]
 mod regression_dialect_matrix_36_pairs;
+
+#[cfg(test)]
+#[path = "tests/bulletproof_w1_dos.rs"]
+mod regression_bulletproof_w1_dos;
+
+#[cfg(test)]
+#[path = "tests/bulletproof_w1_ingress.rs"]
+mod regression_bulletproof_w1_ingress;
+
+#[cfg(test)]
+#[path = "tests/bulletproof_w1_billing_depth.rs"]
+mod regression_bulletproof_w1_billing_depth;
+
+#[cfg(test)]
+#[path = "tests/bulletproof_w1_client_gone_wipe.rs"]
+mod regression_bulletproof_w1_client_gone_wipe;
+
+#[cfg(test)]
+#[path = "tests/bulletproof_w2_codec_zero_dom.rs"]
+mod regression_bulletproof_w2_codec_zero_dom;
+
+#[cfg(test)]
+#[path = "tests/bulletproof_w2_gemini_usage.rs"]
+mod regression_bulletproof_w2_gemini_usage;
+
+#[cfg(test)]
+#[path = "tests/bulletproof_w2_path_model.rs"]
+mod regression_bulletproof_w2_path_model;
+
+#[cfg(test)]
+#[path = "tests/bulletproof_w2_reply_rss_lane.rs"]
+mod regression_bulletproof_w2_reply_rss_lane;

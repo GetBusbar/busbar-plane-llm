@@ -150,6 +150,81 @@ tp_report beranekio/openai-compatibility-tester 65fbb9b 65fbb9b836e8f3ce417d10bc
     assert_eq!(r["controls"]["negative_control"], "graded-red");
 }
 
+/// Stands beside a copy of the realtime launcher as its `third-party-lib.sh`: the real library, with the build, the
+/// mockserver, the engine and the key mint stubbed. The staged tester replays the fixture of the leg it is called for;
+/// for the leg `$MISSING` names it stops before its summary, as a tester that died would.
+const REALTIME_STUBS: &str = r#"
+. "$LIB/third-party-lib.sh"
+docker() { :; }
+tp_beranekio_mock() { :; }
+tp_engine() { :; }
+tp_mint() { echo stub-caller-key; }
+tp_beranekio() {
+  mkdir -p "$TP_HOME/beranekio"
+  cat > "$TP_HOME/beranekio/tester" << 'TESTER'
+#!/usr/bin/env bash
+case "$*" in
+  *"/not-served/"*) leg=negative log=tester-negative.log ;;
+  *"--api-key fixture-only"*) leg=control log=tester-control.log ;;
+  *) leg=subject log=tester-control.log ;;
+esac
+if [ "$leg" = "$MISSING" ]; then sed '/ suites passed$/,$d' "$FIX/$log"; exit 1; fi
+cat "$FIX/$log"
+[ "$leg" != negative ]
+TESTER
+  chmod +x "$TP_HOME/beranekio/tester"
+}
+"#;
+
+/// Runs the realtime launcher over `REALTIME_STUBS` with no summary from the leg `missing`; returns whether it exited 0,
+/// its verdict.json (null when it wrote none) and its output.
+fn realtime_run(missing: &str) -> (bool, Value, String) {
+    let dir = std::env::temp_dir().join(format!(
+        "plane-llm-realtime-{missing}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("third-party-realtime.sh");
+    fs::write(&script, launcher("third-party-realtime.sh")).unwrap();
+    fs::write(dir.join("third-party-lib.sh"), REALTIME_STUBS).unwrap();
+    let run = Command::new("bash")
+        .arg(&script)
+        .env("LIB", conformance())
+        .env("FIX", fixtures())
+        .env("MISSING", missing)
+        .env("TP_HOME", dir.join("home"))
+        .env("CONFORMANCE_OUT", dir.join("out"))
+        .env("CONFORMANCE_SELECTION", "preset=full")
+        .env("BUSBAR_BIN", "/bin/sh")
+        .output()
+        .expect("bash runs");
+    let verdict = fs::read(dir.join("out/verdict.json")).map_or(Value::Null, |bytes| {
+        serde_json::from_slice(&bytes).expect("verdict.json is JSON")
+    });
+    let _ = fs::remove_dir_all(&dir);
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    (run.status.success(), verdict, output)
+}
+
+#[test]
+fn a_realtime_control_leg_with_no_tester_summary_never_yields_a_pass() {
+    // every leg judged: the armed pass the missing-summary runs must not reach
+    let (ok, verdict, output) = realtime_run("none");
+    assert!(ok, "{output}");
+    assert_eq!(verdict["status"], "pass", "{output}");
+    assert_eq!(verdict["armed"], true, "{output}");
+    for missing in ["control", "negative"] {
+        let (ok, verdict, output) = realtime_run(missing);
+        assert!(!ok, "{missing}: exited 0 with {verdict}: {output}");
+        assert_ne!(verdict["status"], "pass", "{missing}: {output}");
+    }
+}
+
 #[test]
 fn open_responses_reports_passing_subjects_with_empty_blame() {
     let text = launcher("third-party-open-responses.sh");

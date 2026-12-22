@@ -363,7 +363,7 @@ pub(crate) fn observe_native_stream_usage<'a, J: crate::codec::wire::Json<'a>>(
     data: J,
     usage: &mut StreamUsage,
 ) -> Option<IrError> {
-    usage.observe(data);
+    observe_report(data, usage);
     if let Some(error) = stream_error(data, usage) {
         return Some(error);
     }
@@ -382,6 +382,162 @@ pub(crate) fn observe_native_stream_usage<'a, J: crate::codec::wire::Json<'a>>(
         usage.note_terminal();
     }
     None
+}
+
+/// Fold a frame's usage report into the stream's, unless it only repeats what the stream holds:
+/// Gemini restates its cumulative report on content frames, and a repeat rebuilds nothing.
+fn observe_report<'a, J: crate::codec::wire::Json<'a>>(data: J, usage: &mut StreamUsage) {
+    if reports_news(&data, usage) {
+        usage.observe(data);
+    }
+}
+
+/// Whether a frame states a usage member or a timestamp the stream's latest usage may not already
+/// hold. Any doubt is news, so a skipped frame is always one whose read would change nothing.
+#[inline(never)]
+fn reports_news(data: &dyn crate::codec::wire::DynJson<'_>, usage: &StreamUsage) -> bool {
+    use crate::codec::wire::Kind;
+
+    let latest = usage.latest();
+    let mut news = false;
+    data.with_member(FIELD_USAGE_METADATA, &mut |report| {
+        news = report.kind() == Kind::Object
+            && latest.is_none_or(|latest| !repeats_report(report, usage, latest));
+    });
+    data.with_member(FIELD_CREATE_TIME, &mut |stamp| {
+        news |= stamp.kind() == Kind::String
+            && latest
+                .and_then(|latest| latest.detail.create_time.as_deref())
+                .is_none_or(|held| !stamp.text_is(held));
+    });
+    news
+}
+
+/// Whether every member `report` states is one the stream kept, with the value it kept. The kept
+/// raw counters are recovered from the normalized `latest`; one that cannot be recovered exactly
+/// (a refusal, a fractional thinking count, a cached slice covering the whole prompt) never counts
+/// as repeated.
+fn repeats_report(
+    report: &dyn crate::codec::wire::DynJson<'_>,
+    usage: &StreamUsage,
+    latest: &crate::codec::ir::IrUsage,
+) -> bool {
+    use crate::codec::ir::open_class::{CACHE_READ_CLASS, INPUT_CLASS, OUTPUT_CLASS};
+    use crate::codec::ir::StatedTokenTotal;
+    use crate::codec::wire::Kind;
+    use busbar_plugin_sdk::count::Count;
+
+    let detail = &latest.detail;
+    let Some(exact) = &detail.exact_counts else {
+        return false;
+    };
+    let thoughts = detail.reasoning_tokens.map(Count::from);
+    if !detail.refused_counts.is_empty()
+        || (thoughts.is_none() && usage.retains_array_field(FIELD_THOUGHTS_TOKEN_COUNT))
+    {
+        return false;
+    }
+    let cached = exact.get(CACHE_READ_CLASS).copied();
+    // The uncached input is floored at zero, so a zero beside a cached slice names no one prompt.
+    let prompt = exact
+        .get(INPUT_CLASS)
+        .filter(|input| !input.is_zero() || cached.is_none_or(Count::is_zero))
+        .and_then(|input| input.checked_add(cached.unwrap_or(Count::ZERO)).ok());
+    let candidates = exact
+        .get(OUTPUT_CLASS)
+        .and_then(|output| output.checked_sub(thoughts.unwrap_or(Count::ZERO)).ok());
+    let total = match detail.stated_token_total {
+        StatedTokenTotal::Known { count, .. } => Some(count),
+        StatedTokenTotal::Absent | StatedTokenTotal::Refused => None,
+    };
+    for (field, held) in [
+        (FIELD_CANDIDATES_TOKEN_COUNT, candidates),
+        (FIELD_TOTAL_TOKEN_COUNT, total),
+        (FIELD_THOUGHTS_TOKEN_COUNT, thoughts),
+        (FIELD_PROMPT_TOKEN_COUNT, prompt),
+        (FIELD_CACHED_CONTENT_TOKEN_COUNT, cached),
+        (
+            FIELD_TOOL_USE_PROMPT_TOKEN_COUNT,
+            detail.exact_tool_use_prompt_tokens,
+        ),
+    ] {
+        let mut same = true;
+        report.with_member(field, &mut |value| {
+            same = value.kind() == Kind::Null
+                || (held.is_some()
+                    && usage.retains_array_field(field)
+                    && crate::codec::usage_count::read_count_dyn(value) == held);
+        });
+        if !same {
+            return false;
+        }
+    }
+
+    let mut same = true;
+    report.with_member(FIELD_TRAFFIC_TYPE, &mut |value| {
+        same = value.kind() != Kind::String
+            || (usage.retains_array_field(FIELD_TRAFFIC_TYPE)
+                && detail
+                    .traffic_type
+                    .as_deref()
+                    .is_some_and(|held| value.text_is(held)));
+    });
+    report.with_member(FIELD_SERVICE_TIER, &mut |value| {
+        let word = value
+            .text()
+            .and_then(|text| crate::codec::carry::word_in(WORDS_SERVED_TIER, &text));
+        same &= value.kind() != Kind::String
+            || (usage.retains_array_field(FIELD_SERVICE_TIER)
+                && word == detail.service_tier.as_deref());
+    });
+    let sides = detail.by_modality.as_ref();
+    for (list, held, first_audio) in [
+        (MODALITY_LISTS[0], sides.map(|sides| &sides.input), true),
+        (MODALITY_LISTS[1], sides.map(|sides| &sides.output), true),
+        (MODALITY_LISTS[2], sides.map(|sides| &sides.cache), false),
+    ] {
+        report.with_member(list, &mut |entries| {
+            same &= entries.kind() != Kind::Array
+                || (held.is_some()
+                    && usage.retains_array_field(list)
+                    && listed_modalities(entries, first_audio).as_ref() == held);
+        });
+    }
+    same
+}
+
+/// A modality list's counts as the usage detail holds them: the last entry of each modality, but
+/// the first audio entry where `first_audio`. `None` when a recognized entry has no whole count.
+fn listed_modalities(
+    entries: &dyn crate::codec::wire::DynJson<'_>,
+    first_audio: bool,
+) -> Option<crate::codec::ir::IrModalityCounts> {
+    let mut listed = crate::codec::ir::IrModalityCounts::default();
+    let mut whole = true;
+    entries.for_each_elem_while(&mut |entry| {
+        let mut count = None;
+        entry.with_member(FIELD_TOKEN_COUNT, &mut |value| count = value.as_u64());
+        entry.with_member(FIELD_MODALITY, &mut |modality| {
+            let slot = if modality.text_is("TEXT") {
+                &mut listed.text
+            } else if modality.text_is("IMAGE") {
+                &mut listed.image
+            } else if modality.text_is("VIDEO") {
+                &mut listed.video
+            } else if modality.text_is(GEMINI_AUDIO) {
+                if first_audio && listed.audio.is_some() {
+                    return;
+                }
+                &mut listed.audio
+            } else {
+                return;
+            };
+            whole &= count.is_some();
+            *slot = count;
+        });
+        whole
+    });
+    whole.then_some(listed)
 }
 
 fn streamed_model_version(data: Raw<'_>) -> Option<Str<'_>> {
@@ -988,7 +1144,7 @@ fn read_frame_events(
         return;
     }
 
-    state.gemini_usage.observe(data);
+    observe_report(data, &mut state.gemini_usage);
 
     if let Some(error) = stream_error(data, &mut state.gemini_usage) {
         out.push(IrStreamEvent::Error(error));

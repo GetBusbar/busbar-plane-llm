@@ -202,7 +202,7 @@ impl ProtocolReader for OpenAiReader {
     /// OpenAI's flat stream -> IR block-structured events. One chat.completion.chunk
     /// may carry role + content + finish at once -> up to several IR events.
     /// Reads directly from checked wire bytes (`frame.raw()`) with zero DOM allocation on
-    /// hot per-token chunks; only cold error/usage objects consult the bridge tree.
+    /// content and usage chunks; only a cold error object consults the bridge tree.
     fn read_response_frame_events(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -234,10 +234,8 @@ impl ProtocolReader for OpenAiReader {
             }
         }
         if state.chat_stream_tools.finished {
-            if usage_val.is_some_and(Raw::is_object) {
-                if let Ok(Some(usage)) = read_stream_usage(frame.tree()) {
-                    out.push(usage_delta(None, usage));
-                }
+            if let Ok(Some(usage)) = read_stream_usage_raw(usage_val, service_tier_val) {
+                out.push(usage_delta(None, usage));
             }
             return;
         }
@@ -498,18 +496,14 @@ impl ProtocolReader for OpenAiReader {
             }
         }
 
-        let chunk_usage = if usage_val.is_some_and(Raw::is_object) {
-            match read_stream_usage(frame.tree()) {
-                Ok(usage) => usage,
-                Err(refusal) => {
-                    // The refusal alone: the frame's events read before it are discarded.
-                    out.clear();
-                    out.push(IrStreamEvent::Error(refusal));
-                    return;
-                }
+        let chunk_usage = match read_stream_usage_raw(usage_val, service_tier_val) {
+            Ok(usage) => usage,
+            Err(refusal) => {
+                // The refusal alone: the frame's events read before it are discarded.
+                out.clear();
+                out.push(IrStreamEvent::Error(refusal));
+                return;
             }
-        } else {
-            None
         };
         if let Some(reason) = finish_reason_val.and_then(Json::text) {
             let reason = match read_openai_stop_reason(&reason) {
@@ -529,8 +523,9 @@ impl ProtocolReader for OpenAiReader {
         &self,
         frame: crate::codec::proto_codec::StreamFrame<'_>,
     ) -> Option<ReportedStreamUsage> {
-        // Stage B: native (the frame's bridge tree).
-        read_stream_usage(frame.tree())
+        // Asked of every chunk that reported nothing, content deltas included: no bridge tree.
+        let [usage, tier] = frame.raw().pick([keys::USAGE, keys::SERVICE_TIER]);
+        read_stream_usage_raw(usage, tier)
             .ok()
             .flatten()
             .map(ReportedStreamUsage::Trailing)
@@ -970,6 +965,24 @@ fn read_stream_usage(data: &serde_json::Value) -> Result<Option<IrUsage>, IrErro
         .filter(|usage| usage.is_object())
         .map(|usage| read_openai_usage(Some(usage), data.get(keys::SERVICE_TIER)))
         .transpose()
+}
+
+/// [`read_stream_usage`] of a chunk's `usage` and `service_tier` members where they lie. Only a
+/// usage with a refused count (cold) is read as its own subtree, so the refusal quotes the value as
+/// the tree read spells it.
+fn read_stream_usage_raw(
+    usage: Option<Raw<'_>>,
+    tier: Option<Raw<'_>>,
+) -> Result<Option<IrUsage>, IrError> {
+    use crate::codec::json::legacy;
+    let Some(usage) = usage.filter(|usage| usage.is_object()) else {
+        return Ok(None);
+    };
+    if crate::codec::usage_count::refused_any(Some(usage), USAGE) {
+        let (usage, tier) = (legacy::tree(usage), tier.map(legacy::tree));
+        return read_openai_usage(Some(&usage), tier.as_ref()).map(Some);
+    }
+    read_openai_usage(Some(usage), tier).map(Some)
 }
 
 fn empty_stream_usage_raw(service_tier: Option<Raw<'_>>) -> IrUsage {

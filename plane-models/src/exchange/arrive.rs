@@ -7,6 +7,7 @@ use crate::codec::proto_codec::Doc;
 use crate::codec::protocol::{HeadFields, KIND_INVALID_REQUEST, KIND_NOT_FOUND};
 use crate::codec::wire::Raw;
 use crate::sdk::operation::OpVerb;
+use busbar_plugin_sdk::secure::SecureVec;
 use serde_json::Value;
 
 use super::decl;
@@ -78,14 +79,15 @@ pub struct Arrived {
     /// Its `Content-Type`, or empty.
     pub content_type: Cow<'static, str>,
     /// The bytes a unit forwards: the caller's, or (for a path-model body) the caller's object with
-    /// the model and the stream flag spliced in as byte-level members ([`splice_path_facts`]).
+    /// the model and the stream flag spliced in as byte-level members ([`splice_path_facts`]) where
+    /// it does not state them already.
     /// Shared: an attempt that relays it untouched (and a hook's retry copy) hands it on without
     /// copying it.
     pub body: bytes::Bytes,
     /// Whether the body is JSON, and its bridge tree once read ([`Self::doc`]). The body bytes are
     /// always the authoritative document; no tree is held beside them unless a reader that is not
-    /// yet native asked for one (or the door already read one: a path-model arrival's, a body the
-    /// dialect's own model source read).
+    /// yet native asked for one (or the door already read one: a body the dialect's own model source
+    /// read).
     pub dom: LazyDom,
     /// The request path (a same-dialect relay keeps it where the dialect serves one operation on two
     /// paths: [`super::attempt::caller_operation_path`]).
@@ -432,10 +434,11 @@ pub(crate) fn request_body_model(
     default_model: Option<&str>,
 ) -> Option<String> {
     let handler = decl(protocol)?.handler?;
-    handler.operation_handler(handler.resolve_operation(path, body)?)?;
+    let operation = handler.resolve_operation(path, body)?;
+    handler.operation_handler(operation)?;
     let ct = content_type(fields);
     let media_type = crate::codec::ir::media_type_essence(&ct);
-    let model = if is_multipart(media_type) {
+    let model = if takes_form(operation, media_type) {
         super::multipart::multipart_model(&ct, body).map(Cow::into_owned)
     } else if json_or_unspecified(media_type) {
         scan::validate_and_index(body).and_then(|index| scanned_model(body, &index, default_model))
@@ -445,10 +448,17 @@ pub(crate) fn request_body_model(
     model.filter(|name| !name.is_empty())
 }
 
-fn is_multipart(media_type: &str) -> bool {
-    media_type
-        .split_once('/')
-        .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("multipart"))
+/// Whether a media type is the form an upload is sent as. No other `multipart` type is one: the
+/// attempt rewrites the model of a form only ([`super::attempt`]), so a model read out of another
+/// would reach the far end as the caller wrote it.
+pub(super) fn is_form_data(media_type: &str) -> bool {
+    media_type.eq_ignore_ascii_case("multipart/form-data")
+}
+
+/// Whether the body is read as a form: an audio upload's, the one operation whose request is a form.
+/// Every other operation's request is JSON.
+fn takes_form(operation: OpVerb, media_type: &str) -> bool {
+    operation == OpVerb::TRANSCRIPTION && is_form_data(media_type)
 }
 
 /// The scanned body's last `model` member wins. Only an object without it uses the default.
@@ -620,7 +630,9 @@ fn arrive_in(
             model,
             operation,
             facts,
-        }) => path_model_arrival(proto, path, query, fields, body, model, operation, facts),
+        }) => path_model_arrival(
+            proto, path, query, fields, body, kept, model, operation, facts,
+        ),
         Err(PathError::NotFound(message)) => Err(path_not_found(path, || message.to_string())),
         Err(PathError::Unsupported) => Err(declined(
             Decline::UnsupportedOperation,
@@ -735,9 +747,15 @@ fn body_arrival(
         None
     };
     handled?;
+    // The path names the model, but the body may name another. A body not read as JSON would go out
+    // with the caller's own `model` in it, so the content type must say JSON (or say nothing) here
+    // too. With no hint such a body names no model, and is refused below.
+    if model_hint.is_some() && !json_or_unspecified(media_type) {
+        return Err(body_parse_declined(proto));
+    }
     let model = match model_hint {
         Some(m) => Some(m),
-        None if is_multipart(media_type) => {
+        None if takes_form(operation, media_type) => {
             super::multipart::multipart_model(&ct, body).map(std::borrow::Cow::into_owned)
         }
         None => match scanned.as_ref() {
@@ -812,11 +830,11 @@ pub(crate) mod copy_count {
     }
 }
 
-/// The door's copy of a borrowed body (counted in test builds).
+/// The door's copy of a borrowed body (counted in test builds), wiped when its last holder drops it.
 pub(crate) fn copied(body: &[u8]) -> bytes::Bytes {
     #[cfg(test)]
     copy_count::bump();
-    bytes::Bytes::copy_from_slice(body)
+    bytes::Bytes::from_owner(SecureVec::from(body))
 }
 
 pub(super) fn json_or_unspecified(essence: &str) -> bool {
@@ -870,8 +888,109 @@ pub fn splice_path_facts(
     spans::apply(body, &obj, &edits)
 }
 
-/// A path-model arrival's arrival step (the model and the stream flag spliced into the caller's
-/// object) and decode step (the handler, in the path surface's one sentence).
+/// Whether the scanned object `body` states a fact under `key`: `None` when no top-level member is
+/// named so, else whether every one that is reads as the fact (a repeated name must agree each time).
+fn states(
+    body: &[u8],
+    index: &scan::ScanIndex,
+    key: &str,
+    reads: impl Fn(Raw<'_>) -> bool,
+) -> Option<bool> {
+    let mut agrees = None;
+    for m in index.members.iter().filter(|m| m.is(body, key)) {
+        let same = body
+            .get(m.value_start..m.value_end)
+            .is_some_and(|value| reads(Raw::new(value)));
+        agrees = Some(agrees.unwrap_or(true) && same);
+    }
+    agrees
+}
+
+/// The URL's facts carried by the object `body`, whose scan is `index`: the bytes the arrival keeps
+/// and their own index. The bytes are `None` when every fact is stated already and the caller's
+/// stand as they are. `None`: the facts could not be written.
+///
+/// A body that names none of the facts (the common one) takes them after its opening brace, exactly
+/// as [`splice_path_facts`] writes them, and its index is moved rather than scanned again. One that
+/// names some takes the general edit and is scanned again: the edit may have replaced a value the
+/// first scan judged.
+fn carry_path_facts(
+    body: &[u8],
+    mut index: scan::ScanIndex,
+    model: &str,
+    stream: bool,
+    shim_key: Option<&str>,
+) -> Option<(Option<bytes::Bytes>, scan::ScanIndex)> {
+    let is_model = |v: Raw<'_>| v.str().is_some_and(|s| s.is(model));
+    let is_flag = |v: Raw<'_>| v.as_bool() == Some(stream);
+    let is_true = |v: Raw<'_>| v.as_bool() == Some(true);
+    let model_stated = states(body, &index, "model", is_model);
+    let stream_stated = states(body, &index, "stream", is_flag);
+    let shim_stated = shim_key.map(|key| states(body, &index, key, is_true));
+    if model_stated == Some(true)
+        && stream_stated == Some(true)
+        && shim_stated.is_none_or(|shim| shim == Some(true))
+    {
+        return Some((None, index));
+    }
+    if model_stated.is_some() || stream_stated.is_some() || shim_stated.flatten().is_some() {
+        let spliced = splice_path_facts(body, model, stream, shim_key)?;
+        let spliced = bytes::Bytes::from_owner(SecureVec::from(spliced));
+        let index = scan::validate_and_index(&spliced)?;
+        return Some((Some(spliced), index));
+    }
+
+    let at = index.span.0 + 1;
+    let model = serde_json::to_vec(model).ok()?;
+    let flag: &[u8] = if stream { b"true" } else { b"false" };
+    let mut facts = Vec::new();
+    let mut members = Vec::with_capacity(index.members.len() + 3);
+    for (key, value) in [("model", model.as_slice()), ("stream", flag)]
+        .into_iter()
+        .chain(shim_key.map(|key| (key, b"true".as_slice())))
+    {
+        if !facts.is_empty() {
+            facts.push(b',');
+        }
+        let key_start = at + facts.len();
+        facts.extend_from_slice(&serde_json::to_vec(key).ok()?);
+        let key_end = at + facts.len();
+        facts.push(b':');
+        let value_start = at + facts.len();
+        facts.extend_from_slice(value);
+        members.push(scan::TopMember {
+            key_start,
+            key_end,
+            value_start,
+            value_end: at + facts.len(),
+        });
+    }
+    if !index.members.is_empty() {
+        facts.push(b',');
+    }
+    let by = facts.len();
+    members.extend(index.members.iter().map(|m| scan::TopMember {
+        key_start: m.key_start + by,
+        key_end: m.key_end + by,
+        value_start: m.value_start + by,
+        value_end: m.value_end + by,
+    }));
+    index.members = members;
+    index.span.1 += by;
+
+    let (open, rest) = (body.get(..at)?, body.get(at..)?);
+    let mut spliced = Vec::with_capacity(body.len() + by);
+    spliced.extend_from_slice(open);
+    spliced.extend_from_slice(&facts);
+    spliced.extend_from_slice(rest);
+    let spliced = bytes::Bytes::from_owner(SecureVec::from(spliced));
+    Some((Some(spliced), index))
+}
+
+/// A path-model arrival's arrival step (the body read by the validating span scan, the model and the
+/// stream flag spliced into the caller's object) and decode step (the handler, in the path surface's
+/// one sentence). A body that already states the URL's facts is kept as it is: `kept` itself, when
+/// core lent the body past the call.
 #[allow(clippy::too_many_arguments)]
 fn path_model_arrival(
     proto: &'static str,
@@ -879,6 +998,7 @@ fn path_model_arrival(
     query: Option<&str>,
     fields: HeadFields<'_>,
     body: &[u8],
+    kept: Option<bytes::Bytes>,
     model: String,
     operation: OpVerb,
     facts: PathModel,
@@ -897,33 +1017,17 @@ fn path_model_arrival(
     }
     let refuse =
         |why, message: &'static str| Err(declined(why, 400, proto, KIND_INVALID_REQUEST, message));
-    counted_dom();
-    let mut v: Value = match crate::codec::json::legacy::parse(body) {
-        Ok(v) => v,
-        Err(_) => {
-            return refuse(
-                Decline::BodyParse,
-                "We could not parse the JSON body of your request.",
-            );
-        }
+    let Some(index) = scan::validate_and_index(body) else {
+        return Err(body_parse_declined(proto));
     };
-    match v.as_object_mut() {
-        Some(obj) => {
-            obj.insert("model".to_string(), Value::String(model.clone()));
-            obj.insert("stream".to_string(), Value::Bool(facts.stream));
-            if facts.json_array {
-                if let Some(key) = decl(proto).and_then(|d| d.array_stream_shim_key) {
-                    obj.insert(key.to_string(), Value::Bool(true));
-                }
-            }
-        }
-        None => return refuse(Decline::NotAnObject, "Request body must be a JSON object."),
+    if !index.object {
+        return refuse(Decline::NotAnObject, "Request body must be a JSON object.");
     }
     let shim = facts
         .json_array
         .then(|| decl(proto).and_then(|d| d.array_stream_shim_key))
         .flatten();
-    let Some(spliced) = splice_path_facts(body, &model, facts.stream, shim) else {
+    let Some((spliced, index)) = carry_path_facts(body, index, &model, facts.stream, shim) else {
         return refuse(
             Decline::Reserialize,
             "The request body could not be processed.",
@@ -934,8 +1038,8 @@ fn path_model_arrival(
         operation,
         model,
         content_type: content_type(fields),
-        body: spliced.into(),
-        dom: LazyDom::held(v),
+        body: spliced.or(kept).unwrap_or_else(|| copied(body)),
+        dom: LazyDom::scanned_with(index),
         path: intern_path(path),
         query: query.map(str::to_string),
         adhoc_provider: None,

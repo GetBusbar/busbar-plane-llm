@@ -79,7 +79,9 @@ fn complete_value_end(buf: &[u8], start: usize) -> Option<usize> {
 
 /// Recover a complete object-valued root `key` from the original response prefix. Every earlier
 /// root value is structurally located and validated before advancing, so nested tool objects,
-/// strings and a headless tail cannot impersonate usage. The member is returned as it lies in
+/// strings and a headless tail cannot impersonate usage. Such a value may nest to any depth: past
+/// `MAX_JSON_DEPTH` it is checked for structure alone, without recursion; the bound itself holds
+/// for the `key` member. The member is returned as it lies in
 /// `tail`: an object the shared tree's parser accepts (`scan::valid`, that parser's exact
 /// acceptance), so a caller still reading a tree reads the one it read before (`legacy::tree`).
 pub fn isolate_tail_usage_object<'t>(
@@ -113,7 +115,11 @@ pub fn isolate_tail_usage_object<'t>(
         let Some(end) = complete_value_end(tail, at) else {
             return if name == expected { None } else { found };
         };
-        if busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(&tail[at..end]).is_err()
+        // Nesting past the parser's bound refuses the report itself, never a sibling read past: the
+        // answer holding it was delivered, and its usage is owed.
+        let span = &tail[at..end];
+        if busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(span).is_err()
+            && (name == expected || !crate::codec::json::deep_value_reads(span))
         {
             return if name == expected { None } else { found };
         }
@@ -338,8 +344,9 @@ mod utf8_validity_tests {
     }
 }
 
-/// DEPTH GOLDEN (REVIEW-A B1): an earlier root member is checked on its own, to the facade's
-/// bound of 128 (`parse_foreign`); one nested deeper ends the search.
+/// DEPTH GOLDEN (REVIEW-A B1, CRIT-06): an earlier root member is checked on its own, by the facade
+/// to its bound of 128 (`parse_foreign`) and for structure past it, so its nesting never ends the
+/// search; the usage member itself keeps the bound.
 #[cfg(test)]
 mod depth_golden_tests {
     use super::isolate_tail_usage_object;
@@ -349,15 +356,45 @@ mod depth_golden_tests {
     }
 
     #[test]
-    fn an_earlier_root_member_is_read_past_to_depth_128_and_not_at_129() {
-        for depth in [127, 128] {
+    fn an_earlier_root_member_is_read_past_at_any_depth() {
+        for depth in [127, 128, 129, 150, 10_000] {
             let tail = format!(r#"{{"x":{},"usage":{{"n":1}}}}"#, nested(depth));
-            assert!(
-                isolate_tail_usage_object(tail.as_bytes(), br#""usage""#).is_some(),
+            let member = isolate_tail_usage_object(tail.as_bytes(), br#""usage""#);
+            assert_eq!(
+                member.map(|usage| usage.bytes()),
+                Some(br#"{"n":1}"#.as_slice()),
                 "{depth}"
             );
         }
-        let tail = format!(r#"{{"x":{},"usage":{{"n":1}}}}"#, nested(129));
-        assert!(isolate_tail_usage_object(tail.as_bytes(), br#""usage""#).is_none());
+    }
+
+    #[test]
+    fn a_deep_earlier_member_that_is_malformed_still_ends_the_search() {
+        let deep = nested(150);
+        for x in [
+            format!("[bad,{deep}]"),
+            deep.replacen("[]", "[}", 1),
+            deep.replacen("[]", "[{]]", 1),
+            deep.replacen("[]", "[\"\n\"]", 1),
+        ] {
+            let tail = format!(r#"{{"x":{x},"usage":{{"n":1}}}}"#);
+            assert!(
+                isolate_tail_usage_object(tail.as_bytes(), br#""usage""#).is_none(),
+                "{x}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_usage_member_itself_keeps_the_nesting_bound() {
+        // The member is one container, so 127 more reach the bound and 128 pass it.
+        for (depth, reads) in [(127, true), (128, false), (150, false)] {
+            let tail = format!(r#"{{"usage":{{"n":{}}}}}"#, nested(depth));
+            assert_eq!(
+                isolate_tail_usage_object(tail.as_bytes(), br#""usage""#).is_some(),
+                reads,
+                "{depth}"
+            );
+        }
     }
 }

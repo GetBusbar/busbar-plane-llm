@@ -20,8 +20,9 @@ use crate::codec::wire::{
 /// The text `{"allOf":[false]}`: the unsatisfiable schema a refused projection is sent as.
 const GEMINI_SCHEMA_UNSATISFIABLE: &[u8] = br#"{"allOf":[false]}"#;
 
-/// The buffers one exchange's schema projections write through: allocated when the first schema is
-/// projected, reused for every later one, released with the exchange.
+/// The buffers one exchange's schema projections write through, and the one inlining allowance they
+/// all spend: allocated when the first schema is projected, reused for every later one, released
+/// with the exchange.
 #[derive(Default)]
 pub(super) struct SchemaWork {
     /// The schema with its references inlined, as canonical text.
@@ -29,6 +30,9 @@ pub(super) struct SchemaWork {
     /// The sanitized projection, the bytes the writer copies onto the wire.
     projected: Vec<u8>,
     refs: RefWork,
+    /// What is left of the request's allowance: every tool's schema and the response schema draw
+    /// on it, so many schemas cannot each expand to the ceiling.
+    budget: GeminiInlineBudget,
 }
 
 impl SchemaWork {
@@ -335,15 +339,16 @@ fn word(key: Str<'_>) -> &str {
 /// their JSON Schema spelling. The typed Schema member takes Gemini's Type enum instead.
 ///
 /// Writes the projection into `work` ([`SchemaWork::projected`]) and returns the member it belongs
-/// in: `typed_field`, or `json_field` when the schema holds a boolean `additionalProperties`.
+/// in: `typed_field`, or `json_field` when the schema holds a boolean `additionalProperties`. The
+/// expansion is charged to `work`'s allowance, which every projection through `work` shares.
 pub(super) fn project_gemini_schema<'a, J: Json<'a>>(
     schema: J,
     typed_field: &'static str,
     json_field: &'static str,
     work: &mut SchemaWork,
 ) -> &'static str {
-    let mut budget = GeminiInlineBudget::full();
-    resolve_into(schema, &mut work.resolved, &mut work.refs, &mut budget);
+    let budget = &mut work.budget;
+    resolve_into(schema, &mut work.resolved, &mut work.refs, budget);
     let resolved = Canon::from_canonical(&work.resolved);
     let needs_json = needs_json_schema(resolved);
     work.projected.clear();
@@ -577,29 +582,59 @@ pub(super) fn sanitize_gemini_schema(schema: &serde_json::Value) -> serde_json::
     legacy::tree(Raw::new(&out))
 }
 
-/// Ceiling on nodes one `$ref` resolution may emit. The `active` stack stops self-reference but not a
-/// cycle-free schema whose expansion is enormous: N chained definitions each referencing the next
-/// twice inline to 2^N nodes.
+/// Ceiling on nodes one request's `$ref` resolutions may emit. The `active` stack stops
+/// self-reference but not a cycle-free schema whose expansion is enormous: N chained definitions
+/// each referencing the next twice inline to 2^N nodes.
 pub(super) const GEMINI_SCHEMA_INLINE_MAX_NODES: usize = 100_000;
 
-/// Cumulative allowance for copied string/key bytes and pointer decoding scratch. Node bounds
-/// alone cannot constrain expansion of a large description through many references. Sanitizing
-/// the bounded result only makes a constant-factor copy; JSON escaping adds at most six bytes per
-/// input string byte. Charge before writing, including the pointer decoding scratch.
+/// Cumulative allowance, for all of one request's schemas, for the text the inlining walk writes
+/// (names and strings as escaped, number lexemes, literals, punctuation) and for pointer decoding
+/// scratch. Node bounds alone cannot constrain expansion of a large description or number through
+/// many references. Sanitizing the bounded result only makes a constant-factor copy. Charge before
+/// writing, including the pointer decoding scratch.
 pub(super) const GEMINI_SCHEMA_INLINE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// What an object or an array writes around its contents: its two brackets.
+const BRACKETS: usize = 2;
+
+/// What a member name writes beside its escaped text: two quotes, the colon and a separator.
+const NAME_PUNCTUATION: usize = 4;
+
+/// The two quotes of a string.
+const QUOTES: usize = 2;
+
+/// The separator an array element may need.
+const SEPARATOR: usize = 1;
 
 /// Ceiling on inlined nesting depth, matching the substrate JSON parser's input depth guard. That
 /// guard sees the schema as it arrives; inlining can multiply it, so a few thousand chained shallow
 /// definitions could write text deep enough to overflow the stack on the walks that read it back.
 pub(super) const GEMINI_SCHEMA_INLINE_MAX_DEPTH: usize = 128;
 
-/// One inlining allowance, owned by [`resolve_into`] and threaded through the walk so every branch
-/// draws on the same pool.
+/// One request's inlining allowance, owned by [`SchemaWork`] and threaded through every schema's
+/// walk so every branch of every schema draws on the same pool.
 pub(super) struct GeminiInlineBudget {
     remaining_nodes: usize,
     remaining_bytes: usize,
     depth: usize,
     failed: bool,
+}
+
+impl Default for GeminiInlineBudget {
+    fn default() -> Self {
+        Self::full()
+    }
+}
+
+/// The bytes `text` takes inside a JSON string, its escapes counted as [`put_str`] writes them.
+fn escaped_len(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
 }
 
 impl GeminiInlineBudget {
@@ -612,6 +647,14 @@ impl GeminiInlineBudget {
         }
     }
 
+    /// Start the next schema on what the earlier ones left. A refusal belongs to the schema that
+    /// earned it (an unresolved reference in one tool says nothing about the next); what was spent
+    /// stays spent.
+    fn next_schema(&mut self) {
+        self.depth = 0;
+        self.failed = false;
+    }
+
     fn bytes(&mut self, count: usize) -> bool {
         if self.failed || count > self.remaining_bytes {
             self.failed = true;
@@ -619,6 +662,16 @@ impl GeminiInlineBudget {
         }
         self.remaining_bytes -= count;
         true
+    }
+
+    /// Charge a member name as it is written, with its quotes, colon and separator.
+    fn name(&mut self, name: &str) -> bool {
+        !self.failed && self.bytes(escaped_len(name).saturating_add(NAME_PUNCTUATION))
+    }
+
+    /// Charge a string as it is written, quotes included.
+    fn string(&mut self, text: &str) -> bool {
+        !self.failed && self.bytes(escaped_len(text).saturating_add(QUOTES))
     }
 
     fn node(&mut self) -> bool {
@@ -633,28 +686,57 @@ impl GeminiInlineBudget {
     }
 }
 
-/// A scalar written as the plane spells it: a number's lexeme verbatim, a string re-escaped.
-fn put_scalar<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>) {
-    match value.kind() {
-        Kind::Bool => put_bool(out, value.as_bool().unwrap_or_default()),
-        Kind::Number => {
-            let _ = value.lexeme(|lexeme| out.extend_from_slice(lexeme.as_bytes()));
+/// A scalar written as the plane spells it, its bytes charged first: a number's lexeme verbatim, a
+/// string re-escaped. One the allowance does not cover is written `null`, in text the refusal then
+/// replaces ([`resolve_into`]).
+fn put_scalar<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>, budget: &mut GeminiInlineBudget) {
+    let written = match value.kind() {
+        Kind::Bool => {
+            let flag = value.as_bool().unwrap_or_default();
+            let paid = budget.bytes(if flag { "true".len() } else { "false".len() });
+            if paid {
+                put_bool(out, flag);
+            }
+            paid
         }
-        Kind::String => put_str(out, &value.text().unwrap_or_default()),
-        Kind::Null | Kind::Array | Kind::Object => put_null(out),
+        Kind::Number => value
+            .lexeme(|lexeme| {
+                let paid = budget.bytes(lexeme.len());
+                if paid {
+                    out.extend_from_slice(lexeme.as_bytes());
+                }
+                paid
+            })
+            .unwrap_or_default(),
+        Kind::String => {
+            let text = value.text().unwrap_or_default();
+            let paid = budget.string(&text);
+            if paid {
+                put_str(out, &text);
+            }
+            paid
+        }
+        Kind::Null | Kind::Array | Kind::Object => {
+            budget.bytes(FIELD_NULL.len());
+            false
+        }
+    };
+    if !written {
+        put_null(out);
     }
 }
 
 /// Entry point: inline references against the original document into `out` as canonical text and
 /// remove definition containers. Unsupported, recursive or over-budget expansion is an explicit
 /// unsatisfiable conjunction; Gemini may reject that representation, but it must never receive a
-/// silently weakened schema.
+/// silently weakened schema. `budget` may already be part spent by the request's earlier schemas.
 fn resolve_into<'a, J: Json<'a>>(
     schema: J,
     out: &mut Vec<u8>,
     refs: &mut RefWork,
     budget: &mut GeminiInlineBudget,
 ) {
+    budget.next_schema();
     out.clear();
     refs.merged.clear();
     refs.pointers.clear();
@@ -685,6 +767,8 @@ fn inline<'a, J: Json<'a>>(
 
 /// Copy instance data without interpreting any member as a schema keyword. Each node still
 /// spends the expansion allowance: repeated references must not copy a large literal for free.
+/// A container charges its brackets as it opens; once that or any later charge is refused, nothing
+/// more is written into it.
 fn inline_literal<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>, budget: &mut GeminiInlineBudget) {
     if !budget.node() {
         out.extend_from_slice(b"{}");
@@ -692,9 +776,10 @@ fn inline_literal<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>, budget: &mut Gem
     }
     match value.kind() {
         Kind::Object => {
+            budget.bytes(BRACKETS);
             let mut obj = Obj::open(out);
             value.members(|key, child| {
-                if budget.failed || !budget.bytes(key.len()) {
+                if !budget.name(&key) {
                     return;
                 }
                 if let Some(slot) = obj.key(&key) {
@@ -704,24 +789,17 @@ fn inline_literal<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>, budget: &mut Gem
             obj.close();
         }
         Kind::Array => {
+            budget.bytes(BRACKETS);
             let mut items = Arr::open(out);
             for child in value.elems() {
-                if budget.failed {
+                if !budget.bytes(SEPARATOR) {
                     break;
                 }
                 inline_literal(child, items.item(), budget);
             }
             items.close();
         }
-        Kind::String => {
-            let text = value.text().unwrap_or_default();
-            if budget.bytes(text.len()) {
-                put_str(out, &text);
-            } else {
-                put_null(out);
-            }
-        }
-        Kind::Null | Kind::Bool | Kind::Number => put_scalar(value, out),
+        Kind::Null | Kind::Bool | Kind::Number | Kind::String => put_scalar(value, out, budget),
     }
     budget.depth -= 1;
 }
@@ -740,9 +818,10 @@ fn inline_child<'a, J: Json<'a>>(
                 out.extend_from_slice(b"{}");
                 return;
             }
+            budget.bytes(BRACKETS);
             let mut obj = Obj::open(out);
             value.members(|name, child| {
-                if budget.failed || !budget.bytes(name.len()) {
+                if !budget.name(&name) {
                     return;
                 }
                 if let Some(slot) = obj.key(&name) {
@@ -757,9 +836,10 @@ fn inline_child<'a, J: Json<'a>>(
                 out.extend_from_slice(b"{}");
                 return;
             }
+            budget.bytes(BRACKETS);
             let mut items = Arr::open(out);
             for child in value.elems() {
-                if budget.failed {
+                if !budget.bytes(SEPARATOR) {
                     break;
                 }
                 inline(child, root, items.item(), refs, budget);
@@ -787,10 +867,10 @@ fn inline_within_budget<'a, J: Json<'a>>(
         return;
     }
     let Some(reference) = schema.member("$ref") else {
+        budget.bytes(BRACKETS);
         let mut obj = Obj::open(out);
         schema.members(|key, value| {
-            if budget.failed || matches!(&*key, "$defs" | "definitions") || !budget.bytes(key.len())
-            {
+            if matches!(&*key, "$defs" | "definitions") || !budget.name(&key) {
                 return;
             }
             if let Some(slot) = obj.key(&key) {
@@ -830,12 +910,10 @@ fn inline_within_budget<'a, J: Json<'a>>(
     refs.active.pop();
     refs.pointers.truncate(start);
     let siblings_at = out.len();
+    budget.bytes(BRACKETS);
     let mut obj = Obj::open(out);
     schema.members(|key, value| {
-        if budget.failed
-            || matches!(&*key, "$ref" | "$defs" | "definitions")
-            || !budget.bytes(key.len())
-        {
+        if matches!(&*key, "$ref" | "$defs" | "definitions") || !budget.name(&key) {
             return;
         }
         if let Some(slot) = obj.key(&key) {
@@ -1212,7 +1290,8 @@ fn intersect_member(
     }
 }
 
-/// Write `{"allOf":[left,right]}`, its new key and nodes charged first.
+/// Write `{"allOf":[left,right]}`, its new key and nodes charged first. The operands were charged
+/// when the walk wrote them, and the few bytes of punctuation are bounded by the nodes spent.
 fn gemini_schema_conjunction(
     left: &[u8],
     right: &[u8],
@@ -1309,3 +1388,86 @@ pub(super) fn intersect_gemini_schemas(
 #[cfg(test)]
 #[path = "tests/schema_reference_tests.rs"]
 mod schema_reference_tests;
+
+#[cfg(test)]
+mod inline_budget_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Inline `schema` on `budget`: the text written, before any refusal replaces it.
+    fn walked(schema: &serde_json::Value, budget: &mut GeminiInlineBudget) -> Vec<u8> {
+        let mut out = Vec::new();
+        inline(schema, schema, &mut out, &mut RefWork::default(), budget);
+        out
+    }
+
+    fn with_bytes(remaining_bytes: usize) -> GeminiInlineBudget {
+        GeminiInlineBudget {
+            remaining_bytes,
+            ..GeminiInlineBudget::full()
+        }
+    }
+
+    #[test]
+    fn a_string_is_charged_what_it_writes() {
+        let ascii = (0u8..=0x7f).map(char::from);
+        for character in ascii.chain(['\u{e9}', '\u{1f980}']) {
+            let text = String::from(character);
+            let mut out = Vec::new();
+            put_str(&mut out, &text);
+            assert_eq!(escaped_len(&text) + QUOTES, out.len(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_walk_never_writes_more_than_it_charged() {
+        for schema in [
+            json!({"minimum": 12_345_678, "maximum": 1.5, "default": [null, true, false, -7]}),
+            json!({"default": {"a": [[], {}, [1, 2, 3]], "b\n": "\u{1}\u{1}\u{1}"}}),
+            json!({"anyOf": [{"type": "string"}, true, 7, null], "properties": {"x": {}}}),
+            json!([1, [2, [3]], "x"]),
+            json!({"$defs": {"N": {"enum": [1, 22, 333]}}, "properties": {
+                "a": {"$ref": "#/$defs/N"}, "b": {"$ref": "#/$defs/N", "title": "t"}}}),
+        ] {
+            let mut budget = GeminiInlineBudget::full();
+            let written = walked(&schema, &mut budget).len();
+            let charged = GEMINI_SCHEMA_INLINE_MAX_BYTES - budget.remaining_bytes;
+            assert!(!budget.failed);
+            assert!(written <= charged, "{written} > {charged}: {schema}");
+        }
+    }
+
+    #[test]
+    fn numbers_literals_and_brackets_are_refused_past_the_allowance() {
+        for (schema, needed) in [
+            (json!(123_456_789), 9),
+            (json!(true), 4),
+            (json!(false), 5),
+            (json!(null), 4),
+            (json!({}), 2),
+            (json!([[], []]), 8),
+        ] {
+            let mut exact = with_bytes(needed);
+            walked(&schema, &mut exact);
+            assert!(!exact.failed, "{schema}");
+            assert_eq!(exact.remaining_bytes, 0, "{schema}");
+            let mut short = with_bytes(needed - 1);
+            walked(&schema, &mut short);
+            assert!(short.failed, "{schema}");
+        }
+    }
+
+    #[test]
+    fn a_schema_starts_on_what_the_last_one_left_without_its_refusal() {
+        let mut work = SchemaWork::default();
+        let refused = json!({"$ref": "#/$defs/Missing"});
+        project_gemini_schema(&refused, "typed", "json", &mut work);
+        assert_eq!(work.projected(), GEMINI_SCHEMA_UNSATISFIABLE);
+        let spent = work.budget.remaining_bytes;
+        assert!(spent < GEMINI_SCHEMA_INLINE_MAX_BYTES);
+        let plain = json!({"type": "string"});
+        project_gemini_schema(&plain, "typed", "json", &mut work);
+        assert_eq!(work.projected(), br#"{"type":"STRING"}"#);
+        assert!(work.budget.remaining_bytes < spent);
+    }
+}

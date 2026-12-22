@@ -217,19 +217,21 @@ impl RawJson {
         Canon::from_canonical(&self.0)
     }
 
-    /// Wipe owned canonical JSON bytes in place and clear them (Ruling 2 custody cleanup).
+    /// Wipe the whole allocation of owned canonical JSON (`0..capacity`) and free it, leaving no
+    /// text (Ruling 2 custody cleanup). Static text is left as it is. Dropping the value does the
+    /// same, so a value wiped by hand costs nothing more when it drops.
     pub(crate) fn wipe(&mut self) {
         if let std::borrow::Cow::Owned(bytes) = &mut self.0 {
-            wire::stage::wipe_bytes(bytes.as_mut_slice());
-            bytes.clear();
+            wire::stage::wipe_vec(bytes);
+            *bytes = Vec::new();
         }
     }
 
     /// The text as a `String`, taking over the allocation the IR kept (a static constant is copied);
     /// empty when it is not UTF-8, which canonical text always is.
     #[must_use]
-    pub fn into_text(self) -> String {
-        match self.0 {
+    pub fn into_text(mut self) -> String {
+        match std::mem::take(&mut self.0) {
             std::borrow::Cow::Owned(bytes) => String::from_utf8(bytes).unwrap_or_default(),
             std::borrow::Cow::Borrowed(text) => {
                 core::str::from_utf8(text).unwrap_or_default().to_owned()
@@ -288,6 +290,13 @@ impl RawJson {
     }
 }
 
+/// Tool arguments, schemas and extra members leave no copy in a freed allocation.
+impl Drop for RawJson {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 /// A kept value is known by its canonical text: a registry keyed by the value looks it up by the
 /// bytes (the order and equality are the bytes', as derived).
 impl std::borrow::Borrow<[u8]> for RawJson {
@@ -322,6 +331,129 @@ pub(crate) fn decode_wire_str(s: crate::codec::wire::Str<'_>) -> String {
     s.decode_into(&mut out);
     out
 }
+
+/// Whether one container lies whole in `span`: every bracket closed by its own kind, every string
+/// closed and holding no raw control byte. Iterative, so any nesting is read.
+fn balanced(span: &[u8]) -> bool {
+    let mut open: Vec<u8> = Vec::new();
+    let (mut in_string, mut escaped) = (false, false);
+    for &byte in span {
+        if in_string {
+            if byte < 0x20 {
+                return false;
+            }
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => open.push(b'}'),
+            b'[' => open.push(b']'),
+            b'}' | b']' if open.last() == Some(&byte) => {
+                open.pop();
+            }
+            b'}' | b']' => return false,
+            _ => {}
+        }
+    }
+    open.is_empty() && !in_string
+}
+
+/// `doc` with every container nested past `keep` levels written as `null`, so a report beside
+/// content nested past the readers' bound can still be read. The text cut out is checked for
+/// structure only ([`balanced`]); what is left is for the caller's reader to check. `None` when
+/// nothing nests that deep, or when the document or a cut container does not balance. One pass, no
+/// recursion; the caller wipes the text.
+#[cold]
+#[inline(never)]
+pub(crate) fn prune_past_depth(doc: &str, keep: usize) -> Option<String> {
+    let mut out = String::new();
+    let whole = prune_into(doc, keep, &mut out).is_some();
+    if whole && !out.is_empty() {
+        return Some(out);
+    }
+    wire::stage::wipe_string(&mut out);
+    None
+}
+
+/// The pass of [`prune_past_depth`]: `out` stays empty when nothing was cut, and is a part to be
+/// wiped on `None`.
+fn prune_into(doc: &str, keep: usize, out: &mut String) -> Option<()> {
+    let bytes = doc.as_bytes();
+    let (mut depth, mut cut, mut copied) = (0usize, 0usize, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
+    for (at, &byte) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                if depth == keep {
+                    cut = at;
+                }
+                depth += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == keep {
+                    let end = at + 1;
+                    if !balanced(bytes.get(cut..end)?) {
+                        return None;
+                    }
+                    if out.capacity() == 0 {
+                        // `null` is at most twice the container it stands for: the text never
+                        // regrows, so no copy of it is freed unwiped.
+                        out.reserve(doc.len().saturating_mul(2));
+                    }
+                    out.push_str(doc.get(copied..cut)?);
+                    out.push_str("null");
+                    copied = end;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || in_string {
+        return None;
+    }
+    if copied > 0 {
+        out.push_str(doc.get(copied..)?);
+    }
+    Some(())
+}
+
+/// Whether one value nested past [`MAX_JSON_DEPTH`] is well formed, as far as a value only read
+/// past needs to be: JSON down to the bound, balanced below it. `false` for a value that does not
+/// nest that deep (the parser has already judged it).
+#[cold]
+#[inline(never)]
+pub(crate) fn deep_value_reads(span: &[u8]) -> bool {
+    let Some(mut pruned) = std::str::from_utf8(span)
+        .ok()
+        .and_then(|text| prune_past_depth(text, MAX_JSON_DEPTH))
+    else {
+        return false;
+    };
+    let reads =
+        busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(pruned.as_bytes()).is_ok();
+    wire::stage::wipe_string(&mut pruned);
+    reads
+}
+
 /// Sanitized one-line parse-error description for operator logs, never the raw library `Display`,
 /// which (with sonic-rs) embeds a fragment of the offending bytes that may hold secrets/PII. "<n>
 /// bytes" suffices to correlate. Rendered straight into the log line, so it allocates nothing.
@@ -570,5 +702,73 @@ impl<'a> SpillStack<'a> {
     #[inline]
     pub(crate) fn truncate(&mut self, len: usize) {
         self.sets.truncate(len);
+    }
+}
+
+#[cfg(test)]
+mod deep_value_tests {
+    use super::{deep_value_reads, prune_past_depth, RawJson, MAX_JSON_DEPTH};
+
+    fn nested(depth: usize, inside: &str) -> String {
+        format!("{}{inside}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    #[test]
+    fn containers_past_the_kept_depth_become_null_and_the_rest_is_verbatim() {
+        let doc = r#"{"a":[1,[2],{"b":"]}\""}],"c":"\u00e9 é","d":[[]]}"#;
+        assert_eq!(
+            prune_past_depth(doc, 2).as_deref(),
+            Some(r#"{"a":[1,null,null],"c":"\u00e9 é","d":[null]}"#)
+        );
+        assert_eq!(prune_past_depth(doc, 3), None, "nothing nests past three");
+        assert_eq!(prune_past_depth("[]", 0).as_deref(), Some("null"));
+    }
+
+    #[test]
+    fn a_document_or_cut_container_that_does_not_balance_is_not_pruned() {
+        for doc in [
+            r#"{"a":[[}]}"#,
+            r#"{"a":[[1]"#,
+            r#"{"a":[["x]]}"#,
+            r#"{"a":[[1]]}}"#,
+            "{\"a\":[[\"\n\"]]}",
+        ] {
+            assert_eq!(prune_past_depth(doc, 2), None, "{doc}");
+        }
+    }
+
+    #[test]
+    fn a_deep_value_reads_at_any_nesting_when_it_balances() {
+        for depth in [MAX_JSON_DEPTH + 1, 150, 100_000] {
+            assert!(deep_value_reads(nested(depth, "1").as_bytes()), "{depth}");
+        }
+        for depth in [1, MAX_JSON_DEPTH] {
+            let within = nested(depth, "bad");
+            assert!(!deep_value_reads(within.as_bytes()), "the parser judges it");
+        }
+        assert!(!deep_value_reads(nested(150, "\"").as_bytes()));
+        assert!(!deep_value_reads(nested(150, "{]").as_bytes()));
+        let trailing = format!("[bad,{}]", nested(150, ""));
+        assert!(!deep_value_reads(trailing.as_bytes()), "not JSON above it");
+        let mut invalid = nested(150, "").into_bytes();
+        invalid.push(0xff);
+        assert!(!deep_value_reads(&invalid), "not UTF-8");
+    }
+
+    #[test]
+    fn a_wiped_value_holds_nothing_and_a_moved_out_text_is_whole() {
+        let mut raw = RawJson::string("tool argument");
+        raw.wipe();
+        assert!(raw.0.is_empty());
+        raw.wipe();
+        let mut constant = RawJson::null();
+        constant.wipe();
+        assert!(constant.is_null(), "static text is not owned");
+
+        let kept = RawJson::string("tool argument");
+        let copy = kept.clone();
+        drop(kept);
+        assert_eq!(copy.into_text(), r#""tool argument""#);
+        assert_eq!(RawJson::empty_object().into_text(), "{}");
     }
 }

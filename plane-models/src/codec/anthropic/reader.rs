@@ -144,17 +144,18 @@ impl ProtocolReader for AnthropicReader {
         &self,
         frame: crate::codec::proto_codec::StreamFrame<'_>,
     ) -> Option<ReportedStreamUsage> {
-        let event_type = frame.event();
-        let data = frame.tree();
-        let (usage, at_start) = match event_type {
-            EVT_MESSAGE_START => (data.get(keys::MESSAGE)?.get(keys::USAGE)?, true),
-            EVT_MESSAGE_DELTA => (data.get(keys::USAGE)?, false),
+        // Asked of every frame that reported nothing, content deltas included: the event decides
+        // before the body is read, and only the usage member itself becomes a tree.
+        let raw = frame.raw();
+        let (usage, at_start) = match frame.event() {
+            EVT_MESSAGE_START => (raw.member(keys::MESSAGE)?.member(keys::USAGE)?, true),
+            EVT_MESSAGE_DELTA => (raw.member(keys::USAGE)?, false),
             _ => return None,
         };
         if !usage.is_object() {
             return None;
         }
-        let usage = read_anthropic_usage(Some(usage)).ok()?;
+        let usage = read_anthropic_usage(Some(&legacy::tree(usage))).ok()?;
         Some(if at_start {
             ReportedStreamUsage::Start(usage)
         } else {
@@ -177,7 +178,7 @@ impl ProtocolReader for AnthropicReader {
         _host: &dyn crate::codec::cells::CodecHost,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        self.read_answer(crate::codec::proto_codec::whole_answer_tree(answer.tree()))
+        self.read_answer(answer.raw())
     }
 
     /// SR5 ASK-1: the answer read where it lies (`proto_codec::answer_document`), by the same

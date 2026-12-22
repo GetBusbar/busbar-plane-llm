@@ -485,6 +485,90 @@ impl IrHandle for ChatReqHandle {
 /// The refusal a request that does not encode carries.
 const REQUEST_ENCODING_FAILED: &str = "request encoding failed";
 
+/// The Responses request member no `Response` echoes: the prompt, which can be megabytes.
+const RESPONSES_INPUT: &str = "input";
+/// The caller streams' prompt member.
+const MESSAGES: &str = "messages";
+
+/// What the answer's writer reads of the caller's request, by the caller's dialect, read where the
+/// request lies:
+///   - OpenAI Chat: whether a stream synthesized from a whole answer ends with a usage chunk
+///     (`stream_options.include_usage`), in the shape [`super::proto_stream`] reads it; `None` when
+///     the caller did not ask;
+///   - Anthropic, Gemini, Bedrock and Cohere: nothing, no writer of theirs reads the request;
+///   - Responses: every member but the prompt (a `Response` echoes its settings);
+///   - the caller streams (`ag-ui`, `ui-message-stream`) and any dialect not named here: every
+///     member, the prompt cut to its last message (the one a continued message takes its id from).
+fn request_echo_of(ingress_protocol: &str, request: crate::codec::wire::Raw<'_>) -> Option<Value> {
+    use super::registry;
+    match ingress_protocol {
+        registry::PROTO_OPENAI => request
+            .at(&["stream_options", "include_usage"])
+            .and_then(crate::codec::wire::Raw::as_bool)
+            .filter(|asked| *asked)
+            .map(|asked| serde_json::json!({"stream_options": {"include_usage": asked}})),
+        registry::PROTO_ANTHROPIC
+        | registry::PROTO_GEMINI
+        | registry::PROTO_BEDROCK
+        | registry::PROTO_COHERE => None,
+        registry::PROTO_RESPONSES => echo_members(request, |name, value| {
+            if name == RESPONSES_INPUT {
+                None
+            } else {
+                echo_value(value)
+            }
+        }),
+        _ => echo_members(request, |name, value| {
+            if name == MESSAGES {
+                let last = value.elems().last().and_then(echo_value)?;
+                Some(Value::Array(vec![last]))
+            } else {
+                echo_value(value)
+            }
+        }),
+    }
+}
+
+/// The members of the object `request` that `keep` gives a value, the last of a repeated name
+/// standing. `None` when the request is not an object.
+fn echo_members<'a>(
+    request: crate::codec::wire::Raw<'a>,
+    keep: impl Fn(&str, crate::codec::wire::Raw<'a>) -> Option<Value>,
+) -> Option<Value> {
+    use crate::codec::wire::Json as _;
+
+    let mut members = serde_json::Map::new();
+    let read = request.members(|name, value| {
+        if let Some(value) = keep(&name, value) {
+            if let Some(repeated) = members.insert(name.into_owned(), value) {
+                crate::codec::ir::ir_json::wipe_json_value(repeated);
+            }
+        }
+    });
+    read.then_some(Value::Object(members))
+}
+
+/// One member's own tree, read as the request's tree read it.
+fn echo_value(value: crate::codec::wire::Raw<'_>) -> Option<Value> {
+    crate::codec::json::legacy::parse::<Value>(value.bytes()).ok()
+}
+
+impl ChatRespHandle {
+    /// Wipe the caller's request members kept for the answer's writer.
+    fn wipe_request_echo(&mut self) {
+        if let Some(echo) = self.0.request_echo.take() {
+            crate::codec::ir::ir_json::wipe_json_value(echo);
+        }
+    }
+}
+
+/// The caller's request members leave no copy behind the answer they were kept for.
+impl Drop for ChatRespHandle {
+    fn drop(&mut self) {
+        self.wipe_request_echo();
+    }
+}
+
 impl IrHandle for ChatRespHandle {
     fn billing(&self) -> Option<Billing> {
         chat_usage(&self.0)
@@ -500,12 +584,15 @@ impl IrHandle for ChatRespHandle {
         Ok(())
     }
 
+    /// Keep only what `ingress_protocol`'s writer reads of the caller's request
+    /// (`request_echo_of`). The request's own bridge tree is never built or copied for it.
     fn apply_request_echo_doc(
         &mut self,
-        _ingress_protocol: &str,
+        ingress_protocol: &str,
         request: crate::codec::proto_codec::Doc<'_>,
     ) {
-        self.0.request_echo = request.tree().cloned();
+        self.wipe_request_echo();
+        self.0.request_echo = request_echo_of(ingress_protocol, request.raw());
     }
     /// Fill-only: names `model` (the name the caller sent, on a cross-protocol answer) when the far
     /// end's answer named none or an empty one. A model the far end reports is never overwritten.
@@ -716,6 +803,7 @@ pub(crate) type Inspection = (
 /// whole answer parsed into the shared tree and handed to the dialect's tree reader (which, for a
 /// reader that reads documents, writes it back to bytes). Production passes `false`; `true` is the
 /// reference the differential fuzz (`fuzzing::usage_dom`) and its seeded test compare against.
+#[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn inspect_response_usage_with(
     dom: bool,
     host: &dyn crate::codec::cells::CodecHost,
