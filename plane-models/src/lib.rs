@@ -288,3 +288,23 @@ mod regression_bulletproof_w2_path_model;
 #[cfg(test)]
 #[path = "tests/bulletproof_w2_reply_rss_lane.rs"]
 mod regression_bulletproof_w2_reply_rss_lane;
+
+#[cfg(test)]
+#[path = "tests/fix1_llm_l1_gem_bed_coh.rs"]
+mod regression_fix1_llm_l1_gem_bed_coh;
+
+#[cfg(test)]
+#[path = "tests/fix1_llm_l2_openai_ui.rs"]
+mod regression_fix1_llm_l2_openai_ui;
+
+#[cfg(test)]
+#[path = "tests/fix1_llm_l3_ir_registry.rs"]
+mod regression_fix1_llm_l3_ir_registry;
+
+#[cfg(test)]
+#[path = "tests/fix1_llm_l4_exchange_plane_sdk.rs"]
+mod regression_fix1_llm_l4_exchange_plane_sdk;
+
+#[cfg(test)]
+#[path = "tests/fix1_llm_l6_scripts_cfg.rs"]
+mod regression_fix1_llm_l6_scripts_cfg;
