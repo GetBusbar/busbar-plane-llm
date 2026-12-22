@@ -397,7 +397,7 @@ pub fn answer_document(body: &[u8]) -> Option<crate::codec::wire::Raw<'_>> {
 /// reader still hands to a shared tree reader is [`AnswerValue::tree`]: the member itself in a
 /// tree; read from the member's own span for a span (the same parser over the same bytes, so the
 /// same subtree), never the whole answer.
-pub trait AnswerValue<'a>: crate::codec::wire::Json<'a> {
+pub trait AnswerValue<'a>: crate::codec::ir::JsonBridge<'a> {
     /// The value as the plane's tree.
     fn tree(self) -> std::borrow::Cow<'a, crate::codec::json::Value>;
 }

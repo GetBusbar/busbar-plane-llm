@@ -114,19 +114,22 @@ impl ProtocolReader for AnthropicReader {
         &self,
         doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        let wire = doc.tree().ok_or_else(ir_parse_error)?;
-        self.request_from(wire)
+        self.request_from_raw(doc.raw())
     }
 
     fn read_request_body(
         &self,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrRequest, crate::codec::proto_codec::BodyRefused> {
-        use crate::codec::proto_codec::{read_request_tree, request_tree, BodyRefused};
-        let Some(exact) = request_tree(body) else {
+        use crate::codec::proto_codec::{read_request_tree, BodyRefused};
+        if busbar_plugin_sdk::json::exceeds_max_depth(body, 127) {
+            return read_request_tree(self, body);
+        }
+        let Some((start, end)) = crate::codec::wire::scan::valid_span(body) else {
             return read_request_tree(self, body);
         };
-        self.request_from(&exact).map_err(BodyRefused::Ir)
+        self.request_from_raw(Raw::new(&body[start..end]))
+            .map_err(BodyRefused::Ir)
     }
 
     fn recover_response_usage_doc(
@@ -525,12 +528,13 @@ impl AnthropicReader {
         }
         let mut content: Vec<crate::codec::ir::IrBlock> = Vec::new();
         let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
+        let mut scratch = crate::codec::wire::Scratch::default();
         for block_val in content_val.elems() {
-            let block_val = block_val.tree();
-            if !super::RESPONSE_BLOCKS.iter().all(|g| g.models(&*block_val)) {
+            if !super::RESPONSE_BLOCKS.iter().all(|g| g.models(block_val)) {
                 continue;
             }
-            let (block, origin) = read_block_with_origin(&block_val, OriginSite::Response)?;
+            let (block, origin) =
+                read_block_with_origin_in(block_val, OriginSite::Response, &mut scratch)?;
             content.push(block);
             block_origins.response.push(origin);
         }
@@ -599,36 +603,53 @@ fn contains_lowered(hay: &str, needle: &str) -> bool {
 mod block_origin_tests;
 
 impl AnthropicReader {
-    /// The request read from the plane's tree of the caller's document (`body`) and the serde tree of the
-    /// same document (`wire`) the shared carry helpers still take.
-    fn request_from(&self, body: &Value) -> Result<crate::codec::ir::IrRequest, IrError> {
-        let obj = body;
-        let wire_obj = body.as_object().ok_or_else(ir_parse_error)?;
+    /// Zero-DOM Anthropic `/v1/messages` request reader over checked wire bytes (`Raw`).
+    fn request_from_raw(&self, doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
+        use crate::codec::wire::{Json as _, Kind};
+        if !doc.is_object() {
+            return Err(ir_parse_error());
+        }
+        let mut scratch = crate::codec::wire::Scratch::default();
+        let [sentinel_val, system_val, messages_val, tools_val, max_tokens_val, tool_choice_val, metadata_val, thinking_val, output_config_val, output_format_legacy, stream_val] =
+            doc.pick([
+                ANTHROPIC_UNMODELED_BLOCKS_SENTINEL,
+                keys::SYSTEM,
+                keys::MESSAGES,
+                keys::TOOLS,
+                keys::MAX_TOKENS,
+                keys::TOOL_CHOICE,
+                keys::METADATA,
+                keys::THINKING,
+                keys::OUTPUT_CONFIG,
+                keys::OUTPUT_FORMAT,
+                keys::STREAM,
+            ]);
 
-        if obj.get(ANTHROPIC_UNMODELED_BLOCKS_SENTINEL).is_some() {
+        if sentinel_val.is_some() {
             return Err(ir_parse_error());
         }
 
         let mut extra = crate::codec::ir::IrRequest::default().extra;
         let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
         let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
-
         let mut system_turns_folded: usize = 0;
-
         let mut system_folds: Vec<crate::codec::ir::IrSystemFold> = Vec::new();
 
-        if let Some(system_val) = obj.get(keys::SYSTEM) {
-            if system_val.is_str() {
-                let text = system_val.as_str().unwrap_or("").to_string();
+        if let Some(system_val) = system_val {
+            if let Some(text) = system_val.str() {
                 system_blocks.push(crate::codec::ir::IrBlock::Text {
-                    text,
+                    text: text.decode(),
                     cache_control: None,
                     citations: Vec::new(),
                     refusal: false,
                 });
                 block_origins.system.push(string_origin(OriginSite::System));
-            } else if let Some(arr) = system_val.as_array() {
-                let (blocks, origins) = read_blocks_with_origins(arr, OriginSite::System)?;
+            } else if system_val.is_array() {
+                let (blocks, origins) = read_blocks_with_origins_in(
+                    system_val.elems(),
+                    OriginSite::System,
+                    &mut scratch,
+                )?;
                 system_blocks.extend(blocks);
                 block_origins.system.extend(origins);
             } else {
@@ -637,12 +658,13 @@ impl AnthropicReader {
         }
 
         let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
-
         let mut unmodeled_blocks: Vec<Value> = Vec::new();
-        if let Some(messages_val) = obj.get(keys::MESSAGES) {
-            let messages_arr = messages_val.as_array().ok_or_else(ir_parse_error)?;
-            for msg_val in messages_arr {
-                let (msg, origins) = read_message_with_origins(msg_val)?;
+        if let Some(messages_val) = messages_val {
+            if !messages_val.is_array() {
+                return Err(ir_parse_error());
+            }
+            for msg_val in messages_val.elems() {
+                let (msg, origins) = read_message_with_origins(msg_val, &mut scratch)?;
                 if msg.role == crate::codec::ir::IrRole::System {
                     system_turns_folded += 1;
                     let blocks_before = system_blocks.len();
@@ -670,22 +692,22 @@ impl AnthropicReader {
         }
 
         let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
-
         let mut hosted_tools: Vec<crate::codec::ir::IrHostedTool> = Vec::new();
-        if let Some(tools_val) = obj.get(keys::TOOLS) {
-            let tools_arr = tools_val.as_array().ok_or_else(ir_parse_error)?;
-            for tool_val in tools_arr {
+        if let Some(tools_val) = tools_val {
+            if !tools_val.is_array() {
+                return Err(ir_parse_error());
+            }
+            for tool_val in tools_val.elems() {
                 super::slots::validate_hosted_tool(tool_val)?;
                 match read_hosted_tool(tool_val) {
                     Some(hosted) => hosted_tools.push(hosted),
-                    None => tools.push(read_tool(tool_val)?),
+                    None => tools.push(read_tool_in(tool_val, &mut scratch)?),
                 }
             }
         }
 
         // An explicit zero prewarms the prompt cache without generating a response.
-        let max_tokens = obj
-            .get(keys::MAX_TOKENS)
+        let max_tokens = max_tokens_val
             .filter(|value| !value.is_null())
             .map(|value| {
                 value
@@ -695,48 +717,37 @@ impl AnthropicReader {
             })
             .transpose()?;
 
-        let tool_choice = read_anthropic_tool_choice(obj.get(keys::TOOL_CHOICE));
-        if obj
-            .get(keys::TOOL_CHOICE)
-            .is_some_and(|value| !value.is_null())
-            && tool_choice.is_none()
-        {
+        let tool_choice = read_anthropic_tool_choice(tool_choice_val);
+        if tool_choice_val.is_some_and(|value| !value.is_null()) && tool_choice.is_none() {
             return Err(ir_parse_error());
         }
 
-        let parallel_tool_calls = obj
-            .get(keys::TOOL_CHOICE)
-            .and_then(|tc| tc.get(super::DISABLE_PARALLEL_TOOL_USE))
-            .and_then(|v| v.as_bool())
+        let disable_parallel =
+            tool_choice_val.and_then(|tc| tc.member(super::DISABLE_PARALLEL_TOOL_USE));
+        let parallel_tool_calls = disable_parallel
+            .and_then(Raw::as_bool)
             .map(|disabled| !disabled);
-        if obj
-            .get(keys::TOOL_CHOICE)
-            .and_then(|tc| tc.get(super::DISABLE_PARALLEL_TOOL_USE))
-            .is_some_and(|value| !value.is_null() && !value.is_boolean())
-        {
+        if disable_parallel.is_some_and(|value| !matches!(value.kind(), Kind::Null | Kind::Bool)) {
             return Err(ir_parse_error());
         }
 
-        let user = obj
-            .get(keys::METADATA)
-            .and_then(|m| m.get(super::USER_ID))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let user = metadata_val
+            .and_then(|m| m.member(super::USER_ID))
+            .and_then(Raw::str)
+            .map(Str::decode);
 
-        let thinking_type = obj
-            .get(keys::THINKING)
-            .and_then(|t| t.get(keys::TYPE))
-            .and_then(|v| v.as_str());
-        let effort = obj
-            .get(keys::OUTPUT_CONFIG)
-            .and_then(|c| c.get(keys::EFFORT))
-            .and_then(|v| v.as_str())
+        let thinking_type = thinking_val
+            .and_then(|t| t.member(keys::TYPE))
+            .and_then(Json::text);
+        let effort = output_config_val
+            .and_then(|c| c.member(keys::EFFORT))
+            .and_then(Json::text)
+            .as_deref()
             .and_then(read_anthropic_effort_word);
-        let reasoning = match thinking_type {
-            Some(keys::ENABLED) => obj
-                .get(keys::THINKING)
-                .and_then(|t| t.get(keys::BUDGET_TOKENS))
-                .and_then(|v| v.as_u64())
+        let reasoning = match thinking_type.as_deref() {
+            Some(keys::ENABLED) => thinking_val
+                .and_then(|t| t.member(keys::BUDGET_TOKENS))
+                .and_then(Raw::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
                 .map(crate::codec::ir::IrReasoningAsk::Budget),
             Some(THINKING_TYPE_ADAPTIVE) => Some(
@@ -751,24 +762,21 @@ impl AnthropicReader {
         let reasoning_is_budget =
             matches!(reasoning, Some(crate::codec::ir::IrReasoningAsk::Budget(_)));
 
-        let output_format_legacy = obj.get(keys::OUTPUT_FORMAT);
-        let response_format = obj
-            .get(keys::OUTPUT_CONFIG)
-            .and_then(|c| c.get(keys::FORMAT))
+        let response_format = output_config_val
+            .and_then(|c| c.member(keys::FORMAT))
             .or(output_format_legacy)
-            .and_then(read_anthropic_output_format);
-        let stream = obj
-            .get(keys::STREAM)
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if obj
-            .get(keys::STREAM)
-            .is_some_and(|value| !value.is_null() && !value.is_boolean())
-        {
+            .and_then(|v| read_anthropic_output_format(v, &mut scratch));
+        let stream = stream_val.and_then(Raw::as_bool).unwrap_or(false);
+        if stream_val.is_some_and(|value| !matches!(value.kind(), Kind::Null | Kind::Bool)) {
             return Err(ir_parse_error());
         }
 
-        crate::codec::carry::keep_unmodelled(super::map::REQUEST, wire_obj, &mut extra);
+        crate::codec::carry::keep_unmodelled_doc(
+            super::map::REQUEST,
+            doc,
+            &mut scratch,
+            &mut extra,
+        );
 
         if reasoning_is_budget {
             extra.remove(keys::THINKING);
@@ -796,7 +804,7 @@ impl AnthropicReader {
             hosted_tools,
             ..Default::default()
         };
-        crate::codec::carry::read_fields(super::map::REQUEST, wire_obj, &mut ir);
+        crate::codec::carry::read_fields_doc(super::map::REQUEST, doc, &mut ir);
         Ok(ir)
     }
 }

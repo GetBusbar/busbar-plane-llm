@@ -3,17 +3,15 @@
 
 //! The Anthropic spelling of the typed request slots: hosted (server) tools, service tier and the slots Anthropic cannot carry.
 
-use super::Value;
 use crate::codec::keys;
-use busbar_plugin_sdk::json::JsonValueTrait;
+use crate::codec::wire::{Json, Kind};
 
 /// Validate the policy fields this reader promotes, before any optional projection can erase them.
-pub(super) fn validate_hosted_tool(tool: &Value) -> Result<(), super::IrError> {
-    if !tool.is_object() {
+pub(super) fn validate_hosted_tool<'a, J: Json<'a>>(tool: J) -> Result<(), super::IrError> {
+    if tool.kind() != Kind::Object {
         return Ok(());
     }
-    let obj = tool;
-    let Some(kind) = obj.get(keys::TYPE).and_then(|v| v.as_str()) else {
+    let Some(kind) = tool.member(keys::TYPE).and_then(Json::text) else {
         return Ok(());
     };
     if !kind.starts_with(HOSTED_TYPE_PREFIX_WEB_SEARCH)
@@ -21,17 +19,16 @@ pub(super) fn validate_hosted_tool(tool: &Value) -> Result<(), super::IrError> {
     {
         return Ok(());
     }
-    if obj.get(super::MAX_USES).is_some_and(|value| {
-        !value.is_null() && value.as_u64().and_then(|n| u32::try_from(n).ok()).is_none()
+    if tool.member(super::MAX_USES).is_some_and(|value| {
+        value.kind() != Kind::Null && value.as_u64().and_then(|n| u32::try_from(n).ok()).is_none()
     }) {
         return Err(super::ir_parse_error());
     }
     for key in [keys::ALLOWED_DOMAINS, super::BLOCKED_DOMAINS] {
-        if obj.get(key).is_some_and(|value| {
-            !value.is_null()
-                && !value
-                    .as_array()
-                    .is_some_and(|items| items.iter().all(|item| item.is_str()))
+        if tool.member(key).is_some_and(|value| {
+            value.kind() != Kind::Null
+                && (value.kind() != Kind::Array
+                    || !value.elems().all(|item| item.kind() == Kind::String))
         }) {
             return Err(super::ir_parse_error());
         }
@@ -45,30 +42,32 @@ pub(super) const HOSTED_TYPE_PREFIX_WEB_SEARCH: &str = "web_search_";
 pub(super) const HOSTED_TYPE_PREFIX_WEB_FETCH: &str = "web_fetch_";
 pub(super) const HOSTED_TYPE_PREFIX_CODE_EXECUTION: &str = "code_execution_";
 
-/// An Anthropic server tool of a KIND the IR models → [`crate::codec::ir::IrHostedTool`] (IR-11, ANT-13).
-pub(super) fn read_hosted_tool(tool_val: &Value) -> Option<crate::codec::ir::IrHostedTool> {
-    let obj = tool_val.is_object().then_some(tool_val)?;
-    let ty = obj.get(keys::TYPE)?.as_str()?;
+/// An Anthropic server tool of a KIND the IR models -> [`crate::codec::ir::IrHostedTool`] (IR-11, ANT-13).
+pub(super) fn read_hosted_tool<'a, J: Json<'a>>(
+    tool_val: J,
+) -> Option<crate::codec::ir::IrHostedTool> {
+    if tool_val.kind() != Kind::Object {
+        return None;
+    }
+    let ty = tool_val.member(keys::TYPE)?.text()?;
     let max_uses = || {
-        obj.get(super::MAX_USES)
-            .and_then(|v| v.as_u64())
+        tool_val
+            .member(super::MAX_USES)
+            .and_then(Json::as_u64)
             .and_then(|v| u32::try_from(v).ok())
     };
     let domains = |k: &str| -> Vec<String> {
-        obj.get(k)
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|d| d.as_str().map(String::from))
-                    .collect()
-            })
+        tool_val
+            .member(k)
+            .filter(|v| v.kind() == Kind::Array)
+            .map(|a| a.elems().filter_map(Json::string).collect())
             .unwrap_or_default()
     };
     if ty.starts_with(HOSTED_TYPE_PREFIX_WEB_SEARCH) {
-        let user_location = obj
-            .get(keys::USER_LOCATION)
-            .and_then(Value::as_object)
-            .map(crate::codec::ir::IrUserLocation::read_members);
+        let user_location = tool_val
+            .member(keys::USER_LOCATION)
+            .filter(|v| v.kind() == Kind::Object)
+            .map(crate::codec::ir::IrUserLocation::read_json);
         Some(crate::codec::ir::IrHostedTool::WebSearch(
             crate::codec::ir::IrWebSearch {
                 max_uses: max_uses(),

@@ -498,24 +498,33 @@ const STASH_INSERT: &str = "insert";
 
 /// Scan a message's raw `content` array (before `read_blocks` parses it) for blocks the IR does
 /// not hold whole, pushing `{"m","i","block"}` entries (`i` is the raw index).
-fn stash_unmodeled_blocks(msg_val: &Value, m: usize, sink: &mut Vec<Value>) {
-    let Some(content_arr) = msg_val.get(keys::CONTENT).and_then(|c| c.as_array()) else {
+fn stash_unmodeled_blocks<'a, J: crate::codec::proto_codec::AnswerValue<'a>>(
+    msg_val: J,
+    m: usize,
+    sink: &mut Vec<Value>,
+) {
+    use crate::codec::wire::{Json as _, Kind};
+    let Some(content_arr) = msg_val
+        .member(keys::CONTENT)
+        .filter(|c| c.kind() == Kind::Array)
+    else {
         return;
     };
-    for (i, block_val) in content_arr.iter().enumerate() {
-        let block_type = block_val
-            .get(keys::TYPE)
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+    for (i, block_val) in content_arr.elems().enumerate() {
+        let block_type_cow = block_val.member(keys::TYPE).and_then(Json::text);
+        let block_type = block_type_cow.as_deref().unwrap_or("");
 
         let document_needs_stash = block_type == BLOCK_TYPE_DOCUMENT
-            && (block_val.get(keys::CONTEXT).is_some() || block_val.get(keys::CITATIONS).is_some());
+            && (block_val.member(keys::CONTEXT).is_some()
+                || block_val.member(keys::CITATIONS).is_some());
         if !is_read_into_ir(block_val) {
             sink.push(json!({
-                (keys::M): m, (keys::I): i, (keys::BLOCK): block_val, (STASH_INSERT): true
+                (keys::M): m, (keys::I): i, (keys::BLOCK): block_val.tree().into_owned(), (STASH_INSERT): true
             }));
         } else if !is_modeled_anthropic_block_type(block_type) || document_needs_stash {
-            sink.push(json!({ (keys::M): m, (keys::I): i, (keys::BLOCK): block_val }));
+            sink.push(
+                json!({ (keys::M): m, (keys::I): i, (keys::BLOCK): block_val.tree().into_owned() }),
+            );
         }
     }
 }
@@ -696,43 +705,45 @@ fn warn_hosted_record_dropped() {
 /// Parse `cache_control` (`{"type":"ephemeral"}`) into the IR's `CacheControl`. Shared by every
 /// site that can carry a breakpoint (text/system blocks, tool definitions, tool_use/tool_result)
 /// so none is silently dropped.
-fn read_cache_control(
-    val: Option<&Value>,
+fn read_cache_control<'a, J: crate::codec::wire::Json<'a>>(
+    val: Option<J>,
 ) -> Result<Option<crate::codec::ir::CacheControl>, IrError> {
+    use crate::codec::wire::{Json, Kind};
     let Some(cc_val) = val else { return Ok(None) };
-    if cc_val.is_null() {
+    if cc_val.kind() == Kind::Null {
         return Ok(None);
     }
-    if !cc_val.is_object() {
+    if cc_val.kind() != Kind::Object {
         return Err(ir_parse_error());
     }
-    match cc_val.get(keys::TYPE).and_then(|t| t.as_str()) {
+    match cc_val.member(keys::TYPE).and_then(Json::text).as_deref() {
         Some(CACHE_KIND_EPHEMERAL) => Ok(Some(crate::codec::ir::CacheControl {
             kind: crate::codec::ir::CacheKind::Ephemeral,
             ttl: cc_val
-                .get(TTL)
-                .and_then(|ttl| ttl.as_str())
+                .member(TTL)
+                .and_then(Json::text)
+                .as_deref()
                 .and_then(crate::codec::ir::CacheTtl::from_wire),
         })),
-        None => Err(ir_parse_error()),
-        Some(_) => Err(ir_parse_error()),
+        None | Some(_) => Err(ir_parse_error()),
     }
 }
 
 /// Normalize `tool_choice` (`{"type":"auto"|"any"|"tool"|"none","name"?}`) into the IR union:
-fn read_anthropic_tool_choice(val: Option<&Value>) -> Option<crate::codec::ir::IrToolChoice> {
-    let obj = val.filter(|v| v.is_object())?;
-    match obj.get(keys::TYPE).and_then(|t| t.as_str())? {
+fn read_anthropic_tool_choice<'a, J: crate::codec::wire::Json<'a>>(
+    val: Option<J>,
+) -> Option<crate::codec::ir::IrToolChoice> {
+    use crate::codec::wire::{Json, Kind};
+    let obj = val.filter(|v| v.kind() == Kind::Object)?;
+    match obj.member(keys::TYPE).and_then(Json::text)?.as_ref() {
         keys::AUTO => Some(crate::codec::ir::IrToolChoice::Auto),
         keys::NONE_WORD => Some(crate::codec::ir::IrToolChoice::None),
         keys::ANY => Some(crate::codec::ir::IrToolChoice::Required),
         keys::TOOL => obj
-            .get(keys::NAME)
-            .and_then(|n| n.as_str())
+            .member(keys::NAME)
+            .and_then(Json::string)
             .filter(|name| !name.is_empty())
-            .map(|name| crate::codec::ir::IrToolChoice::Tool {
-                name: name.to_string(),
-            }),
+            .map(|name| crate::codec::ir::IrToolChoice::Tool { name }),
         _ => None,
     }
 }
@@ -875,12 +886,28 @@ fn read_anthropic_effort_word(word: &str) -> Option<crate::codec::ir::IrReasonin
 /// `output_config.format` (or the deprecated `output_format`) to the typed IR directive. Only the
 /// `json_schema` form with an object schema is one; anything else yields `None` (the key still
 /// rides `extra` same-protocol).
-fn read_anthropic_output_format(v: &Value) -> Option<crate::codec::ir::IrResponseFormat> {
-    if v.get(keys::TYPE).and_then(|t| t.as_str()) != Some(OUTPUT_FORMAT_JSON_SCHEMA) {
+fn read_anthropic_output_format<'a, J: crate::codec::ir::JsonBridge<'a>>(
+    v: J,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> Option<crate::codec::ir::IrResponseFormat> {
+    use crate::codec::wire::{Json as _, Kind};
+    if !v
+        .member(keys::TYPE)
+        .is_some_and(|t| t.text_is(OUTPUT_FORMAT_JSON_SCHEMA))
+    {
         return None;
     }
-    let schema = v.get(keys::SCHEMA).filter(|s| s.is_object())?.clone();
-    Some(crate::codec::ir::IrResponseFormat::bare(true, Some(schema)))
+    let schema = v
+        .member(keys::SCHEMA)
+        .filter(|s| s.kind() == Kind::Object)?
+        .capture_json(scratch)?;
+    Some(crate::codec::ir::IrResponseFormat {
+        json: true,
+        schema: Some(crate::codec::ir::IrJson::from(schema)),
+        name: None,
+        strict: None,
+        description: None,
+    })
 }
 
 /// Close every object schema (`additionalProperties: false`) in place. Anthropic rejects a
