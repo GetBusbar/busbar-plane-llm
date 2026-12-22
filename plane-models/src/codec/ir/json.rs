@@ -88,6 +88,7 @@ pub fn write_into<T: serde::Serialize + ?Sized>(out: &mut Vec<u8>, value: &T) {
 ///
 /// # Errors
 /// As [`to_vec`].
+#[cfg(test)]
 pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, Error> {
     busbar_plugin_sdk::json::to_string(value)
 }
@@ -101,27 +102,6 @@ pub fn object(entries: &mut [(&str, Value)]) -> Value {
         map.put(*key, std::mem::replace(value, Value::Null));
     }
     Value::from(map)
-}
-
-/// An empty JSON object value.
-#[must_use]
-pub fn empty_object() -> Value {
-    Value::Object(Map::new())
-}
-
-/// An empty JSON array value.
-#[must_use]
-pub fn empty_array() -> Value {
-    Value::Array(Vec::new())
-}
-
-/// Unwrap a JSON object into its owned member map.
-#[must_use]
-pub fn into_object(value: Value) -> Option<Map> {
-    match value {
-        Value::Object(map) => Some(map),
-        _ => None,
-    }
 }
 
 /// Ergonomic map insertion accepting borrowed keys and convertible values without repeating
