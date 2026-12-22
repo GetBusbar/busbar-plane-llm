@@ -926,7 +926,7 @@ fn read_responses_tool_choice_raw(
 fn read_responses_tool_choice_directive_raw(
     val: crate::codec::wire::Raw<'_>,
 ) -> Option<crate::codec::ir::IrToolChoice> {
-    use crate::codec::wire::{Json as _, Raw, Str};
+    use crate::codec::wire::{Json, Raw, Str};
     if let Some(s) = val.text() {
         return match s.as_ref() {
             keys::AUTO => Some(crate::codec::ir::IrToolChoice::Auto),
@@ -1107,7 +1107,7 @@ fn responses_block_with_origin_raw(
     block_val: crate::codec::wire::Raw<'_>,
     site: origin::PartSite,
 ) -> Result<(crate::codec::ir::IrBlock, crate::codec::ir::IrBlockOrigin), IrError> {
-    use crate::codec::wire::{Json as _, Raw, Str};
+    use crate::codec::wire::{Json, Raw, Str};
     if !block_val.is_object() {
         return Err(ir_parse_error());
     }
@@ -1405,7 +1405,7 @@ const STREAM_REROOT: crate::codec::drops::Reroot = crate::codec::drops::Reroot {
 fn responses_input_image_block_raw(
     item: crate::codec::wire::Raw<'_>,
 ) -> Option<crate::codec::ir::IrBlock> {
-    use crate::codec::wire::Json as _;
+    use crate::codec::wire::Json;
     let detail = slots::read_image_detail(item);
     let [url_val, file_id_val] = item.pick([keys::IMAGE_URL, keys::FILE_ID]);
     if let Some(url) = url_val.and_then(Json::text).filter(|u| !u.is_empty()) {
@@ -1535,7 +1535,7 @@ fn read_text_format_raw(
     text_val: Option<crate::codec::wire::Raw<'_>>,
     scratch: &mut crate::codec::wire::Scratch,
 ) -> Option<crate::codec::ir::IrResponseFormat> {
-    use crate::codec::wire::Json as _;
+    use crate::codec::wire::Json;
     let format = text_val.and_then(|t| t.member(keys::FORMAT))?;
     if !format.is_object() {
         return None;

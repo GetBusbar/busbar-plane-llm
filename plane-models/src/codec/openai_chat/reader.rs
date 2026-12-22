@@ -210,7 +210,7 @@ impl ProtocolReader for OpenAiReader {
         state: &mut crate::codec::ir::StreamDecodeState,
         out: &mut Vec<IrStreamEvent>,
     ) {
-        use crate::codec::wire::Json as _;
+        use crate::codec::wire::Json;
         let data = frame.raw();
         if !data.is_object() {
             return refuse_tool_stream(state, "OpenAI stream frame must be an object", out);
@@ -1088,7 +1088,7 @@ fn read_legacy_tool(
     function: Raw<'_>,
     out: &mut Vec<IrStreamEvent>,
 ) -> Result<(), &'static str> {
-    use crate::codec::wire::Json as _;
+    use crate::codec::wire::Json;
     let [name_val, args_val] = function.pick([keys::NAME, keys::ARGUMENTS]);
     if state.chat_stream_tools.len() < MAX_OPEN_TOOLS
         && !state.open_tools.contains(&LEGACY_FUNCTION_CALL_KEY)
@@ -1241,7 +1241,7 @@ mod native_origin_tests;
 /// allocation on the common path.
 fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
     use crate::codec::json::legacy;
-    use crate::codec::wire::Json as _;
+    use crate::codec::wire::Json;
     if !doc.is_object() {
         return Err(ir_parse_error());
     }

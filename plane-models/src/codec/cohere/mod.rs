@@ -1035,7 +1035,7 @@ fn read_cohere_response_format_raw(
     v: crate::codec::wire::Raw<'_>,
     scratch: &mut crate::codec::wire::Scratch,
 ) -> Option<crate::codec::ir::IrResponseFormat> {
-    use crate::codec::wire::Json as _;
+    use crate::codec::wire::Json;
     if !v.is_object() {
         return None;
     }
@@ -1083,7 +1083,7 @@ fn write_cohere_response_format_into(rf: &crate::codec::ir::IrResponseFormat, ou
 fn read_cohere_reasoning_raw(
     v: Option<crate::codec::wire::Raw<'_>>,
 ) -> Option<crate::codec::ir::IrReasoningAsk> {
-    use crate::codec::wire::Json as _;
+    use crate::codec::wire::Json;
     let t = v.filter(|v| v.is_object())?;
     let [ty_val, budget_val] = t.pick([keys::TYPE, TOKEN_BUDGET]);
     match ty_val.and_then(Json::text).as_deref() {
@@ -1128,7 +1128,7 @@ fn read_cohere_document_raw(
     doc: crate::codec::wire::Raw<'_>,
     scratch: &mut crate::codec::wire::Scratch,
 ) -> crate::codec::ir::IrBlock {
-    use crate::codec::wire::Json as _;
+    use crate::codec::wire::Json;
     let text_document = |text: &str, name: Option<&str>| crate::codec::ir::IrBlock::Media {
         kind: crate::codec::ir::IrMediaKind::Document,
         source: crate::codec::ir::IrImageSource::Base64 {
@@ -1495,7 +1495,7 @@ fn cohere_close_text_slot(
 fn cohere_thinking_part_raw(
     content: crate::codec::wire::Raw<'_>,
 ) -> Option<std::borrow::Cow<'_, str>> {
-    use crate::codec::wire::Json as _;
+    use crate::codec::wire::Json;
     if !content.is_object() {
         return None;
     }

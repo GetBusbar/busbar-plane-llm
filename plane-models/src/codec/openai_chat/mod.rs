@@ -781,7 +781,7 @@ fn read_openai_response_format_raw(
     v: crate::codec::wire::Raw<'_>,
     scratch: &mut crate::codec::wire::Scratch,
 ) -> Option<crate::codec::ir::IrResponseFormat> {
-    use crate::codec::wire::Json as _;
+    use crate::codec::wire::Json;
     if !v.is_object() {
         return None;
     }
@@ -1110,7 +1110,7 @@ fn read_openai_block<'a, J: crate::codec::wire::Json<'a>>(
                 None => {
                     let file_id = file_obj.member(keys::FILE_ID).and_then(Json::text);
                     let value = crate::codec::json::RawJson::written(|out| {
-                        let mut obj = crate::codec::wire::Obj::new(out);
+                        let mut obj = crate::codec::wire::Obj::open(out);
                         obj.str(keys::FILE_ID, file_id.as_deref().unwrap_or(""));
                         obj.close();
                     });
@@ -1160,7 +1160,7 @@ fn read_openai_tool_raw(
     tool_val: crate::codec::wire::Raw<'_>,
     scratch: &mut crate::codec::wire::Scratch,
 ) -> Result<crate::codec::ir::IrTool, IrError> {
-    use crate::codec::wire::{Raw, Str};
+    use crate::codec::wire::Raw;
     if !tool_val.is_object() {
         return Err(ir_parse_error());
     }

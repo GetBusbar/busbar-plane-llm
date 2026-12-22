@@ -127,7 +127,7 @@ impl ProtocolReader for CohereReader {
         state: &mut crate::codec::ir::StreamDecodeState,
         out: &mut Vec<IrStreamEvent>,
     ) {
-        use crate::codec::wire::Json as _;
+        use crate::codec::wire::Json;
         let raw = frame.raw();
         if !raw.is_object() {
             return;
@@ -941,7 +941,7 @@ fn cohere_frame_limit_error() -> IrStreamEvent {
 impl CohereReader {
     /// Zero-DOM Cohere v2 `/chat` request reader over checked wire bytes (`Raw`).
     fn request_from_raw(&self, doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
-        use crate::codec::wire::Json as _;
+        use crate::codec::wire::Json;
         if !doc.is_object() {
             return Err(ir_parse_error());
         }

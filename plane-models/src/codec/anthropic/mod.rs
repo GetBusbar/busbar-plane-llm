@@ -503,7 +503,7 @@ fn stash_unmodeled_blocks<'a, J: crate::codec::proto_codec::AnswerValue<'a>>(
     m: usize,
     sink: &mut Vec<Value>,
 ) {
-    use crate::codec::wire::{Json as _, Kind};
+    use crate::codec::wire::{Json, Kind};
     let Some(content_arr) = msg_val
         .member(keys::CONTENT)
         .filter(|c| c.kind() == Kind::Array)
@@ -890,7 +890,7 @@ fn read_anthropic_output_format<'a, J: crate::codec::ir::JsonBridge<'a>>(
     v: J,
     scratch: &mut crate::codec::wire::Scratch,
 ) -> Option<crate::codec::ir::IrResponseFormat> {
-    use crate::codec::wire::{Json as _, Kind};
+    use crate::codec::wire::Kind;
     if !v
         .member(keys::TYPE)
         .is_some_and(|t| t.text_is(OUTPUT_FORMAT_JSON_SCHEMA))

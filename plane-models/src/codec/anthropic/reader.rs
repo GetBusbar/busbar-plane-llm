@@ -217,7 +217,7 @@ impl AnthropicReader {
         state: &mut crate::codec::ir::StreamDecodeState,
         out: &mut Vec<IrStreamEvent>,
     ) {
-        use crate::codec::wire::Json as _;
+        use crate::codec::wire::Json;
         let event_type = frame.event();
         let raw = frame.raw();
         if matches!(
@@ -605,7 +605,7 @@ mod block_origin_tests;
 impl AnthropicReader {
     /// Zero-DOM Anthropic `/v1/messages` request reader over checked wire bytes (`Raw`).
     fn request_from_raw(&self, doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
-        use crate::codec::wire::{Json as _, Kind};
+        use crate::codec::wire::{Json, Kind};
         if !doc.is_object() {
             return Err(ir_parse_error());
         }

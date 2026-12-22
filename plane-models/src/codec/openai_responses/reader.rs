@@ -383,7 +383,7 @@ impl ProtocolReader for ResponsesReader {
 impl ResponsesReader {
     /// Zero-DOM OpenAI Responses `/v1/responses` request reader over checked wire bytes (`Raw`).
     fn request_from_raw(&self, doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
-        use crate::codec::wire::{Json as _, Kind};
+        use crate::codec::wire::{Json, Kind};
         if !doc.is_object() {
             return Err(ir_parse_error());
         }
@@ -934,7 +934,7 @@ impl ResponsesReader {
         state: &mut crate::codec::ir::StreamDecodeState,
         out: &mut Vec<IrStreamEvent>,
     ) {
-        use crate::codec::wire::Json as _;
+        use crate::codec::wire::Json;
         if !raw.is_object() {
             return;
         }
