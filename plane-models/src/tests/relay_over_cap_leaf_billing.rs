@@ -375,7 +375,7 @@ fn delivered_noted(
     chunk: usize,
 ) -> (End, crate::codec_diagnostics::DiagnosticEvents) {
     let (events, subscriber) = crate::codec_diagnostics::warnings();
-    let end = tracing::dispatcher::with_default(&subscriber, || {
+    let end = crate::codec_diagnostics::with_default(&subscriber, || {
         delivered(protocol, operation, body, cap, chunk)
     });
     (end, events)
@@ -414,7 +414,7 @@ fn cut_after_body(
         OpVerb::IMAGE,
     );
     let (events, subscriber) = crate::codec_diagnostics::warnings();
-    let cut = tracing::dispatcher::with_default(&subscriber, || {
+    let cut = crate::codec_diagnostics::with_default(&subscriber, || {
         let _ = relay.feed(&common::TestHost, body);
         relay.cut(&common::TestHost, true)
     });

@@ -41,14 +41,12 @@ impl ProtocolReader for CohereReader {
         (!token.is_empty()).then(|| read_cohere_stop_reason(token))
     }
 
-    // Stage B: native (the answer's bridge tree).
     fn recover_response_usage_doc(
         &self,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let body = legacy::to_contract(answer.tree())?;
         Some(
-            read_cohere_usage(Some(body.get(keys::USAGE)?))
+            read_cohere_usage(Some(answer.tree().get(keys::USAGE)?))
                 .ok()?
                 .to_token_usage(),
         )
@@ -58,9 +56,10 @@ impl ProtocolReader for CohereReader {
         &self,
         tail: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let v = legacy::to_contract(&legacy::tree(
-            super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?,
-        ))?;
+        let v = legacy::tree(super::super::usage_tail::isolate_tail_usage_object(
+            tail,
+            b"\"usage\"",
+        )?);
 
         Some(read_cohere_usage(Some(&v)).ok()?.to_token_usage())
     }
@@ -99,32 +98,28 @@ impl ProtocolReader for CohereReader {
         crate::codec::dialect_classify::cohere(status, body)
     }
 
-    // Stage B: native (the document's shared tree, read once and kept).
     fn read_request_doc(
         &self,
         doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        let wire = doc.tree().ok_or_else(ir_parse_error)?;
-        // The caller's document read through the plane's tree; `wire` itself goes to the shared
-        // carry helpers that still take the serde tree (a bridge at that boundary, #13 F4 deletes it).
-        let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
-        self.request_from(&body, wire)
+        self.request_from_raw(doc.raw())
     }
 
     fn read_request_body(
         &self,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrRequest, crate::codec::proto_codec::BodyRefused> {
-        use crate::codec::proto_codec::{read_request_tree, request_trees, BodyRefused};
-        // Every number keeps the caller's lexeme: the plane's tree is read from the bytes, not from
-        // the serde tree (whose scanner rewrites `1e2` as `1e+2` and `-0` as `0`).
-        let Some((exact, wire)) = request_trees(body) else {
+        use crate::codec::proto_codec::{read_request_tree, BodyRefused};
+        if busbar_plugin_sdk::json::exceeds_max_depth(body, 127) {
+            return read_request_tree(self, body);
+        }
+        let Some((start, end)) = crate::codec::wire::scan::valid_span(body) else {
             return read_request_tree(self, body);
         };
-        self.request_from(&exact, &wire).map_err(BodyRefused::Ir)
+        self.request_from_raw(Raw::new(&body[start..end]))
+            .map_err(BodyRefused::Ir)
     }
 
-    // Stage B: native (the frame's bridge tree).
     fn read_response_frame_events(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -132,217 +127,198 @@ impl ProtocolReader for CohereReader {
         state: &mut crate::codec::ir::StreamDecodeState,
         out: &mut Vec<IrStreamEvent>,
     ) {
-        let Some(data) = legacy::to_contract(frame.tree()) else {
-            return;
-        };
-        let data = &data;
-        if data.as_str() == Some(crate::codec::dialect::SSE_DONE_SENTINEL) || !data.is_object() {
+        use crate::codec::wire::Json;
+        let raw = frame.raw();
+        if !raw.is_object() {
             return;
         }
-
-        let event_type_val = data.get(keys::TYPE).and_then(|t| t.as_str()).unwrap_or("");
-        match event_type_val {
+        let Some(event_type_cow) = raw.member(keys::TYPE).and_then(Json::text) else {
+            return;
+        };
+        match event_type_cow.as_ref() {
             ET_MESSAGE_START => {
                 if !state.started {
                     state.started = true;
-
-                    let id = data
-                        .get(keys::ID)
-                        .and_then(|v| v.as_str())
+                    let [id_val, model_val] = raw.pick([keys::ID, keys::MODEL]);
+                    let id = id_val
+                        .and_then(Raw::str)
                         .filter(|s| !s.is_empty())
-                        .map(String::from);
+                        .map(Str::decode);
+                    let model = model_val
+                        .and_then(Raw::str)
+                        .filter(|s| !s.is_empty())
+                        .map(Str::decode);
                     out.push(IrStreamEvent::MessageStart {
                         role: crate::codec::ir::IrRole::Assistant,
                         usage: None,
                         id,
                         created: None,
-
-                        model: data
-                            .get(keys::MODEL)
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(String::from),
+                        model,
                     });
                 }
             }
 
-            ET_CONTENT_START
-                if data
-                    .get(keys::DELTA)
-                    .and_then(|d| d.get(keys::MESSAGE))
-                    .and_then(|m| m.get(keys::CONTENT))
-                    .and_then(|c| c.get(keys::TYPE))
-                    .and_then(|t| t.as_str())
-                    == Some(keys::THINKING) =>
-            {
-                if cohere_open_thinking_index(state).is_none() {
-                    cohere_close_text_slot(state, out);
-                    if let Some(index) =
-                        cohere_open_thinking_block(state, out, &SOURCE_STREAM_THINKING_START)
-                    {
-                        if let Some(text) = data
-                            .get(keys::DELTA)
-                            .and_then(|d| d.get(keys::MESSAGE))
-                            .and_then(|m| m.get(keys::CONTENT))
-                            .and_then(cohere_thinking_part)
-                            .filter(|s| !s.is_empty())
+            ET_CONTENT_START => {
+                let [delta_val, index_val] = raw.pick([keys::DELTA, keys::INDEX]);
+                let content = delta_val
+                    .and_then(|d| d.member(keys::MESSAGE))
+                    .and_then(|m| m.member(keys::CONTENT));
+                let is_thinking = content
+                    .and_then(|c| c.member(keys::TYPE))
+                    .and_then(Raw::str)
+                    .is_some_and(|t| t.is(keys::THINKING));
+                if is_thinking {
+                    if cohere_open_thinking_index(state).is_none() {
+                        cohere_close_text_slot(state, out);
+                        if let Some(index) =
+                            cohere_open_thinking_block(state, out, &SOURCE_STREAM_THINKING_START)
+                        {
+                            if let Some(text) = content
+                                .and_then(cohere_thinking_part_raw)
+                                .filter(|s| !s.is_empty())
+                            {
+                                out.push(IrStreamEvent::BlockDelta {
+                                    index,
+                                    delta: crate::codec::ir::IrDelta::ThinkingDelta(
+                                        text.into_owned(),
+                                    ),
+                                });
+                            }
+                        } else {
+                            out.push(cohere_frame_limit_error());
+                        }
+                    }
+                } else {
+                    if state.text_block_closed {
+                        let seen = state
+                            .tool_ir_index
+                            .range(TEXT_FRAME_BASE..THINKING_FRAME_BASE)
+                            .count();
+                        let Some(index) =
+                            cohere_assign_tool_ir_index(state, TEXT_FRAME_BASE + seen)
+                        else {
+                            out.push(cohere_frame_limit_error());
+                            return;
+                        };
+                        state.text_index = Some(index);
+                        state.text_block_closed = false;
+                    }
+                    cohere_close_thinking_block(state, out);
+
+                    if !state.text_block_open {
+                        state.text_block_open = true;
+                        state.cohere_citations.content_index = index_val
+                            .and_then(Raw::as_i64)
+                            .and_then(|index| usize::try_from(index).ok());
+                        state.cohere_citations.block_start = state.cohere_citations.answer_chars;
+                        let ti = cohere_text_ir_index(state);
+                        state.block_origins.insert(
+                            ti,
+                            crate::codec::ir::IrBlockOrigin::at(&SOURCE_STREAM_TEXT_START),
+                        );
+                        out.push(IrStreamEvent::BlockStart {
+                            index: ti,
+                            block: crate::codec::ir::IrBlockMeta::Text,
+                            refusal: false,
+                        });
+                        if let Some(text) = content
+                            .filter(|c| {
+                                c.member(keys::TYPE)
+                                    .and_then(Raw::str)
+                                    .is_none_or(|kind| kind.is(keys::TEXT))
+                            })
+                            .and_then(|c| c.member(keys::TEXT))
+                            .and_then(Raw::str)
+                            .filter(|text| !text.is_empty())
                         {
                             out.push(IrStreamEvent::BlockDelta {
-                                index,
-                                delta: crate::codec::ir::IrDelta::ThinkingDelta(text.to_string()),
+                                index: ti,
+                                delta: crate::codec::ir::IrDelta::TextDelta(text.decode()),
                             });
                         }
-                    } else {
-                        out.push(cohere_frame_limit_error());
                     }
                 }
             }
 
-            ET_CONTENT_DELTA
-                if let Some(text) = data
-                    .get(keys::DELTA)
-                    .and_then(|d| d.get(keys::MESSAGE))
-                    .and_then(|m| m.get(keys::CONTENT))
-                    .and_then(cohere_thinking_part) =>
-            {
-                let index = match cohere_open_thinking_index(state) {
-                    Some(index) => Some(index),
-                    None => {
-                        cohere_close_text_slot(state, out);
-                        cohere_open_thinking_block(state, out, &SOURCE_STREAM_THINKING_DELTA)
-                    }
-                };
-                let Some(index) = index else {
-                    out.push(cohere_frame_limit_error());
-                    return;
-                };
-                if !text.is_empty() {
-                    out.push(IrStreamEvent::BlockDelta {
-                        index,
-                        delta: crate::codec::ir::IrDelta::ThinkingDelta(text.to_string()),
-                    });
-                }
-            }
-            ET_CONTENT_START => {
-                if state.text_block_closed {
-                    let seen = state
-                        .tool_ir_index
-                        .range(TEXT_FRAME_BASE..THINKING_FRAME_BASE)
-                        .count();
-                    let Some(index) = cohere_assign_tool_ir_index(state, TEXT_FRAME_BASE + seen)
-                    else {
+            ET_CONTENT_DELTA => {
+                let [delta_val, index_val, logprobs_val] =
+                    raw.pick([keys::DELTA, keys::INDEX, keys::LOGPROBS]);
+                let content_obj = delta_val
+                    .and_then(|d| d.member(keys::MESSAGE))
+                    .and_then(|m| m.member(keys::CONTENT));
+                if let Some(text) = content_obj.and_then(cohere_thinking_part_raw) {
+                    let index = match cohere_open_thinking_index(state) {
+                        Some(index) => Some(index),
+                        None => {
+                            cohere_close_text_slot(state, out);
+                            cohere_open_thinking_block(state, out, &SOURCE_STREAM_THINKING_DELTA)
+                        }
+                    };
+                    let Some(index) = index else {
                         out.push(cohere_frame_limit_error());
                         return;
                     };
-                    state.text_index = Some(index);
-                    state.text_block_closed = false;
-                }
-                cohere_close_thinking_block(state, out);
-
-                if !state.text_block_open {
-                    state.text_block_open = true;
-                    state.cohere_citations.content_index = data
-                        .get(keys::INDEX)
-                        .and_then(|index| index.as_i64())
-                        .and_then(|index| usize::try_from(index).ok());
-                    state.cohere_citations.block_start = state.cohere_citations.answer_chars;
-                    let ti = cohere_text_ir_index(state);
-                    state.block_origins.insert(
-                        ti,
-                        crate::codec::ir::IrBlockOrigin::at(&SOURCE_STREAM_TEXT_START),
-                    );
-                    out.push(IrStreamEvent::BlockStart {
-                        index: ti,
-                        block: crate::codec::ir::IrBlockMeta::Text,
-                        refusal: false,
-                    });
-                    if let Some(text) = data
-                        .get(keys::DELTA)
-                        .and_then(|delta| delta.get(keys::MESSAGE))
-                        .and_then(|message| message.get(keys::CONTENT))
-                        .filter(|content| {
-                            content
-                                .get(keys::TYPE)
-                                .and_then(|kind| kind.as_str())
-                                .is_none_or(|kind| kind == keys::TEXT)
-                        })
-                        .and_then(|content| content.get(keys::TEXT))
-                        .and_then(|text| text.as_str())
-                        .filter(|text| !text.is_empty())
-                    {
+                    if !text.is_empty() {
                         out.push(IrStreamEvent::BlockDelta {
-                            index: ti,
-                            delta: crate::codec::ir::IrDelta::TextDelta(text.to_owned()),
+                            index,
+                            delta: crate::codec::ir::IrDelta::ThinkingDelta(text.into_owned()),
                         });
                     }
-                }
-            }
-            ET_CONTENT_DELTA if !state.text_block_closed => {
-                cohere_close_thinking_block(state, out);
+                } else if !state.text_block_closed {
+                    cohere_close_thinking_block(state, out);
 
-                let text_idx = cohere_text_ir_index(state);
-                if !state.text_block_open {
-                    state.text_block_open = true;
-                    state.cohere_citations.content_index = data
-                        .get(keys::INDEX)
-                        .and_then(|index| index.as_i64())
-                        .and_then(|index| usize::try_from(index).ok());
-                    state.cohere_citations.block_start = state.cohere_citations.answer_chars;
-                    state.block_origins.insert(
-                        text_idx,
-                        crate::codec::ir::IrBlockOrigin::at(&SOURCE_STREAM_TEXT_DELTA),
-                    );
-                    out.push(IrStreamEvent::BlockStart {
-                        index: text_idx,
-                        block: crate::codec::ir::IrBlockMeta::Text,
-                        refusal: false,
-                    });
-                }
+                    let text_idx = cohere_text_ir_index(state);
+                    if !state.text_block_open {
+                        state.text_block_open = true;
+                        state.cohere_citations.content_index = index_val
+                            .and_then(Raw::as_i64)
+                            .and_then(|index| usize::try_from(index).ok());
+                        state.cohere_citations.block_start = state.cohere_citations.answer_chars;
+                        state.block_origins.insert(
+                            text_idx,
+                            crate::codec::ir::IrBlockOrigin::at(&SOURCE_STREAM_TEXT_DELTA),
+                        );
+                        out.push(IrStreamEvent::BlockStart {
+                            index: text_idx,
+                            block: crate::codec::ir::IrBlockMeta::Text,
+                            refusal: false,
+                        });
+                    }
 
-                if let Some(delta_obj) = data.get(keys::DELTA) {
-                    if let Some(content_obj) = delta_obj
-                        .get(keys::MESSAGE)
-                        .and_then(|m| m.get(keys::CONTENT))
-                    {
-                        if let Some(text) = content_obj.as_str() {
+                    if let Some(content_obj) = content_obj {
+                        if let Some(text) = content_obj.str() {
                             if !text.is_empty() {
                                 out.push(IrStreamEvent::BlockDelta {
                                     index: text_idx,
-                                    delta: crate::codec::ir::IrDelta::TextDelta(text.to_string()),
+                                    delta: crate::codec::ir::IrDelta::TextDelta(text.decode()),
                                 });
                             }
-                        } else if let Some(block_obj) =
-                            content_obj.is_object().then_some(content_obj)
-                        {
-                            let ty = block_obj.get(keys::TYPE).and_then(|t| t.as_str());
-                            if ty.is_none() || ty == Some(keys::TEXT) {
-                                if let Some(text) =
-                                    block_obj.get(keys::TEXT).and_then(|t| t.as_str())
-                                {
+                        } else if content_obj.is_object() {
+                            let [ty_val, text_val] = content_obj.pick([keys::TYPE, keys::TEXT]);
+                            let ty = ty_val.and_then(Raw::str);
+                            if ty.is_none_or(|t| t.is(keys::TEXT)) {
+                                if let Some(text) = text_val.and_then(Raw::str) {
                                     if !text.is_empty() {
                                         out.push(IrStreamEvent::BlockDelta {
                                             index: text_idx,
                                             delta: crate::codec::ir::IrDelta::TextDelta(
-                                                text.to_string(),
+                                                text.decode(),
                                             ),
                                         });
                                     }
                                 }
                             }
-                        } else if let Some(content_arr) = content_obj.as_array() {
-                            for block_val in content_arr {
-                                if let Some(block_obj) = block_val.is_object().then_some(block_val)
-                                {
-                                    if block_obj.get(keys::TYPE).and_then(|t| t.as_str())
-                                        == Some(keys::TEXT)
-                                    {
-                                        if let Some(text) =
-                                            block_obj.get(keys::TEXT).and_then(|t| t.as_str())
-                                        {
+                        } else if content_obj.is_array() {
+                            for block_val in content_obj.elems() {
+                                if block_val.is_object() {
+                                    let [ty_val, text_val] =
+                                        block_val.pick([keys::TYPE, keys::TEXT]);
+                                    if ty_val.and_then(Raw::str).is_some_and(|t| t.is(keys::TEXT)) {
+                                        if let Some(text) = text_val.and_then(Raw::str) {
                                             out.push(IrStreamEvent::BlockDelta {
                                                 index: text_idx,
                                                 delta: crate::codec::ir::IrDelta::TextDelta(
-                                                    text.to_string(),
+                                                    text.decode(),
                                                 ),
                                             });
                                         }
@@ -351,13 +327,19 @@ impl ProtocolReader for CohereReader {
                             }
                         }
                     }
-                }
 
-                if let Some(lp) = data.get(keys::LOGPROBS).and_then(read_cohere_logprob) {
-                    out.push(IrStreamEvent::BlockDelta {
-                        index: text_idx,
-                        delta: crate::codec::ir::IrDelta::LogprobsDelta(vec![lp]),
-                    });
+                    if logprobs_val.is_some_and(|v| !v.is_null()) {
+                        if let Some(lp) = frame
+                            .tree()
+                            .get(keys::LOGPROBS)
+                            .and_then(read_cohere_logprob)
+                        {
+                            out.push(IrStreamEvent::BlockDelta {
+                                index: text_idx,
+                                delta: crate::codec::ir::IrDelta::LogprobsDelta(vec![lp]),
+                            });
+                        }
+                    }
                 }
             }
 
@@ -377,19 +359,20 @@ impl ProtocolReader for CohereReader {
                         refusal: false,
                     });
                 }
-                if let Some(text) = data
-                    .get(keys::DELTA)
-                    .and_then(|d| d.get(keys::MESSAGE))
-                    .and_then(|m| m.get(TOOL_PLAN))
-                    .and_then(|p| p.as_str())
+                if let Some(text) = raw
+                    .member(keys::DELTA)
+                    .and_then(|d| d.member(keys::MESSAGE))
+                    .and_then(|m| m.member(TOOL_PLAN))
+                    .and_then(Raw::str)
                     .filter(|s| !s.is_empty())
                 {
                     out.push(IrStreamEvent::BlockDelta {
                         index: plan_idx,
-                        delta: crate::codec::ir::IrDelta::ThinkingDelta(text.to_string()),
+                        delta: crate::codec::ir::IrDelta::ThinkingDelta(text.decode()),
                     });
                 }
             }
+
             ET_CONTENT_END => {
                 if cohere_open_thinking_index(state).is_some() {
                     cohere_close_thinking_block(state, out);
@@ -397,7 +380,9 @@ impl ProtocolReader for CohereReader {
                     cohere_close_text_slot(state, out);
                 }
             }
+
             ET_MESSAGE_END => {
+                let data = frame.tree();
                 cohere_close_thinking_block(state, out);
                 cohere_close_text_slot(state, out);
                 let raw_finish_reason = data
@@ -434,7 +419,6 @@ impl ProtocolReader for CohereReader {
 
                 out.push(IrStreamEvent::MessageDelta {
                     stop_reason,
-
                     stop_sequence: None,
                     usage,
                     stop_detail: None,
@@ -443,10 +427,9 @@ impl ProtocolReader for CohereReader {
             }
 
             ET_TOOL_CALL_START => {
-                let frame_idx = match cohere_frame_index(data) {
+                let frame_idx = match cohere_frame_index_raw(raw) {
                     Ok(index) => index,
                     Err(error) => {
-                        // The refusal alone: the frame's events read before it are discarded.
                         out.clear();
                         out.push(IrStreamEvent::Error(error));
                         return;
@@ -454,21 +437,20 @@ impl ProtocolReader for CohereReader {
                 };
                 cohere_close_thinking_block(state, out);
                 cohere_close_text_slot(state, out);
-                let tc = data
-                    .get(keys::DELTA)
-                    .and_then(|d| d.get(keys::MESSAGE))
-                    .and_then(|m| m.get(keys::TOOL_CALLS));
-                let id = tc
-                    .and_then(|t| t.get(keys::ID))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let name = tc
-                    .and_then(|t| t.get(keys::FUNCTION))
-                    .and_then(|f| f.get(keys::NAME))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let tc = raw
+                    .member(keys::DELTA)
+                    .and_then(|d| d.member(keys::MESSAGE))
+                    .and_then(|m| m.member(keys::TOOL_CALLS));
+                let [id_val, func_val] =
+                    tc.map_or([None, None], |t| t.pick([keys::ID, keys::FUNCTION]));
+                let id = id_val
+                    .and_then(Raw::str)
+                    .map_or_else(String::new, Str::decode);
+                let [name_val, args_val] =
+                    func_val.map_or([None, None], |f| f.pick([keys::NAME, keys::ARGUMENTS]));
+                let name = name_val
+                    .and_then(Raw::str)
+                    .map_or_else(String::new, Str::decode);
 
                 if let Some(ir_idx) = cohere_assign_tool_ir_index(state, frame_idx) {
                     state.block_origins.insert(
@@ -481,46 +463,43 @@ impl ProtocolReader for CohereReader {
                         refusal: false,
                     });
 
-                    if let Some(args) = tc
-                        .and_then(|t| t.get(keys::FUNCTION))
-                        .and_then(|f| f.get(keys::ARGUMENTS))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
+                    if let Some(args) = args_val.and_then(Raw::str).filter(|s| !s.is_empty()) {
                         out.push(IrStreamEvent::BlockDelta {
                             index: ir_idx,
-                            delta: crate::codec::ir::IrDelta::InputJsonDelta(args.to_string()),
+                            delta: crate::codec::ir::IrDelta::InputJsonDelta(args.decode()),
                         });
                     }
                 } else if !state.tool_ir_index.contains_key(&frame_idx) {
                     out.push(cohere_frame_limit_error());
                 }
             }
+
             ET_TOOL_CALL_DELTA => {
-                let frame_idx = match cohere_frame_index(data) {
+                let frame_idx = match cohere_frame_index_raw(raw) {
                     Ok(index) => index,
                     Err(error) => return cohere_refuse_frame(out, error),
                 };
 
                 if let Some(ir_idx) = state.tool_ir_index.get(&frame_idx).copied() {
-                    if let Some(args) = data
-                        .get(keys::DELTA)
-                        .and_then(|d| d.get(keys::MESSAGE))
-                        .and_then(|m| m.get(keys::TOOL_CALLS))
-                        .and_then(|t| t.get(keys::FUNCTION))
-                        .and_then(|f| f.get(keys::ARGUMENTS))
-                        .and_then(|v| v.as_str())
+                    if let Some(args) = raw
+                        .member(keys::DELTA)
+                        .and_then(|d| d.member(keys::MESSAGE))
+                        .and_then(|m| m.member(keys::TOOL_CALLS))
+                        .and_then(|t| t.member(keys::FUNCTION))
+                        .and_then(|f| f.member(keys::ARGUMENTS))
+                        .and_then(Raw::str)
                         .filter(|s| !s.is_empty())
                     {
                         out.push(IrStreamEvent::BlockDelta {
                             index: ir_idx,
-                            delta: crate::codec::ir::IrDelta::InputJsonDelta(args.to_string()),
+                            delta: crate::codec::ir::IrDelta::InputJsonDelta(args.decode()),
                         });
                     }
                 }
             }
+
             ET_TOOL_CALL_END => {
-                let frame_idx = match cohere_frame_index(data) {
+                let frame_idx = match cohere_frame_index_raw(raw) {
                     Ok(index) => index,
                     Err(error) => return cohere_refuse_frame(out, error),
                 };
@@ -531,16 +510,17 @@ impl ProtocolReader for CohereReader {
             }
 
             ET_CITATION_START => {
-                if let Some(raw) = data
+                let data = frame.tree();
+                if let Some(raw_citations) = data
                     .get(keys::DELTA)
                     .and_then(|d| d.get(keys::MESSAGE))
                     .and_then(|m| m.get(keys::CITATIONS))
                 {
-                    let entries = raw
+                    let entries = raw_citations
                         .as_array()
                         .into_iter()
                         .flat_map(|array| array.iter())
-                        .chain(raw.is_object().then_some(raw));
+                        .chain(raw_citations.is_object().then_some(raw_citations));
                     let mut citations = Vec::new();
                     for entry in entries {
                         let kind = entry.get(keys::TYPE);
@@ -639,16 +619,12 @@ impl ProtocolReader for CohereReader {
         &GRAMMAR
     }
 
-    // Stage B: native (the answer's bridge tree, masked as the caller asked).
     fn read_response_doc(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        read_cohere_answer(
-            &crate::codec::proto_codec::whole_answer_tree(answer.tree())
-                .ok_or_else(ir_parse_error)?,
-        )
+        read_cohere_answer(crate::codec::proto_codec::whole_answer_tree(answer.tree()))
     }
 
     /// SR5 ASK-1: the answer read where it lies (`proto_codec::answer_document`), by the same
@@ -720,7 +696,7 @@ fn read_cohere_answer<'a, J: crate::codec::proto_codec::AnswerValue<'a>>(
 
     let response_citations = message_val
         .member(keys::CITATIONS)
-        .map(|citations| super::read_cohere_citations(&citations.tree()))
+        .map(super::read_cohere_citations)
         .unwrap_or_default();
 
     let mut text_parts = Vec::new();
@@ -947,9 +923,7 @@ const USAGE: &[UsageCount] = &[
 /// count it reads is ledgered under its class (`IrUsage::to_token_usage`), the billed
 /// `classifications` included.
 fn read_cohere_usage(usage: Option<&Value>) -> Result<crate::codec::ir::IrUsage, IrError> {
-    // The shared count reader still takes the serde tree: a bridge at that boundary (#13 F4 deletes it).
-    let wire_usage = usage.and_then(legacy::from_contract);
-    crate::codec::usage_count::read_usage(VENDOR_NAME, wire_usage.as_ref(), USAGE)
+    crate::codec::usage_count::read_usage(VENDOR_NAME, usage, USAGE)
 }
 
 #[cfg(test)]
@@ -965,448 +939,417 @@ fn cohere_frame_limit_error() -> IrStreamEvent {
 }
 
 impl CohereReader {
-    /// The request read from the plane's tree of the caller's document (`body`) and the serde tree of the
-    /// same document (`wire`) the shared carry helpers still take.
-    fn request_from(
-        &self,
-        body: &Value,
-        wire: &serde_json::Value,
-    ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        let obj = body;
-        let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
-        if !obj.is_object() {
+    /// Zero-DOM Cohere v2 `/chat` request reader over checked wire bytes (`Raw`).
+    fn request_from_raw(&self, doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
+        use crate::codec::wire::Json;
+        if !doc.is_object() {
             return Err(ir_parse_error());
         }
+        let mut scratch = crate::codec::wire::Scratch::default();
         let mut citation_budget = super::CohereCitationBudget::default();
+
+        let [messages_val, tools_val, max_tokens_val, tool_choice_val, stream_val, response_format_val, logprobs_val, strict_tools_val, documents_val, thinking_val] =
+            doc.pick([
+                keys::MESSAGES,
+                keys::TOOLS,
+                keys::MAX_TOKENS,
+                keys::TOOL_CHOICE,
+                keys::STREAM,
+                keys::RESPONSE_FORMAT,
+                keys::LOGPROBS,
+                STRICT_TOOLS,
+                keys::DOCUMENTS,
+                keys::THINKING,
+            ]);
 
         let mut extra = crate::codec::ir::IrRequest::default().extra;
         let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
         let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
-
         let mut system_turns_folded: usize = 0;
-
         let mut system_folds: Vec<crate::codec::ir::IrSystemFold> = Vec::new();
-
         let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
-        if let Some(messages_val) = obj.get(keys::MESSAGES) {
-            let msgs_arr = messages_val.as_array().ok_or_else(ir_parse_error)?;
 
-            for msg_val in msgs_arr {
-                let role_str = msg_val
-                    .get(keys::ROLE)
-                    .and_then(|r| r.as_str())
-                    .unwrap_or("");
-                let role = match role_str {
-                    keys::SYSTEM => crate::codec::ir::IrRole::System,
-                    keys::USER => crate::codec::ir::IrRole::User,
-                    keys::ASSISTANT => crate::codec::ir::IrRole::Assistant,
-                    keys::TOOL => crate::codec::ir::IrRole::Tool,
-                    _ => return Err(ir_parse_error()),
-                };
-
-                if let Some(cv) = msg_val.get(keys::CONTENT) {
-                    if !cv.is_null() && !cv.is_str() && !cv.is_array() {
-                        return Err(ir_parse_error());
-                    }
-                }
-
-                if role == crate::codec::ir::IrRole::System {
-                    system_turns_folded += 1;
-                    let blocks_before = system_blocks.len();
-                    if let Some(content_val) = msg_val.get(keys::CONTENT) {
-                        if let Some(s) = content_val.as_str() {
-                            {
-                                block_origins
-                                    .system
-                                    .push(crate::codec::ir::IrBlockOrigin::at(
-                                        &SOURCE_MESSAGE_CONTENT,
-                                    ));
-                                system_blocks.push(crate::codec::ir::IrBlock::text(s.to_string()))
-                            };
-                        } else if let Some(arr) = content_val.as_array() {
-                            for block_val in arr {
-                                if let Some(bo) = block_val.is_object().then_some(block_val) {
-                                    if bo.get(keys::TYPE).and_then(|t| t.as_str())
-                                        == Some(keys::TEXT)
-                                    {
-                                        if let Some(text) =
-                                            bo.get(keys::TEXT).and_then(|t| t.as_str())
-                                        {
-                                            {
-                                                block_origins.system.push(
-                                                    crate::codec::ir::IrBlockOrigin::at(
-                                                        &SOURCE_MESSAGE_TEXT,
-                                                    ),
-                                                );
-                                                system_blocks.push(crate::codec::ir::IrBlock::text(
-                                                    text.to_string(),
-                                                ))
-                                            };
-                                        }
-                                    } else {
-                                        let block_type = bo
-                                            .get(keys::TYPE)
-                                            .and_then(|t| t.as_str())
-                                            .unwrap_or("<missing>");
-                                        crate::codec::drops::writer_drop!(
-                                            crate::codec::drops::wire("messages[].content[]"),
-                                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                            [block_type,],
-                                            "dropping non-text block in cohere system array (cohere \
-                                             system is text-only)"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    crate::codec::ir::IrSystemFold::record(
-                        &mut system_folds,
-                        messages.len(),
-                        crate::codec::ir::IrSystemRole::System,
-                        blocks_before,
-                        system_blocks.len(),
-                    );
-                    continue;
-                }
-
-                let mut msg_content = Vec::new();
-                let mut msg_origins = Vec::new();
-                let mut text_parts = Vec::new();
-
-                if role != crate::codec::ir::IrRole::Tool {
-                    if let Some(content_val) = msg_val.get(keys::CONTENT) {
-                        if content_val.is_str() {
-                            text_parts.push(Some(msg_content.len()));
-                            {
-                                msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
-                                    &SOURCE_MESSAGE_CONTENT,
-                                ));
-                                msg_content.push(crate::codec::ir::IrBlock::text(
-                                    content_val.as_str().unwrap_or("").to_string(),
-                                ))
-                            };
-                        } else if let Some(arr) = content_val.as_array() {
-                            text_parts.resize(arr.len(), None);
-                            for (part_index, block_val) in arr.iter().enumerate() {
-                                if let Some(block_obj) = block_val.is_object().then_some(block_val)
-                                {
-                                    match block_obj.get(keys::TYPE).and_then(|t| t.as_str()) {
-                                        Some(keys::TEXT) => {
-                                            if let Some(text) =
-                                                block_obj.get(keys::TEXT).and_then(|t| t.as_str())
-                                            {
-                                                {
-                                                    text_parts[part_index] =
-                                                        Some(msg_content.len());
-                                                    msg_origins.push(
-                                                        crate::codec::ir::IrBlockOrigin::at(
-                                                            &SOURCE_MESSAGE_TEXT,
-                                                        ),
-                                                    );
-                                                    msg_content.push(
-                                                        crate::codec::ir::IrBlock::text(
-                                                            text.to_string(),
-                                                        ),
-                                                    )
-                                                };
-                                            }
-                                        }
-
-                                        Some(keys::IMAGE_URL) => {
-                                            if let Some(url) = block_obj
-                                                .get(keys::IMAGE_URL)
-                                                .and_then(|iu| iu.get(keys::URL))
-                                                .and_then(|u| u.as_str())
-                                            {
-                                                {
-                                                    msg_origins.push(
-                                                        crate::codec::ir::IrBlockOrigin::at(
-                                                            &SOURCE_MESSAGE_IMAGE,
-                                                        ),
-                                                    );
-                                                    msg_content.push(crate::codec::ir::IrBlock::Image {
-                                                    source:
-                                                        super::super::ir_encode::parse_image_url(
-                                                            url,
-                                                        ),
-                                                    cache_control: None,
-
-                                                    detail: read_cohere_image_detail(
-                                                        block_obj.get(keys::IMAGE_URL),
-                                                    ),
-                                                })
-                                                };
-                                            }
-                                        }
-
-                                        Some(keys::DOCUMENT) => {
-                                            if let Some(doc) = block_obj.get(keys::DOCUMENT) {
-                                                {
-                                                    msg_origins.push(
-                                                        crate::codec::ir::IrBlockOrigin::at(
-                                                            &SOURCE_MESSAGE_DOCUMENT,
-                                                        ),
-                                                    );
-                                                    msg_content.push(read_cohere_document(doc))
-                                                };
-                                            }
-                                        }
-
-                                        Some(keys::THINKING)
-                                            if role == crate::codec::ir::IrRole::Assistant =>
-                                        {
-                                            if let Some(text) = block_obj
-                                                .get(keys::THINKING)
-                                                .and_then(|t| t.as_str())
-                                                .filter(|s| !s.is_empty())
-                                            {
-                                                {
-                                                    msg_origins.push(
-                                                        crate::codec::ir::IrBlockOrigin::at(
-                                                            &SOURCE_MESSAGE_THINKING,
-                                                        ),
-                                                    );
-                                                    msg_content.push(
-                                                        crate::codec::ir::IrBlock::Thinking {
-                                                            text: text.to_string(),
-                                                            signature: None,
-                                                            redacted: false,
-                                                            cache_control: None,
-                                                            kind: None,
-                                                            signature_origin: None,
-                                                        },
-                                                    )
-                                                };
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if role == crate::codec::ir::IrRole::Assistant {
-                    if let Some(plan) = msg_val.get(TOOL_PLAN).and_then(|p| p.as_str()) {
-                        if !plan.is_empty() {
-                            for index in text_parts.iter_mut().flatten() {
-                                *index += 1;
-                            }
-                            {
-                                msg_origins.insert(
-                                    0,
-                                    crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_TOOL_PLAN),
-                                );
-                                msg_content.insert(
-                                    0,
-                                    crate::codec::ir::IrBlock::Thinking {
-                                        text: plan.to_string(),
-                                        signature: None,
-                                        redacted: false,
-                                        cache_control: None,
-                                        kind: None,
-                                        signature_origin: None,
-                                    },
-                                )
-                            };
-                        }
-                    }
-                }
-
-                if role != crate::codec::ir::IrRole::Tool {
-                    if let Some(cits_val) = msg_val.get(keys::CITATIONS) {
-                        let cits = super::read_cohere_citations(cits_val);
-                        if super::attach_cohere_citations(
-                            &mut msg_content,
-                            cits,
-                            &mut citation_budget,
-                            &text_parts,
-                            SOURCE_MESSAGE_CITATIONS.path,
-                        )? {
-                            msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
-                                &SOURCE_MESSAGE_CITATIONS,
-                            ));
-                        }
-                    }
-                }
-
-                if role == crate::codec::ir::IrRole::Assistant {
-                    if let Some(tool_calls) = msg_val
-                        .get(keys::TOOL_CALLS)
-                        .filter(|value| !value.is_null())
-                    {
-                        let calls = tool_calls.as_array().ok_or_else(ir_parse_error)?;
-                        for call in calls {
-                            let function = call
-                                .get(keys::FUNCTION)
-                                .filter(|v| v.is_object())
-                                .ok_or_else(ir_parse_error)?;
-                            let nonempty = |value: Option<&Value>| {
-                                value
-                                    .and_then(|v| v.as_str())
-                                    .filter(|value| !value.is_empty())
-                                    .map(String::from)
-                                    .ok_or_else(ir_parse_error)
-                            };
-                            let id = nonempty(call.get(keys::ID))?;
-                            let name = nonempty(function.get(keys::NAME))?;
-                            let input = match function.get(keys::ARGUMENTS).filter(|v| !v.is_null())
-                            {
-                                None => crate::codec::json::RawJson::empty_object(),
-                                Some(value) => {
-                                    let arguments = value.as_str().ok_or_else(ir_parse_error)?;
-                                    crate::codec::json::RawJson::capture_text(
-                                        arguments.as_bytes(),
-                                        &mut crate::codec::wire::Scratch::default(),
-                                    )
-                                    .ok_or_else(ir_parse_error)?
-                                }
-                            };
-                            {
-                                msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
-                                    &SOURCE_MESSAGE_TOOL_CALL,
-                                ));
-                                msg_content.push(crate::codec::ir::IrBlock::ToolUse {
-                                    id,
-                                    name,
-                                    input,
-                                    cache_control: None,
-                                    thought_signature: None,
-                                })
-                            };
-                        }
-                    }
-                }
-
-                if role == crate::codec::ir::IrRole::Tool {
-                    let tool_call_id = msg_val
-                        .get(keys::TOOL_CALL_ID)
-                        .and_then(|v| v.as_str())
-                        .filter(|id| !id.is_empty())
-                        .ok_or_else(ir_parse_error)?
-                        .to_string();
-                    let mut result_content = Vec::new();
-                    let mut result_origins = Vec::new();
-                    let mut content_text = String::new();
-                    if let Some(content_val) = msg_val.get(keys::CONTENT) {
-                        if let Some(arr) = content_val.as_array() {
-                            for b in arr {
-                                let text = if let Some(s) = b.as_str() {
-                                    Some(s.to_owned())
-                                } else if b.is_object() {
-                                    let bo = b;
-                                    if bo.get(keys::TYPE).and_then(|t| t.as_str())
-                                        == Some(keys::TEXT)
-                                    {
-                                        bo.get(keys::TEXT)
-                                            .and_then(|t| t.as_str())
-                                            .map(String::from)
-                                    } else if bo.get(keys::DOCUMENT).is_some() {
-                                        None
-                                    } else {
-                                        crate::codec::json::to_string(b).ok()
-                                    }
-                                } else {
-                                    crate::codec::json::to_string(b).ok()
-                                };
-                                if let Some(text) = text {
-                                    content_text.push_str(&text);
-                                }
-                                if let Some(doc) = b.get(keys::DOCUMENT) {
-                                    if !content_text.is_empty() {
-                                        {
-                                            result_origins.push(
-                                                crate::codec::ir::IrBlockOrigin::at(
-                                                    &SOURCE_MESSAGE_CONTENT,
-                                                ),
-                                            );
-                                            result_content.push(crate::codec::ir::IrBlock::text(
-                                                std::mem::take(&mut content_text),
-                                            ))
-                                        };
-                                    }
-                                    {
-                                        result_origins.push(crate::codec::ir::IrBlockOrigin::at(
-                                            &SOURCE_MESSAGE_DOCUMENT,
-                                        ));
-                                        result_content.push(read_cohere_tool_result_document(doc))
-                                    };
-                                }
-                            }
-                        } else if let Some(s) = content_val.as_str() {
-                            content_text.push_str(s);
-                        } else {
-                            content_text =
-                                crate::codec::json::to_string(content_val).unwrap_or_default();
-                        }
-                    }
-                    if !content_text.is_empty() {
-                        {
-                            result_origins
-                                .push(crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_CONTENT));
-                            result_content.push(crate::codec::ir::IrBlock::text(content_text))
-                        };
-                    }
-
-                    if result_content.is_empty() {
-                        {
-                            result_origins.push(if msg_val.get(keys::CONTENT).is_some() {
-                                crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_CONTENT)
-                            } else {
-                                crate::codec::ir::IrBlockOrigin::default()
-                            });
-                            result_content.push(crate::codec::ir::IrBlock::text(String::new()))
-                        };
-                    }
-                    {
-                        msg_origins.push(crate::codec::ir::IrBlockOrigin {
-                            source: msg_val.get(keys::CONTENT).map(|_| &SOURCE_MESSAGE_CONTENT),
-                            children: result_origins,
-                        });
-                        msg_content.push(crate::codec::ir::IrBlock::ToolResult {
-                            tool_use_id: tool_call_id,
-                            content: result_content,
-                            is_error: false,
-                            cache_control: None,
-                        })
-                    };
-                }
-
-                {
-                    block_origins.messages.push(msg_origins);
-                    messages.push(crate::codec::ir::IrMessage {
-                        role,
-                        content: msg_content,
-                    })
-                };
-            }
-        } else {
+        let Some(messages_val) = messages_val else {
+            return Err(ir_parse_error());
+        };
+        if !messages_val.is_array() {
             return Err(ir_parse_error());
         }
 
+        for msg_val in messages_val.elems() {
+            let [role_val, content_val, tool_plan_val, citations_val, tool_calls_val, tool_call_id_val] =
+                if msg_val.is_object() {
+                    msg_val.pick([
+                        keys::ROLE,
+                        keys::CONTENT,
+                        TOOL_PLAN,
+                        keys::CITATIONS,
+                        keys::TOOL_CALLS,
+                        keys::TOOL_CALL_ID,
+                    ])
+                } else {
+                    [None; 6]
+                };
+            let role_cow = role_val.and_then(Json::text);
+            let role = match role_cow.as_deref().unwrap_or("") {
+                keys::SYSTEM => crate::codec::ir::IrRole::System,
+                keys::USER => crate::codec::ir::IrRole::User,
+                keys::ASSISTANT => crate::codec::ir::IrRole::Assistant,
+                keys::TOOL => crate::codec::ir::IrRole::Tool,
+                _ => return Err(ir_parse_error()),
+            };
+
+            if let Some(cv) = content_val {
+                if !cv.is_null() && !cv.is_string() && !cv.is_array() {
+                    return Err(ir_parse_error());
+                }
+            }
+
+            if role == crate::codec::ir::IrRole::System {
+                system_turns_folded += 1;
+                let blocks_before = system_blocks.len();
+                if let Some(content_val) = content_val {
+                    if let Some(s) = content_val.str() {
+                        block_origins
+                            .system
+                            .push(crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_CONTENT));
+                        system_blocks.push(crate::codec::ir::IrBlock::text(s.decode()));
+                    } else if content_val.is_array() {
+                        for block_val in content_val.elems() {
+                            if block_val.is_object() {
+                                let [ty_val, text_val] = block_val.pick([keys::TYPE, keys::TEXT]);
+                                if ty_val.and_then(Raw::str).is_some_and(|t| t.is(keys::TEXT)) {
+                                    if let Some(text) = text_val.and_then(Raw::str) {
+                                        block_origins.system.push(
+                                            crate::codec::ir::IrBlockOrigin::at(
+                                                &SOURCE_MESSAGE_TEXT,
+                                            ),
+                                        );
+                                        system_blocks
+                                            .push(crate::codec::ir::IrBlock::text(text.decode()));
+                                    }
+                                } else {
+                                    let block_type = ty_val
+                                        .and_then(Json::text)
+                                        .unwrap_or(std::borrow::Cow::Borrowed("<missing>"));
+                                    let block_type = block_type.as_ref();
+                                    crate::codec::drops::writer_drop!(
+                                        crate::codec::drops::wire("messages[].content[]"),
+                                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                        [block_type,],
+                                        "dropping non-text block in cohere system array (cohere \
+                                         system is text-only)"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::codec::ir::IrSystemFold::record(
+                    &mut system_folds,
+                    messages.len(),
+                    crate::codec::ir::IrSystemRole::System,
+                    blocks_before,
+                    system_blocks.len(),
+                );
+                continue;
+            }
+
+            let mut msg_content = Vec::new();
+            let mut msg_origins = Vec::new();
+            let mut text_parts = Vec::new();
+
+            if role != crate::codec::ir::IrRole::Tool {
+                if let Some(content_val) = content_val {
+                    if let Some(s) = content_val.str() {
+                        text_parts.push(Some(msg_content.len()));
+                        msg_origins
+                            .push(crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_CONTENT));
+                        msg_content.push(crate::codec::ir::IrBlock::text(s.decode()));
+                    } else if content_val.is_array() {
+                        for block_val in content_val.elems() {
+                            let part_index = text_parts.len();
+                            text_parts.push(None);
+                            if !block_val.is_object() {
+                                continue;
+                            }
+                            let [ty_val, text_val, image_url_val, doc_val, think_val] = block_val
+                                .pick([
+                                    keys::TYPE,
+                                    keys::TEXT,
+                                    keys::IMAGE_URL,
+                                    keys::DOCUMENT,
+                                    keys::THINKING,
+                                ]);
+                            match ty_val.and_then(Json::text).as_deref() {
+                                Some(keys::TEXT) => {
+                                    if let Some(text) = text_val.and_then(Raw::str) {
+                                        text_parts[part_index] = Some(msg_content.len());
+                                        msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
+                                            &SOURCE_MESSAGE_TEXT,
+                                        ));
+                                        msg_content
+                                            .push(crate::codec::ir::IrBlock::text(text.decode()));
+                                    }
+                                }
+                                Some(keys::IMAGE_URL) => {
+                                    if let Some(url) = image_url_val
+                                        .and_then(|iu| iu.member(keys::URL))
+                                        .and_then(Json::text)
+                                    {
+                                        msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
+                                            &SOURCE_MESSAGE_IMAGE,
+                                        ));
+                                        msg_content.push(crate::codec::ir::IrBlock::Image {
+                                            source: super::super::ir_encode::parse_image_url(&url),
+                                            cache_control: None,
+                                            detail: read_cohere_image_detail_raw(image_url_val),
+                                        });
+                                    }
+                                }
+                                Some(keys::DOCUMENT) => {
+                                    if let Some(doc_item) = doc_val {
+                                        msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
+                                            &SOURCE_MESSAGE_DOCUMENT,
+                                        ));
+                                        msg_content
+                                            .push(read_cohere_document_raw(doc_item, &mut scratch));
+                                    }
+                                }
+                                Some(keys::THINKING)
+                                    if role == crate::codec::ir::IrRole::Assistant =>
+                                {
+                                    if let Some(text) =
+                                        think_val.and_then(Raw::str).filter(|s| !s.is_empty())
+                                    {
+                                        msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
+                                            &SOURCE_MESSAGE_THINKING,
+                                        ));
+                                        msg_content.push(crate::codec::ir::IrBlock::Thinking {
+                                            text: text.decode(),
+                                            signature: None,
+                                            redacted: false,
+                                            cache_control: None,
+                                            kind: None,
+                                            signature_origin: None,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            if role == crate::codec::ir::IrRole::Assistant {
+                if let Some(plan) = tool_plan_val.and_then(Raw::str).filter(|p| !p.is_empty()) {
+                    for index in text_parts.iter_mut().flatten() {
+                        *index += 1;
+                    }
+                    msg_origins.insert(
+                        0,
+                        crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_TOOL_PLAN),
+                    );
+                    msg_content.insert(
+                        0,
+                        crate::codec::ir::IrBlock::Thinking {
+                            text: plan.decode(),
+                            signature: None,
+                            redacted: false,
+                            cache_control: None,
+                            kind: None,
+                            signature_origin: None,
+                        },
+                    );
+                }
+            }
+
+            if role != crate::codec::ir::IrRole::Tool {
+                if let Some(cits_val) = citations_val {
+                    let cits = super::read_cohere_citations(cits_val);
+                    if super::attach_cohere_citations(
+                        &mut msg_content,
+                        cits,
+                        &mut citation_budget,
+                        &text_parts,
+                        SOURCE_MESSAGE_CITATIONS.path,
+                    )? {
+                        msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
+                            &SOURCE_MESSAGE_CITATIONS,
+                        ));
+                    }
+                }
+            }
+
+            if role == crate::codec::ir::IrRole::Assistant {
+                if let Some(tool_calls) = tool_calls_val.filter(|value| !value.is_null()) {
+                    if !tool_calls.is_array() {
+                        return Err(ir_parse_error());
+                    }
+                    for call in tool_calls.elems() {
+                        let [id_val, func_val] = if call.is_object() {
+                            call.pick([keys::ID, keys::FUNCTION])
+                        } else {
+                            [None, None]
+                        };
+                        let function = func_val
+                            .filter(|v| v.is_object())
+                            .ok_or_else(ir_parse_error)?;
+                        let id = id_val
+                            .and_then(Raw::str)
+                            .filter(|v| !v.is_empty())
+                            .map(Str::decode)
+                            .ok_or_else(ir_parse_error)?;
+                        let [name_val, args_val] = function.pick([keys::NAME, keys::ARGUMENTS]);
+                        let name = name_val
+                            .and_then(Raw::str)
+                            .filter(|v| !v.is_empty())
+                            .map(Str::decode)
+                            .ok_or_else(ir_parse_error)?;
+                        let input = match args_val.filter(|v| !v.is_null()) {
+                            None => crate::codec::json::RawJson::empty_object(),
+                            Some(value) => {
+                                let arguments = value.text().ok_or_else(ir_parse_error)?;
+                                crate::codec::json::RawJson::capture_text(
+                                    arguments.as_bytes(),
+                                    &mut scratch,
+                                )
+                                .ok_or_else(ir_parse_error)?
+                            }
+                        };
+                        msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
+                            &SOURCE_MESSAGE_TOOL_CALL,
+                        ));
+                        msg_content.push(crate::codec::ir::IrBlock::ToolUse {
+                            id,
+                            name,
+                            input,
+                            cache_control: None,
+                            thought_signature: None,
+                        });
+                    }
+                }
+            }
+
+            if role == crate::codec::ir::IrRole::Tool {
+                let tool_call_id = tool_call_id_val
+                    .and_then(Raw::str)
+                    .filter(|id| !id.is_empty())
+                    .map(Str::decode)
+                    .ok_or_else(ir_parse_error)?;
+                let mut result_content = Vec::new();
+                let mut result_origins = Vec::new();
+                let mut content_text = String::new();
+                if let Some(content_val) = content_val {
+                    if content_val.is_array() {
+                        for b in content_val.elems() {
+                            if let Some(s) = b.str() {
+                                s.decode_into(&mut content_text);
+                            } else if b.is_object() {
+                                let [ty_val, text_val, doc_val] =
+                                    b.pick([keys::TYPE, keys::TEXT, keys::DOCUMENT]);
+                                if ty_val.and_then(Raw::str).is_some_and(|t| t.is(keys::TEXT)) {
+                                    if let Some(s) = text_val.and_then(Raw::str) {
+                                        s.decode_into(&mut content_text);
+                                    }
+                                } else if doc_val.is_none() {
+                                    let mut out = Vec::new();
+                                    if crate::codec::wire::respell(b, &mut out, &mut scratch) {
+                                        if let Ok(s) = std::str::from_utf8(&out) {
+                                            content_text.push_str(s);
+                                        }
+                                    }
+                                }
+                                if let Some(doc_item) = doc_val {
+                                    if !content_text.is_empty() {
+                                        result_origins.push(crate::codec::ir::IrBlockOrigin::at(
+                                            &SOURCE_MESSAGE_CONTENT,
+                                        ));
+                                        result_content.push(crate::codec::ir::IrBlock::text(
+                                            std::mem::take(&mut content_text),
+                                        ));
+                                    }
+                                    result_origins.push(crate::codec::ir::IrBlockOrigin::at(
+                                        &SOURCE_MESSAGE_DOCUMENT,
+                                    ));
+                                    result_content.push(read_cohere_tool_result_document_raw(
+                                        doc_item,
+                                        &mut scratch,
+                                    ));
+                                }
+                            } else {
+                                let mut out = Vec::new();
+                                if crate::codec::wire::respell(b, &mut out, &mut scratch) {
+                                    if let Ok(s) = std::str::from_utf8(&out) {
+                                        content_text.push_str(s);
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(s) = content_val.str() {
+                        s.decode_into(&mut content_text);
+                    } else {
+                        let mut out = Vec::new();
+                        if crate::codec::wire::respell(content_val, &mut out, &mut scratch) {
+                            content_text = String::from_utf8(out).unwrap_or_default();
+                        }
+                    }
+                }
+                if !content_text.is_empty() {
+                    result_origins
+                        .push(crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_CONTENT));
+                    result_content.push(crate::codec::ir::IrBlock::text(content_text));
+                }
+
+                if result_content.is_empty() {
+                    result_origins.push(if content_val.is_some() {
+                        crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_CONTENT)
+                    } else {
+                        crate::codec::ir::IrBlockOrigin::default()
+                    });
+                    result_content.push(crate::codec::ir::IrBlock::text(String::new()));
+                }
+                msg_origins.push(crate::codec::ir::IrBlockOrigin {
+                    source: content_val.map(|_| &SOURCE_MESSAGE_CONTENT),
+                    children: result_origins,
+                });
+                msg_content.push(crate::codec::ir::IrBlock::ToolResult {
+                    tool_use_id: tool_call_id,
+                    content: result_content,
+                    is_error: false,
+                    cache_control: None,
+                });
+            }
+
+            block_origins.messages.push(msg_origins);
+            messages.push(crate::codec::ir::IrMessage {
+                role,
+                content: msg_content,
+            });
+        }
+
         let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
-        if let Some(tools_value) = obj.get(keys::TOOLS).filter(|value| !value.is_null()) {
-            let tools_arr = tools_value.as_array().ok_or_else(ir_parse_error)?;
-            for tool_val in tools_arr {
+        if let Some(tools_value) = tools_val.filter(|value| !value.is_null()) {
+            if !tools_value.is_array() {
+                return Err(ir_parse_error());
+            }
+            for tool_val in tools_value.elems() {
                 let func_obj = tool_val
-                    .get(keys::FUNCTION)
+                    .member(keys::FUNCTION)
                     .filter(|v| v.is_object())
                     .ok_or_else(ir_parse_error)?;
-                let name = func_obj
-                    .get(keys::NAME)
-                    .and_then(|v| v.as_str())
+                let [name_val, desc_val, params_val] =
+                    func_obj.pick([keys::NAME, keys::DESCRIPTION, keys::PARAMETERS]);
+                let name = name_val
+                    .and_then(Raw::str)
                     .filter(|name| !name.is_empty())
-                    .ok_or_else(ir_parse_error)?
-                    .to_string();
-                let description = func_obj
-                    .get(keys::DESCRIPTION)
-                    .and_then(|v| v.as_str().map(String::from));
-                let input_schema = func_obj.get(keys::PARAMETERS).map_or_else(
-                    crate::codec::json::RawJson::null,
-                    crate::codec::json::RawJson::from_tree,
-                );
+                    .map(Str::decode)
+                    .ok_or_else(ir_parse_error)?;
+                let description = desc_val.and_then(Raw::str).map(Str::decode);
+                let input_schema = params_val
+                    .and_then(|p| crate::codec::json::RawJson::capture(p, &mut scratch))
+                    .unwrap_or_else(crate::codec::json::RawJson::null);
                 tools.push(crate::codec::ir::IrTool {
                     name,
                     description,
@@ -1418,8 +1361,7 @@ impl CohereReader {
             }
         }
 
-        let max_tokens = obj
-            .get(keys::MAX_TOKENS)
+        let max_tokens = max_tokens_val
             .filter(|value| !value.is_null())
             .map(|value| {
                 value
@@ -1430,32 +1372,27 @@ impl CohereReader {
             })
             .transpose()?;
 
-        let tool_choice = read_cohere_tool_choice(obj.get(keys::TOOL_CHOICE));
-        if obj
-            .get(keys::TOOL_CHOICE)
-            .is_some_and(|value| !value.is_null())
-            && tool_choice.is_none()
-        {
+        let tool_choice = read_cohere_tool_choice_raw(tool_choice_val);
+        if tool_choice_val.is_some_and(|value| !value.is_null()) && tool_choice.is_none() {
             crate::codec::plane_warn!(
                 field = "tool_choice",
                 "unrecognized Cohere tool_choice uses the documented automatic tool policy"
             );
         }
-        let stream = obj
-            .get(keys::STREAM)
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let stream = stream_val.and_then(Raw::as_bool).unwrap_or(false);
+        let response_format =
+            response_format_val.and_then(|v| read_cohere_response_format_raw(v, &mut scratch));
+        let logprobs = logprobs_val.and_then(Raw::as_bool);
 
-        let response_format = obj
-            .get(keys::RESPONSE_FORMAT)
-            .and_then(read_cohere_response_format);
-
-        let logprobs = obj.get(keys::LOGPROBS).and_then(|v| v.as_bool());
-
-        crate::codec::carry::keep_unmodelled(super::map::REQUEST, wire_obj, &mut extra);
+        crate::codec::carry::keep_unmodelled_doc(
+            super::map::REQUEST,
+            doc,
+            &mut scratch,
+            &mut extra,
+        );
 
         if !tools.is_empty() {
-            if let Some(strict) = obj.get(STRICT_TOOLS).and_then(|v| v.as_bool()) {
+            if let Some(strict) = strict_tools_val.and_then(Raw::as_bool) {
                 for tool in &mut tools {
                     tool.strict = Some(strict);
                 }
@@ -1463,15 +1400,15 @@ impl CohereReader {
             }
         }
 
-        if let Some(docs) = obj.get(keys::DOCUMENTS).and_then(|d| d.as_array()) {
+        if let Some(docs) = documents_val.filter(|d| d.is_array()) {
             let mut document_origins = Vec::new();
             let blocks: Vec<crate::codec::ir::IrBlock> = docs
-                .iter()
+                .elems()
                 .map(|document| {
                     document_origins.push(crate::codec::ir::IrBlockOrigin::at(
                         &SOURCE_GROUNDING_DOCUMENT,
                     ));
-                    read_cohere_document(document)
+                    read_cohere_document_raw(document, &mut scratch)
                 })
                 .collect();
             match messages
@@ -1497,7 +1434,7 @@ impl CohereReader {
             extra.remove(keys::DOCUMENTS);
         }
 
-        let reasoning = read_cohere_reasoning(obj.get(keys::THINKING));
+        let reasoning = read_cohere_reasoning_raw(thinking_val);
         if reasoning.is_some() {
             extra.remove(keys::THINKING);
         }
@@ -1505,7 +1442,6 @@ impl CohereReader {
         let mut ir = crate::codec::ir::IrRequest {
             block_origins,
             reasoning,
-
             logprobs,
             system: system_blocks,
             system_turns_folded,
@@ -1519,7 +1455,7 @@ impl CohereReader {
             extra,
             ..Default::default()
         };
-        crate::codec::carry::read_fields(super::map::REQUEST, wire_obj, &mut ir);
+        crate::codec::carry::read_fields_doc(super::map::REQUEST, doc, &mut ir);
         Ok(ir)
     }
 }

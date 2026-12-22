@@ -31,7 +31,7 @@ crate-type = ["rlib"]
 [dependencies]
 agui-sdk = { workspace = true }
 # The plugin interface and its JSON, count and wiping helpers (the sdk), pinned by git rev to `.busbar-ref`.
-busbar-plugin-sdk = { workspace = true, features = ["json", "count", "codec", "protocol"] }
+busbar-plugin-sdk = { workspace = true, features = ["json", "count", "codec", "protocol", "date"] }
 # `StatusCode`, `HeaderMap` and the other HTTP vocabulary (no sdk re-export).
 http = { workspace = true }
 serde = { workspace = true }
@@ -39,25 +39,20 @@ serde = { workspace = true }
 # before the read), one container past serde_json's default recursion limit.
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 bytes = { workspace = true }
-# The event-stream frame checksum (CRC-32/ISO-HDLC) and the synthesized-id hex codec.
+# The event-stream frame checksum (CRC-32/ISO-HDLC).
 crc32fast = { workspace = true }
-hex = { workspace = true }
 # The signature envelope's base64url payload.
 base64 = { workspace = true }
-# Path-segment percent decoding (provider and model names in the convenience routes).
-percent-encoding = { workspace = true }
 # The one wire-compatible hasher: synthesized tool-call ids keep 1.5.5's bytes (codec::tool_call_id).
 siphasher = { workspace = true }
 # The plane's maps' hasher (the fleet's SipHash-free default).
 foldhash = { workspace = true }
-tracing = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
 proc-macro2 = { workspace = true }
 syn = { workspace = true }
 jsonschema = { workspace = true }
-tracing-subscriber = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 getrandom = { workspace = true }
 

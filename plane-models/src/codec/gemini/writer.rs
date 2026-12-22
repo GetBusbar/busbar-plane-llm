@@ -837,8 +837,8 @@ fn gemini_output_split(
 }
 
 impl GeminiWriter {
-    /// Open (or reopen) the tool block at `index`, keyed by it. A new block takes a spare entry, so
-    /// its `id`/`name`/`args` buffers are the ones a flushed block left behind.
+    /// Open (or reopen) the tool block at `index`, keyed by it. A new block takes a pooled `args`
+    /// buffer if available; live `id`/`name` are never pooled.
     fn start_tool(&self, index: usize, id: &str, name: &str) -> Result<(), IrError> {
         let mut stream = self.stream.lock();
         let stream = &mut *stream;
@@ -851,7 +851,13 @@ impl GeminiWriter {
                         "tool count exceeds the translation limit",
                     ));
                 }
-                slot.insert(stream.spare_tools.pop().unwrap_or_default())
+                let args = stream.spare_args.pop().unwrap_or_default();
+                slot.insert(GeminiOpenTool {
+                    id: String::new(),
+                    name: String::new(),
+                    args,
+                    overflowed: false,
+                })
             }
         };
         tool.id.clear();
@@ -863,14 +869,14 @@ impl GeminiWriter {
         Ok(())
     }
 
-    /// Close the tool block at `index` into its `functionCall` frame on `frames`, and keep its
-    /// entry as a spare.
+    /// Close the tool block at `index` into its `functionCall` frame on `frames`, dropping live
+    /// `id`/`name` and returning any non-empty `args` buffer to the bounded `spare_args` pool.
     fn flush_tool(
         &self,
         index: usize,
         frames: &mut crate::codec::proto_codec::Frames,
     ) -> Result<(), IrError> {
-        let Some(tool) = self.stream.lock().open_tools.remove(&index) else {
+        let Some(mut tool) = self.stream.lock().open_tools.remove(&index) else {
             return Ok(());
         };
         let written = if tool.overflowed {
@@ -878,7 +884,18 @@ impl GeminiWriter {
         } else {
             write_streamed_call(&tool, frames)
         };
-        self.stream.lock().spare_tools.push(tool);
+        let mut args = std::mem::take(&mut tool.args);
+        args.clear();
+        let mut stream = self.stream.lock();
+        let cap = args.capacity();
+        if !tool.overflowed
+            && cap > 0
+            && stream.args_leased_bytes <= gemini_multi_tool_cap(stream.translate_cap)
+        {
+            stream.spare_args.push(args);
+        } else {
+            stream.args_leased_bytes = stream.args_leased_bytes.saturating_sub(cap);
+        }
         written
     }
 }
@@ -1541,15 +1558,59 @@ impl GeminiWriter {
                 crate::codec::ir::IrDelta::InputJsonDelta(json_str) => {
                     let mut stream = self.stream.lock();
                     let cap = stream.translate_cap;
+                    let agg_cap = gemini_multi_tool_cap(cap);
+                    let stream = &mut *stream;
                     if let Some(GeminiOpenTool {
                         args, overflowed, ..
                     }) = stream.open_tools.get_mut(index)
                     {
-                        if !*overflowed && args.len().saturating_add(json_str.len()) <= cap {
-                            args.push_str(json_str);
-                        } else {
-                            *overflowed = true;
+                        if *overflowed {
+                            return Ok(());
                         }
+                        let Some(needed) = args.len().checked_add(json_str.len()) else {
+                            *overflowed = true;
+                            return Ok(());
+                        };
+                        if needed > cap {
+                            *overflowed = true;
+                            return Ok(());
+                        }
+                        if needed > args.capacity() {
+                            let old_cap = args.capacity();
+                            let free = agg_cap.saturating_sub(stream.args_leased_bytes);
+                            let grow = needed - old_cap;
+                            if grow > free {
+                                // Try evicting pooled spare argument buffers first.
+                                while let Some(spare) = stream.spare_args.pop() {
+                                    stream.args_leased_bytes =
+                                        stream.args_leased_bytes.saturating_sub(spare.capacity());
+                                    if agg_cap.saturating_sub(stream.args_leased_bytes) >= grow {
+                                        break;
+                                    }
+                                }
+                            }
+                            let free = agg_cap.saturating_sub(stream.args_leased_bytes);
+                            let target = old_cap
+                                .saturating_mul(2)
+                                .max(needed)
+                                .min(cap)
+                                .min(old_cap.saturating_add(free));
+                            if grow > free
+                                || args
+                                    .try_reserve_exact(target.saturating_sub(args.len()))
+                                    .is_err()
+                            {
+                                *overflowed = true;
+                                *args = String::new();
+                                stream.args_leased_bytes =
+                                    stream.args_leased_bytes.saturating_sub(old_cap);
+                                return Ok(());
+                            }
+                            stream.args_leased_bytes = stream
+                                .args_leased_bytes
+                                .saturating_add(args.capacity() - old_cap);
+                        }
+                        args.push_str(json_str);
                     }
                 }
 

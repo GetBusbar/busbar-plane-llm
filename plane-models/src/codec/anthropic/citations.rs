@@ -61,7 +61,7 @@ pub(super) fn read_citation(val: &Value) -> crate::codec::ir::IrCitation {
         end_index,
         encrypted_index,
 
-        raw: legacy::from_contract(val).map(crate::codec::ir::IrJson::from_tree),
+        raw: Some(crate::codec::ir::IrJson::from_tree(val.clone())),
         ..Default::default()
     }
 }
@@ -82,140 +82,193 @@ pub(super) fn is_anthropic_citation_shape(raw: &serde_json::Value) -> bool {
     )
 }
 
-/// Map a neutral [`crate::codec::ir::IrCitation`] to an Anthropic citation object. A present `raw`
+/// Map a neutral [`crate::codec::ir::IrCitation`] straight into `out` as an Anthropic citation
+/// JSON object (members in key order). Returns `false` (leaving `out` untouched and recording the
+/// drop) when required coordinates are missing.
+pub(super) fn put_citation_into(
+    c: &crate::codec::ir::IrCitation,
+    response: bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    if put_representable_citation(c, response, out) {
+        return true;
+    }
+    crate::codec::drops::writer_drop!(
+        crate::codec::drops::member("citations"),
+        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+        [],
+        "dropping a citation on Anthropic egress: its required source coordinates or opaque index are unavailable"
+    );
+    false
+}
+
+#[cfg(test)]
 pub(super) fn write_citation(c: &crate::codec::ir::IrCitation) -> Option<Value> {
-    write_citation_in_context(c, false)
+    let mut out = Vec::new();
+    put_citation_into(c, false, &mut out)
+        .then(|| crate::codec::json::parse::<Value>(&out).ok())
+        .flatten()
 }
 
-fn write_citation_in_context(c: &crate::codec::ir::IrCitation, response: bool) -> Option<Value> {
-    let written = representable_citation(c, response);
-    if written.is_none() {
-        crate::codec::drops::writer_drop!(
-            crate::codec::drops::member("citations"),
-            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-            [],
-            "dropping a citation on Anthropic egress: its required source coordinates or opaque index are unavailable"
-        );
-    }
-    written
-}
-
+#[cfg(test)]
 pub(super) fn write_response_citation(c: &crate::codec::ir::IrCitation) -> Option<Value> {
-    let mut written = write_citation_in_context(c, true)?;
-
-    if !c
-        .raw
-        .as_ref()
-        .map(crate::codec::ir::IrJson::tree)
-        .is_some_and(is_anthropic_citation_shape)
-        && matches!(
-            written.get(keys::TYPE).and_then(|v| v.as_str()),
-            Some(CITATION_TYPE_CHAR | CITATION_TYPE_PAGE | CITATION_TYPE_CONTENT_BLOCK)
-        )
-    {
-        written
-            .as_object_mut()?
-            .entry(keys::FILE_ID)
-            .or_insert(Value::Null);
-    }
-    Some(written)
+    let mut out = Vec::new();
+    put_citation_into(c, true, &mut out)
+        .then(|| crate::codec::json::parse::<Value>(&out).ok())
+        .flatten()
 }
 
-fn representable_citation(c: &crate::codec::ir::IrCitation, response: bool) -> Option<Value> {
-    if let Some(raw) = c.raw.as_ref().map(crate::codec::ir::IrJson::tree) {
-        if is_anthropic_citation_shape(raw) {
-            return legacy::to_contract(raw);
+fn put_representable_citation(
+    c: &crate::codec::ir::IrCitation,
+    response: bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    if let Some(raw) = c.raw.as_ref() {
+        if is_anthropic_citation_shape(raw.tree()) {
+            raw.put(Some(out));
+            return true;
         }
     }
-    let mut obj = Map::new();
+    let Some(cited_text) = c.cited_text.as_deref() else {
+        return false;
+    };
     let kind = c.kind.as_deref().unwrap_or(CITATION_TYPE_WEB_SEARCH);
-    obj.put(keys::TYPE, json!(kind));
-    let cited_text = c.cited_text.as_ref()?;
     match kind {
-        CITATION_TYPE_PAGE => document_location(
+        CITATION_TYPE_CHAR => put_document_location(
             c,
-            &mut obj,
-            super::START_PAGE_NUMBER,
-            super::END_PAGE_NUMBER,
-            response,
-        )?,
-        CITATION_TYPE_CONTENT_BLOCK => document_location(
-            c,
-            &mut obj,
-            super::START_BLOCK_INDEX,
-            super::END_BLOCK_INDEX,
-            response,
-        )?,
-
-        CITATION_TYPE_SEARCH_RESULT => {
-            let index = c.document_index.filter(|index| *index >= 0)?;
-            let start = c.start_index.filter(|index| *index >= 0)?;
-            let end = c.end_index.filter(|index| *index > start)?;
-            obj.put(keys::SOURCE, json!(c.url.as_ref()?));
-            obj.put(keys::TITLE, json!(c.title));
-            obj.put(super::SEARCH_RESULT_INDEX, json!(index));
-            obj.put(super::START_BLOCK_INDEX, json!(start));
-            obj.put(super::END_BLOCK_INDEX, json!(end));
-        }
-        CITATION_TYPE_WEB_SEARCH => {
-            let encrypted_index = c.encrypted_index.as_ref()?;
-            if c.title
-                .as_ref()
-                .is_some_and(|title| title.chars().count() > 512 || (!response && title.is_empty()))
-            {
-                return None;
-            }
-            let url = c.url.as_ref()?;
-            if !response && url.is_empty() {
-                return None;
-            }
-            obj.put(keys::URL, json!(url));
-            obj.put(keys::TITLE, json!(c.title));
-            obj.put(super::ENCRYPTED_INDEX, json!(encrypted_index));
-        }
-        CITATION_TYPE_CHAR => document_location(
-            c,
-            &mut obj,
+            cited_text,
+            CITATION_TYPE_CHAR,
             super::START_CHAR_INDEX,
             super::END_CHAR_INDEX,
             response,
-        )?,
-        _ => return None,
+            out,
+        ),
+        CITATION_TYPE_PAGE => put_document_location(
+            c,
+            cited_text,
+            CITATION_TYPE_PAGE,
+            super::START_PAGE_NUMBER,
+            super::END_PAGE_NUMBER,
+            response,
+            out,
+        ),
+        CITATION_TYPE_CONTENT_BLOCK => put_document_location(
+            c,
+            cited_text,
+            CITATION_TYPE_CONTENT_BLOCK,
+            super::START_BLOCK_INDEX,
+            super::END_BLOCK_INDEX,
+            response,
+            out,
+        ),
+        CITATION_TYPE_SEARCH_RESULT => {
+            let Some(index) = c.document_index.filter(|index| *index >= 0) else {
+                return false;
+            };
+            let Some(start) = c.start_index.filter(|index| *index >= 0) else {
+                return false;
+            };
+            let Some(end) = c.end_index.filter(|end| *end > start) else {
+                return false;
+            };
+            let Some(source) = c.url.as_deref() else {
+                return false;
+            };
+            let mut obj = crate::codec::wire::Obj::open(out);
+            obj.str(super::CITED_TEXT, cited_text);
+            obj.i64(super::END_BLOCK_INDEX, end);
+            obj.i64(super::SEARCH_RESULT_INDEX, index);
+            obj.str(keys::SOURCE, source);
+            obj.i64(super::START_BLOCK_INDEX, start);
+            match c.title.as_deref() {
+                Some(title) => obj.str(keys::TITLE, title),
+                None => obj.null(keys::TITLE),
+            }
+            obj.str(keys::TYPE, CITATION_TYPE_SEARCH_RESULT);
+            obj.close();
+            true
+        }
+        CITATION_TYPE_WEB_SEARCH => {
+            let Some(encrypted_index) = c.encrypted_index.as_deref() else {
+                return false;
+            };
+            if c.title
+                .as_deref()
+                .is_some_and(|title| title.chars().count() > 512 || (!response && title.is_empty()))
+            {
+                return false;
+            }
+            let Some(url) = c.url.as_deref() else {
+                return false;
+            };
+            if !response && url.is_empty() {
+                return false;
+            }
+            let mut obj = crate::codec::wire::Obj::open(out);
+            obj.str(super::CITED_TEXT, cited_text);
+            obj.str(super::ENCRYPTED_INDEX, encrypted_index);
+            match c.title.as_deref() {
+                Some(title) => obj.str(keys::TITLE, title),
+                None => obj.null(keys::TITLE),
+            }
+            obj.str(keys::TYPE, CITATION_TYPE_WEB_SEARCH);
+            obj.str(keys::URL, url);
+            obj.close();
+            true
+        }
+        _ => false,
     }
-    obj.put(super::CITED_TEXT, json!(cited_text));
-    Some(Value::from(obj))
 }
 
-/// The members every Anthropic document-location variant shares — `document_index`,
-/// `document_title` — then its span under the variant's own start/end names (char, page or block).
-fn document_location(
+/// The members every Anthropic document-location variant shares (`cited_text`, `document_index`,
+/// `document_title`, `end_*`, optional `file_id: null` on response, `start_*`, `type`), emitted in
+/// sorted key order directly into `out`.
+fn put_document_location(
     c: &crate::codec::ir::IrCitation,
-    obj: &mut Map,
+    cited_text: &str,
+    kind: &str,
     start_key: &str,
     end_key: &str,
     response: bool,
-) -> Option<()> {
+    out: &mut Vec<u8>,
+) -> bool {
     if !response
         && c.title
-            .as_ref()
+            .as_deref()
             .is_some_and(|title| title.is_empty() || title.chars().count() > 500)
     {
-        return None;
+        return false;
     }
-    let index = c.document_index.filter(|index| *index >= 0)?;
+    let Some(index) = c.document_index.filter(|index| *index >= 0) else {
+        return false;
+    };
     let minimum = if start_key == super::START_PAGE_NUMBER {
         1
     } else {
         0
     };
-    let start = c.start_index.filter(|index| *index >= minimum)?;
-    let end = c.end_index?;
+    let Some(start) = c.start_index.filter(|index| *index >= minimum) else {
+        return false;
+    };
+    let Some(end) = c.end_index else {
+        return false;
+    };
     if start_key == super::START_BLOCK_INDEX && end <= start {
-        return None;
+        return false;
     }
-    obj.put(super::DOCUMENT_INDEX, json!(index));
-    obj.put(super::DOCUMENT_TITLE, json!(c.title));
-    obj.put(start_key, json!(start));
-    obj.put(end_key, json!(end));
-    Some(())
+    let mut obj = crate::codec::wire::Obj::open(out);
+    obj.str(super::CITED_TEXT, cited_text);
+    obj.i64(super::DOCUMENT_INDEX, index);
+    match c.title.as_deref() {
+        Some(title) => obj.str(super::DOCUMENT_TITLE, title),
+        None => obj.null(super::DOCUMENT_TITLE),
+    }
+    obj.i64(end_key, end);
+    if response {
+        obj.null(keys::FILE_ID);
+    }
+    obj.i64(start_key, start);
+    obj.str(keys::TYPE, kind);
+    obj.close();
+    true
 }

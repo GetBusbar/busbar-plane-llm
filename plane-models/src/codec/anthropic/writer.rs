@@ -1,12 +1,10 @@
 use super::*;
-use crate::codec::json::object;
 use crate::codec::keys;
 
 impl ProtocolWriter for AnthropicWriter {
     /// The `content_block_delta` frame the writer makes for a text delta, its block index the wire
     /// index the stream assigned it, laid out as the tree writer lays it out (members in key order).
     fn write_text_delta_sse(&self, index: usize, text: &str, out: &mut Vec<u8>) -> bool {
-        use crate::codec::json::write_into;
         let wire = self
             .stream
             .lock()
@@ -16,9 +14,9 @@ impl ProtocolWriter for AnthropicWriter {
             .unwrap_or(index);
         out.extend_from_slice(b"event: content_block_delta\ndata: ");
         out.extend_from_slice(br#"{"delta":{"text":"#);
-        write_into(out, text);
+        crate::codec::wire::put_str(out, text);
         out.extend_from_slice(br#","type":"text_delta"},"index":"#);
-        write_into(out, &wire);
+        crate::codec::wire::put_u64(out, wire as u64);
         out.extend_from_slice(br#","type":"content_block_delta"}"#);
         out.extend_from_slice(b"\n\n");
         true
@@ -61,8 +59,8 @@ impl ProtocolWriter for AnthropicWriter {
         let mut envelope = self.error_tree(host, status, kind, message);
         if let Some(obj) = envelope.as_object_mut() {
             if obj.contains_key(super::REQUEST_ID) {
-                obj.put(
-                    super::REQUEST_ID,
+                obj.insert(
+                    super::REQUEST_ID.to_owned(),
                     super::request_id_from_entropy(entropy)
                         .map_or(Value::Null, |id| Value::from(id.as_str())),
                 );
@@ -114,23 +112,15 @@ impl ProtocolWriter for AnthropicWriter {
     }
 
     fn reshape_for_path_base(&self, body: &mut serde_json::Value) -> bool {
-        // The caller's body is the shared serde tree: read through the plane's tree, shaped, written back
-        // (a bridge at that boundary, #13 F4 deletes it).
-        let Some(mut tree) = legacy::to_contract(body) else {
-            return false;
-        };
-        let Some(obj) = tree.as_object_mut() else {
+        let Some(obj) = body.as_object_mut() else {
             return false;
         };
         obj.remove(keys::MODEL);
-        obj.put("anthropic_version", VERTEX_ANTHROPIC_VERSION);
-        match legacy::from_contract(&tree) {
-            Some(shaped) => {
-                *body = shaped;
-                true
-            }
-            None => false,
-        }
+        obj.insert(
+            "anthropic_version".to_owned(),
+            Value::from(VERTEX_ANTHROPIC_VERSION),
+        );
+        true
     }
 
     fn dropped_egress_controls_for_lane(
@@ -227,12 +217,17 @@ impl ProtocolWriter for AnthropicWriter {
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
     ) -> Result<Vec<(String, serde_json::Value)>, IrError> {
-        self.frame_trees(host, ev).map(|frames| {
-            frames
-                .into_iter()
-                .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default()))
-                .collect()
-        })
+        let mut frames = Frames::default();
+        self.write_response_frames(host, ev, &mut frames)?;
+        Ok(frames
+            .iter()
+            .map(|(event, data)| {
+                (
+                    event.to_owned(),
+                    legacy::parse::<serde_json::Value>(data).unwrap_or_default(),
+                )
+            })
+            .collect())
     }
 
     #[cfg(test)]
@@ -241,7 +236,7 @@ impl ProtocolWriter for AnthropicWriter {
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
     ) -> serde_json::Value {
-        let tree = self.response_tree(host, resp).unwrap_or_else(|error| {
+        self.try_write_response(host, resp).unwrap_or_else(|error| {
             self.error_tree(
                 host,
                 500,
@@ -251,8 +246,7 @@ impl ProtocolWriter for AnthropicWriter {
                     .as_deref()
                     .unwrap_or("response encoding failed"),
             )
-        });
-        legacy::from_contract(&tree).unwrap_or_default()
+        })
     }
 
     #[cfg(test)]
@@ -261,8 +255,9 @@ impl ProtocolWriter for AnthropicWriter {
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
     ) -> Result<serde_json::Value, IrError> {
-        self.response_tree(host, resp)
-            .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
+        let mut bytes = Vec::new();
+        self.write_response_bytes(host, resp, &mut bytes)?;
+        Ok(legacy::parse::<serde_json::Value>(&bytes).unwrap_or_default())
     }
 
     #[cfg(test)]
@@ -271,8 +266,9 @@ impl ProtocolWriter for AnthropicWriter {
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
     ) -> Result<Option<Value>, IrError> {
-        self.response_tree(host, resp)
-            .map(crate::codec::json::to_contract)
+        let mut bytes = Vec::new();
+        self.write_response_bytes(host, resp, &mut bytes)?;
+        Ok(crate::codec::json::parse::<Value>(&bytes).ok())
     }
 
     /// The final egress body written onto `out`: the router's shaping (shim keys never written, the
@@ -308,9 +304,17 @@ impl ProtocolWriter for AnthropicWriter {
         out: &mut Vec<u8>,
     ) -> Result<(), WriteRefusal> {
         // Anthropic writes no response metrics (the dialect's `inject_response_metrics` is a no-op).
-        let tree = self.response_tree(host, resp).map_err(WriteRefusal::Ir)?;
-        let tree = crate::codec::json::to_contract(tree).ok_or(WriteRefusal::Unencodable)?;
-        write_document(out, &tree)
+        let mark = out.len();
+        self.write_response_bytes(host, resp, out)
+            .map_err(WriteRefusal::Ir)?;
+        if busbar_plugin_sdk::spans::exceeds_max_depth(
+            &out[mark..],
+            crate::codec::json::MAX_JSON_DEPTH,
+        ) {
+            out.truncate(mark);
+            return Err(WriteRefusal::Unencodable);
+        }
+        Ok(())
     }
 
     fn write_response_frames(
@@ -319,8 +323,298 @@ impl ProtocolWriter for AnthropicWriter {
         ev: &IrStreamEvent,
         out: &mut Frames,
     ) -> Result<(), IrError> {
-        for (event, tree) in self.frame_trees(host, ev)? {
-            out.push(&event, |buf| crate::codec::json::write_into(buf, &tree));
+        use crate::codec::wire::Obj;
+        match ev {
+            IrStreamEvent::MessageStart {
+                role,
+                usage,
+                id,
+                model,
+                ..
+            } => {
+                let role_str = match role {
+                    crate::codec::ir::IrRole::User => keys::USER,
+                    crate::codec::ir::IrRole::Assistant => keys::ASSISTANT,
+                    _ => return Ok(()),
+                };
+                let msg_id = self.carried_message_id(|| {
+                    id.clone().map(Ok).unwrap_or_else(|| synth_message_id(host))
+                })?;
+                let model_str = model.as_deref().unwrap_or("");
+                out.push(EVT_MESSAGE_START, |buf| {
+                    let mut root = Obj::open(buf);
+                    if let Some(mut msg) = root.obj(keys::MESSAGE) {
+                        msg.null(keys::CONTAINER);
+                        if let Some(content) = msg.arr(keys::CONTENT) {
+                            content.close();
+                        }
+                        msg.str(keys::ID, &msg_id);
+                        msg.str(keys::MODEL, model_str);
+                        msg.str(keys::ROLE, role_str);
+                        msg.null(super::STOP_DETAILS);
+                        msg.null(super::STOP_REASON);
+                        msg.null(keys::STOP_SEQUENCE);
+                        msg.str(keys::TYPE, keys::MESSAGE);
+                        if let Some(slot) = msg.key(keys::USAGE) {
+                            put_usage_object(usage.as_ref(), slot);
+                        }
+                        msg.close();
+                    }
+                    root.str(keys::TYPE, EVT_MESSAGE_START);
+                    root.close();
+                });
+            }
+            IrStreamEvent::BlockStart {
+                index,
+                block,
+                refusal: _,
+            } => {
+                match block {
+                    IrBlockMeta::RedactedThinking => return Ok(()),
+                    IrBlockMeta::Image => {
+                        crate::codec::drops::writer_drop!(
+                            crate::codec::drops::IMAGE,
+                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                            [],
+                            "dropping image/attachment output block on Anthropic response egress: an Anthropic assistant message has no image or document response block"
+                        );
+                        return Ok(());
+                    }
+                    IrBlockMeta::Text
+                    | IrBlockMeta::Thinking { .. }
+                    | IrBlockMeta::ToolUse { .. } => {}
+                }
+                if !self.mark_block_open(*index) {
+                    return Ok(());
+                }
+                if matches!(block, IrBlockMeta::ToolUse { .. }) {
+                    self.stream.lock().tool_input_started.remove(index);
+                }
+                let wire_index = self.wire_index_for(*index, true);
+                out.push(EVT_CONTENT_BLOCK_START, |buf| {
+                    let mut root = Obj::open(buf);
+                    if let Some(mut cb) = root.obj(super::CONTENT_BLOCK) {
+                        match block {
+                            IrBlockMeta::Text => {
+                                cb.null(keys::CITATIONS);
+                                cb.str(keys::TEXT, "");
+                                cb.str(keys::TYPE, keys::TEXT);
+                            }
+                            IrBlockMeta::Thinking { .. } => {
+                                cb.str(keys::SIGNATURE, "");
+                                cb.str(keys::THINKING, "");
+                                cb.str(keys::TYPE, keys::THINKING);
+                            }
+                            IrBlockMeta::ToolUse { id, name } => {
+                                if let Some(mut caller) = cb.obj(super::W_CALLER) {
+                                    caller.str(keys::TYPE, super::DIRECT);
+                                    caller.close();
+                                }
+                                cb.str(keys::ID, id);
+                                if let Some(input) = cb.obj(keys::INPUT) {
+                                    input.close();
+                                }
+                                cb.str(keys::NAME, name);
+                                cb.str(keys::TYPE, STOP_TOOL_USE);
+                            }
+                            IrBlockMeta::RedactedThinking | IrBlockMeta::Image => {}
+                        }
+                        cb.close();
+                    }
+                    root.u64(keys::INDEX, wire_index as u64);
+                    root.str(keys::TYPE, EVT_CONTENT_BLOCK_START);
+                    root.close();
+                });
+            }
+            IrStreamEvent::BlockDelta { index, delta } => match delta {
+                IrDelta::TextDelta(text) => {
+                    let wire_index = self.wire_index_for(*index, false);
+                    out.push(EVT_CONTENT_BLOCK_DELTA, |buf| {
+                        let mut root = Obj::open(buf);
+                        if let Some(mut d) = root.obj(keys::DELTA) {
+                            d.str(keys::TEXT, text);
+                            d.str(keys::TYPE, DELTA_TYPE_TEXT);
+                            d.close();
+                        }
+                        root.u64(keys::INDEX, wire_index as u64);
+                        root.str(keys::TYPE, EVT_CONTENT_BLOCK_DELTA);
+                        root.close();
+                    });
+                }
+                IrDelta::ThinkingDelta(thinking) => {
+                    let wire_index = self.wire_index_for(*index, false);
+                    out.push(EVT_CONTENT_BLOCK_DELTA, |buf| {
+                        let mut root = Obj::open(buf);
+                        if let Some(mut d) = root.obj(keys::DELTA) {
+                            d.str(keys::THINKING, thinking);
+                            d.str(keys::TYPE, DELTA_TYPE_THINKING);
+                            d.close();
+                        }
+                        root.u64(keys::INDEX, wire_index as u64);
+                        root.str(keys::TYPE, EVT_CONTENT_BLOCK_DELTA);
+                        root.close();
+                    });
+                }
+                IrDelta::InputJsonDelta(json) => {
+                    if let Some(first) = json
+                        .bytes()
+                        .find(|byte| !matches!(*byte, b' ' | b'\t' | b'\r' | b'\n'))
+                    {
+                        let mut stream = self.stream.lock();
+                        if !stream.tool_input_started.contains(index) {
+                            if first != b'{' {
+                                stream.invalid_tool_input = true;
+                                return Err(invalid_tool_input());
+                            }
+                            stream.tool_input_started.insert(*index);
+                        }
+                    }
+                    let wire_index = self.wire_index_for(*index, false);
+                    out.push(EVT_CONTENT_BLOCK_DELTA, |buf| {
+                        let mut root = Obj::open(buf);
+                        if let Some(mut d) = root.obj(keys::DELTA) {
+                            d.str(super::PARTIAL_JSON, json);
+                            d.str(keys::TYPE, DELTA_TYPE_INPUT_JSON);
+                            d.close();
+                        }
+                        root.u64(keys::INDEX, wire_index as u64);
+                        root.str(keys::TYPE, EVT_CONTENT_BLOCK_DELTA);
+                        root.close();
+                    });
+                }
+                IrDelta::SignatureDelta(sig) => {
+                    let wire_index = self.wire_index_for(*index, false);
+                    out.push(EVT_CONTENT_BLOCK_DELTA, |buf| {
+                        let mut root = Obj::open(buf);
+                        if let Some(mut d) = root.obj(keys::DELTA) {
+                            d.str(keys::SIGNATURE, sig);
+                            d.str(keys::TYPE, DELTA_TYPE_SIGNATURE);
+                            d.close();
+                        }
+                        root.u64(keys::INDEX, wire_index as u64);
+                        root.str(keys::TYPE, EVT_CONTENT_BLOCK_DELTA);
+                        root.close();
+                    });
+                }
+                IrDelta::MediaDelta(_) | IrDelta::LogprobsDelta(_) => {}
+                IrDelta::RedactedReasoningDelta(bytes) => {
+                    if !self.mark_block_open(*index) {
+                        return Ok(());
+                    }
+                    let wire_index = self.wire_index_for(*index, true);
+                    out.push(EVT_CONTENT_BLOCK_START, |buf| {
+                        let mut root = Obj::open(buf);
+                        if let Some(mut cb) = root.obj(super::CONTENT_BLOCK) {
+                            cb.str(keys::DATA, bytes);
+                            cb.str(keys::TYPE, BLOCK_TYPE_REDACTED_THINKING);
+                            cb.close();
+                        }
+                        root.u64(keys::INDEX, wire_index as u64);
+                        root.str(keys::TYPE, EVT_CONTENT_BLOCK_START);
+                        root.close();
+                    });
+                }
+                IrDelta::CitationsDelta(citations) => {
+                    let Some(c) = citations.first() else {
+                        return Ok(());
+                    };
+                    let mut cit_bytes = Vec::new();
+                    if !put_citation_into(c, true, &mut cit_bytes) {
+                        return Ok(());
+                    }
+                    let wire_index = self.wire_index_for(*index, false);
+                    out.push(EVT_CONTENT_BLOCK_DELTA, |buf| {
+                        let mut root = Obj::open(buf);
+                        if let Some(mut d) = root.obj(keys::DELTA) {
+                            if let Some(slot) = d.key(keys::CITATION) {
+                                slot.extend_from_slice(&cit_bytes);
+                            }
+                            d.str(keys::TYPE, DELTA_TYPE_CITATIONS);
+                            d.close();
+                        }
+                        root.u64(keys::INDEX, wire_index as u64);
+                        root.str(keys::TYPE, EVT_CONTENT_BLOCK_DELTA);
+                        root.close();
+                    });
+                }
+            },
+            IrStreamEvent::BlockStop { index } => {
+                self.stream.lock().tool_input_started.remove(index);
+                if !self.take_block_open(*index) {
+                    return Ok(());
+                }
+                let wire_index = self.wire_index_for(*index, false);
+                out.push(EVT_CONTENT_BLOCK_STOP, |buf| {
+                    let mut root = Obj::open(buf);
+                    root.u64(keys::INDEX, wire_index as u64);
+                    root.str(keys::TYPE, EVT_CONTENT_BLOCK_STOP);
+                    root.close();
+                });
+            }
+            IrStreamEvent::MessageDelta {
+                stop_reason,
+                stop_sequence,
+                usage,
+                stop_detail,
+            } => {
+                out.push(EVT_MESSAGE_DELTA, |buf| {
+                    let mut root = Obj::open(buf);
+                    if let Some(mut d) = root.obj(keys::DELTA) {
+                        d.null(keys::CONTAINER);
+                        put_anthropic_stop_details(&mut d, *stop_reason, stop_detail.as_ref());
+                        match stop_reason {
+                            Some(reason) => d.str(
+                                super::STOP_REASON,
+                                write_anthropic_stop_reason_detailed(*reason, stop_detail.as_ref()),
+                            ),
+                            None => d.null(super::STOP_REASON),
+                        }
+                        match stop_sequence.as_deref() {
+                            Some(seq) => d.str(keys::STOP_SEQUENCE, seq),
+                            None => d.null(keys::STOP_SEQUENCE),
+                        }
+                        d.close();
+                    }
+                    root.str(keys::TYPE, EVT_MESSAGE_DELTA);
+                    if let Some(slot) = root.key(keys::USAGE) {
+                        put_message_delta_usage(usage, slot);
+                    }
+                    root.close();
+                });
+            }
+            IrStreamEvent::MessageStop => {
+                out.push(EVT_MESSAGE_STOP, |buf| {
+                    let mut root = Obj::open(buf);
+                    root.str(keys::TYPE, EVT_MESSAGE_STOP);
+                    root.close();
+                });
+            }
+            IrStreamEvent::Error(err) => {
+                let signal = err.provider_signal.as_deref().filter(|s| !s.is_empty());
+                let (err_type, message) = match signal {
+                    Some(ps) if is_error_type_token(ps) => (ps, ps),
+                    Some(ps) => (class_error_type(err.class), ps),
+                    None => (
+                        class_error_type(err.class),
+                        "an error occurred while streaming the response",
+                    ),
+                };
+                let req_id = self.carried_request_id(host);
+                out.push(keys::ERROR_WORD, |buf| {
+                    let mut root = Obj::open(buf);
+                    if let Some(mut e) = root.obj(keys::ERROR_WORD) {
+                        e.str(keys::MESSAGE, message);
+                        e.str(keys::TYPE, err_type);
+                        e.close();
+                    }
+                    match req_id.as_deref() {
+                        Some(id) => root.str(super::REQUEST_ID, id),
+                        None => root.null(super::REQUEST_ID),
+                    }
+                    root.str(keys::TYPE, keys::ERROR_WORD);
+                    root.close();
+                });
+            }
         }
         Ok(())
     }
@@ -380,362 +674,76 @@ impl AnthropicWriter {
         crate::codec::json::parse::<Value>(&bytes).unwrap_or_default()
     }
 
-    /// One stream event written as the plane's trees (event name, data).
-    fn frame_trees(
-        &self,
-        host: &dyn crate::codec::cells::CodecHost,
-        ev: &IrStreamEvent,
-    ) -> Result<Vec<(String, Value)>, IrError> {
-        let frame = match ev {
-            IrStreamEvent::MessageStart {
-                role,
-                usage,
-                id,
-                model,
-                ..
-            } => {
-                let role_str = match role {
-                    crate::codec::ir::IrRole::User => keys::USER,
-                    crate::codec::ir::IrRole::Assistant => keys::ASSISTANT,
-                    _ => return Ok(Vec::new()),
-                };
-                let mut msg_obj = Map::new();
-
-                let msg_id = self.carried_message_id(|| {
-                    id.clone().map(Ok).unwrap_or_else(|| synth_message_id(host))
-                })?;
-                msg_obj.put(keys::ID, Value::from(msg_id.as_str()));
-                msg_obj.put(keys::TYPE, Value::from(keys::MESSAGE));
-                msg_obj.put(keys::ROLE, Value::from(role_str));
-
-                let model_str = model.as_deref().unwrap_or("");
-                msg_obj.put(keys::MODEL, Value::from(model_str));
-                msg_obj.put(keys::CONTENT, crate::codec::json::empty_array());
-                msg_obj.put(super::STOP_REASON, Value::Null);
-                msg_obj.put(keys::STOP_SEQUENCE, Value::Null);
-
-                msg_obj.put(super::STOP_DETAILS, Value::Null);
-                msg_obj.put(keys::CONTAINER, Value::Null);
-
-                msg_obj.put(keys::USAGE, write_usage_object(usage.as_ref()));
-                let mut data_obj = Map::new();
-
-                data_obj.put(keys::TYPE, Value::from(EVT_MESSAGE_START));
-                data_obj.put(keys::MESSAGE, Value::from(msg_obj));
-                Some((EVT_MESSAGE_START.to_string(), Value::from(data_obj)))
-            }
-            IrStreamEvent::BlockStart {
-                index,
-                block,
-                refusal: _,
-            } => {
-                let content_block = match block {
-                    IrBlockMeta::Text => object(&mut [
-                        (keys::TYPE, Value::from(keys::TEXT)),
-                        (keys::TEXT, Value::from("")),
-                        (keys::CITATIONS, Value::Null),
-                    ]),
-                    IrBlockMeta::Thinking { .. } => object(&mut [
-                        (keys::TYPE, Value::from(keys::THINKING)),
-                        (keys::THINKING, Value::from("")),
-                        (keys::SIGNATURE, Value::from("")),
-                    ]),
-
-                    IrBlockMeta::RedactedThinking => return Ok(Vec::new()),
-                    IrBlockMeta::ToolUse { id, name } => object(&mut [
-                        (keys::TYPE, Value::from(STOP_TOOL_USE)),
-                        (keys::ID, Value::from(id.as_str())),
-                        (keys::NAME, Value::from(name.as_str())),
-                        (keys::INPUT, crate::codec::json::empty_object()),
-                        (
-                            super::W_CALLER,
-                            object(&mut [(keys::TYPE, Value::from(super::DIRECT))]),
-                        ),
-                    ]),
-
-                    IrBlockMeta::Image => {
-                        crate::codec::drops::writer_drop!(
-                            crate::codec::drops::IMAGE,
-                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                            [],
-                            "dropping image/attachment output block on Anthropic response egress: an Anthropic assistant message has no image or document response block"
-                        );
-                        return Ok(Vec::new());
-                    }
-                };
-                if !self.mark_block_open(*index) {
-                    return Ok(Vec::new());
-                }
-                if matches!(block, IrBlockMeta::ToolUse { .. }) {
-                    self.stream.lock().tool_input_started.remove(index);
-                }
-                let mut data_obj = Map::new();
-                data_obj.put(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_START));
-                data_obj.put(keys::INDEX, Value::from(*index as u64));
-                data_obj.put(super::CONTENT_BLOCK, content_block);
-                Some((EVT_CONTENT_BLOCK_START.to_string(), Value::from(data_obj)))
-            }
-            IrStreamEvent::BlockDelta { index, delta } => {
-                let delta_val = match delta {
-                    IrDelta::TextDelta(text) => object(&mut [
-                        (keys::TYPE, Value::from(DELTA_TYPE_TEXT)),
-                        (keys::TEXT, Value::from(text.as_str())),
-                    ]),
-                    IrDelta::ThinkingDelta(thinking) => object(&mut [
-                        (keys::TYPE, Value::from(DELTA_TYPE_THINKING)),
-                        (keys::THINKING, Value::from(thinking.as_str())),
-                    ]),
-                    IrDelta::InputJsonDelta(json) => {
-                        if let Some(first) = json
-                            .bytes()
-                            .find(|byte| !matches!(*byte, b' ' | b'\t' | b'\r' | b'\n'))
-                        {
-                            let mut stream = self.stream.lock();
-                            if !stream.tool_input_started.contains(index) {
-                                if first != b'{' {
-                                    stream.invalid_tool_input = true;
-                                    return Err(invalid_tool_input());
-                                }
-                                stream.tool_input_started.insert(*index);
-                            }
-                        }
-                        object(&mut [
-                            (keys::TYPE, Value::from(DELTA_TYPE_INPUT_JSON)),
-                            (super::PARTIAL_JSON, Value::from(json.as_str())),
-                        ])
-                    }
-                    IrDelta::SignatureDelta(sig) => object(&mut [
-                        (keys::TYPE, Value::from(DELTA_TYPE_SIGNATURE)),
-                        (keys::SIGNATURE, Value::from(sig.as_str())),
-                    ]),
-
-                    IrDelta::MediaDelta(_) => return Ok(Vec::new()),
-                    IrDelta::RedactedReasoningDelta(bytes) => {
-                        if !self.mark_block_open(*index) {
-                            return Ok(Vec::new());
-                        }
-                        let mut data_obj = Map::new();
-                        data_obj.put(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_START));
-                        data_obj.put(keys::INDEX, Value::from(*index as u64));
-                        data_obj.put(
-                            super::CONTENT_BLOCK,
-                            object(&mut [
-                                (keys::TYPE, Value::from(BLOCK_TYPE_REDACTED_THINKING)),
-                                (keys::DATA, Value::from(bytes.as_str())),
-                            ]),
-                        );
-                        return Ok(self.compact_frames(vec![(
-                            EVT_CONTENT_BLOCK_START.to_string(),
-                            Value::from(data_obj),
-                        )]));
-                    }
-
-                    IrDelta::LogprobsDelta(_) => return Ok(Vec::new()),
-
-                    IrDelta::CitationsDelta(citations) => {
-                        let Some(c) = citations.first() else {
-                            return Ok(Vec::new());
-                        };
-                        let Some(citation) = write_response_citation(c) else {
-                            return Ok(Vec::new());
-                        };
-                        let mut data_obj = Map::new();
-                        data_obj.put(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_DELTA));
-                        data_obj.put(keys::INDEX, Value::from(*index as u64));
-                        data_obj.put(
-                            keys::DELTA,
-                            object(&mut [
-                                (keys::TYPE, Value::from(DELTA_TYPE_CITATIONS)),
-                                (keys::CITATION, citation),
-                            ]),
-                        );
-                        return Ok(self.compact_frames(vec![(
-                            EVT_CONTENT_BLOCK_DELTA.to_string(),
-                            Value::from(data_obj),
-                        )]));
-                    }
-                };
-                let mut data_obj = Map::new();
-                data_obj.put(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_DELTA));
-                data_obj.put(keys::INDEX, Value::from(*index as u64));
-                data_obj.put(keys::DELTA, delta_val);
-                Some((EVT_CONTENT_BLOCK_DELTA.to_string(), Value::from(data_obj)))
-            }
-
-            IrStreamEvent::BlockStop { index } => {
-                self.stream.lock().tool_input_started.remove(index);
-                if !self.take_block_open(*index) {
-                    return Ok(Vec::new());
-                }
-                let mut data_obj = Map::new();
-                data_obj.put(keys::TYPE, Value::from(EVT_CONTENT_BLOCK_STOP));
-                data_obj.put(keys::INDEX, Value::from(*index as u64));
-                Some((EVT_CONTENT_BLOCK_STOP.to_string(), Value::from(data_obj)))
-            }
-            IrStreamEvent::MessageDelta {
-                stop_reason,
-                stop_sequence,
-                usage,
-                stop_detail,
-            } => {
-                let mut delta_obj = Map::new();
-                if let Some(reason) = stop_reason {
-                    delta_obj.put(
-                        super::STOP_REASON,
-                        Value::from(write_anthropic_stop_reason_detailed(
-                            *reason,
-                            stop_detail.as_ref(),
-                        )),
-                    );
-                } else {
-                    delta_obj.put(super::STOP_REASON, Value::Null);
-                }
-
-                delta_obj.put(
-                    keys::STOP_SEQUENCE,
-                    stop_sequence
-                        .as_deref()
-                        .map(Value::from)
-                        .unwrap_or_default(),
-                );
-
-                delta_obj.put(
-                    super::STOP_DETAILS,
-                    write_anthropic_stop_details(*stop_reason, stop_detail.as_ref()),
-                );
-                delta_obj.put(keys::CONTAINER, Value::Null);
-
-                let mut data_obj = Map::new();
-                data_obj.put(keys::TYPE, Value::from(EVT_MESSAGE_DELTA));
-                data_obj.put(keys::DELTA, Value::from(delta_obj));
-                data_obj.put(keys::USAGE, write_message_delta_usage(usage));
-                Some((EVT_MESSAGE_DELTA.to_string(), Value::from(data_obj)))
-            }
-            IrStreamEvent::MessageStop => Some((
-                EVT_MESSAGE_STOP.to_string(),
-                object(&mut [(keys::TYPE, Value::from(EVT_MESSAGE_STOP))]),
-            )),
-            IrStreamEvent::Error(err) => {
-                let signal = err.provider_signal.as_deref().filter(|s| !s.is_empty());
-                let (err_type, message) = match signal {
-                    Some(ps) if is_error_type_token(ps) => (ps, ps.to_string()),
-                    Some(ps) => (class_error_type(err.class), ps.to_string()),
-                    None => (
-                        class_error_type(err.class),
-                        "an error occurred while streaming the response".to_string(),
-                    ),
-                };
-
-                let mut error_obj = Map::new();
-                error_obj.put(keys::TYPE, Value::from(err_type));
-                error_obj.put(keys::MESSAGE, Value::from(message.as_str()));
-                let mut data_obj = Map::new();
-
-                data_obj.put(keys::TYPE, Value::from(keys::ERROR_WORD));
-                data_obj.put(keys::ERROR_WORD, Value::from(error_obj));
-
-                data_obj.put(
-                    super::REQUEST_ID,
-                    self.carried_request_id(host)
-                        .map_or(Value::Null, |id| Value::from(id.as_str())),
-                );
-                Some((keys::ERROR_WORD.to_string(), Value::from(data_obj)))
-            }
-        };
-        Ok(self.compact_frames(frame.into_iter().collect()))
-    }
-
-    /// The whole answer written as the plane's tree.
-    fn response_tree(
+    /// Write the whole buffered Anthropic `Message` directly onto `out` in sorted key order.
+    fn write_response_bytes(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
-    ) -> Result<Value, IrError> {
+        out: &mut Vec<u8>,
+    ) -> Result<(), IrError> {
+        use crate::codec::wire::Obj;
         validate_tool_inputs(&resp.content)?;
-        let mut obj = Map::new();
-
         let id = resp
             .id
             .clone()
             .map(Ok)
             .unwrap_or_else(|| synth_message_id(host))?;
-        obj.put(keys::ID, Value::from(id.as_str()));
-
-        obj.put(keys::TYPE, Value::from(keys::MESSAGE));
-        obj.put(keys::ROLE, Value::from(keys::ASSISTANT));
-
         let model = resp.model.as_deref().unwrap_or("");
-        obj.put(keys::MODEL, Value::from(model));
-
-        let content_array: Vec<Value> = resp
-            .content
-            .iter()
-            .enumerate()
-            .filter_map(|(block_index, block)| {
+        let mut root = Obj::open(out);
+        root.null(keys::CONTAINER);
+        if let Some(mut content) = root.arr(keys::CONTENT) {
+            let mut scratch = crate::codec::wire::Scratch::default();
+            for (block_index, block) in resp.content.iter().enumerate() {
                 let _block_origin =
                     crate::codec::drops::block_scope(resp.block_origins.response.get(block_index));
                 match block {
                     crate::codec::ir::IrBlock::Image { .. }
                     | crate::codec::ir::IrBlock::Media { .. } => {
                         crate::codec::drops::writer_drop!(
-                        crate::codec::drops::IMAGE,
-                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                        [],
-                        "dropping image/attachment output block on Anthropic response egress: an \
-                         Anthropic assistant message has no image or document response block"
-                    );
-                        None
+                            crate::codec::drops::IMAGE,
+                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                            [],
+                            "dropping image/attachment output block on Anthropic response egress: an \
+                             Anthropic assistant message has no image or document response block"
+                        );
                     }
                     crate::codec::ir::IrBlock::Json(v) => {
-                        let text = legacy::to_contract(v.tree())
-                            .and_then(|v| crate::codec::json::to_string(&v).ok())
-                            .unwrap_or_default();
-                        Some(object(&mut [
-                            (keys::TYPE, Value::from(keys::TEXT)),
-                            (keys::TEXT, Value::from(text.as_str())),
-                            (keys::CITATIONS, Value::Null),
-                        ]))
+                        let raw = v.to_raw(&mut scratch);
+                        let mut part = content.obj();
+                        part.null(keys::CITATIONS);
+                        part.embedded(keys::TEXT, raw.canon());
+                        part.str(keys::TYPE, keys::TEXT);
+                        part.close();
                     }
                     crate::codec::ir::IrBlock::HostedToolRecord { .. } => {
                         super::warn_hosted_record_dropped();
-                        None
                     }
-                    other => Some(write_response_block(other)),
+                    other => put_response_block(content.item(), other),
                 }
-            })
-            .collect();
-        obj.put(keys::CONTENT, Value::from(content_array));
-
-        obj.put(
-            super::STOP_REASON,
-            resp.stop_reason
-                .map(|reason| {
-                    Value::from(write_anthropic_stop_reason_detailed(
-                        reason,
-                        resp.stop_detail.as_ref(),
-                    ))
-                })
-                .unwrap_or_default(),
-        );
-
-        match &resp.stop_sequence {
-            Some(seq) => {
-                obj.put(keys::STOP_SEQUENCE, Value::from(seq.as_str()));
             }
-            None => {
-                obj.put(keys::STOP_SEQUENCE, Value::Null);
-            }
+            content.close();
         }
-
-        obj.put(
-            super::STOP_DETAILS,
-            write_anthropic_stop_details(resp.stop_reason, resp.stop_detail.as_ref()),
-        );
-        obj.put(keys::CONTAINER, Value::Null);
-
-        obj.put(keys::USAGE, write_usage_object(Some(&resp.usage)));
-
-        Ok(Value::from(obj))
+        root.str(keys::ID, &id);
+        root.str(keys::MODEL, model);
+        root.str(keys::ROLE, keys::ASSISTANT);
+        put_anthropic_stop_details(&mut root, resp.stop_reason, resp.stop_detail.as_ref());
+        match resp.stop_reason {
+            Some(reason) => root.str(
+                super::STOP_REASON,
+                write_anthropic_stop_reason_detailed(reason, resp.stop_detail.as_ref()),
+            ),
+            None => root.null(super::STOP_REASON),
+        }
+        match resp.stop_sequence.as_deref() {
+            Some(seq) => root.str(keys::STOP_SEQUENCE, seq),
+            None => root.null(keys::STOP_SEQUENCE),
+        }
+        root.str(keys::TYPE, keys::MESSAGE);
+        if let Some(slot) = root.key(keys::USAGE) {
+            put_usage_object(Some(&resp.usage), slot);
+        }
+        root.close();
+        Ok(())
     }
 
     #[cfg(test)]
@@ -900,7 +908,7 @@ fn write_request(
             .schema
             .as_ref()
             .map(crate::codec::ir::IrJson::tree)
-            .and_then(legacy::to_contract)
+            .cloned()
         else {
             return Err(json_output_refused(JSON_OUTPUT_WITHOUT_SCHEMA));
         };
@@ -1243,13 +1251,4 @@ fn request_encoding_failed() -> IrError {
         provider_signal: Some("request encoding failed".into()),
         retry_after: None,
     }
-}
-
-/// Write a document onto `out`; a document that does not write leaves `out` as it was.
-fn write_document(out: &mut Vec<u8>, tree: &Value) -> Result<(), WriteRefusal> {
-    let mark = out.len();
-    busbar_plugin_sdk::json::to_writer(&mut *out, tree).map_err(|_| {
-        out.truncate(mark);
-        WriteRefusal::Internal
-    })
 }

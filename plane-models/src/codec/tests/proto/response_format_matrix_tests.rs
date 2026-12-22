@@ -167,7 +167,7 @@ fn tool_choice_without_tools_is_omitted_on_every_writer() {
     let run = |f: &dyn Fn() -> Value| -> (Value, DiagnosticEvents) {
         let (cap, cap_subscriber) = warnings();
         let subscriber = cap_subscriber.clone();
-        let value = tracing::dispatcher::with_default(&subscriber, f);
+        let value = crate::codec_diagnostics::with_default(&subscriber, f);
         (value, cap)
     };
     let (a, cap_a) =
@@ -322,7 +322,7 @@ fn parallel_tool_calls_discarded_on_gemini_cohere_bedrock_warns() {
     let gemini_writer = GeminiWriter;
     let cohere_writer = CohereWriter;
     let bedrock_writer = BedrockWriter;
-    tracing::dispatcher::with_default(&subscriber, || {
+    crate::codec_diagnostics::with_default(&subscriber, || {
         gemini_writer.write_request(crate::codec::test_host::HOST, &with_flag);
         cohere_writer.write_request(crate::codec::test_host::HOST, &with_flag);
         bedrock_writer.write_request(crate::codec::test_host::HOST, &with_flag);
@@ -361,7 +361,7 @@ fn parallel_tool_calls_discarded_on_gemini_cohere_bedrock_warns() {
     let (cap2, cap2_subscriber) = warnings();
     let subscriber2 = cap2_subscriber.clone();
     let without_flag = req(None);
-    tracing::dispatcher::with_default(&subscriber2, || {
+    crate::codec_diagnostics::with_default(&subscriber2, || {
         gemini_writer.write_request(crate::codec::test_host::HOST, &without_flag);
         cohere_writer.write_request(crate::codec::test_host::HOST, &without_flag);
         bedrock_writer.write_request(crate::codec::test_host::HOST, &without_flag);

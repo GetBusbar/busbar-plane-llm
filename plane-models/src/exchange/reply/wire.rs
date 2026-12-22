@@ -259,14 +259,15 @@ pub fn mid_stream_error_bytes(
     let framed = translate.is_some_and(|t| t.terminal_error_frame_into(host, &err, &mut frames))
         || dialect.write_error_frame_into(host, &err, &mut frames);
     let frame = frames.iter().next().filter(|_| framed);
-    let bytes = match frame {
+    match frame {
         Some((event_type, data)) => {
             let mut out = Vec::new();
             // A frame whose data did not serialize carries the agnostic envelope instead.
             if data.is_empty() {
-                crate::codec::json::legacy::write_into(
+                super::super::refuse::write_agnostic_envelope_into(
                     &mut out,
-                    &super::super::refuse::agnostic_envelope(KIND_API_ERROR, message),
+                    KIND_API_ERROR,
+                    message,
                 );
                 let envelope = core::mem::take(&mut out);
                 crate::codec::dialect::write_sse_frame_bytes(&mut out, event_type, &envelope);
@@ -276,17 +277,17 @@ pub fn mid_stream_error_bytes(
             out
         }
         None => agnostic_stream_error_frame(message),
-    };
-    bytes
+    }
 }
 
 /// The dialect-free terminal stream error frame: a bare `data:` frame over the agnostic envelope.
 #[must_use]
 pub fn agnostic_stream_error_frame(message: &str) -> Vec<u8> {
-    let envelope = super::super::refuse::agnostic_envelope(KIND_API_ERROR, message);
-    let data = crate::codec::json::legacy::to_string(&envelope).unwrap_or_default();
-    // TODO(cold): the cut stream's one error frame; build it in the central cold module.
-    format!("data: {data}\n\n").into_bytes()
+    let mut out = Vec::with_capacity(message.len() + 56);
+    out.extend_from_slice(b"data: ");
+    super::super::refuse::write_agnostic_envelope_into(&mut out, KIND_API_ERROR, message);
+    out.extend_from_slice(b"\n\n");
+    out
 }
 
 /// The usage the far end reported in the bytes in hand (the dialect's own scan for its usage

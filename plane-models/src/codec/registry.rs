@@ -122,7 +122,9 @@ pub(crate) fn capture_tool_usage(
     state: &mut super::ir::StreamDecodeState,
     last_usage: &mut Option<super::ir::IrUsage>,
 ) {
-    if name == openai_responses::DECL.name {
+    if name == openai_responses::DECL.name
+        && openai_responses::tool_usage::watches_event(frame.event(), accepted_terminal)
+    {
         openai_responses::tool_usage::capture_tool_usage(
             frame.event(),
             frame.tree(),

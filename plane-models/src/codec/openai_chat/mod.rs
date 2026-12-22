@@ -52,15 +52,22 @@ pub fn protocol() -> Protocol {
 }
 
 /// OpenAI's `GET /v1/models` envelope: `model` objects (`owned_by: "busbar"`, `created: 0`) in
-/// `{ "object": "list", "data": [...] }`.
+/// `{"data":[...],"object":"list"}`, written directly in sorted key order.
 fn models_list_envelope(names: &[&str], out: &mut Vec<u8>) {
-    crate::codec::json::legacy::write_into(out, &models_list_tree(names));
-}
-
-/// The envelope [`models_list_envelope`] writes, as the shared tree.
-fn models_list_tree(names: &[&str]) -> serde_json::Value {
-    let data: Vec<serde_json::Value> = names.iter().map(|id| model_object(id)).collect();
-    serde_json::json!({ (keys::OBJECT): LIST, (keys::DATA): data })
+    let mut root = crate::codec::wire::Obj::open(out);
+    if let Some(mut data) = root.arr(keys::DATA) {
+        for id in names {
+            let mut m = data.obj();
+            m.u64(CREATED, 0);
+            m.str(keys::ID, id);
+            m.str(keys::OBJECT, keys::MODEL);
+            m.str("owned_by", "busbar");
+            m.close();
+        }
+        data.close();
+    }
+    root.str(keys::OBJECT, LIST);
+    root.close();
 }
 
 /// A model object shared by the list and retrieve endpoints.
@@ -721,16 +728,20 @@ const REASONING_CONTENT: &str = "reasoning_content";
 const SYSTEM_FINGERPRINT: &str = "system_fingerprint";
 
 /// The first supplied Chat output cap in the dialect's legacy-first order.
-pub(crate) fn output_cap(
-    object: &serde_json::Map<String, serde_json::Value>,
+pub(crate) fn output_cap_raw(
+    max_tokens: Option<crate::codec::wire::Raw<'_>>,
+    max_completion_tokens: Option<crate::codec::wire::Raw<'_>>,
 ) -> Option<(&'static str, u64)> {
-    [keys::MAX_TOKENS, MAX_COMPLETION_TOKENS]
-        .into_iter()
-        .find_map(|key| {
-            let value = object.get(key).filter(|value| !value.is_null())?;
-            Some((key, value))
-        })
-        .and_then(|(key, value)| value.as_u64().map(|limit| (key, limit)))
+    [
+        (keys::MAX_TOKENS, max_tokens),
+        (MAX_COMPLETION_TOKENS, max_completion_tokens),
+    ]
+    .into_iter()
+    .find_map(|(key, value)| {
+        let value = value.filter(|v| !v.is_null())?;
+        Some((key, value))
+    })
+    .and_then(|(key, value)| value.as_u64().map(|limit| (key, limit)))
 }
 
 /// The `model` to emit: the upstream value, else [`DEFAULT_MODEL`], so the required `model` field
@@ -765,19 +776,21 @@ fn write_openai_stop_reason(reason: crate::codec::ir::IrStopReason) -> &'static 
     }
 }
 
-/// Read a `response_format` object (`{type:"json_schema", json_schema:{name,schema,strict,
-/// description}}`, `{type:"json_object"}` or `{type:"text"}`) into
-/// [`crate::codec::ir::IrResponseFormat`].
-fn read_openai_response_format(
-    v: &serde_json::Value,
+/// Read a `response_format` object from checked wire bytes (`Raw`) without building a DOM tree.
+fn read_openai_response_format_raw(
+    v: crate::codec::wire::Raw<'_>,
+    scratch: &mut crate::codec::wire::Scratch,
 ) -> Option<crate::codec::ir::IrResponseFormat> {
-    let o = v.as_object()?;
-    match o.get(keys::TYPE).and_then(|t| t.as_str()) {
+    use crate::codec::wire::Json;
+    if !v.is_object() {
+        return None;
+    }
+    let [ty_val, js_val] = v.pick([keys::TYPE, keys::JSON_SCHEMA]);
+    match ty_val.and_then(Json::text).as_deref() {
         Some(RESP_FORMAT_TEXT) => Some(crate::codec::ir::IrResponseFormat::bare(false, None)),
         Some(RESP_FORMAT_JSON_SCHEMA) => Some(
-            crate::codec::ir::IrResponseFormat::from_json_schema_members(o.get(keys::JSON_SCHEMA)),
+            crate::codec::ir::IrResponseFormat::from_json_schema_raw(js_val, scratch),
         ),
-
         Some(RESP_FORMAT_JSON_OBJECT) => Some(crate::codec::ir::IrResponseFormat::bare(true, None)),
         Some(_) => {
             crate::codec::drops::writer_drop!(
@@ -1001,8 +1014,8 @@ const STREAM_DROPS: &[&str] = &[
 ];
 
 /// Read one content part: `None` for a kind this reader does not model, which is dropped.
-fn read_openai_part(
-    block_val: &serde_json::Value,
+fn read_openai_part<'a, J: crate::codec::wire::Json<'a>>(
+    block_val: J,
 ) -> Result<Option<crate::codec::ir::IrBlock>, IrError> {
     if !REQUEST_BLOCKS.iter().all(|g| g.models(block_val)) {
         return Ok(None);
@@ -1011,15 +1024,22 @@ fn read_openai_part(
 }
 
 /// Read an OpenAI-format block of a kind [`REQUEST_BLOCKS`] models.
-fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::IrBlock, IrError> {
-    let obj = block_val.as_object().ok_or_else(ir_parse_error)?;
+fn read_openai_block<'a, J: crate::codec::wire::Json<'a>>(
+    block_val: J,
+) -> Result<crate::codec::ir::IrBlock, IrError> {
+    use crate::codec::wire::{Json, Kind};
+    if block_val.kind() != Kind::Object {
+        return Err(ir_parse_error());
+    }
 
-    let block_type = obj.get(keys::TYPE).and_then(|v| v.as_str()).unwrap_or("");
+    let block_type = block_val.member(keys::TYPE).and_then(Json::text);
 
-    match block_type {
+    match block_type.as_deref().unwrap_or("") {
         keys::TEXT => {
-            let text_val = obj.get(keys::TEXT);
-            let text = text_val.and_then(|t| t.as_str()).unwrap_or("").to_string();
+            let text = block_val
+                .member(keys::TEXT)
+                .and_then(Json::string)
+                .unwrap_or_default();
             Ok(crate::codec::ir::IrBlock::Text {
                 text,
                 cache_control: None,
@@ -1028,15 +1048,16 @@ fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::
             })
         }
         keys::IMAGE_URL => {
-            let image_obj = obj.get(keys::IMAGE_URL).ok_or_else(ir_parse_error)?;
-            let url = image_obj
-                .get(keys::URL)
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let image_obj = block_val
+                .member(keys::IMAGE_URL)
+                .ok_or_else(ir_parse_error)?;
+            let url = image_obj.member(keys::URL).and_then(Json::text);
 
-            let detail = image_obj.get(keys::DETAIL).and_then(|v| v.as_str());
-            let parsed = detail.and_then(crate::codec::ir::IrImageDetail::parse);
-            if let (Some(word), None) = (detail, parsed) {
+            let detail = image_obj.member(keys::DETAIL).and_then(Json::text);
+            let parsed = detail
+                .as_deref()
+                .and_then(crate::codec::ir::IrImageDetail::parse);
+            if let (Some(word), None) = (detail.as_deref(), parsed) {
                 crate::codec::drops::writer_drop!(
                     crate::codec::drops::wire("messages[].content[].image_url.detail"),
                     &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -1045,27 +1066,26 @@ fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::
                 );
             }
             Ok(crate::codec::ir::IrBlock::Image {
-                source: super::ir_encode::parse_image_url(url),
+                source: super::ir_encode::parse_image_url(url.as_deref().unwrap_or("")),
                 cache_control: None,
                 detail: parsed,
             })
         }
 
         keys::INPUT_AUDIO => {
-            let audio_obj = obj.get(keys::INPUT_AUDIO).ok_or_else(ir_parse_error)?;
+            let audio_obj = block_val
+                .member(keys::INPUT_AUDIO)
+                .ok_or_else(ir_parse_error)?;
             let data = audio_obj
-                .get(keys::DATA)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let format = audio_obj
-                .get(keys::FORMAT)
-                .and_then(|v| v.as_str())
-                .unwrap_or(keys::WAV);
+                .member(keys::DATA)
+                .and_then(Json::string)
+                .unwrap_or_default();
+            let format = audio_obj.member(keys::FORMAT).and_then(Json::text);
+            let format_str = format.as_deref().unwrap_or(keys::WAV);
             Ok(crate::codec::ir::IrBlock::Media {
                 kind: crate::codec::ir::IrMediaKind::Audio,
                 source: crate::codec::ir::IrImageSource::Base64 {
-                    media_type: format!("audio/{format}"),
+                    media_type: format!("audio/{format_str}"),
                     data,
                 },
                 name: None,
@@ -1076,27 +1096,27 @@ fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::
         }
 
         FILE => {
-            let file_obj = obj.get(FILE).ok_or_else(ir_parse_error)?;
+            let file_obj = block_val.member(FILE).ok_or_else(ir_parse_error)?;
             let name = file_obj
-                .get(keys::FILENAME)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(String::from);
+                .member(keys::FILENAME)
+                .and_then(Json::string)
+                .filter(|s| !s.is_empty());
             let source = match file_obj
-                .get(keys::FILE_DATA)
-                .and_then(|v| v.as_str())
+                .member(keys::FILE_DATA)
+                .and_then(Json::text)
                 .filter(|s| !s.is_empty())
             {
-                Some(data) => openai_file_data(data, name.as_deref()),
+                Some(data) => openai_file_data(&data, name.as_deref()),
                 None => {
-                    let file_id = file_obj
-                        .get(keys::FILE_ID)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                    let file_id = file_obj.member(keys::FILE_ID).and_then(Json::text);
+                    let value = crate::codec::json::RawJson::written(|out| {
+                        let mut obj = crate::codec::wire::Obj::open(out);
+                        obj.str(keys::FILE_ID, file_id.as_deref().unwrap_or(""));
+                        obj.close();
+                    });
                     crate::codec::ir::IrImageSource::Vendor {
                         vendor: VENDOR_NAME,
-                        value: serde_json::json!({ (keys::FILE_ID): file_id }).into(),
+                        value: value.into(),
                     }
                 }
             };
@@ -1118,11 +1138,10 @@ fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::
         }
 
         keys::REFUSAL => {
-            let text = obj
-                .get(keys::REFUSAL)
-                .and_then(|t| t.as_str())
-                .unwrap_or("")
-                .to_string();
+            let text = block_val
+                .member(keys::REFUSAL)
+                .and_then(Json::string)
+                .unwrap_or_default();
             Ok(crate::codec::ir::IrBlock::Text {
                 text,
                 cache_control: None,
@@ -1135,7 +1154,74 @@ fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::
     }
 }
 
+/// Read an OpenAI-format tool directly from checked wire bytes (`Raw`), capturing `parameters`
+/// without building a DOM tree.
+fn read_openai_tool_raw(
+    tool_val: crate::codec::wire::Raw<'_>,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> Result<crate::codec::ir::IrTool, IrError> {
+    use crate::codec::wire::Raw;
+    if !tool_val.is_object() {
+        return Err(ir_parse_error());
+    }
+    let [ty_val, func_val] = tool_val.pick([keys::TYPE, keys::FUNCTION]);
+    if let Some(kind) = ty_val.and_then(Raw::str) {
+        if !kind.is(TOOL_TYPE_FUNCTION) {
+            let hosted = crate::codec::json::RawJson::capture(tool_val, scratch)
+                .map(crate::codec::ir::IrJson::from)
+                .ok_or_else(ir_parse_error)?;
+            return Ok(crate::codec::ir::IrTool {
+                name: String::new(),
+                description: None,
+                input_schema: crate::codec::json::RawJson::null(),
+                cache_control: None,
+                hosted: Some(hosted),
+                strict: None,
+            });
+        }
+    }
+    let src = func_val.filter(|f| f.is_object()).unwrap_or(tool_val);
+    Ok(read_openai_function_raw(src, scratch))
+}
+
+/// Read the function body (`name`, `description`, `parameters`/`input_schema`, `strict`) from
+/// checked wire bytes (`Raw`).
+fn read_openai_function_raw(
+    src: crate::codec::wire::Raw<'_>,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> crate::codec::ir::IrTool {
+    use crate::codec::wire::{Raw, Str};
+    let [name_val, desc_val, params_val, input_schema_val, strict_val] = if src.is_object() {
+        src.pick([
+            keys::NAME,
+            keys::DESCRIPTION,
+            keys::PARAMETERS,
+            "input_schema",
+            keys::STRICT,
+        ])
+    } else {
+        [None; 5]
+    };
+    let name = name_val
+        .and_then(Raw::str)
+        .map_or_else(String::new, Str::decode);
+    let description = desc_val.and_then(Raw::str).map(Str::decode);
+    let input_schema = params_val
+        .or(input_schema_val)
+        .and_then(|s| crate::codec::json::RawJson::capture(s, scratch))
+        .unwrap_or_else(crate::codec::json::RawJson::default_object_schema);
+    crate::codec::ir::IrTool {
+        name,
+        description,
+        input_schema,
+        cache_control: None,
+        hosted: None,
+        strict: strict_val.and_then(Raw::as_bool),
+    }
+}
+
 /// Read an OpenAI-format tool from JSON.
+#[cfg(test)]
 fn read_openai_tool(tool_val: &serde_json::Value) -> Result<crate::codec::ir::IrTool, IrError> {
     let obj = tool_val.as_object().ok_or_else(ir_parse_error)?;
 
@@ -1182,31 +1268,36 @@ fn read_openai_tool(tool_val: &serde_json::Value) -> Result<crate::codec::ir::Ir
     })
 }
 
-/// Read `tool_choice` (`"auto"` / `"none"` / `"required"`, or `{"type":"function","function":
-fn read_openai_tool_choice(
-    val: Option<&serde_json::Value>,
+/// Read `tool_choice` (`"auto"` / `"none"` / `"required"`, or `{"type":"function","function":{"name":...}}`)
+/// directly from checked wire bytes (`Raw`).
+fn read_openai_tool_choice_raw(
+    val: Option<crate::codec::wire::Raw<'_>>,
 ) -> Option<crate::codec::ir::IrToolChoice> {
-    match val? {
-        serde_json::Value::String(s) => match s.as_str() {
+    use crate::codec::wire::{Json as _, Raw, Str};
+    let val = val?;
+    if let Some(s) = val.text() {
+        return match s.as_ref() {
             keys::AUTO => Some(crate::codec::ir::IrToolChoice::Auto),
             keys::NONE_WORD => Some(crate::codec::ir::IrToolChoice::None),
             keys::REQUIRED => Some(crate::codec::ir::IrToolChoice::Required),
             _ => None,
-        },
-        serde_json::Value::Object(o) => {
-            if o.get(keys::TYPE).and_then(|t| t.as_str()) == Some(TOOL_TYPE_FUNCTION) {
-                o.get(keys::FUNCTION)
-                    .and_then(|f| f.get(keys::NAME))
-                    .and_then(|n| n.as_str())
-                    .map(|name| crate::codec::ir::IrToolChoice::Tool {
-                        name: name.to_string(),
-                    })
-            } else {
-                None
-            }
-        }
-        _ => None,
+        };
     }
+    if val.is_object() {
+        let [ty_val, func_val] = val.pick([keys::TYPE, keys::FUNCTION]);
+        if ty_val
+            .and_then(Raw::str)
+            .is_some_and(|t| t.is(TOOL_TYPE_FUNCTION))
+        {
+            return func_val
+                .and_then(|f| f.member(keys::NAME))
+                .and_then(Raw::str)
+                .map(|name| crate::codec::ir::IrToolChoice::Tool {
+                    name: Str::decode(name),
+                });
+        }
+    }
+    None
 }
 
 /// The stream-start identity replayed onto every `chat.completion.chunk` (see
@@ -1788,19 +1879,22 @@ mod df_map_audit_tests;
 
 /// A Chat completion's `moderation.{input,output}` results -> the IR's safety verdicts: one verdict per category a result flags (`categories.<name> = true`), `blocked` = false (a
 /// moderation result reports, it does not block).
-fn read_moderation(
-    moderation: Option<&serde_json::Value>,
+fn read_moderation<'a, J: crate::codec::wire::Json<'a>>(
+    moderation: Option<J>,
 ) -> Vec<crate::codec::ir::IrSafetyVerdict> {
+    use crate::codec::wire::Kind;
     let mut out = Vec::new();
     for side in [MODERATION_INPUT, MODERATION_OUTPUT] {
-        let results = moderation
-            .and_then(|m| m.get(side))
-            .and_then(|s| s.get(MODERATION_RESULTS))
-            .and_then(|r| r.as_array());
-        for r in results.into_iter().flatten() {
-            out.extend(crate::codec::ir::IrSafetyVerdict::flagged_categories(
-                r.get(CATEGORIES),
-            ));
+        if let Some(results) = moderation
+            .and_then(|m| m.member(side))
+            .and_then(|s| s.member(MODERATION_RESULTS))
+            .filter(|r| r.kind() == Kind::Array)
+        {
+            for r in results.elems() {
+                out.extend(crate::codec::ir::IrSafetyVerdict::flagged_categories(
+                    r.member(CATEGORIES),
+                ));
+            }
         }
     }
     out
@@ -1812,15 +1906,15 @@ const MODERATION_RESULTS: &str = "results";
 
 /// A Chat `message.audio` -> the IR's audio output: its base64 `data` and its
 /// `transcript`.
-fn read_message_audio(
-    audio: Option<&serde_json::Value>,
+fn read_message_audio<'a, J: crate::codec::wire::Json<'a>>(
+    audio: Option<J>,
 ) -> Option<crate::codec::ir::IrAudioOutput> {
-    let audio = audio?.as_object()?;
-    let text = |k: &str| audio.get(k).and_then(|v| v.as_str()).map(String::from);
+    use crate::codec::wire::Kind;
+    let audio = audio.filter(|a| a.kind() == Kind::Object)?;
     let out = crate::codec::ir::IrAudioOutput {
-        data: text(keys::DATA),
+        data: audio.member(keys::DATA).and_then(|v| v.string()),
         format: None,
-        transcript: text(TRANSCRIPT),
+        transcript: audio.member(TRANSCRIPT).and_then(|v| v.string()),
     };
     (out.data.is_some() || out.transcript.is_some()).then_some(out)
 }

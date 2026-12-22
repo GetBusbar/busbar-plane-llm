@@ -267,6 +267,7 @@ pub fn map_keys_sorted() -> bool {
 
 /// Serialize a document to a `String` (error envelopes, SSE-event data) with exact numbers, every
 /// object's members in key order ([`KeyOrdered`]).
+#[cfg(test)]
 #[inline]
 pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, serde_json::Error> {
     if map_keys_sorted() {
@@ -275,22 +276,20 @@ pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, serd
     serde_json::to_string(&KeyOrdered(&serde_json::to_value(value)?))
 }
 
-/// The contract's tree of a plane document. Core's IR-handle seam (`EgressWire::Json`,
-/// `TranslatedResponse::Json`) carries the facade's
-/// `busbar_plugin_sdk::json::Value`; this plane's codecs build serde_json trees until
-/// busbar-plane-llm#13 moves them onto the facade. The document crosses as its own bytes, so
-/// every number keeps its lexeme and every object its key order. `None`: it does not serialize, or
-/// nests past the contract's bound.
+/// The contract's tree of a plane document. Both sides now share the same `serde_json::Value`
+/// facade type, so crossing only verifies the nesting bound without serializing and re-parsing.
+#[cfg(test)]
 #[must_use]
 pub fn to_contract(value: &Value) -> Option<busbar_plugin_sdk::json::Value> {
-    busbar_plugin_sdk::json::parse_value(&to_vec(value).ok()?).ok()
+    super::within_bound(value).then(|| value.clone())
 }
 
-/// This plane's tree of a contract document, read back through [`parse`] (exact numbers, the
-/// plane's nesting bound): the inverse of [`to_contract`]. `None`: it does not read.
+/// This plane's tree of a contract document: the inverse of [`to_contract`], verifying the nesting
+/// bound without serializing and re-parsing.
+#[cfg(test)]
 #[must_use]
 pub fn from_contract(value: &busbar_plugin_sdk::json::Value) -> Option<Value> {
-    parse(&busbar_plugin_sdk::json::to_vec(value).ok()?).ok()
+    super::within_bound(value).then(|| value.clone())
 }
 
 /// The bytes `to_vec(&from_contract(value)?)` writes, written straight off the contract's tree: each
@@ -299,15 +298,16 @@ pub fn from_contract(value: &busbar_plugin_sdk::json::Value) -> Option<Value> {
 ///
 /// # Errors
 /// A number whose written lexeme does not read back.
-pub fn contract_to_vec(
-    value: &busbar_plugin_sdk::json::Value,
-) -> Result<Vec<u8>, serde_json::Error> {
+#[cfg(test)]
+fn contract_to_vec(value: &busbar_plugin_sdk::json::Value) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&ContractKeyOrdered(value))
 }
 
 /// [`KeyOrdered`] over the contract's tree.
+#[cfg(test)]
 struct ContractKeyOrdered<'a>(&'a busbar_plugin_sdk::json::Value);
 
+#[cfg(test)]
 impl serde::Serialize for ContractKeyOrdered<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::{Error as _, SerializeMap};

@@ -610,7 +610,7 @@ fn reasoning_above_output_writes_no_split_and_warns_once() {
     };
     let before = usage.to_token_usage();
     let (cap, sub) = warnings();
-    let (buffered, streamed) = tracing::dispatcher::with_default(&sub, || written(&usage));
+    let (buffered, streamed) = crate::codec_diagnostics::with_default(&sub, || written(&usage));
     for um in [&buffered, &streamed] {
         assert_eq!(um["candidatesTokenCount"], json!(10), "{um}");
         assert!(um.get("thoughtsTokenCount").is_none(), "{um}");
@@ -639,7 +639,7 @@ fn reasoning_above_output_writes_no_split_and_warns_once() {
 #[test]
 fn fractional_reasoning_is_noted_at_the_reader_and_not_split() {
     let (cap, sub) = warnings();
-    let usage = tracing::dispatcher::with_default(&sub, || {
+    let usage = crate::codec_diagnostics::with_default(&sub, || {
         read(json!({"promptTokenCount": 10, "candidatesTokenCount": 5,
             "thoughtsTokenCount": 40.5, "totalTokenCount": 55.5}))
     });

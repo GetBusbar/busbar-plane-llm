@@ -4,12 +4,12 @@
 //! Cohere v2 protocol reader/writer implementation.
 
 use crate::codec::ir::{IrCohereCitation, IrStreamEvent};
-use crate::codec::json::{legacy, Map, MapExt, Value};
+use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
 use crate::codec::protocol::*;
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
-use busbar_plugin_sdk::json::{json, JsonValueTrait};
+use busbar_plugin_sdk::json::json;
 #[cfg(test)]
 use busbar_plugin_sdk::upstream::StatusClass;
 use http::StatusCode;
@@ -129,93 +129,150 @@ const PATH_UPSTREAM: &str = "/v2/chat";
 
 const CITATION_CONTENT_INDEX: &str = "content_index";
 
-fn read_cohere_citation(entry: &Value) -> Option<crate::codec::ir::IrCitation> {
-    let start_index = entry.get(keys::START).and_then(|v| v.as_i64());
-    let end_index = entry.get(keys::END).and_then(|v| v.as_i64());
+fn read_cohere_citation_with_scratch<'a, J: crate::codec::ir::JsonBridge<'a>>(
+    entry: J,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> Option<crate::codec::ir::IrCitation> {
+    let start_index = entry.member(keys::START).and_then(|v| v.as_i64());
+    let end_index = entry.member(keys::END).and_then(|v| v.as_i64());
     let cited_text = entry
-        .get(keys::TEXT)
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+        .member(keys::TEXT)
+        .and_then(|v| v.string())
+        .filter(|s| !s.is_empty());
     if start_index.is_none()
         && end_index.is_none()
         && cited_text.is_none()
-        && entry.get(SOURCES).is_none()
+        && entry.member(SOURCES).is_none()
     {
         return None;
     }
 
+    let group = entry
+        .capture_json(scratch)
+        .map(crate::codec::ir::IrJson::from);
     let mut citation = crate::codec::ir::IrCitation {
         kind: Some(std::borrow::Cow::Borrowed("web_search_result_location")),
         cited_text,
         start_index,
         end_index,
         cohere: Some(IrCohereCitation {
-            group: Some(legacy::from_contract(entry)?.into()),
+            group,
             answer_start: 0,
         }),
         ..Default::default()
     };
-    let source = cohere_document_sources(&citation)
-        .next()
-        .map(|(url, title)| (url.map(str::to_owned), title.map(str::to_owned)));
-    if let Some((url, title)) = source {
+    let mut first_source = None;
+    for_each_cohere_document_source(&citation, |url, title| {
+        if first_source.is_none() {
+            first_source = Some((
+                url.map(std::borrow::Cow::into_owned),
+                title.map(std::borrow::Cow::into_owned),
+            ));
+        }
+    });
+    if let Some((url, title)) = first_source {
         citation.url = url;
         citation.title = title;
     }
     Some(citation)
 }
 
-fn read_cohere_citations(citations: &Value) -> Vec<crate::codec::ir::IrCitation> {
+fn read_cohere_citation<'a, J: crate::codec::ir::JsonBridge<'a>>(
+    entry: J,
+) -> Option<crate::codec::ir::IrCitation> {
+    let mut scratch = crate::codec::wire::Scratch::default();
+    read_cohere_citation_with_scratch(entry, &mut scratch)
+}
+
+fn read_cohere_citations<'a, J: crate::codec::ir::JsonBridge<'a>>(
+    citations: J,
+) -> Vec<crate::codec::ir::IrCitation> {
+    if citations.kind() != crate::codec::wire::Kind::Array {
+        return Vec::new();
+    }
+    let mut scratch = crate::codec::wire::Scratch::default();
     citations
-        .as_array()
-        .into_iter()
-        .flat_map(|entries| entries.iter())
-        .filter_map(read_cohere_citation)
+        .elems()
+        .filter_map(|entry| read_cohere_citation_with_scratch(entry, &mut scratch))
         .collect()
 }
 
-fn cohere_document_sources(
-    citation: &crate::codec::ir::IrCitation,
-) -> impl Iterator<Item = (Option<&str>, Option<&str>)> {
-    citation
-        .cohere_group()
-        .and_then(|raw| raw.tree().get(SOURCES))
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|source| {
-            match source.get(keys::TYPE) {
-                Some(kind) if kind.as_str() == Some(keys::DOCUMENT) => {}
-                None if source.get("tool_output").is_none() => {}
-                _ => return None,
-            }
-            let doc = source.get(keys::DOCUMENT)?.as_object()?;
-            let url = doc
-                .get(keys::URL)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty());
-            let title = doc
-                .get(keys::TITLE)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty());
-            (url.is_some() || title.is_some()).then_some((url, title))
-        })
+fn for_each_cohere_document_source_json<'a, J: crate::codec::wire::Json<'a>>(
+    raw: J,
+    mut f: impl FnMut(Option<std::borrow::Cow<'a, str>>, Option<std::borrow::Cow<'a, str>>),
+) {
+    use crate::codec::wire::{Json, Kind};
+    let Some(sources) = raw.member(SOURCES).filter(|s| s.kind() == Kind::Array) else {
+        return;
+    };
+    for source in sources.elems() {
+        match source.member(keys::TYPE) {
+            Some(kind) if kind.text_is(keys::DOCUMENT) => {}
+            None if source.member("tool_output").is_none() => {}
+            _ => continue,
+        }
+        let Some(doc) = source
+            .member(keys::DOCUMENT)
+            .filter(|d| d.kind() == Kind::Object)
+        else {
+            continue;
+        };
+        let url = doc
+            .member(keys::URL)
+            .and_then(Json::text)
+            .filter(|s| !s.is_empty());
+        let title = doc
+            .member(keys::TITLE)
+            .and_then(Json::text)
+            .filter(|s| !s.is_empty());
+        if url.is_some() || title.is_some() {
+            f(url, title);
+        }
+    }
+}
+
+fn for_each_cohere_document_source<'a>(
+    citation: &'a crate::codec::ir::IrCitation,
+    f: impl FnMut(Option<std::borrow::Cow<'a, str>>, Option<std::borrow::Cow<'a, str>>),
+) {
+    let Some(raw) = citation.cohere_group() else {
+        return;
+    };
+    match raw.canon() {
+        Some(canon) => for_each_cohere_document_source_json(canon.raw(), f),
+        None => for_each_cohere_document_source_json(raw.tree(), f),
+    }
 }
 
 fn cohere_text_citation(citation: &crate::codec::ir::IrCitation) -> bool {
-    citation
-        .cohere_group()
-        .and_then(|raw| raw.tree().get(keys::TYPE))
-        .is_none_or(|kind| kind.as_str() == Some("TEXT_CONTENT"))
+    use crate::codec::wire::Json;
+    let Some(raw) = citation.cohere_group() else {
+        return true;
+    };
+    match raw.canon() {
+        Some(canon) => canon
+            .raw()
+            .member(keys::TYPE)
+            .is_none_or(|kind| kind.text_is("TEXT_CONTENT")),
+        None => raw
+            .tree()
+            .get(keys::TYPE)
+            .is_none_or(|kind| kind.as_str() == Some("TEXT_CONTENT")),
+    }
 }
 
 fn cohere_citation_index(citation: &crate::codec::ir::IrCitation) -> Option<Option<usize>> {
-    citation
-        .cohere_group()?
-        .tree()
-        .get(CITATION_CONTENT_INDEX)
-        .map(|index| index.as_u64().and_then(|index| usize::try_from(index).ok()))
+    let raw = citation.cohere_group()?;
+    match raw.canon() {
+        Some(canon) => canon
+            .raw()
+            .member(CITATION_CONTENT_INDEX)
+            .map(|index| index.as_u64().and_then(|index| usize::try_from(index).ok())),
+        None => raw
+            .tree()
+            .get(CITATION_CONTENT_INDEX)
+            .map(|index| index.as_u64().and_then(|index| usize::try_from(index).ok())),
+    }
 }
 
 fn note_citation_drop(path: &'static str, message: &'static str) {
@@ -246,11 +303,18 @@ fn note_cohere_citation_projection(
             (_, PROTO_OPENAI | PROTO_RESPONSES) => {
                 let has_span = citation.start_index.zip(citation.end_index).is_some()
                     || citation.cited_text.is_some();
+                let mut any_none_url = false;
+                let mut any_some_url = false;
+                for_each_cohere_document_source(citation, |url, _| {
+                    if url.is_some() {
+                        any_some_url = true;
+                    } else {
+                        any_none_url = true;
+                    }
+                });
                 if !has_text || !has_span {
                     Some("dropping a Cohere citation without a visible text span required by OpenAI URL annotations")
-                } else if cohere_document_sources(citation).any(|(url, _)| url.is_none())
-                    || !cohere_document_sources(citation).any(|(url, _)| url.is_some())
-                {
+                } else if any_none_url || !any_some_url {
                     Some("dropping a Cohere citation source without a URL required by OpenAI URL annotations")
                 } else {
                     None
@@ -290,12 +354,17 @@ fn push_cohere_citation(
 ) {
     let first = out.len();
     if citation.url.is_some() || citation.title.is_some() {
-        for (url, title) in cohere_document_sources(&citation).skip(1) {
+        let mut idx = 0usize;
+        for_each_cohere_document_source(&citation, |url, title| {
+            idx += 1;
+            if idx == 1 {
+                return;
+            }
             out.push(crate::codec::ir::IrCitation {
                 kind: citation.kind.clone(),
                 cited_text: citation.cited_text.clone(),
-                title: title.map(str::to_owned),
-                url: url.map(str::to_owned),
+                title: title.map(std::borrow::Cow::into_owned),
+                url: url.map(std::borrow::Cow::into_owned),
                 start_index: citation.start_index,
                 end_index: citation.end_index,
                 cohere: citation.cohere.as_ref().map(|source| IrCohereCitation {
@@ -304,7 +373,7 @@ fn push_cohere_citation(
                 }),
                 ..Default::default()
             });
-        }
+        });
     }
     out.insert(first, citation);
 }
@@ -378,30 +447,43 @@ impl CohereCitationBudget {
     }
 }
 
-// Count owned allocations conservatively once, without serializing or copying the source.
 fn cohere_citation_cost(citation: &crate::codec::ir::IrCitation) -> Result<usize, IrError> {
-    // Walks the IR's own `raw` member, still a serde tree until #13 F4: serde names stay here, without
-    // a copy of it (the budget exists to bound that copy).
-    fn value_cost(
-        value: &serde_json::Value,
+    fn value_cost<'a, J: crate::codec::wire::Json<'a>>(
+        value: J,
         budget: &mut CohereCitationBudget,
         depth: usize,
     ) -> Result<(), IrError> {
+        use crate::codec::wire::Kind;
         if depth > 128 {
             return Err(crate::codec::dialect::ir_parse_error());
         }
         budget.charge(std::mem::size_of::<serde_json::Value>(), 0)?;
-        match value {
-            serde_json::Value::String(text) => budget.charge(text.len(), 0)?,
-            serde_json::Value::Array(values) => {
-                for value in values {
-                    value_cost(value, budget, depth + 1)?;
+        match value.kind() {
+            Kind::String => {
+                if let Some(text) = value.text() {
+                    budget.charge(text.len(), 0)?;
                 }
             }
-            serde_json::Value::Object(values) => {
-                for (key, value) in values {
-                    budget.charge(key.len().saturating_add(128), 0)?;
-                    value_cost(value, budget, depth + 1)?;
+            Kind::Array => {
+                for elem in value.elems() {
+                    value_cost(elem, budget, depth + 1)?;
+                }
+            }
+            Kind::Object => {
+                let mut err = None;
+                value.tree_members(|key, val| {
+                    if err.is_some() {
+                        return;
+                    }
+                    if let Err(e) = budget
+                        .charge(key.len().saturating_add(128), 0)
+                        .and_then(|()| value_cost(val, budget, depth + 1))
+                    {
+                        err = Some(e);
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
                 }
             }
             _ => {}
@@ -431,7 +513,10 @@ fn cohere_citation_cost(citation: &crate::codec::ir::IrCitation) -> Result<usize
         }
     }
     for raw in citation.raw.iter().chain(citation.cohere_group()) {
-        value_cost(raw.tree(), &mut budget, 0)?;
+        match raw.canon() {
+            Some(canon) => value_cost(canon.raw(), &mut budget, 0)?,
+            None => value_cost(raw.tree(), &mut budget, 0)?,
+        }
     }
     Ok(budget.bytes)
 }
@@ -448,13 +533,18 @@ fn charge_cohere_citation(
         let overhead = std::mem::size_of::<crate::codec::ir::IrCitation>()
             .saturating_add(citation.kind.as_deref().map_or(0, str::len))
             .saturating_add(citation.cited_text.as_ref().map_or(0, String::len));
-        for (url, title) in cohere_document_sources(citation).skip(1) {
+        let mut idx = 0usize;
+        for_each_cohere_document_source(citation, |url, title| {
+            idx += 1;
+            if idx == 1 {
+                return;
+            }
             bytes = bytes
                 .saturating_add(overhead)
-                .saturating_add(url.map_or(0, str::len))
-                .saturating_add(title.map_or(0, str::len));
+                .saturating_add(url.as_deref().map_or(0, str::len))
+                .saturating_add(title.as_deref().map_or(0, str::len));
             items = items.saturating_add(1);
-        }
+        });
     }
     budget.charge(bytes.saturating_mul(copies), items.saturating_mul(copies))?;
     Ok(items)
@@ -601,21 +691,21 @@ fn write_cohere_citation(
         return None;
     }
     if let Some(raw) = c.cohere_group() {
-        let mut raw = legacy::to_contract(raw.tree())?;
+        let mut raw = raw.tree().clone();
         let span = span.filter(|_| raw.get(CITATION_CONTENT_INDEX).is_none());
         if let (Some(object), Some((start, end))) = (raw.as_object_mut(), span) {
-            object.put(keys::START, json!(start));
-            object.put(keys::END, json!(end));
+            object.insert(keys::START.to_owned(), json!(start));
+            object.insert(keys::END.to_owned(), json!(end));
             if let Some(text) = &c.cited_text {
-                object.put(keys::TEXT, json!(text));
+                object.insert(keys::TEXT.to_owned(), json!(text));
             }
         }
         return Some(raw);
     }
     let mut obj = Map::new();
     if let Some((start, end)) = span {
-        obj.put(keys::START, json!(start));
-        obj.put(keys::END, json!(end));
+        obj.insert(keys::START.to_owned(), json!(start));
+        obj.insert(keys::END.to_owned(), json!(end));
     } else if c.start_index.is_some() || c.end_index.is_some() {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::member("citations"),
@@ -625,18 +715,18 @@ fn write_cohere_citation(
         );
     }
     if let Some(t) = &c.cited_text {
-        obj.put(keys::TEXT, json!(t));
+        obj.insert(keys::TEXT.to_owned(), json!(t));
     }
     let mut source = Map::new();
     if let Some(u) = &c.url {
-        source.put(keys::URL, json!(u));
+        source.insert(keys::URL.to_owned(), json!(u));
     }
     if let Some(t) = &c.title {
-        source.put(keys::TITLE, json!(t));
+        source.insert(keys::TITLE.to_owned(), json!(t));
     }
     if !source.is_empty() {
-        obj.put(
-            SOURCES,
+        obj.insert(
+            SOURCES.to_owned(),
             json!([{ (keys::TYPE): keys::DOCUMENT, (keys::DOCUMENT): Value::from(source) }]),
         );
     }
@@ -915,8 +1005,8 @@ const COHERE_TOOL_CHOICE_NONE: &str = "NONE";
 
 /// Preserve absent-index compatibility, but reject malformed or out-of-range identities
 /// rather than aliasing them to another tool call.
-fn cohere_frame_index(data: &Value) -> Result<usize, IrError> {
-    let Some(value) = data.get(keys::INDEX) else {
+fn cohere_frame_index_raw(data: crate::codec::wire::Raw<'_>) -> Result<usize, IrError> {
+    let Some(value) = data.member(keys::INDEX) else {
         return Ok(0);
     };
     value
@@ -928,58 +1018,80 @@ fn cohere_frame_index(data: &Value) -> Result<usize, IrError> {
 
 /// Normalize Cohere v2's `tool_choice` (a top-level enum string) into the IR union so a forced
 /// directive survives the seam instead of degrading to `auto`.
-fn read_cohere_tool_choice(val: Option<&Value>) -> Option<crate::codec::ir::IrToolChoice> {
-    match val?.as_str()? {
+fn read_cohere_tool_choice_raw(
+    val: Option<crate::codec::wire::Raw<'_>>,
+) -> Option<crate::codec::ir::IrToolChoice> {
+    use crate::codec::wire::Json as _;
+    match val?.text()?.as_ref() {
         COHERE_TOOL_CHOICE_REQUIRED => Some(crate::codec::ir::IrToolChoice::Required),
         COHERE_TOOL_CHOICE_NONE => Some(crate::codec::ir::IrToolChoice::None),
         _ => None,
     }
 }
 
-/// Read a Cohere v2 `response_format` into [`crate::codec::ir::IrResponseFormat`]. The only code that
-/// knows its shape: `{"type":"text"}`, `{"type":"json_object"}`, or `{"type":"json_object","json_schema":<schema>}`
-/// (the schema sits directly under `json_schema`, not under `.schema` as in OpenAI).
-fn read_cohere_response_format(v: &Value) -> Option<crate::codec::ir::IrResponseFormat> {
+/// Read a Cohere v2 `response_format` into [`crate::codec::ir::IrResponseFormat`] from checked
+/// wire bytes (`Raw`), capturing `json_schema` without building a DOM tree.
+fn read_cohere_response_format_raw(
+    v: crate::codec::wire::Raw<'_>,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> Option<crate::codec::ir::IrResponseFormat> {
+    use crate::codec::wire::Json;
     if !v.is_object() {
         return None;
     }
-    match v.get(keys::TYPE).and_then(|t| t.as_str()) {
+    let [ty_val, js_val, schema_val] = v.pick([keys::TYPE, keys::JSON_SCHEMA, "schema"]);
+    match ty_val.and_then(Json::text).as_deref() {
         Some(keys::TEXT) => Some(crate::codec::ir::IrResponseFormat::bare(false, None)),
-
-        Some(_) => Some(crate::codec::ir::IrResponseFormat::bare(
-            true,
-            v.get(keys::JSON_SCHEMA)
+        Some(_) => {
+            let schema = js_val
                 .filter(|s| s.is_object())
-                .or_else(|| v.get("schema"))
-                .and_then(legacy::from_contract),
-        )),
+                .or(schema_val)
+                .and_then(|s| crate::codec::json::RawJson::capture(s, scratch))
+                .map(crate::codec::ir::IrJson::from);
+            Some(crate::codec::ir::IrResponseFormat {
+                json: true,
+                schema,
+                name: None,
+                strict: None,
+                description: None,
+            })
+        }
         None => None,
     }
 }
 
 /// Project [`crate::codec::ir::IrResponseFormat`] into Cohere v2's `response_format`; the only code that builds it.
-fn write_cohere_response_format(rf: &crate::codec::ir::IrResponseFormat) -> Value {
+/// Write [`crate::codec::ir::IrResponseFormat`] as Cohere v2's `response_format` straight into
+/// `out` in member name order.
+fn write_cohere_response_format_into(rf: &crate::codec::ir::IrResponseFormat, out: &mut Vec<u8>) {
+    use crate::codec::wire::Obj;
+    let mut obj = Obj::open(out);
     if !rf.json {
-        return json!({ (keys::TYPE): keys::TEXT });
-    }
-    match &rf.schema {
-        Some(schema) => {
-            json!({ (keys::TYPE): keys::JSON_OBJECT, (keys::JSON_SCHEMA): legacy::to_contract(schema.tree()).unwrap_or_default() })
+        obj.str(keys::TYPE, keys::TEXT);
+    } else {
+        if let Some(schema) = &rf.schema {
+            if let Some(slot) = obj.key(keys::JSON_SCHEMA) {
+                crate::codec::json::write_into(slot, schema.tree());
+            }
         }
-        None => json!({ (keys::TYPE): keys::JSON_OBJECT }),
+        obj.str(keys::TYPE, keys::JSON_OBJECT);
     }
+    obj.close();
 }
 
-/// Read Cohere v2's request `thinking` into the IR reasoning ask (see `read_request`):
-fn read_cohere_reasoning(v: Option<&Value>) -> Option<crate::codec::ir::IrReasoningAsk> {
+/// Read Cohere v2's request `thinking` into the IR reasoning ask from checked wire bytes (`Raw`).
+fn read_cohere_reasoning_raw(
+    v: Option<crate::codec::wire::Raw<'_>>,
+) -> Option<crate::codec::ir::IrReasoningAsk> {
+    use crate::codec::wire::Json;
     let t = v.filter(|v| v.is_object())?;
-    match t.get(keys::TYPE).and_then(|ty| ty.as_str()) {
+    let [ty_val, budget_val] = t.pick([keys::TYPE, TOKEN_BUDGET]);
+    match ty_val.and_then(Json::text).as_deref() {
         Some(keys::ENABLED) => {}
-
         Some(keys::DISABLED) => return Some(crate::codec::ir::IrReasoningAsk::Off),
         _ => return None,
     }
-    match t.get(TOKEN_BUDGET).filter(|budget| !budget.is_null()) {
+    match budget_val.filter(|budget| !budget.is_null()) {
         None => Some(crate::codec::ir::IrReasoningAsk::Dynamic),
         Some(b) => b
             .as_u64()
@@ -988,28 +1100,35 @@ fn read_cohere_reasoning(v: Option<&Value>) -> Option<crate::codec::ir::IrReason
     }
 }
 
-/// Project the IR reasoning ask into Cohere v2's `thinking`, inverse of [`read_cohere_reasoning`]. A
-/// numeric budget is emitted as is and an effort word goes through the operator's effort-budget
-/// table; `Dynamic` is Cohere's own budget-less `{type:"enabled"}`, needing no table guess.
-fn write_cohere_reasoning(ask: crate::codec::ir::IrReasoningAsk, table: [u32; 4]) -> Value {
+/// Write the IR reasoning ask as Cohere v2's `thinking` straight into `out` in member name order,
+/// inverse of [`read_cohere_reasoning`].
+fn write_cohere_reasoning_into(
+    ask: crate::codec::ir::IrReasoningAsk,
+    table: [u32; 4],
+    out: &mut Vec<u8>,
+) {
+    use crate::codec::wire::Obj;
+    let mut obj = Obj::open(out);
     match ask {
         crate::codec::ir::IrReasoningAsk::Off => {
-            json!({ (keys::TYPE): keys::DISABLED })
+            obj.str(keys::TYPE, keys::DISABLED);
         }
-
-        other => match other.to_budget(table) {
-            Some(budget) => {
-                json!({ (keys::TYPE): keys::ENABLED, (TOKEN_BUDGET): budget })
+        other => {
+            if let Some(budget) = other.to_budget(table) {
+                obj.u64(TOKEN_BUDGET, u64::from(budget));
             }
-            None => json!({ (keys::TYPE): keys::ENABLED }),
-        },
+            obj.str(keys::TYPE, keys::ENABLED);
+        }
     }
+    obj.close();
 }
 
-/// Read a Cohere v2 document (`{"id"?: "…", "data": {…}}`: a user content part's `document`, or an
-/// entry of top-level `documents`) into a document [`crate::codec::ir::IrBlock::Media`] (COH-04,
-/// IR-13).
-fn read_cohere_document(doc: &Value) -> crate::codec::ir::IrBlock {
+/// Read a Cohere v2 document from checked wire bytes (`Raw`) into [`crate::codec::ir::IrBlock::Media`].
+fn read_cohere_document_raw(
+    doc: crate::codec::wire::Raw<'_>,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> crate::codec::ir::IrBlock {
+    use crate::codec::wire::Json;
     let text_document = |text: &str, name: Option<&str>| crate::codec::ir::IrBlock::Media {
         kind: crate::codec::ir::IrMediaKind::Document,
         source: crate::codec::ir::IrImageSource::Base64 {
@@ -1021,52 +1140,64 @@ fn read_cohere_document(doc: &Value) -> crate::codec::ir::IrBlock {
         citations: None,
         context: None,
     };
-    if let Some(text) = doc.as_str() {
-        return text_document(text, None);
+    if let Some(text) = doc.text() {
+        return text_document(&text, None);
     }
-    let id = doc
-        .get(keys::ID)
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
-    let data = doc.get(keys::DATA);
-    if let Some(text) = data.and_then(|d| d.as_str()) {
-        return text_document(text, id);
+    let [id_val, data_val] = if doc.is_object() {
+        doc.pick([keys::ID, keys::DATA])
+    } else {
+        [None, None]
+    };
+    let id = id_val.and_then(Json::text).filter(|s| !s.is_empty());
+    if let Some(text) = data_val.and_then(Json::text) {
+        return text_document(&text, id.as_deref());
     }
-    if let Some(d) = data.filter(|d| d.is_object()) {
-        let title = d
-            .get(keys::TITLE)
-            .and_then(|t| t.as_str())
-            .filter(|s| !s.is_empty());
-        let name = title.or(id);
-        let plain = d.as_object().is_some_and(|members| {
-            members.iter().all(|(k, v)| match k.as_str() {
-                keys::TEXT | keys::TITLE => v.is_str(),
-                _ => false,
-            })
+    if let Some(d) = data_val.filter(|d| d.is_object()) {
+        let [title_val, text_val] = d.pick([keys::TITLE, keys::TEXT]);
+        let title = title_val.and_then(Json::text).filter(|s| !s.is_empty());
+        let name = title.as_deref().or(id.as_deref());
+        let mut plain = true;
+        d.each_member(scratch, |k, v, _| {
+            if !((k.is(keys::TEXT) || k.is(keys::TITLE)) && v.is_string()) {
+                plain = false;
+                return false;
+            }
+            true
         });
-        return match d.get(keys::TEXT).and_then(|t| t.as_str()) {
-            Some(text) if plain => text_document(text, name),
-            _ => text_document(&crate::codec::json::to_string(d).unwrap_or_default(), name),
-        };
+        if plain {
+            if let Some(text) = text_val.and_then(Json::text) {
+                return text_document(&text, name);
+            }
+        }
+        let mut out = Vec::new();
+        let _ = crate::codec::wire::respell(d, &mut out, scratch);
+        let serialized = String::from_utf8(out).unwrap_or_default();
+        return text_document(&serialized, name);
     }
+    let value = crate::codec::json::RawJson::capture(doc, scratch)
+        .map(crate::codec::ir::IrJson::from)
+        .unwrap_or_else(|| crate::codec::json::RawJson::null().into());
     crate::codec::ir::IrBlock::Media {
         kind: crate::codec::ir::IrMediaKind::Document,
         source: crate::codec::ir::IrImageSource::Vendor {
             vendor: VENDOR_NAME,
-            value: legacy::from_contract(doc).unwrap_or_default().into(),
+            value,
         },
-        name: id.map(String::from),
+        name: id.map(std::borrow::Cow::into_owned),
         cache_control: None,
         citations: None,
         context: None,
     }
 }
 
-/// Read the `detail` of a Cohere v2 `image_url` object (`"auto"|"low"|"high"`) into the requested
-/// image fidelity (IR-08).
-fn read_cohere_image_detail(image_url: Option<&Value>) -> Option<crate::codec::ir::IrImageDetail> {
-    let word = image_url?.get(keys::DETAIL)?.as_str()?;
-    let detail = crate::codec::ir::IrImageDetail::parse(word);
+/// Read the `detail` of a Cohere v2 `image_url` object (`"auto"|"low"|"high"`) from checked wire
+/// bytes (`Raw`).
+fn read_cohere_image_detail_raw(
+    image_url: Option<crate::codec::wire::Raw<'_>>,
+) -> Option<crate::codec::ir::IrImageDetail> {
+    use crate::codec::wire::Json as _;
+    let word = image_url?.member(keys::DETAIL)?.text()?;
+    let detail = crate::codec::ir::IrImageDetail::parse(&word);
     if detail.is_none() {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::wire("messages[].content[].image_url.detail"),
@@ -1078,58 +1209,87 @@ fn read_cohere_image_detail(image_url: Option<&Value>) -> Option<crate::codec::i
     detail
 }
 
-/// Read a Cohere v2 tool-result `document` part (`{"id"?: "…", "data": …}`) into the IR (the ANT-17
-/// follow-up).
-fn read_cohere_tool_result_document(doc: &Value) -> crate::codec::ir::IrBlock {
-    match doc.get(keys::DATA) {
-        Some(data) if data.is_str() => {
-            crate::codec::ir::IrBlock::text(data.as_str().unwrap_or_default().to_string())
+/// Read a Cohere v2 tool-result `document` part (`{"id"?: "...", "data": ...}`) from checked wire
+/// bytes (`Raw`).
+fn read_cohere_tool_result_document_raw(
+    doc: crate::codec::wire::Raw<'_>,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> crate::codec::ir::IrBlock {
+    use crate::codec::wire::{Raw, Str};
+    let [id_val, data_val] = if doc.is_object() {
+        doc.pick([keys::ID, keys::DATA])
+    } else {
+        [None, None]
+    };
+    match data_val {
+        Some(data) if data.is_string() => {
+            crate::codec::ir::IrBlock::text(data.str().map_or_else(String::new, Str::decode))
         }
         Some(data) if !data.is_null() => {
-            crate::codec::ir::IrBlock::Json(legacy::from_contract(data).unwrap_or_default().into())
+            let captured = crate::codec::json::RawJson::capture(data, scratch)
+                .map(crate::codec::ir::IrJson::from)
+                .unwrap_or_else(|| crate::codec::json::RawJson::null().into());
+            crate::codec::ir::IrBlock::Json(captured)
         }
-        _ => crate::codec::ir::IrBlock::Media {
-            kind: crate::codec::ir::IrMediaKind::Document,
-            source: crate::codec::ir::IrImageSource::Vendor {
-                vendor: VENDOR_NAME,
-                value: legacy::from_contract(doc).unwrap_or_default().into(),
-            },
-            name: doc
-                .get(keys::ID)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(String::from),
-            cache_control: None,
-            citations: None,
-            context: None,
-        },
+        _ => {
+            let captured = crate::codec::json::RawJson::capture(doc, scratch)
+                .map(crate::codec::ir::IrJson::from)
+                .unwrap_or_else(|| crate::codec::json::RawJson::null().into());
+            crate::codec::ir::IrBlock::Media {
+                kind: crate::codec::ir::IrMediaKind::Document,
+                source: crate::codec::ir::IrImageSource::Vendor {
+                    vendor: VENDOR_NAME,
+                    value: captured,
+                },
+                name: id_val
+                    .and_then(Raw::str)
+                    .filter(|s| !s.is_empty())
+                    .map(Str::decode),
+                cache_control: None,
+                citations: None,
+                context: None,
+            }
+        }
     }
 }
 
 /// The document object shared by top-level `documents` and tool-result document parts.
-fn write_cohere_document(
+/// Write a Cohere v2 document (`{"data": {"text": ..., "title"?: ...}}` or native vendor JSON)
+/// straight into `out`, returning `true` when representable.
+fn write_cohere_document_into(
     source: &crate::codec::ir::IrImageSource,
     name: Option<&str>,
-) -> Option<Value> {
+    out: &mut Vec<u8>,
+) -> bool {
+    use crate::codec::wire::Obj;
     match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            legacy::to_contract(value.tree())
+            crate::codec::json::write_into(out, value.tree());
+            true
         }
         crate::codec::ir::IrImageSource::Base64 { media_type, data }
             if media_type
                 .get(..5)
                 .is_some_and(|p| p.eq_ignore_ascii_case("text/")) =>
         {
-            let bytes = busbar_plugin_sdk::media::base64_decode(data)?;
-            let text = std::str::from_utf8(&bytes).ok()?;
-            let mut d = Map::new();
-            d.put(keys::TEXT, json!(text));
-            if let Some(n) = name.filter(|s| !s.is_empty()) {
-                d.put(keys::TITLE, json!(n));
+            let Some(bytes) = busbar_plugin_sdk::media::base64_decode(data) else {
+                return false;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return false;
+            };
+            let mut root = Obj::open(out);
+            if let Some(mut d) = root.obj(keys::DATA) {
+                d.str(keys::TEXT, text);
+                if let Some(n) = name.filter(|s| !s.is_empty()) {
+                    d.str(keys::TITLE, n);
+                }
+                d.close();
             }
-            Some(json!({ (keys::DATA): Value::from(d) }))
+            root.close();
+            true
         }
-        _ => None,
+        _ => false,
     }
 }
 
@@ -1194,7 +1354,7 @@ fn cohere_prompt_tokens(usage: &crate::codec::ir::IrUsage) -> u64 {
 /// bare RFC-4122 UUIDv4s with no prefix (version nibble `4` opening group 3, variant `10xx` opening
 /// group 4), so a synthesized id must match to stay indistinguishable.
 fn format_uuid_layout(bytes: &[u8; 16]) -> String {
-    let s = ::hex::encode(bytes);
+    let s = busbar_plugin_sdk::codec::hex_lower(bytes);
     format!(
         "{}-{}-{}-{}-{}",
         &s[0..8],
@@ -1332,15 +1492,21 @@ fn cohere_close_text_slot(
 /// The `thinking` text a Cohere content object carries, when the object IS a thinking part: its
 /// `type` says so, or (a real Cohere `content-delta`, which carries no `type`) it has a `thinking`
 /// member and no `text` member.
-fn cohere_thinking_part(content: &Value) -> Option<&str> {
-    let obj = content.is_object().then_some(content)?;
-    let ty = obj.get(keys::TYPE).and_then(|t| t.as_str());
-    let is_thinking = ty == Some(keys::THINKING)
-        || (ty.is_none() && obj.get(keys::THINKING).is_some() && obj.get(keys::TEXT).is_none());
+fn cohere_thinking_part_raw(
+    content: crate::codec::wire::Raw<'_>,
+) -> Option<std::borrow::Cow<'_, str>> {
+    use crate::codec::wire::Json;
+    if !content.is_object() {
+        return None;
+    }
+    let [ty_val, thinking_val, text_val] = content.pick([keys::TYPE, keys::THINKING, keys::TEXT]);
+    let ty = ty_val.and_then(crate::codec::wire::Raw::str);
+    let is_thinking = ty.is_some_and(|t| t.is(keys::THINKING))
+        || (ty.is_none() && thinking_val.is_some() && text_val.is_none());
     is_thinking.then(|| {
-        obj.get(keys::THINKING)
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
+        thinking_val
+            .and_then(Json::text)
+            .unwrap_or(std::borrow::Cow::Borrowed(""))
     })
 }
 
@@ -1684,17 +1850,6 @@ mod citation_scaling_tests;
 #[cfg(test)]
 #[path = "tests/wire_index_tests.rs"]
 mod wire_index_tests;
-
-/// The IR's wire count of a usage class, as the plane's tree (the IR hands it as a serde tree: a bridge at
-/// that boundary, #13 F4 deletes it).
-fn wire_count(usage: &crate::codec::ir::IrUsage, class: &str, whole: u64) -> Value {
-    legacy::to_contract(&usage.wire_count(class, whole)).unwrap_or_default()
-}
-
-/// As [`wire_count`], for a total over several classes.
-fn wire_total(usage: &crate::codec::ir::IrUsage, classes: &[&str], whole: u64) -> Value {
-    legacy::to_contract(&usage.wire_total(classes, whole)).unwrap_or_default()
-}
 
 #[cfg(test)]
 #[path = "tests/embedding_bytes_tests.rs"]

@@ -2929,7 +2929,7 @@ fn write_request_no_response_format_warning_when_absent() {
 
     let (cap, cap_subscriber) = warnings();
     let subscriber = cap_subscriber.clone();
-    let _ = tracing::dispatcher::with_default(&subscriber, || {
+    let _ = crate::codec_diagnostics::with_default(&subscriber, || {
         anthropic_writer().write_request(crate::codec::test_host::HOST, &req)
     });
 

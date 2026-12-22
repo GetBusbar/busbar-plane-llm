@@ -404,7 +404,7 @@ fn imagen_answer_with_usage_metadata_bills_per_image() {
     }))
     .unwrap();
     let (cap, subscriber) = warnings();
-    let resp = tracing::dispatcher::with_default(&subscriber, || {
+    let resp = crate::codec_diagnostics::with_default(&subscriber, || {
         super::read_image_response(&wire).unwrap()
     });
     assert!(

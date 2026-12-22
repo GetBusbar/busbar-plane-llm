@@ -804,7 +804,7 @@ impl Native {
             self.stage = Stage::Refusing;
             return Ok(());
         }
-        let intent = hex::encode(h.services().random::<32>()?);
+        let intent = busbar_plugin_sdk::codec::hex_lower(&h.services().random::<32>()?);
         let mut poll = String::with_capacity(RECOVERY_PREFIX.len() + intent.len());
         poll.push_str(RECOVERY_PREFIX);
         poll.push_str(&intent);
@@ -899,7 +899,7 @@ impl Native {
             return self.answer(out, &unavailable(DELETE_UNAVAILABLE));
         }
         row.delete_intent = Some(DeleteIntent {
-            generation: hex::encode(h.services().random::<32>()?),
+            generation: busbar_plugin_sdk::codec::hex_lower(&h.services().random::<32>()?),
             unsettled: !row.settled(),
         });
         let publication = Publication::new(Change::ArmDelete, row.clone(), Staged::new(), false);

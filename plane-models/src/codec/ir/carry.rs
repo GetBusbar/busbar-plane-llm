@@ -556,6 +556,7 @@ pub fn clamp(v: f64, min: f64, max: f64) -> (f64, bool) {
 /// The write walk: emit every slot of `table` that `req` carries into `out` at its wire path through
 /// the row's modifiers (a dropped row is omitted with its warn, a clamp applied and warned when it
 /// changed the value, a list capped).
+#[cfg(test)]
 pub fn write_fields(table: Table, req: &IrRequest, egress: Egress, out: &mut Map<String, Value>) {
     write_fields_into(table, req, egress, &mut MapSink { out, req });
 }
@@ -619,11 +620,13 @@ pub trait CarrySink {
 }
 
 /// The tree sink: each value written into a map at its path (the write walk as it was).
+#[cfg(test)]
 struct MapSink<'m> {
     out: &'m mut Map<String, Value>,
     req: &'m IrRequest,
 }
 
+#[cfg(test)]
 impl CarrySink for MapSink<'_> {
     fn put(&mut self, path: &[&'static str], value: Carried<'_>) -> bool {
         let value = match value {
@@ -993,18 +996,27 @@ fn warn_slot(slot: Slot, text: &str, value: bool, req: &IrRequest) {
     }
 }
 
-/// Keep in `extra` every top-level member of `obj` that `table` does not model (same-dialect
-/// fidelity for what the dialect has no row or structural code for).
-pub fn keep_unmodelled(
+/// Keep in `extra` every top-level member of `doc` (as it lies, last of duplicates) that `table`
+/// does not model, materializing only those unmodelled members into `extra`.
+pub fn keep_unmodelled_doc(
     table: Table,
-    obj: &Map<String, Value>,
+    doc: crate::codec::wire::Raw<'_>,
+    scratch: &mut crate::codec::wire::Scratch,
     extra: &mut crate::codec::ir::IrMembers,
 ) {
-    for (key, value) in obj {
-        if !models(table, key) {
-            extra.insert(key.clone(), value.clone());
+    doc.each_member(scratch, |key, value, _| {
+        let key_cow: Cow<'_, str> = match key.plain() {
+            Some(plain) => Cow::Borrowed(plain),
+            None => Cow::Owned(key.decode()),
+        };
+        if !models(table, &key_cow) {
+            extra.insert(
+                key_cow.into_owned(),
+                crate::codec::json::legacy::tree(value),
+            );
         }
-    }
+        true
+    });
 }
 
 /// Whether `table` carries the wire path `path` ACROSS dialects: a row that names a slot. A `prim`

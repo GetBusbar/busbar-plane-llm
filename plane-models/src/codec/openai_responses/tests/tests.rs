@@ -825,7 +825,7 @@ fn responses_input_file_degrades_with_warn_not_silent_drop() {
 
     let (_cap, cap_subscriber) = warnings();
     let subscriber = cap_subscriber.clone();
-    let ir = tracing::dispatcher::with_default(&subscriber, || {
+    let ir = crate::codec_diagnostics::with_default(&subscriber, || {
         ResponsesReader.read_request(&body).expect("read_request")
     });
 
@@ -851,7 +851,7 @@ fn responses_input_file_degrades_with_warn_not_silent_drop() {
 
     let (cap2, cap2_subscriber) = warnings();
     let sub2 = cap2_subscriber.clone();
-    let ir2 = tracing::dispatcher::with_default(&sub2, || {
+    let ir2 = crate::codec_diagnostics::with_default(&sub2, || {
         ResponsesReader
             .read_request(&serde_json::json!({
                 "model": "gpt-4.1",
@@ -6479,7 +6479,7 @@ fn reasoning_input_item_round_trips_through_request() {
     let ir = {
         let (_cap, cap_subscriber) = warnings();
         let subscriber = cap_subscriber.clone();
-        tracing::dispatcher::with_default(&subscriber, || {
+        crate::codec_diagnostics::with_default(&subscriber, || {
             let reader = ResponsesReader;
             reader.read_request(&body).expect("read_request")
         })
@@ -7954,7 +7954,7 @@ fn mid_conversation_developer_item_is_flagged() {
 
     let (cap, cap_subscriber) = warnings();
     let subscriber = cap_subscriber.clone();
-    let ir = tracing::dispatcher::with_default(&subscriber, || {
+    let ir = crate::codec_diagnostics::with_default(&subscriber, || {
         ResponsesReader.read_request(&body).expect("read_request")
     });
 
@@ -7988,7 +7988,7 @@ fn leading_developer_item_does_not_warn() {
 
     let (cap, cap_subscriber) = warnings();
     let subscriber = cap_subscriber.clone();
-    let _ir = tracing::dispatcher::with_default(&subscriber, || {
+    let _ir = crate::codec_diagnostics::with_default(&subscriber, || {
         ResponsesReader.read_request(&body).expect("read_request")
     });
 

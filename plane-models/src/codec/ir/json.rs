@@ -24,8 +24,6 @@ pub use busbar_plugin_sdk::json::Value;
 
 pub mod legacy;
 
-pub use busbar_plugin_sdk::json::Deserializer;
-
 use crate::codec::wire::{self, Canon, Raw, Scratch, Str};
 
 /// The document forms the seam reads: the tree, or validity alone without building one.
@@ -90,6 +88,7 @@ pub fn write_into<T: serde::Serialize + ?Sized>(out: &mut Vec<u8>, value: &T) {
 ///
 /// # Errors
 /// As [`to_vec`].
+#[cfg(test)]
 pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, Error> {
     busbar_plugin_sdk::json::to_string(value)
 }
@@ -103,27 +102,6 @@ pub fn object(entries: &mut [(&str, Value)]) -> Value {
         map.put(*key, std::mem::replace(value, Value::Null));
     }
     Value::from(map)
-}
-
-/// An empty JSON object value.
-#[must_use]
-pub fn empty_object() -> Value {
-    Value::Object(Map::new())
-}
-
-/// An empty JSON array value.
-#[must_use]
-pub fn empty_array() -> Value {
-    Value::Array(Vec::new())
-}
-
-/// Unwrap a JSON object into its owned member map.
-#[must_use]
-pub fn into_object(value: Value) -> Option<Map> {
-    match value {
-        Value::Object(map) => Some(map),
-        _ => None,
-    }
 }
 
 /// Ergonomic map insertion accepting borrowed keys and convertible values without repeating
@@ -160,7 +138,7 @@ pub fn from_contract(value: &Value) -> Option<Value> {
 
 /// Whether `value` nests no deeper than [`MAX_JSON_DEPTH`] containers.
 #[inline(never)]
-fn within_bound(value: &Value) -> bool {
+pub(crate) fn within_bound(value: &Value) -> bool {
     let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
     while let Some((node, depth)) = stack.pop() {
         if let Some(items) = node.as_array() {
@@ -271,6 +249,14 @@ impl RawJson {
         Self(std::borrow::Cow::Borrowed(b"{}".as_slice()))
     }
 
+    /// The text `{"properties":{},"type":"object"}` (a static constant: no allocation).
+    #[must_use]
+    pub fn default_object_schema() -> RawJson {
+        Self(std::borrow::Cow::Borrowed(
+            br#"{"properties":{},"type":"object"}"#.as_slice(),
+        ))
+    }
+
     /// For unmarked dialects that still hold a tree: `value` in the plane's spelling.
     #[must_use]
     pub fn from_tree(value: &Value) -> RawJson {
@@ -323,6 +309,19 @@ pub type Extra = ExtraOf<'static>;
 /// staging a request's members keys each by the request's own text, never a copy of it.
 pub type ExtraOf<'k> = std::collections::BTreeMap<std::borrow::Cow<'k, str>, RawJson>;
 
+/// Decode a validated JSON string span into an owned `String` (fast-path copy for unescaped
+/// strings, zero-serde UTF-8/surrogate unescaping otherwise). Lives outside the request-path
+/// marker so `wire::Str::decode` stays free of per-call `String` growth inside `wire/`.
+#[inline(never)]
+#[must_use]
+pub(crate) fn decode_wire_str(s: crate::codec::wire::Str<'_>) -> String {
+    if let Some(plain) = s.plain() {
+        return plain.to_owned();
+    }
+    let mut out = String::with_capacity(s.bytes().len().saturating_sub(2));
+    s.decode_into(&mut out);
+    out
+}
 /// Sanitized one-line parse-error description for operator logs, never the raw library `Display`,
 /// which (with sonic-rs) embeds a fragment of the offending bytes that may hold secrets/PII. "<n>
 /// bytes" suffices to correlate. Rendered straight into the log line, so it allocates nothing.

@@ -70,11 +70,33 @@ impl PathModel {
     }
 }
 
+/// `%XX` decoding of a path segment into `dst`; a malformed escape is left as it was. Invalid
+/// UTF-8 produced by a valid escape (e.g. `%FF`) is replaced with U+FFFD. When `s` contains no
+/// `%`, this appends `s` directly with zero intermediate allocation.
+pub(crate) fn percent_decode_into(s: &str, dst: &mut String) {
+    if !s.contains('%') {
+        dst.push_str(s);
+        return;
+    }
+    let decoded = busbar_plugin_sdk::codec::percent_decode_lossy(s.as_bytes(), false);
+    dst.push_str(&String::from_utf8_lossy(&decoded));
+}
+
+/// Whether `%XX` lossy-decoded `encoded` equals `target` byte-for-byte, with zero allocation when
+/// `encoded` contains no `%`.
+pub(crate) fn percent_decoded_eq(encoded: &str, target: &str) -> bool {
+    if !encoded.contains('%') {
+        return encoded == target;
+    }
+    let decoded = busbar_plugin_sdk::codec::percent_decode_lossy(encoded.as_bytes(), false);
+    decoded.as_slice() == target.as_bytes()
+}
+
 /// `%XX` decoding of a path segment; a malformed escape is left as it was. Invalid UTF-8
 /// produced by a valid escape (e.g. `%FF`) is replaced with U+FFFD.
 #[must_use]
 pub fn percent_decode(s: &str) -> String {
-    percent_encoding::percent_decode_str(s)
-        .decode_utf8_lossy()
-        .into_owned()
+    let mut out = String::with_capacity(s.len());
+    percent_decode_into(s, &mut out);
+    out
 }

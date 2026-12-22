@@ -108,14 +108,17 @@ impl TranscriptionResp {
 
     /// The prompt a Gemini caller reads (`promptTokenCount`): input plus the cache classes. Gemini
     /// states the tool-use term in its own field, never inside the prompt.
-    pub(crate) fn wire_input_tokens(&self, tokens: &TokenUsage) -> serde_json::Value {
+    pub(crate) fn wire_input_tokens(&self, tokens: &TokenUsage) -> crate::codec::wire::NumOut {
         self.wire_prompt(tokens, &["input", "cache_read", "cache_write"], 0)
     }
 
     /// The `input_tokens` an OpenAI caller reads. OpenAI has no field for a far end's tool-use
     /// prompt term, so it rides inside the caller's input (OPENAI_PROMPT_TOKEN_CLASSES), and
     /// input + output == total for the caller. Caller-visible only: the ledger keeps the class.
-    pub(crate) fn wire_openai_input_tokens(&self, tokens: &TokenUsage) -> serde_json::Value {
+    pub(crate) fn wire_openai_input_tokens(
+        &self,
+        tokens: &TokenUsage,
+    ) -> crate::codec::wire::NumOut {
         let tool_use = tokens
             .open_units
             .get(crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS)
@@ -128,14 +131,19 @@ impl TranscriptionResp {
         )
     }
 
-    fn wire_prompt(&self, tokens: &TokenUsage, classes: &[&str], extra: u64) -> serde_json::Value {
+    fn wire_prompt(
+        &self,
+        tokens: &TokenUsage,
+        classes: &[&str],
+        extra: u64,
+    ) -> crate::codec::wire::NumOut {
         if self
             .prompt_counts_refused
             .unwrap_or(!tokens.refused_counts.is_empty())
         {
-            return serde_json::Value::Null;
+            return crate::codec::wire::NumOut::Null;
         }
-        crate::codec::usage_count::wire_known_token_sum(
+        crate::codec::usage_count::wire_known_token_sum_out(
             tokens,
             classes,
             tokens
@@ -146,8 +154,8 @@ impl TranscriptionResp {
         )
     }
 
-    pub(crate) fn wire_total_tokens(&self, tokens: &TokenUsage) -> serde_json::Value {
-        self.stated_token_total.wire_total(tokens)
+    pub(crate) fn wire_total_tokens(&self, tokens: &TokenUsage) -> crate::codec::wire::NumOut {
+        self.stated_token_total.wire_total_out(tokens)
     }
 }
 

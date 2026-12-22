@@ -103,3 +103,29 @@ fn a_view_refuses_strings_handed_over_owned() {
     let transient: StrDeserializer<'_, Error> = "a transient copy".into_deserializer();
     assert!(JsonView::deserialize(transient).is_err());
 }
+
+/// A deeply nested duplicate branch overwritten by a shallow scalar still traversed all 128 stack
+/// frames during parsing, so `SecretJson` must size its stack wipe from the maximum raw parse
+/// depth visited rather than the post-dedup surviving depth.
+#[test]
+fn overwritten_deep_duplicate_retains_max_raw_parse_depth_for_stack_wipe() {
+    let mut deep = String::from(r#"{"x":"#);
+    // Outer object is depth 1; add 127 nested arrays for total raw depth 128.
+    for _ in 0..127 {
+        deep.push('[');
+    }
+    deep.push_str(r#""secret-value""#);
+    for _ in 0..127 {
+        deep.push(']');
+    }
+    deep.push_str(r#","x":0}"#);
+
+    let held = SecretJson::from_secure(SecureVec::from(deep.as_bytes()))
+        .expect("128-deep document with overwritten duplicate is valid");
+    assert_eq!(held.as_json(), r#"{"x":0}"#);
+    assert_eq!(
+        held.wipe_depth(),
+        128,
+        "wipe depth must reflect max raw parse depth visited, not post-dedup depth"
+    );
+}

@@ -8,9 +8,7 @@
 //! The IR owns the shared wire helpers and codec contracts. The exports here keep the paths used
 //! by generated mappings. Modules with tracing events retain their original log targets.
 
-/// Thread-local log bridge shared by the plane core and dialect codecs.
-pub(crate) mod log_bridge;
-pub(crate) use log_bridge::{plane_debug, plane_error, plane_warn};
+pub(crate) use crate::sdk::log::{plane_debug, plane_error, plane_warn};
 
 /// The concrete chat IR and leaf-op IR (the substrate keeps the neutral `ir::facts`, `ir::handle`,
 /// `ir::invoke`, `ir::subscribe` traits).

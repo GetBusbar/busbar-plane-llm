@@ -12,13 +12,12 @@ use crate::codec::cells::{EgressCtx, WireBody};
 use crate::codec::ir::embeddings::{
     EmbInput, EmbeddingItem, EmbeddingsOrigin, EmbeddingsReq, EmbeddingsResp, EncFmt, VectorData,
 };
-use crate::codec::json::Value;
 use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
 use crate::codec::protocol::IrError;
+use crate::codec::wire::{self, Obj};
 use crate::sdk::operation::OpVerb;
 use busbar_plugin_sdk::bounded::SlabBytes;
-use busbar_plugin_sdk::json::json;
 use bytes::Bytes;
 
 /// Endpoint paths, on both the egress side (`upstream_path`) and the ingress match
@@ -119,17 +118,17 @@ leaf_op! {
         body: &[u8],
     ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
-        let value: serde_json::Value = crate::codec::json::legacy::parse(body)
-            .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
-        Ok(read_embeddings_usage(&value))
+        let value =
+            wire::document(body).map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
+        Ok(read_embeddings_usage(value))
     }
     fn recover_response_billing(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::Billing> {
-        let value: serde_json::Value = crate::codec::json::legacy::parse(body).ok()?;
-        read_embeddings_usage(&value).map(busbar_plugin_sdk::billing::Billing::Tokens)
+        let value = wire::document(body).ok()?;
+        read_embeddings_usage(value).map(busbar_plugin_sdk::billing::Billing::Tokens)
     }
 
 }
@@ -137,31 +136,35 @@ leaf_op! {
 /// IR to Cohere v2 embed request wire ([`CohereEmbeddings::write_request`]).
 pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     let EmbInput::Text(texts) = &r.input;
-    let texts = texts.clone();
     let input_type = r.cohere_input_type().unwrap_or("search_document");
-
-    let embedding_types: Vec<&str> = if r.encoding_formats.is_empty() {
-        vec![FLOAT]
-    } else {
-        r.encoding_formats
-            .iter()
-            .map(cohere_embedding_type)
-            .collect()
-    };
-    let mut body = json!({
-        (keys::MODEL): r.model,
-        (TEXTS): texts,
-        (INPUT_TYPE): input_type,
-        (EMBEDDING_TYPES): embedding_types,
-    });
-
-    if let Some(d) = r.dimensions {
-        body[OUTPUT_DIMENSION] = json!(d);
-    }
-    if let Some(t) = &r.truncate {
-        body[TRUNCATE] = json!(t);
-    }
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    wire::stage::request_bytes(|out| {
+        let mut body = Obj::open(out);
+        if let Some(mut types) = body.arr(EMBEDDING_TYPES) {
+            if r.encoding_formats.is_empty() {
+                types.str(FLOAT);
+            } else {
+                for enc in &r.encoding_formats {
+                    types.str(cohere_embedding_type(enc));
+                }
+            }
+            types.close();
+        }
+        body.str(INPUT_TYPE, input_type);
+        body.str(keys::MODEL, &r.model);
+        if let Some(d) = r.dimensions {
+            body.u64(OUTPUT_DIMENSION, u64::from(d));
+        }
+        if let Some(mut arr) = body.arr(TEXTS) {
+            for text in texts {
+                arr.str(text);
+            }
+            arr.close();
+        }
+        if let Some(t) = &r.truncate {
+            body.str(TRUNCATE, t);
+        }
+        body.close();
+    })
 }
 
 /// A Cohere caller's embed answer always names its `id` (`EmbedByTypeResponse` requires it): where
@@ -182,27 +185,22 @@ pub(crate) fn embeddings_response_with_id(
 }
 
 /// IR to Cohere v2 embed response wire ([`CohereEmbeddings::write_response`]).
-// Kept on serde_json: the plane's tree writes an f32 as the f64 it widens to (0.1 as 0.10000000149011612),
-// and `embedding_bytes_tests` pins the f32 text. It needs a no-tree writer (STATUS-o4.md, Lane seams).
 pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
-    let mut by_enc: std::collections::BTreeMap<EncFmt, Vec<(usize, serde_json::Value)>> =
+    let mut by_enc: std::collections::BTreeMap<&'static str, Vec<(usize, &VectorData)>> =
         std::collections::BTreeMap::new();
     for item in &r.embeddings {
         if item.vectors.is_empty() {
             return WireBody::json(SlabBytes::default());
         }
         for (enc, vd) in &item.vectors {
-            let cell = match vd {
-                VectorData::Float(v) => serde_json::json!(v),
-                VectorData::Base64(s) => serde_json::json!(s),
-                VectorData::Int(v) => serde_json::json!(v),
-            };
-            by_enc.entry(*enc).or_default().push((item.index, cell));
+            by_enc
+                .entry(cohere_embedding_type(enc))
+                .or_default()
+                .push((item.index, vd));
         }
     }
-    let mut emb = serde_json::Map::new();
     let count = by_enc.values().next().map_or(0, Vec::len);
-    for (enc, vals) in &mut by_enc {
+    for vals in by_enc.values_mut() {
         vals.sort_by_key(|(index, _)| *index);
         if vals.len() != count
             || vals
@@ -212,32 +210,66 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
         {
             return WireBody::json(SlabBytes::default());
         }
-        let vectors: Vec<&serde_json::Value> = vals.iter().map(|(_, vector)| vector).collect();
-        emb.insert(
-            cohere_embedding_type(enc).to_string(),
-            serde_json::json!(vectors),
-        );
     }
 
-    if emb.is_empty() {
-        emb.insert(FLOAT.to_string(), serde_json::json!(Vec::<Vec<f32>>::new()));
-    }
-    let mut body = serde_json::json!({
-        "response_type": "embeddings_by_type",
-        (EMBEDDINGS): emb,
-    });
-    if let Some(id) = &r.id {
-        body[keys::ID] = serde_json::json!(id);
-    }
-    if let Some(texts) = &r.input_echo {
-        body[TEXTS] = serde_json::json!(texts);
-    }
-    if let Some(u) = &r.usage {
-        body[keys::META] = serde_json::json!({ (keys::BILLED_UNITS): { (keys::INPUT_TOKENS): crate::codec::usage_count::wire_token_count(u, "input", u.input) } });
-    }
-    WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
-    ))
+    WireBody::json(wire::stage::answer_slab(|out| {
+        let mut body = Obj::open(out);
+        if let Some(mut emb) = body.obj(EMBEDDINGS) {
+            if by_enc.is_empty() {
+                if let Some(arr) = emb.arr(FLOAT) {
+                    arr.close();
+                }
+            } else {
+                for (name, vals) in &by_enc {
+                    if let Some(mut vectors) = emb.arr(name) {
+                        for (_, vd) in vals {
+                            match vd {
+                                VectorData::Float(v) => {
+                                    crate::codec::json::legacy::write_into(vectors.item(), v);
+                                }
+                                VectorData::Base64(s) => vectors.str(s),
+                                VectorData::Int(v) => {
+                                    let mut ints = vectors.arr();
+                                    for &n in v {
+                                        wire::put_i64(ints.item(), i64::from(n));
+                                    }
+                                    ints.close();
+                                }
+                            }
+                        }
+                        vectors.close();
+                    }
+                }
+            }
+            emb.close();
+        }
+        if let Some(id) = &r.id {
+            body.str(keys::ID, id);
+        }
+        if let Some(u) = &r.usage {
+            if let Some(mut meta) = body.obj(keys::META) {
+                if let Some(mut billed) = meta.obj(keys::BILLED_UNITS) {
+                    billed.num(
+                        keys::INPUT_TOKENS,
+                        crate::codec::usage_count::wire_token_count_out(u, "input", u.input),
+                    );
+                    billed.close();
+                }
+                meta.close();
+            }
+        }
+        body.str("response_type", "embeddings_by_type");
+        if let Some(texts) = &r.input_echo {
+            if let Some(mut arr) = body.arr(TEXTS) {
+                for text in texts {
+                    arr.str(text);
+                }
+                arr.close();
+            }
+        }
+        body.close();
+        true
+    }))
 }
 
 /// Cohere v2 rerank (`/v2/rerank`): `{model, query, documents[], top_n?}` to `{results: [{index,
@@ -268,10 +300,10 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::Billing> {
-        let value: serde_json::Value = crate::codec::json::legacy::parse(body).ok()?;
+        let value = wire::document(body).ok()?;
         crate::codec::ir::rerank::RerankResp {
-            search_units: crate::codec::rerank_wire::read_search_units(&value, super::VENDOR_NAME),
-            exact_usage: crate::codec::rerank_wire::exact_usage(&value, super::VENDOR_NAME),
+            search_units: crate::codec::rerank_wire::read_search_units(value, super::VENDOR_NAME),
+            exact_usage: crate::codec::rerank_wire::exact_usage(value, super::VENDOR_NAME),
             ..Default::default()
         }.billing()
     }
@@ -280,55 +312,72 @@ leaf_op! {
 
 /// IR to Cohere v2 rerank request wire ([`CohereRerank::write_request`]).
 pub fn write_rerank_request(r: &crate::codec::ir::rerank::RerankReq) -> Bytes {
-    let mut body = json!({
-        (keys::MODEL): r.model,
-        (keys::QUERY): r.query,
-        (keys::DOCUMENTS): r.documents,
-    });
-    if let Some(n) = r.top_n {
-        body[keys::TOP_N] = json!(n);
-    }
-    if let Some(m) = r.max_tokens_per_doc {
-        body[MAX_TOKENS_PER_DOC] = json!(m);
-    }
-
-    if let Some(rd) = r.return_documents {
-        body[keys::RETURN_DOCUMENTS] = json!(rd);
-    }
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    wire::stage::request_bytes(|out| {
+        let mut body = Obj::open(out);
+        if let Some(mut docs) = body.arr(keys::DOCUMENTS) {
+            for doc in &r.documents {
+                docs.str(doc);
+            }
+            docs.close();
+        }
+        if let Some(m) = r.max_tokens_per_doc {
+            body.u64(MAX_TOKENS_PER_DOC, u64::from(m));
+        }
+        body.str(keys::MODEL, &r.model);
+        body.str(keys::QUERY, &r.query);
+        if let Some(rd) = r.return_documents {
+            body.bool(keys::RETURN_DOCUMENTS, rd);
+        }
+        if let Some(n) = r.top_n {
+            body.u64(keys::TOP_N, u64::from(n));
+        }
+        body.close();
+    })
 }
 
 /// IR to Cohere v2 rerank response wire ([`CohereRerank::write_response`]).
 pub fn write_rerank_response(r: &crate::codec::ir::rerank::RerankResp) -> WireBody {
-    let results: Vec<Value> = r
-        .results
-        .iter()
-        .map(|x| {
-            let mut o = json!({(keys::INDEX): x.index, (keys::RELEVANCE_SCORE): x.relevance_score});
-
-            if let Some(doc) = &x.document {
-                o[keys::DOCUMENT] = json!({ (keys::TEXT): doc });
+    WireBody::json(wire::stage::answer_slab(|out| {
+        let mut body = Obj::open(out);
+        if let Some(id) = &r.id {
+            body.str(keys::ID, id);
+        }
+        let exact = r
+            .exact_usage
+            .as_ref()
+            .and_then(|u| u.exact_counts.as_ref())
+            .and_then(|e| e.get(crate::codec::ir::rerank::SEARCH_UNITS_CLASS));
+        if exact.is_some() || r.search_units.is_some() {
+            if let Some(mut meta) = body.obj(keys::META) {
+                if let Some(mut billed) = meta.obj(keys::BILLED_UNITS) {
+                    if let Some(&count) = exact {
+                        billed.num(keys::SEARCH_UNITS, wire::NumOut::Count(count));
+                    } else if let Some(su) = r.search_units {
+                        billed.u64(keys::SEARCH_UNITS, su);
+                    }
+                    billed.close();
+                }
+                meta.close();
             }
-            o
-        })
-        .collect();
-    let mut body = json!({ (keys::RESULTS): results });
-    if let Some(id) = &r.id {
-        body[keys::ID] = json!(id);
-    }
-    if let Some(exact) = r
-        .exact_usage
-        .as_ref()
-        .and_then(|u| u.exact_counts.as_ref())
-        .and_then(|e| e.get(crate::codec::ir::rerank::SEARCH_UNITS_CLASS))
-    {
-        body[keys::META] = json!({(keys::BILLED_UNITS): {(keys::SEARCH_UNITS): exact}});
-    } else if let Some(su) = r.search_units {
-        body[keys::META] = json!({ (keys::BILLED_UNITS): { (keys::SEARCH_UNITS): su } });
-    }
-    WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
-    ))
+        }
+        if let Some(mut results) = body.arr(keys::RESULTS) {
+            for x in &r.results {
+                let mut row = results.obj();
+                if let Some(doc) = &x.document {
+                    if let Some(mut d) = row.obj(keys::DOCUMENT) {
+                        d.str(keys::TEXT, doc);
+                        d.close();
+                    }
+                }
+                row.u64(keys::INDEX, u64::try_from(x.index).unwrap_or(u64::MAX));
+                row.f64(keys::RELEVANCE_SCORE, x.relevance_score);
+                row.close();
+            }
+            results.close();
+        }
+        body.close();
+        true
+    }))
 }
 
 #[cfg(test)]
@@ -405,14 +454,14 @@ pub fn read_embeddings_request(
     })
 }
 
-fn read_embeddings_usage(
-    value: &serde_json::Value,
+fn read_embeddings_usage<'a, J: wire::Json<'a>>(
+    value: J,
 ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     crate::codec::usage_count::token_usage(
         super::VENDOR_NAME,
         value
-            .get(keys::META)
-            .and_then(|m| m.get(keys::BILLED_UNITS)),
+            .member(keys::META)
+            .and_then(|m| m.member(keys::BILLED_UNITS)),
         &[(
             keys::INPUT_TOKENS,
             crate::codec::ir::open_class::INPUT_CLASS,

@@ -32,7 +32,7 @@ mod exchange;
 #[doc(hidden)]
 pub mod fuzzing;
 mod host;
-pub(crate) use host::{plane_debug, plane_warn};
+pub(crate) use sdk::log::{plane_debug, plane_warn};
 mod ledger;
 mod migrate;
 mod narrate;
@@ -248,3 +248,11 @@ mod wire_cells;
 #[cfg(test)]
 #[path = "tests/hotpath_request.rs"]
 mod regression_hotpath_request;
+
+#[cfg(test)]
+#[path = "tests/perf_harness.rs"]
+mod perf_harness;
+
+#[cfg(test)]
+#[path = "tests/dialect_matrix_36_pairs.rs"]
+mod regression_dialect_matrix_36_pairs;

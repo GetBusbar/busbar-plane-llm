@@ -22,25 +22,8 @@
 )]
 
 use super::*;
-use crate::codec::json::write_into;
 use crate::codec::keys;
-use serde::Serialize;
-
-/// The envelope, its members declared in key order (a struct is written in declaration order).
-#[derive(Serialize)]
-struct Envelope<'a> {
-    error: ErrorBody<'a>,
-    request_id: Option<&'a str>,
-    #[serde(rename = "type")]
-    kind: &'a str,
-}
-
-#[derive(Serialize)]
-struct ErrorBody<'a> {
-    message: &'a str,
-    #[serde(rename = "type")]
-    kind: &'a str,
-}
+use crate::codec::wire::Obj;
 
 impl AnthropicWriter {
     /// Write the native error envelope for a resolved `error.type` onto `out`. Native bodies carry a
@@ -53,16 +36,17 @@ impl AnthropicWriter {
         out: &mut Vec<u8>,
     ) {
         let request_id = Self::envelope_request_id(host);
-        write_into(
-            out,
-            &Envelope {
-                error: ErrorBody {
-                    message,
-                    kind: error_type,
-                },
-                request_id: request_id.as_deref(),
-                kind: keys::ERROR_WORD,
-            },
-        );
+        let mut obj = Obj::open(out);
+        if let Some(mut err) = obj.obj(keys::ERROR_WORD) {
+            err.str(keys::MESSAGE, message);
+            err.str(keys::TYPE, error_type);
+            err.close();
+        }
+        match request_id.as_deref() {
+            Some(id) => obj.str("request_id", id),
+            None => obj.null("request_id"),
+        }
+        obj.str(keys::TYPE, keys::ERROR_WORD);
+        obj.close();
     }
 }

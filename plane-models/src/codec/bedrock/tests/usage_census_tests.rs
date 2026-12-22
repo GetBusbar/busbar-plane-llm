@@ -300,7 +300,7 @@ fn every_usage_count_in_the_wire_lock_is_ledgered_in_its_class() {
             }
         };
         let (cap, cap_subscriber) = warnings();
-        let after = tracing::dispatcher::with_default(&cap_subscriber, || {
+        let after = crate::codec_diagnostics::with_default(&cap_subscriber, || {
             read_all_paths(&usage, trace.as_ref())
         });
         for (path, (b, a)) in ["buffered", "streamed", "truncated"]
@@ -381,7 +381,8 @@ fn a_total_that_disagrees_is_reported_never_ledgered() {
         "totalTokens": 15
     });
     let (cap, cap_subscriber) = warnings();
-    let read = tracing::dispatcher::with_default(&cap_subscriber, || read_all_paths(&usage, None));
+    let read =
+        crate::codec_diagnostics::with_default(&cap_subscriber, || read_all_paths(&usage, None));
     for (path, r) in ["buffered", "streamed"].iter().zip(&read) {
         assert_eq!(r.0, (10, 1000, 200, 5), "{path}: the itemized counts only");
         assert_eq!(r.1, Some((15, 1215, -1200)), "{path}: the gap is reported");

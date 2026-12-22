@@ -43,7 +43,7 @@ fn gemini_assistant_image_is_dropped_and_user_image_reaches_cohere() {
         })))
         .unwrap();
     let (capture, subscriber) = warnings();
-    let (out, paths) = tracing::dispatcher::with_default(&subscriber, || {
+    let (out, paths) = crate::codec_diagnostics::with_default(&subscriber, || {
         drops::scope(
             drops::Seam {
                 direction: drops::Direction::Request,

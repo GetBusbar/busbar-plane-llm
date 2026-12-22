@@ -42,7 +42,7 @@ pub(super) fn prep(ingress: &str) -> EgressPrep {
 #[test]
 fn a_drop_outside_a_translate_attempt_says_nothing() {
     let (cap, cap_subscriber) = warnings();
-    tracing::dispatcher::with_default(&cap_subscriber, || {
+    crate::codec_diagnostics::with_default(&cap_subscriber, || {
         note(Dropped::new(
             "logit_bias",
             &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -59,7 +59,7 @@ fn a_drop_outside_a_translate_attempt_says_nothing() {
 #[test]
 fn a_drop_warns_once_per_path_and_comes_back_for_the_audit() {
     let (cap, cap_subscriber) = warnings();
-    let ((), paths) = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let ((), paths) = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         scope(SEAM, || {
             for path in ["logit_bias", "store", "logit_bias"] {
                 note(Dropped::new(
@@ -105,7 +105,7 @@ fn a_scope_ends_with_its_attempt_even_on_unwind() {
     });
     assert!(unwound.is_err());
     let (cap, cap_subscriber) = warnings();
-    tracing::dispatcher::with_default(&cap_subscriber, || {
+    crate::codec_diagnostics::with_default(&cap_subscriber, || {
         note(Dropped::new(
             "store",
             &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -178,7 +178,7 @@ fn a_closed_scope_leaks_no_drop_entries_into_the_next_call() {
         )
     });
     let (cap, cap_subscriber) = warnings();
-    let ((), second) = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let ((), second) = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         scope(SEAM, || drop_one("logit_bias"))
     });
     assert_eq!(
@@ -302,7 +302,7 @@ pub(super) fn translate(
         .expect("a chat handler");
     let (cap, cap_subscriber) = warnings();
     let p = prep(ingress);
-    let out = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let out = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         handler.translate_request(
             crate::codec::test_host::HOST,
             TranslateReqInput::Json(
@@ -513,7 +513,7 @@ fn answer(egress: &str, ingress: &str, body: &Value) -> (String, Vec<String>, Di
     };
     let bytes = tree::bytes(body);
     let (cap, cap_subscriber) = warnings();
-    let whole = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let whole = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         crate::exchange::reply::whole::translate(crate::codec::test_host::HOST, &ctx, 200, &bytes)
     });
     assert_eq!(
@@ -1104,7 +1104,7 @@ fn missing_block_origin_is_explicit_ir_metadata_and_scoped_native_origins_restor
         children: vec![crate::codec::ir::IrBlockOrigin::at(&CHILD)],
     };
     let (cap, cap_subscriber) = warnings();
-    let (_, paths) = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let (_, paths) = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         scope(SEAM, || {
             let drop_image = || {
                 note(Dropped::member(

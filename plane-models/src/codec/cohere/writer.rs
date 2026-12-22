@@ -1,5 +1,5 @@
 use super::*;
-use crate::codec::json::object;
+use crate::codec::wire::{Arr, Clash, Obj};
 
 impl ProtocolWriter for CohereWriter {
     fn set_translate_cap(&self, cap: usize) {
@@ -32,7 +32,9 @@ impl ProtocolWriter for CohereWriter {
         _model: &str,
         _caps: &crate::codec::egress_prep::LaneCaps,
     ) -> serde_json::Value {
-        legacy::from_contract(&self.request_tree(req)).unwrap_or_default()
+        let mut out = Vec::new();
+        self.write_request_bytes(req, None, &mut out);
+        legacy::parse::<serde_json::Value>(&out).unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -41,8 +43,7 @@ impl ProtocolWriter for CohereWriter {
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
     ) -> Option<(String, serde_json::Value)> {
-        self.event_tree(host, ev)
-            .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default()))
+        self.write_response_events(host, ev).into_iter().next()
     }
 
     #[cfg(test)]
@@ -51,10 +52,36 @@ impl ProtocolWriter for CohereWriter {
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
     ) -> Vec<(String, serde_json::Value)> {
-        self.events_tree(host, ev)
-            .into_iter()
-            .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default()))
-            .collect()
+        let mut frames = Frames::default();
+        match self.write_response_frames(host, ev, &mut frames) {
+            Ok(()) => frames
+                .iter()
+                .map(|(event, data)| {
+                    (
+                        event.to_owned(),
+                        legacy::parse::<serde_json::Value>(data).unwrap_or_default(),
+                    )
+                })
+                .collect(),
+            Err(err) => {
+                if matches!(ev, IrStreamEvent::MessageStart { .. }) {
+                    vec![(String::new(), self.failure_tree(host))]
+                } else {
+                    let mut fallback = Frames::default();
+                    let _ =
+                        self.write_response_frames(host, &IrStreamEvent::Error(err), &mut fallback);
+                    fallback
+                        .iter()
+                        .map(|(event, data)| {
+                            (
+                                event.to_owned(),
+                                legacy::parse::<serde_json::Value>(data).unwrap_or_default(),
+                            )
+                        })
+                        .collect()
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -63,10 +90,8 @@ impl ProtocolWriter for CohereWriter {
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
     ) -> serde_json::Value {
-        let tree = self
-            .response_tree(host, resp)
-            .unwrap_or_else(|_| self.failure_tree(host));
-        legacy::from_contract(&tree).unwrap_or_default()
+        self.try_write_response(host, resp)
+            .unwrap_or_else(|_| self.failure_tree(host))
     }
 
     #[cfg(test)]
@@ -75,12 +100,17 @@ impl ProtocolWriter for CohereWriter {
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
     ) -> Result<Vec<(String, serde_json::Value)>, IrError> {
-        self.try_events_tree(host, ev).map(|frames| {
-            frames
-                .into_iter()
-                .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default()))
-                .collect()
-        })
+        let mut frames = Frames::default();
+        self.write_response_frames(host, ev, &mut frames)?;
+        Ok(frames
+            .iter()
+            .map(|(event, data)| {
+                (
+                    event.to_owned(),
+                    legacy::parse::<serde_json::Value>(data).unwrap_or_default(),
+                )
+            })
+            .collect())
     }
 
     #[cfg(test)]
@@ -89,8 +119,9 @@ impl ProtocolWriter for CohereWriter {
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
     ) -> Result<serde_json::Value, IrError> {
-        self.response_tree(host, resp)
-            .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
+        let mut out = Vec::new();
+        self.write_response_bytes(host, resp, &mut out)?;
+        Ok(legacy::parse::<serde_json::Value>(&out).unwrap_or_default())
     }
 
     #[cfg(test)]
@@ -101,7 +132,9 @@ impl ProtocolWriter for CohereWriter {
         _model: &str,
         _caps: &crate::codec::egress_prep::LaneCaps,
     ) -> Result<Option<Value>, IrError> {
-        Ok(crate::codec::json::to_contract(self.request_tree(req)))
+        let mut out = Vec::new();
+        self.write_request_bytes(req, None, &mut out);
+        Ok(crate::codec::json::parse::<Value>(&out).ok())
     }
 
     #[cfg(test)]
@@ -110,8 +143,9 @@ impl ProtocolWriter for CohereWriter {
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
     ) -> Result<Option<Value>, IrError> {
-        self.response_tree(host, resp)
-            .map(crate::codec::json::to_contract)
+        let mut out = Vec::new();
+        self.write_response_bytes(host, resp, &mut out)?;
+        Ok(crate::codec::json::parse::<Value>(&out).ok())
     }
 
     /// NATIVE Cohere v2 error envelope. The Cohere v2 chat API conveys the error *category* via the
@@ -120,13 +154,14 @@ impl ProtocolWriter for CohereWriter {
     #[cfg(test)]
     fn write_error(
         &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        _status: u16,
-        _kind: &str,
+        host: &dyn crate::codec::cells::CodecHost,
+        status: u16,
+        kind: &str,
         message: &str,
     ) -> serde_json::Value {
-        legacy::from_contract(&object(&mut [(keys::MESSAGE, Value::from(message))]))
-            .unwrap_or_default()
+        let mut out = Vec::new();
+        self.write_error_into(host, status, kind, message, &mut out);
+        legacy::parse::<serde_json::Value>(&out).unwrap_or_default()
     }
 
     fn write_request_into(
@@ -136,10 +171,16 @@ impl ProtocolWriter for CohereWriter {
         lane: &EgressLane<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), WriteRefusal> {
-        let mut tree = crate::codec::json::to_contract(self.request_tree(req))
-            .ok_or(WriteRefusal::Unencodable)?;
-        shape_request_tree(&mut tree, lane);
-        write_document(out, &tree)
+        let mark = out.len();
+        self.write_request_bytes(req, Some(lane), out);
+        if busbar_plugin_sdk::spans::exceeds_max_depth(
+            &out[mark..],
+            crate::codec::json::MAX_JSON_DEPTH,
+        ) {
+            out.truncate(mark);
+            return Err(WriteRefusal::Unencodable);
+        }
+        Ok(())
     }
 
     fn write_response_into(
@@ -149,9 +190,17 @@ impl ProtocolWriter for CohereWriter {
         _metrics: Option<crate::sdk::codec::ResponseMetrics>,
         out: &mut Vec<u8>,
     ) -> Result<(), WriteRefusal> {
-        let tree = self.response_tree(host, resp).map_err(WriteRefusal::Ir)?;
-        let tree = crate::codec::json::to_contract(tree).ok_or(WriteRefusal::Unencodable)?;
-        write_document(out, &tree)
+        let mark = out.len();
+        self.write_response_bytes(host, resp, out)
+            .map_err(WriteRefusal::Ir)?;
+        if busbar_plugin_sdk::spans::exceeds_max_depth(
+            &out[mark..],
+            crate::codec::json::MAX_JSON_DEPTH,
+        ) {
+            out.truncate(mark);
+            return Err(WriteRefusal::Unencodable);
+        }
+        Ok(())
     }
 
     fn write_response_frames(
@@ -160,8 +209,298 @@ impl ProtocolWriter for CohereWriter {
         ev: &IrStreamEvent,
         out: &mut Frames,
     ) -> Result<(), IrError> {
-        for (event, tree) in self.try_events_tree(host, ev)? {
-            out.push(&event, |buf| crate::codec::json::write_into(buf, &tree));
+        use crate::codec::wire::Obj;
+        match ev {
+            IrStreamEvent::MessageStart { role, id, .. } => {
+                self.begin_stream();
+                let cohere_role = match role {
+                    crate::codec::ir::IrRole::Assistant => keys::ASSISTANT,
+                    crate::codec::ir::IrRole::System
+                    | crate::codec::ir::IrRole::User
+                    | crate::codec::ir::IrRole::Tool => return Ok(()),
+                };
+                let id = self.carried_stream_id(|| {
+                    id.clone()
+                        .filter(|id| !id.is_empty())
+                        .map(Ok)
+                        .unwrap_or_else(|| synthesize_cohere_id(host))
+                })?;
+                out.push("", |buf| {
+                    let mut root = Obj::open(buf);
+                    if let Some(mut delta) = root.obj(keys::DELTA) {
+                        if let Some(mut msg) = delta.obj(keys::MESSAGE) {
+                            msg.str(keys::ROLE, cohere_role);
+                            msg.close();
+                        }
+                        delta.close();
+                    }
+                    root.str(keys::ID, &id);
+                    root.str(keys::TYPE, ET_MESSAGE_START);
+                    root.close();
+                });
+            }
+            IrStreamEvent::BlockStart {
+                index,
+                block,
+                refusal: _,
+            } => match block {
+                crate::codec::ir::IrBlockMeta::Text => {
+                    let wire_index = self.mark_text_open(*index);
+                    out.push("", |buf| {
+                        let mut root = Obj::open(buf);
+                        if let Some(mut delta) = root.obj(keys::DELTA) {
+                            if let Some(mut msg) = delta.obj(keys::MESSAGE) {
+                                if let Some(mut content) = msg.obj(keys::CONTENT) {
+                                    content.str(keys::TEXT, "");
+                                    content.str(keys::TYPE, keys::TEXT);
+                                    content.close();
+                                }
+                                msg.close();
+                            }
+                            delta.close();
+                        }
+                        root.u64(keys::INDEX, wire_index as u64);
+                        root.str(keys::TYPE, ET_CONTENT_START);
+                        root.close();
+                    });
+                }
+                crate::codec::ir::IrBlockMeta::ToolUse { id, name } => {
+                    if id.is_empty() || name.is_empty() {
+                        return Err(response_projection_error());
+                    }
+                    let wire_index = self.mark_tool_open(*index);
+                    out.push("", |buf| {
+                        let mut root = Obj::open(buf);
+                        if let Some(mut delta) = root.obj(keys::DELTA) {
+                            if let Some(mut msg) = delta.obj(keys::MESSAGE) {
+                                if let Some(mut tc) = msg.obj(keys::TOOL_CALLS) {
+                                    if let Some(mut func) = tc.obj(keys::FUNCTION) {
+                                        func.str(keys::ARGUMENTS, "");
+                                        func.str(keys::NAME, name);
+                                        func.close();
+                                    }
+                                    tc.str(keys::ID, id);
+                                    tc.str(keys::TYPE, keys::FUNCTION);
+                                    tc.close();
+                                }
+                                msg.close();
+                            }
+                            delta.close();
+                        }
+                        root.u64(keys::INDEX, wire_index as u64);
+                        root.str(keys::TYPE, ET_TOOL_CALL_START);
+                        root.close();
+                    });
+                }
+                crate::codec::ir::IrBlockMeta::Thinking { .. } => {
+                    let wire_index = self.mark_text_open(*index);
+                    out.push("", |buf| {
+                        let mut root = Obj::open(buf);
+                        if let Some(mut delta) = root.obj(keys::DELTA) {
+                            if let Some(mut msg) = delta.obj(keys::MESSAGE) {
+                                if let Some(mut content) = msg.obj(keys::CONTENT) {
+                                    content.str(keys::THINKING, "");
+                                    content.str(keys::TYPE, keys::THINKING);
+                                    content.close();
+                                }
+                                msg.close();
+                            }
+                            delta.close();
+                        }
+                        root.u64(keys::INDEX, wire_index as u64);
+                        root.str(keys::TYPE, ET_CONTENT_START);
+                        root.close();
+                    });
+                }
+                crate::codec::ir::IrBlockMeta::RedactedThinking
+                | crate::codec::ir::IrBlockMeta::Image => {}
+            },
+            IrStreamEvent::BlockDelta { index, delta } => {
+                let ir_index = *index;
+                if let crate::codec::ir::IrDelta::TextDelta(text) = delta {
+                    self.record_citation_text(ir_index, text);
+                }
+                let wire_index = self.wire_index(ir_index);
+                match delta {
+                    crate::codec::ir::IrDelta::TextDelta(text) => {
+                        out.push("", |buf| {
+                            let mut root = Obj::open(buf);
+                            if let Some(mut delta) = root.obj(keys::DELTA) {
+                                if let Some(mut msg) = delta.obj(keys::MESSAGE) {
+                                    if let Some(mut content) = msg.obj(keys::CONTENT) {
+                                        content.str(keys::TEXT, text);
+                                        content.close();
+                                    }
+                                    msg.close();
+                                }
+                                delta.close();
+                            }
+                            root.u64(keys::INDEX, wire_index as u64);
+                            root.str(keys::TYPE, ET_CONTENT_DELTA);
+                            root.close();
+                        });
+                    }
+                    crate::codec::ir::IrDelta::InputJsonDelta(args) => {
+                        out.push("", |buf| {
+                            let mut root = Obj::open(buf);
+                            if let Some(mut delta) = root.obj(keys::DELTA) {
+                                if let Some(mut msg) = delta.obj(keys::MESSAGE) {
+                                    if let Some(mut tc) = msg.obj(keys::TOOL_CALLS) {
+                                        if let Some(mut func) = tc.obj(keys::FUNCTION) {
+                                            func.str(keys::ARGUMENTS, args);
+                                            func.close();
+                                        }
+                                        tc.close();
+                                    }
+                                    msg.close();
+                                }
+                                delta.close();
+                            }
+                            root.u64(keys::INDEX, wire_index as u64);
+                            root.str(keys::TYPE, ET_TOOL_CALL_DELTA);
+                            root.close();
+                        });
+                    }
+                    crate::codec::ir::IrDelta::ThinkingDelta(text) => {
+                        out.push("", |buf| {
+                            let mut root = Obj::open(buf);
+                            if let Some(mut delta) = root.obj(keys::DELTA) {
+                                if let Some(mut msg) = delta.obj(keys::MESSAGE) {
+                                    if let Some(mut content) = msg.obj(keys::CONTENT) {
+                                        content.str(keys::THINKING, text);
+                                        content.close();
+                                    }
+                                    msg.close();
+                                }
+                                delta.close();
+                            }
+                            root.u64(keys::INDEX, wire_index as u64);
+                            root.str(keys::TYPE, ET_CONTENT_DELTA);
+                            root.close();
+                        });
+                    }
+                    crate::codec::ir::IrDelta::SignatureDelta(_)
+                    | crate::codec::ir::IrDelta::RedactedReasoningDelta(_)
+                    | crate::codec::ir::IrDelta::LogprobsDelta(_) => {}
+                    crate::codec::ir::IrDelta::MediaDelta(block) => {
+                        crate::codec::drops::writer_drop!(
+                            crate::codec::drops::block(block.kind_name()),
+                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                            [],
+                            "dropping generated media on Cohere streaming egress: no native media delta"
+                        );
+                    }
+                    crate::codec::ir::IrDelta::CitationsDelta(cits) if !cits.is_empty() => {
+                        if cits
+                            .iter()
+                            .any(|citation| !self.stream_citation_representable(ir_index, citation))
+                        {
+                            return Err(response_projection_error());
+                        }
+                        for c in cits.iter().filter(|c| !c.is_cohere_source_projection()) {
+                            let span = self.citation_span(ir_index, c);
+                            let Some(citation) = write_cohere_citation(c, span) else {
+                                return Err(response_projection_error());
+                            };
+                            let Some(citation_index) = self.next_citation_index() else {
+                                return Err(response_projection_error());
+                            };
+                            out.push("", |buf| {
+                                let mut root = Obj::open(buf);
+                                if let Some(mut delta) = root.obj(keys::DELTA) {
+                                    if let Some(mut msg) = delta.obj(keys::MESSAGE) {
+                                        if let Some(slot) = msg.key(keys::CITATIONS) {
+                                            crate::codec::json::write_into(slot, &citation);
+                                        }
+                                        msg.close();
+                                    }
+                                    delta.close();
+                                }
+                                root.u64(keys::INDEX, citation_index as u64);
+                                root.str(keys::TYPE, ET_CITATION_START);
+                                root.close();
+                            });
+                            out.push("", |buf| {
+                                let mut root = Obj::open(buf);
+                                root.u64(keys::INDEX, citation_index as u64);
+                                root.str(keys::TYPE, ET_CITATION_END);
+                                root.close();
+                            });
+                        }
+                    }
+                    crate::codec::ir::IrDelta::CitationsDelta(_) => {}
+                }
+            }
+            IrStreamEvent::BlockStop { index } => {
+                let wire_index = self.wire_index(*index);
+                let event_type = if self.take_tool_open(*index) {
+                    Some(ET_TOOL_CALL_END)
+                } else if self.take_text_open(*index) {
+                    Some(ET_CONTENT_END)
+                } else {
+                    None
+                };
+                if let Some(event_type) = event_type {
+                    out.push("", |buf| {
+                        let mut root = Obj::open(buf);
+                        root.u64(keys::INDEX, wire_index as u64);
+                        root.str(keys::TYPE, event_type);
+                        root.close();
+                    });
+                }
+            }
+            IrStreamEvent::MessageDelta {
+                stop_reason,
+                usage,
+                stop_sequence: _,
+                stop_detail: _,
+            } => {
+                let cohere_finish_reason = stop_reason
+                    .map(write_cohere_stop_reason)
+                    .unwrap_or(COHERE_FINISH_COMPLETE);
+                out.push("", |buf| {
+                    let mut root = Obj::open(buf);
+                    if let Some(mut delta) = root.obj(keys::DELTA) {
+                        delta.str(keys::FINISH_REASON, cohere_finish_reason);
+                        if let Some(slot) = delta.key(keys::USAGE) {
+                            put_cohere_usage(usage, slot);
+                        }
+                        delta.close();
+                    }
+                    root.str(keys::TYPE, ET_MESSAGE_END);
+                    root.close();
+                });
+            }
+            IrStreamEvent::MessageStop => {
+                self.finish_stream();
+            }
+            IrStreamEvent::Error(err) => {
+                self.finish_stream();
+                let finish_reason = COHERE_FINISH_ERROR;
+                if err.provider_signal.is_some() {
+                    crate::codec::plane_warn!(
+                        finish_reason,
+                        "cohere: mid-stream error terminating with native message-end frame"
+                    );
+                }
+                out.push("", |buf| {
+                    let mut root = Obj::open(buf);
+                    if let Some(mut delta) = root.obj(keys::DELTA) {
+                        delta.str(keys::FINISH_REASON, finish_reason);
+                        if let Some(mut usage) = delta.obj(keys::USAGE) {
+                            if let Some(mut tokens) = usage.obj(keys::TOKENS) {
+                                tokens.u64(keys::INPUT_TOKENS, 0);
+                                tokens.u64(keys::OUTPUT_TOKENS, 0);
+                                tokens.close();
+                            }
+                            usage.close();
+                        }
+                        delta.close();
+                    }
+                    root.str(keys::TYPE, ET_MESSAGE_END);
+                    root.close();
+                });
+            }
         }
         Ok(())
     }
@@ -174,7 +513,9 @@ impl ProtocolWriter for CohereWriter {
         message: &str,
         out: &mut Vec<u8>,
     ) {
-        crate::codec::json::write_into(out, &object(&mut [(keys::MESSAGE, Value::from(message))]));
+        let mut obj = crate::codec::wire::Obj::open(out);
+        obj.str(keys::MESSAGE, message);
+        obj.close();
     }
 
     fn encoding_failure_into(&self, host: &dyn crate::codec::cells::CodecHost, out: &mut Vec<u8>) {
@@ -194,360 +535,420 @@ impl ProtocolWriter for CohereWriter {
 
 impl CohereWriter {
     /// The failure body as the plane's tree.
+    #[cfg(test)]
     fn failure_tree(&self, host: &dyn crate::codec::cells::CodecHost) -> Value {
         let mut out = Vec::new();
         self.encoding_failure_into(host, &mut out);
         crate::codec::json::parse::<Value>(&out).unwrap_or_default()
     }
 
-    /// The request body written as the plane's tree.
-    fn request_tree(&self, req: &crate::codec::ir::IrRequest) -> Value {
+    /// Write the Cohere v2 `/chat` request body straight into `out` in sorted key order, with no
+    /// intermediate DOM tree.
+    fn write_request_bytes(
+        &self,
+        req: &crate::codec::ir::IrRequest,
+        lane: Option<&EgressLane<'_>>,
+        out: &mut Vec<u8>,
+    ) {
         crate::codec::logprob_wire::drop_unrepresentable_ask(req, "cohere", true);
-        let mut out = Map::new();
-        let mut messages_arr: Vec<Value> = Vec::new();
 
-        let system_text: String = req
-            .system
-            .iter()
-            .enumerate()
-            .filter_map(|(block_index, b)| {
+        let mut messages_buf = Vec::new();
+        let mut documents: Vec<Vec<u8>> = Vec::new();
+        {
+            let mut messages_arr = Arr::open(&mut messages_buf);
+
+            let mut system_text = String::new();
+            let mut first_sys = true;
+            for (block_index, b) in req.system.iter().enumerate() {
                 let _block_origin =
                     crate::codec::drops::block_scope(req.block_origins.system.get(block_index));
                 if let crate::codec::ir::IrBlock::Text { text, .. } = b {
-                    Some(text.as_str())
+                    if !first_sys {
+                        system_text.push('\n');
+                    }
+                    first_sys = false;
+                    system_text.push_str(text);
                 } else {
-
-
-
                     crate::codec::drops::writer_drop!(
                         crate::codec::drops::block(b.kind_name()),
                         &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
                         [],
-                        "dropping non-text system block on Cohere egress: Cohere v2 system prompt carries text only");
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !system_text.is_empty() {
-            messages_arr.push(object(&mut [
-                (keys::ROLE, Value::from(keys::SYSTEM)),
-                (keys::CONTENT, Value::from(system_text.as_str())),
-            ]));
-        }
-
-        let mut documents: Vec<Value> = Vec::new();
-        for (message_index, msg) in req.messages.iter().enumerate() {
-            let _message_origins = req
-                .block_origins
-                .messages
-                .get(message_index)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-
-            let role_str = match msg.role {
-                crate::codec::ir::IrRole::System => keys::SYSTEM,
-                crate::codec::ir::IrRole::User => keys::USER,
-                crate::codec::ir::IrRole::Assistant => keys::ASSISTANT,
-                crate::codec::ir::IrRole::Tool => keys::TOOL,
-            };
-
-            let assistant = msg.role == crate::codec::ir::IrRole::Assistant;
-            let has_tool_calls = assistant
-                && msg
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, crate::codec::ir::IrBlock::ToolUse { .. }));
-            let mut tool_plan = String::new();
-            let mut parts: Vec<Value> = Vec::new();
-            let mut has_image = false;
-            let mut has_thinking = false;
-            let documents_before = documents.len();
-            for (block_index, b) in msg.content.iter().enumerate() {
-                let _block_origin =
-                    crate::codec::drops::block_scope(_message_origins.get(block_index));
-
-                match b {
-                    crate::codec::ir::IrBlock::Text { text, .. } => {
-                        parts.push(object(&mut [
-                            (keys::TYPE, Value::from(keys::TEXT)),
-                            (keys::TEXT, Value::from(text.as_str())),
-                        ]));
-                    }
-
-                    crate::codec::ir::IrBlock::Thinking {
-                        text,
-                        redacted: false,
-                        ..
-                    } if assistant && !text.is_empty() => {
-                        if has_tool_calls {
-                            tool_plan.push_str(text);
-                        } else {
-                            has_thinking = true;
-                            parts.push(object(&mut [
-                                (keys::TYPE, Value::from(keys::THINKING)),
-                                (keys::THINKING, Value::from(text.as_str())),
-                            ]));
-                        }
-                    }
-
-                    crate::codec::ir::IrBlock::Image { .. }
-                        if msg.role != crate::codec::ir::IrRole::User =>
-                    {
-                        crate::codec::drops::writer_drop!(
-                            crate::codec::drops::IMAGE,
-                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                            [],
-                            "dropping image on Cohere egress: Cohere v2 image content is allowed only in user messages"
-                        );
-                    }
-
-                    crate::codec::ir::IrBlock::Image { source, detail, .. } => {
-                        match super::super::ir_encode::image_url_from_ir(source) {
-                            Some(url) => {
-                                has_image = true;
-                                let mut image_url = Map::new();
-                                image_url.put(keys::URL, Value::from(url.as_str()));
-
-                                if let Some(d) = detail {
-                                    image_url.put(keys::DETAIL, Value::from(d.as_str()));
-                                }
-                                parts.push(object(&mut [
-                                    (keys::TYPE, Value::from(keys::IMAGE_URL)),
-                                    (keys::IMAGE_URL, Value::from(image_url)),
-                                ]));
-                            }
-                            None => crate::codec::drops::writer_drop!(
-                                crate::codec::drops::IMAGE,
-                                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                [],
-                                "dropping unresolvable vendor-scoped image reference on Cohere \
-                                 egress: a file_id / s3Location has no cross-vendor analog"
-                            ),
-                        }
-                    }
-
-                    crate::codec::ir::IrBlock::Media {
-                        kind, source, name, ..
-                    } => match (*kind == crate::codec::ir::IrMediaKind::Document)
-                        .then(|| write_cohere_document(source, name.as_deref()))
-                        .flatten()
-                    {
-                        Some(doc) => documents.push(doc),
-                        None => crate::codec::drops::writer_drop!(
-                            crate::codec::drops::block(kind.as_str()),
-                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                            [media_kind = kind.as_str(),],
-                            "dropping attachment on Cohere egress: Cohere v2 /chat message \
-                             content carries text and image parts only, and this attachment is \
-                             not a text document the request's `documents` can carry — it is NOT \
-                             emitted"
-                        ),
-                    },
-                    _ => {}
+                        "dropping non-text system block on Cohere egress: Cohere v2 system prompt carries text only"
+                    );
                 }
             }
-            let text_blocks: Vec<&String> = msg
-                .content
-                .iter()
-                .filter_map(|b| {
-                    if let crate::codec::ir::IrBlock::Text { text, .. } = b {
-                        Some(text)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            if !system_text.is_empty() {
+                let mut m = messages_arr.obj();
+                m.str(keys::CONTENT, &system_text);
+                m.str(keys::ROLE, keys::SYSTEM);
+                m.close();
+            }
 
-            let content_val: Option<Value> = match text_blocks.as_slice() {
-                _ if has_image || has_thinking => Some(Value::from(parts)),
-                [] => None,
-                [single] => Some(Value::from(single.as_str())),
-                _ => Some(Value::from(parts)),
-            };
-            // A user message still requires content when its document moved to `documents`.
-            let content_val = content_val.or_else(|| {
-                (msg.role == crate::codec::ir::IrRole::User && documents.len() > documents_before)
-                    .then(crate::codec::json::empty_array)
-            });
+            for (message_index, msg) in req.messages.iter().enumerate() {
+                let _message_origins = req
+                    .block_origins
+                    .messages
+                    .get(message_index)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
 
-            let has_tool_result = msg
-                .content
-                .iter()
-                .any(|b| matches!(b, crate::codec::ir::IrBlock::ToolResult { .. }));
-            if msg.role == crate::codec::ir::IrRole::Tool || has_tool_result {
-                let carrier_is_user = msg.role == crate::codec::ir::IrRole::User;
-                let fold_text_into_tool = !carrier_is_user;
-                let mut emitted_tool_result = false;
-                for (block_index, block) in msg.content.iter().enumerate() {
-                    let _block_origin =
-                        crate::codec::drops::block_scope(_message_origins.get(block_index));
+                let role_str = match msg.role {
+                    crate::codec::ir::IrRole::System => keys::SYSTEM,
+                    crate::codec::ir::IrRole::User => keys::USER,
+                    crate::codec::ir::IrRole::Assistant => keys::ASSISTANT,
+                    crate::codec::ir::IrRole::Tool => keys::TOOL,
+                };
 
-                    if let crate::codec::ir::IrBlock::ToolResult {
-                        tool_use_id,
-                        content,
-                        ..
-                    } = block
-                    {
-                        let mut tool_result_obj = Map::new();
-                        tool_result_obj.put(keys::ROLE, Value::from(keys::TOOL));
-                        tool_result_obj.put(keys::TOOL_CALL_ID, Value::from(tool_use_id.as_str()));
-                        let mut text_run = String::new();
-                        if fold_text_into_tool && !emitted_tool_result {
-                            for text in &text_blocks {
-                                text_run.push_str(text);
+                let assistant = msg.role == crate::codec::ir::IrRole::Assistant;
+                let has_tool_calls = assistant
+                    && msg
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, crate::codec::ir::IrBlock::ToolUse { .. }));
+                let mut tool_plan = String::new();
+                let mut parts_buf = Vec::new();
+                let mut has_image = false;
+                let mut has_thinking = false;
+                let documents_before = documents.len();
+                {
+                    let mut parts = Arr::open(&mut parts_buf);
+                    for (block_index, b) in msg.content.iter().enumerate() {
+                        let _block_origin =
+                            crate::codec::drops::block_scope(_message_origins.get(block_index));
+
+                        match b {
+                            crate::codec::ir::IrBlock::Text { text, .. } => {
+                                let mut p = parts.obj();
+                                p.str(keys::TEXT, text);
+                                p.str(keys::TYPE, keys::TEXT);
+                                p.close();
                             }
-                        }
-                        let mut parts: Vec<Value> = Vec::new();
-                        for (block_index, b) in content.iter().enumerate() {
-                            let _block_origin = crate::codec::drops::child_scope(block_index);
 
-                            match b {
-                                crate::codec::ir::IrBlock::Text { text, .. } => {
-                                    text_run.push_str(text);
+                            crate::codec::ir::IrBlock::Thinking {
+                                text,
+                                redacted: false,
+                                ..
+                            } if assistant && !text.is_empty() => {
+                                if has_tool_calls {
+                                    tool_plan.push_str(text);
+                                } else {
+                                    has_thinking = true;
+                                    let mut p = parts.obj();
+                                    p.str(keys::THINKING, text);
+                                    p.str(keys::TYPE, keys::THINKING);
+                                    p.close();
                                 }
-                                crate::codec::ir::IrBlock::Json(v) => {
-                                    if let Some(text) = legacy::to_contract(v.tree())
-                                        .and_then(|v| crate::codec::json::to_string(&v).ok())
-                                    {
-                                        text_run.push_str(&text);
-                                    }
-                                }
-                                crate::codec::ir::IrBlock::Media {
-                                    kind, source, name, ..
-                                } => {
-                                    let document = match source {
-                                        crate::codec::ir::IrImageSource::Vendor {
-                                            vendor,
-                                            value,
-                                        } if *vendor == VENDOR_NAME => Some(
-                                            legacy::to_contract(value.tree()).unwrap_or_default(),
-                                        ),
-                                        _ if *kind == crate::codec::ir::IrMediaKind::Document => {
-                                            write_cohere_document(source, name.as_deref())
+                            }
+
+                            crate::codec::ir::IrBlock::Image { .. }
+                                if msg.role != crate::codec::ir::IrRole::User =>
+                            {
+                                crate::codec::drops::writer_drop!(
+                                    crate::codec::drops::IMAGE,
+                                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                    [],
+                                    "dropping image on Cohere egress: Cohere v2 image content is allowed only in user messages"
+                                );
+                            }
+
+                            crate::codec::ir::IrBlock::Image { source, detail, .. } => {
+                                match super::super::ir_encode::image_url_from_ir(source) {
+                                    Some(url) => {
+                                        has_image = true;
+                                        let mut p = parts.obj();
+                                        if let Some(mut image_url) = p.obj(keys::IMAGE_URL) {
+                                            if let Some(d) = detail {
+                                                image_url.str(keys::DETAIL, d.as_str());
+                                            }
+                                            image_url.str(keys::URL, &url);
+                                            image_url.close();
                                         }
-                                        _ => None,
-                                    };
-                                    if let Some(document) = document {
-                                        if !text_run.is_empty() {
-                                            let flushed = std::mem::take(&mut text_run);
-                                            parts.push(object(&mut [
-                                                (keys::TYPE, Value::from(keys::TEXT)),
-                                                (keys::TEXT, Value::from(flushed.as_str())),
-                                            ]));
-                                        }
-                                        parts.push(object(&mut [
-                                            (keys::TYPE, Value::from(keys::DOCUMENT)),
-                                            (keys::DOCUMENT, document),
-                                        ]));
-                                    } else {
-                                        let kind = kind.as_str();
-                                        crate::codec::drops::writer_drop!(
-                                            crate::codec::drops::block(kind),
-                                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                            [media_kind = kind,],
-                                            "dropping attachment inside a tool result on Cohere egress: \
-                                             this source has no Cohere v2 document form"
-                                        );
+                                        p.str(keys::TYPE, keys::IMAGE_URL);
+                                        p.close();
                                     }
-                                }
-                                _ => {
-                                    crate::codec::drops::writer_drop!(
-                                        crate::codec::drops::block(b.kind_name()),
+                                    None => crate::codec::drops::writer_drop!(
+                                        crate::codec::drops::IMAGE,
                                         &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
                                         [],
-                                        "dropping non-text block inside a tool result on Cohere egress: tool content carries text and native document parts only"
+                                        "dropping unresolvable vendor-scoped image reference on Cohere \
+                                         egress: a file_id / s3Location has no cross-vendor analog"
+                                    ),
+                                }
+                            }
+
+                            crate::codec::ir::IrBlock::Media {
+                                kind, source, name, ..
+                            } => {
+                                let mut doc_buf = Vec::new();
+                                if *kind == crate::codec::ir::IrMediaKind::Document
+                                    && write_cohere_document_into(
+                                        source,
+                                        name.as_deref(),
+                                        &mut doc_buf,
+                                    )
+                                {
+                                    documents.push(doc_buf);
+                                } else {
+                                    crate::codec::drops::writer_drop!(
+                                        crate::codec::drops::block(kind.as_str()),
+                                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                        [media_kind = kind.as_str(),],
+                                        "dropping attachment on Cohere egress: Cohere v2 /chat message \
+                                         content carries text and image parts only, and this attachment is \
+                                         not a text document the request's `documents` can carry — it is NOT \
+                                         emitted"
                                     );
                                 }
                             }
+                            _ => {}
                         }
+                    }
+                    parts.close();
+                }
 
-                        let content_value = if parts.is_empty() {
-                            Value::from(text_run.as_str())
+                let text_blocks: Vec<&str> = msg
+                    .content
+                    .iter()
+                    .filter_map(|b| {
+                        if let crate::codec::ir::IrBlock::Text { text, .. } = b {
+                            Some(text.as_str())
                         } else {
-                            if !text_run.is_empty() {
-                                parts.push(object(&mut [
-                                    (keys::TYPE, Value::from(keys::TEXT)),
-                                    (keys::TEXT, Value::from(text_run.as_str())),
-                                ]));
+                            None
+                        }
+                    })
+                    .collect();
+
+                enum ContentOut<'a> {
+                    None,
+                    Text(&'a str),
+                    Raw(&'a [u8]),
+                }
+                let content_out = match text_blocks.as_slice() {
+                    _ if has_image || has_thinking => ContentOut::Raw(&parts_buf),
+                    [] => {
+                        if msg.role == crate::codec::ir::IrRole::User
+                            && documents.len() > documents_before
+                        {
+                            ContentOut::Raw(b"[]")
+                        } else {
+                            ContentOut::None
+                        }
+                    }
+                    [single] => ContentOut::Text(single),
+                    _ => ContentOut::Raw(&parts_buf),
+                };
+
+                let has_tool_result = msg
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, crate::codec::ir::IrBlock::ToolResult { .. }));
+                if msg.role == crate::codec::ir::IrRole::Tool || has_tool_result {
+                    let carrier_is_user = msg.role == crate::codec::ir::IrRole::User;
+                    let fold_text_into_tool = !carrier_is_user;
+                    let mut emitted_tool_result = false;
+                    for (block_index, block) in msg.content.iter().enumerate() {
+                        let _block_origin =
+                            crate::codec::drops::block_scope(_message_origins.get(block_index));
+
+                        if let crate::codec::ir::IrBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            ..
+                        } = block
+                        {
+                            let mut text_run = String::new();
+                            if fold_text_into_tool && !emitted_tool_result {
+                                for text in &text_blocks {
+                                    text_run.push_str(text);
+                                }
                             }
-                            Value::from(parts)
-                        };
-                        tool_result_obj.put(keys::CONTENT, content_value);
-                        messages_arr.push(Value::from(tool_result_obj));
-                        emitted_tool_result = true;
+                            let mut tool_parts_buf = Vec::new();
+                            let mut has_parts = false;
+                            {
+                                let mut parts = Arr::open(&mut tool_parts_buf);
+                                for (child_index, b) in content.iter().enumerate() {
+                                    let _block_origin =
+                                        crate::codec::drops::child_scope(child_index);
+
+                                    match b {
+                                        crate::codec::ir::IrBlock::Text { text, .. } => {
+                                            text_run.push_str(text);
+                                        }
+                                        crate::codec::ir::IrBlock::Json(v) => {
+                                            if let Ok(text) = serde_json::to_string(v.tree()) {
+                                                text_run.push_str(&text);
+                                            }
+                                        }
+                                        crate::codec::ir::IrBlock::Media {
+                                            kind,
+                                            source,
+                                            name,
+                                            ..
+                                        } => {
+                                            let mut doc_buf = Vec::new();
+                                            let wrote = match source {
+                                                crate::codec::ir::IrImageSource::Vendor {
+                                                    vendor,
+                                                    value,
+                                                } if *vendor == VENDOR_NAME => {
+                                                    crate::codec::json::write_into(
+                                                        &mut doc_buf,
+                                                        value.tree(),
+                                                    );
+                                                    true
+                                                }
+                                                _ if *kind
+                                                    == crate::codec::ir::IrMediaKind::Document =>
+                                                {
+                                                    write_cohere_document_into(
+                                                        source,
+                                                        name.as_deref(),
+                                                        &mut doc_buf,
+                                                    )
+                                                }
+                                                _ => false,
+                                            };
+                                            if wrote {
+                                                if !text_run.is_empty() {
+                                                    let mut p = parts.obj();
+                                                    p.str(keys::TEXT, &text_run);
+                                                    p.str(keys::TYPE, keys::TEXT);
+                                                    p.close();
+                                                    text_run.clear();
+                                                }
+                                                let mut p = parts.obj();
+                                                if let Some(slot) = p.key(keys::DOCUMENT) {
+                                                    slot.extend_from_slice(&doc_buf);
+                                                }
+                                                p.str(keys::TYPE, keys::DOCUMENT);
+                                                p.close();
+                                                has_parts = true;
+                                            } else {
+                                                let kind = kind.as_str();
+                                                crate::codec::drops::writer_drop!(
+                                                    crate::codec::drops::block(kind),
+                                                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                                    [media_kind = kind,],
+                                                    "dropping attachment inside a tool result on Cohere egress: \
+                                                     this source has no Cohere v2 document form"
+                                                );
+                                            }
+                                        }
+                                        _ => {
+                                            crate::codec::drops::writer_drop!(
+                                                crate::codec::drops::block(b.kind_name()),
+                                                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                                [],
+                                                "dropping non-text block inside a tool result on Cohere egress: tool content carries text and native document parts only"
+                                            );
+                                        }
+                                    }
+                                }
+                                if has_parts && !text_run.is_empty() {
+                                    let mut p = parts.obj();
+                                    p.str(keys::TEXT, &text_run);
+                                    p.str(keys::TYPE, keys::TEXT);
+                                    p.close();
+                                }
+                                parts.close();
+                            }
+
+                            let mut m = messages_arr.obj();
+                            if has_parts {
+                                if let Some(slot) = m.key(keys::CONTENT) {
+                                    slot.extend_from_slice(&tool_parts_buf);
+                                }
+                            } else {
+                                m.str(keys::CONTENT, &text_run);
+                            }
+                            m.str(keys::ROLE, keys::TOOL);
+                            m.str(keys::TOOL_CALL_ID, tool_use_id);
+                            m.close();
+                            emitted_tool_result = true;
+                        }
+                    }
+                    if carrier_is_user {
+                        match content_out {
+                            ContentOut::None => {}
+                            ContentOut::Text(t) => {
+                                let mut m = messages_arr.obj();
+                                m.str(keys::CONTENT, t);
+                                m.str(keys::ROLE, keys::USER);
+                                m.close();
+                            }
+                            ContentOut::Raw(raw) => {
+                                let mut m = messages_arr.obj();
+                                if let Some(slot) = m.key(keys::CONTENT) {
+                                    slot.extend_from_slice(raw);
+                                }
+                                m.str(keys::ROLE, keys::USER);
+                                m.close();
+                            }
+                        }
+                    } else if !emitted_tool_result && !text_blocks.is_empty() {
+                        let joined = text_blocks.concat();
+                        let mut m = messages_arr.obj();
+                        m.str(keys::CONTENT, &joined);
+                        m.str(keys::ROLE, keys::TOOL);
+                        m.close();
+                    }
+                    continue;
+                }
+
+                let msg_citations = write_cohere_citations(&msg.content);
+                let mut m = messages_arr.obj();
+                if !msg_citations.is_empty() {
+                    if let Some(mut list) = m.arr(keys::CITATIONS) {
+                        for c in &msg_citations {
+                            crate::codec::json::write_into(list.item(), c);
+                        }
+                        list.close();
                     }
                 }
-                if carrier_is_user {
-                    if let Some(user_content) = content_val {
-                        let mut user_obj = Map::new();
-                        user_obj.put(keys::ROLE, Value::from(keys::USER));
-                        user_obj.put(keys::CONTENT, user_content);
-                        messages_arr.push(Value::from(user_obj));
-                    }
-                } else if !emitted_tool_result && !text_blocks.is_empty() {
-                    let mut tool_obj = Map::new();
-                    tool_obj.put(keys::ROLE, Value::from(keys::TOOL));
-                    tool_obj.put(
-                        keys::CONTENT,
-                        Value::from(
-                            text_blocks
-                                .iter()
-                                .map(|t| t.as_str())
-                                .collect::<Vec<&str>>()
-                                .join("")
-                                .as_str(),
-                        ),
-                    );
-                    messages_arr.push(Value::from(tool_obj));
-                }
-                continue;
-            }
-
-            let mut msg_obj = Map::new();
-            msg_obj.put(keys::ROLE, Value::from(role_str));
-            if let Some(content_val) = content_val {
-                msg_obj.put(keys::CONTENT, content_val);
-            }
-
-            if !tool_plan.is_empty() {
-                msg_obj.put(TOOL_PLAN, Value::from(tool_plan.as_str()));
-            }
-
-            let msg_citations = write_cohere_citations(&msg.content);
-            if !msg_citations.is_empty() {
-                msg_obj.put(keys::CITATIONS, Value::from(msg_citations));
-            }
-
-            if msg.role == crate::codec::ir::IrRole::Assistant {
-                let mut tool_calls_arr: Vec<Value> = Vec::new();
-                for (block_index, block) in msg.content.iter().enumerate() {
-                    let _block_origin =
-                        crate::codec::drops::block_scope(_message_origins.get(block_index));
-
-                    if let crate::codec::ir::IrBlock::ToolUse {
-                        id, name, input, ..
-                    } = block
-                    {
-                        tool_calls_arr.push(object(&mut [
-                            (keys::ID, Value::from(id.as_str())),
-                            (keys::TYPE, Value::from(keys::FUNCTION)),
-                            (
-                                keys::FUNCTION,
-                                crate::codec::dialect::function_call_value(name, input),
-                            ),
-                        ]));
+                match content_out {
+                    ContentOut::None => {}
+                    ContentOut::Text(t) => m.str(keys::CONTENT, t),
+                    ContentOut::Raw(raw) => {
+                        if let Some(slot) = m.key(keys::CONTENT) {
+                            slot.extend_from_slice(raw);
+                        }
                     }
                 }
-                if !tool_calls_arr.is_empty() {
-                    msg_obj.put(keys::TOOL_CALLS, Value::from(tool_calls_arr));
+                m.str(keys::ROLE, role_str);
+                if has_tool_calls {
+                    if let Some(mut calls) = m.arr(keys::TOOL_CALLS) {
+                        for (block_index, block) in msg.content.iter().enumerate() {
+                            let _block_origin =
+                                crate::codec::drops::block_scope(_message_origins.get(block_index));
+                            if let crate::codec::ir::IrBlock::ToolUse {
+                                id, name, input, ..
+                            } = block
+                            {
+                                let mut call = calls.obj();
+                                if let Some(mut func) = call.obj(keys::FUNCTION) {
+                                    crate::codec::dialect::write_tool_arguments(
+                                        &mut func,
+                                        keys::ARGUMENTS,
+                                        input,
+                                    );
+                                    func.str(keys::NAME, name);
+                                    func.close();
+                                }
+                                call.str(keys::ID, id);
+                                call.str(keys::TYPE, keys::FUNCTION);
+                                call.close();
+                            }
+                        }
+                        calls.close();
+                    }
                 }
+                if !tool_plan.is_empty() {
+                    m.str(TOOL_PLAN, &tool_plan);
+                }
+                m.close();
             }
-
-            messages_arr.push(Value::from(msg_obj));
+            messages_arr.close();
         }
-
-        out.put(keys::MESSAGES, Value::from(messages_arr));
 
         let tools: Vec<&crate::codec::ir::IrTool> = match &req.allowed_tools {
             Some(allowed) => req
@@ -557,39 +958,21 @@ impl CohereWriter {
                 .collect(),
             None => req.tools.iter().collect(),
         };
-        let strict: Vec<Option<bool>> = tools.iter().map(|t| t.strict).collect();
-        match strict.first() {
-            Some(Some(first)) if strict.iter().all(|s| *s == Some(*first)) => {
-                out.put(STRICT_TOOLS, Value::from(*first));
-            }
-            _ => super::super::ir_encode::warn_dropped_tool_strict(
-                tools.iter().copied(),
-                VENDOR_NAME,
-            ),
-        }
-        if !tools.is_empty() {
-            let mut tools_arr: Vec<Value> = Vec::new();
-            for tool in &tools {
-                let mut func_obj = Map::new();
-                func_obj.put(keys::NAME, Value::from(tool.name.as_str()));
-                if let Some(desc) = &tool.description {
-                    func_obj.put(keys::DESCRIPTION, Value::from(desc.as_str()));
+        let strict_tools = {
+            let mut iter = tools.iter().map(|t| t.strict);
+            match iter.next() {
+                Some(Some(first)) if iter.all(|s| s == Some(first)) => Some(first),
+                _ => {
+                    super::super::ir_encode::warn_dropped_tool_strict(
+                        tools.iter().copied(),
+                        VENDOR_NAME,
+                    );
+                    None
                 }
-                let params = if !tool.input_schema.is_null() {
-                    tool.input_schema.to_tree()
-                } else {
-                    crate::codec::json::empty_object()
-                };
-                func_obj.put(keys::PARAMETERS, params);
-                let mut tool_obj = Map::new();
-                tool_obj.put(keys::TYPE, Value::from(keys::FUNCTION));
-                tool_obj.put(keys::FUNCTION, Value::from(func_obj));
-                tools_arr.push(Value::from(tool_obj));
             }
-            out.put(keys::TOOLS, Value::from(tools_arr));
-        }
+        };
 
-        if let Some(tc) = &req.tool_choice {
+        let tool_choice = if let Some(tc) = &req.tool_choice {
             if tools.is_empty() {
                 crate::codec::drops::writer_drop!(
                     crate::codec::drops::TOOL_CHOICE,
@@ -599,8 +982,9 @@ impl CohereWriter {
                      (likely because the hosted tools that carried it were stripped on the \
                      cross-protocol seam)"
                 );
+                None
             } else {
-                let v = match tc {
+                match tc {
                     crate::codec::ir::IrToolChoice::Required => Some(COHERE_TOOL_CHOICE_REQUIRED),
                     crate::codec::ir::IrToolChoice::Tool { name } => {
                         crate::codec::drops::writer_drop!(
@@ -614,12 +998,11 @@ impl CohereWriter {
                     }
                     crate::codec::ir::IrToolChoice::None => Some(COHERE_TOOL_CHOICE_NONE),
                     crate::codec::ir::IrToolChoice::Auto => None,
-                };
-                if let Some(s) = v {
-                    out.put(keys::TOOL_CHOICE, Value::from(s));
                 }
             }
-        }
+        } else {
+            None
+        };
 
         if req.parallel_tool_calls.is_some() {
             crate::codec::drops::writer_drop!(
@@ -642,559 +1025,130 @@ impl CohereWriter {
             &super::map::DROP_WARN,
         );
 
-        if let Some(max_tokens) = req.max_tokens {
-            out.put(keys::MAX_TOKENS, Value::from(u64::from(max_tokens)));
-        }
-
-        // The carry table writes into the shared serde map: it fills its own, which joins `out` here
-        // (a bridge at that boundary, #13 F4 deletes it).
-        let mut carried = Default::default();
-        crate::codec::carry::write_fields(
+        let mut scratch = crate::codec::wire::Scratch::default();
+        let mut rest = crate::codec::json::Extra::new();
+        crate::codec::carry::write_fields_split(
             super::map::REQUEST,
             req,
             crate::codec::carry::Egress::default(),
-            &mut carried,
+            &mut rest,
+            None,
+            &mut scratch,
         );
-        for (key, value) in &carried {
-            if let Some(value) = legacy::to_contract(value) {
-                out.put(key, value);
+        for (key, value) in &req.extra {
+            if key == keys::DOCUMENTS && !documents.is_empty() {
+                continue;
+            }
+            rest.insert(
+                std::borrow::Cow::Owned(key.clone()),
+                legacy::raw(value, &mut scratch),
+            );
+        }
+        if let Some(lane) = lane {
+            for dialect in crate::codec::DIALECTS {
+                if let Some(key) = dialect.decl.array_stream_shim_key {
+                    rest.remove(key);
+                }
+            }
+            if lane.shape.names_model {
+                rest.insert(
+                    std::borrow::Cow::Borrowed(keys::MODEL),
+                    crate::codec::json::RawJson::string(lane.model),
+                );
             }
         }
 
+        let mut obj = Obj::open_over_extra(out, &rest, &[], Clash::RestWins);
+        if !documents.is_empty() {
+            if let Some(mut docs) = obj.arr(keys::DOCUMENTS) {
+                if let Some(existing) = req.extra.get(keys::DOCUMENTS).and_then(|v| v.as_array()) {
+                    for item in existing {
+                        crate::codec::json::write_into(docs.item(), item);
+                    }
+                }
+                for doc in &documents {
+                    docs.item().extend_from_slice(doc);
+                }
+                docs.close();
+            }
+        }
         if let Some(logprobs) = req.logprobs {
-            out.put(keys::LOGPROBS, Value::from(logprobs));
+            obj.bool(keys::LOGPROBS, logprobs);
         }
-
+        if let Some(max_tokens) = req.max_tokens {
+            obj.u64(keys::MAX_TOKENS, u64::from(max_tokens));
+        }
+        if let Some(slot) = obj.key(keys::MESSAGES) {
+            slot.extend_from_slice(&messages_buf);
+        }
         if let Some(response_format) = &req.response_format {
-            out.put(
-                keys::RESPONSE_FORMAT,
-                write_cohere_response_format(response_format),
-            );
+            if let Some(slot) = obj.key(keys::RESPONSE_FORMAT) {
+                write_cohere_response_format_into(response_format, slot);
+            }
         }
-
         if req.stream {
-            out.put(keys::STREAM, Value::from(true));
+            obj.bool(keys::STREAM, true);
         }
-
+        if let Some(strict) = strict_tools {
+            obj.bool(STRICT_TOOLS, strict);
+        }
         if let Some(ask) = req.reasoning {
-            out.put(
-                keys::THINKING,
-                write_cohere_reasoning(
+            if let Some(slot) = obj.key(keys::THINKING) {
+                write_cohere_reasoning_into(
                     ask,
                     req.reasoning_budgets
                         .unwrap_or(crate::codec::ir::REASONING_BUDGET_DEFAULTS),
-                ),
-            );
-        }
-        for (key, value) in &req.extra {
-            out.put(key, legacy::to_contract(value).unwrap_or_default());
-        }
-
-        if !documents.is_empty() {
-            match out.get_mut(keys::DOCUMENTS).and_then(|d| d.as_array_mut()) {
-                Some(existing) => documents
-                    .into_iter()
-                    .for_each(|document| existing.push(document)),
-                None => {
-                    out.put(keys::DOCUMENTS, Value::from(documents));
-                }
-            }
-        }
-
-        Value::from(out)
-    }
-
-    /// One stream event written as the plane's tree (event name, data).
-    fn event_tree(
-        &self,
-        host: &dyn crate::codec::cells::CodecHost,
-        ev: &IrStreamEvent,
-    ) -> Option<(String, Value)> {
-        match ev {
-            IrStreamEvent::MessageStart { role, id, .. } => {
-                self.begin_stream();
-                let cohere_role = match role {
-                    crate::codec::ir::IrRole::Assistant => keys::ASSISTANT,
-                    crate::codec::ir::IrRole::System
-                    | crate::codec::ir::IrRole::User
-                    | crate::codec::ir::IrRole::Tool => return None,
-                };
-
-                let id = match self.carried_stream_id(|| {
-                    id.clone()
-                        .filter(|id| !id.is_empty())
-                        .map(Ok)
-                        .unwrap_or_else(|| synthesize_cohere_id(host))
-                }) {
-                    Ok(id) => id,
-                    Err(_) => return Some((String::new(), self.failure_tree(host))),
-                };
-                Some((
-                    "".to_string(),
-                    object(&mut [
-                        (keys::ID, Value::from(id.as_str())),
-                        (keys::TYPE, Value::from(ET_MESSAGE_START)),
-                        (
-                            keys::DELTA,
-                            object(&mut [(
-                                keys::MESSAGE,
-                                object(&mut [(keys::ROLE, Value::from(cohere_role))]),
-                            )]),
-                        ),
-                    ]),
-                ))
-            }
-
-            IrStreamEvent::BlockStart {
-                index,
-                block,
-                refusal: _,
-            } => match block {
-                crate::codec::ir::IrBlockMeta::Text => {
-                    let index = self.mark_text_open(*index);
-                    Some((
-                        "".to_string(),
-                        object(&mut [
-                            (keys::TYPE, Value::from(ET_CONTENT_START)),
-                            (keys::INDEX, Value::from(index as u64)),
-                            (
-                                keys::DELTA,
-                                object(&mut [(
-                                    keys::MESSAGE,
-                                    object(&mut [(
-                                        keys::CONTENT,
-                                        object(&mut [
-                                            (keys::TYPE, Value::from(keys::TEXT)),
-                                            (keys::TEXT, Value::from("")),
-                                        ]),
-                                    )]),
-                                )]),
-                            ),
-                        ]),
-                    ))
-                }
-
-                crate::codec::ir::IrBlockMeta::ToolUse { id, name } => {
-                    let index = self.mark_tool_open(*index);
-                    Some((
-                        "".to_string(),
-                        object(&mut [
-                            (keys::TYPE, Value::from(ET_TOOL_CALL_START)),
-                            (keys::INDEX, Value::from(index as u64)),
-                            (
-                                keys::DELTA,
-                                object(&mut [(
-                                    keys::MESSAGE,
-                                    object(&mut [(
-                                        keys::TOOL_CALLS,
-                                        object(&mut [
-                                            (keys::ID, Value::from(id.as_str())),
-                                            (keys::TYPE, Value::from(keys::FUNCTION)),
-                                            (
-                                                keys::FUNCTION,
-                                                object(&mut [
-                                                    (keys::NAME, Value::from(name.as_str())),
-                                                    (keys::ARGUMENTS, Value::from("")),
-                                                ]),
-                                            ),
-                                        ]),
-                                    )]),
-                                )]),
-                            ),
-                        ]),
-                    ))
-                }
-
-                crate::codec::ir::IrBlockMeta::Thinking { .. } => {
-                    let index = self.mark_text_open(*index);
-                    Some((
-                        "".to_string(),
-                        object(&mut [
-                            (keys::TYPE, Value::from(ET_CONTENT_START)),
-                            (keys::INDEX, Value::from(index as u64)),
-                            (
-                                keys::DELTA,
-                                object(&mut [(
-                                    keys::MESSAGE,
-                                    object(&mut [(
-                                        keys::CONTENT,
-                                        object(&mut [
-                                            (keys::TYPE, Value::from(keys::THINKING)),
-                                            (keys::THINKING, Value::from("")),
-                                        ]),
-                                    )]),
-                                )]),
-                            ),
-                        ]),
-                    ))
-                }
-
-                crate::codec::ir::IrBlockMeta::RedactedThinking
-                | crate::codec::ir::IrBlockMeta::Image => None,
-            },
-
-            IrStreamEvent::BlockDelta { index, delta } => {
-                let ir_index = *index;
-                if let crate::codec::ir::IrDelta::TextDelta(text) = delta {
-                    self.record_citation_text(ir_index, text);
-                }
-                let index = self.wire_index(ir_index);
-                match delta {
-                    crate::codec::ir::IrDelta::TextDelta(text) => Some((
-                        "".to_string(),
-                        object(&mut [
-                            (keys::TYPE, Value::from(ET_CONTENT_DELTA)),
-                            (keys::INDEX, Value::from(index as u64)),
-                            (
-                                keys::DELTA,
-                                object(&mut [(
-                                    keys::MESSAGE,
-                                    object(&mut [(
-                                        keys::CONTENT,
-                                        object(&mut [(keys::TEXT, Value::from(text.as_str()))]),
-                                    )]),
-                                )]),
-                            ),
-                        ]),
-                    )),
-
-                    crate::codec::ir::IrDelta::InputJsonDelta(args) => Some((
-                        "".to_string(),
-                        object(&mut [
-                            (keys::TYPE, Value::from(ET_TOOL_CALL_DELTA)),
-                            (keys::INDEX, Value::from(index as u64)),
-                            (
-                                keys::DELTA,
-                                object(&mut [(
-                                    keys::MESSAGE,
-                                    object(&mut [(
-                                        keys::TOOL_CALLS,
-                                        object(&mut [(
-                                            keys::FUNCTION,
-                                            object(&mut [(
-                                                keys::ARGUMENTS,
-                                                Value::from(args.as_str()),
-                                            )]),
-                                        )]),
-                                    )]),
-                                )]),
-                            ),
-                        ]),
-                    )),
-
-                    crate::codec::ir::IrDelta::ThinkingDelta(text) => Some((
-                        "".to_string(),
-                        object(&mut [
-                            (keys::TYPE, Value::from(ET_CONTENT_DELTA)),
-                            (keys::INDEX, Value::from(index as u64)),
-                            (
-                                keys::DELTA,
-                                object(&mut [(
-                                    keys::MESSAGE,
-                                    object(&mut [(
-                                        keys::CONTENT,
-                                        object(&mut [(keys::THINKING, Value::from(text.as_str()))]),
-                                    )]),
-                                )]),
-                            ),
-                        ]),
-                    )),
-
-                    crate::codec::ir::IrDelta::SignatureDelta(_)
-                    | crate::codec::ir::IrDelta::RedactedReasoningDelta(_) => None,
-                    crate::codec::ir::IrDelta::MediaDelta(block) => {
-                        crate::codec::drops::writer_drop!(
-                            crate::codec::drops::block(block.kind_name()),
-                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                            [],
-                            "dropping generated media on Cohere streaming egress: no native media delta"
-                        );
-                        None
-                    }
-
-                    crate::codec::ir::IrDelta::CitationsDelta(cits) if !cits.is_empty() => {
-                        let c = cits.iter().find(|c| !c.is_cohere_source_projection())?;
-                        let span = self.citation_span(ir_index, c);
-                        let Some(citation) = write_cohere_citation(c, span) else {
-                            return self.event_tree(
-                                host,
-                                &IrStreamEvent::Error(response_projection_error()),
-                            );
-                        };
-                        let Some(index) = self.next_citation_index() else {
-                            return self.event_tree(
-                                host,
-                                &IrStreamEvent::Error(response_projection_error()),
-                            );
-                        };
-                        Some((
-                            "".to_string(),
-                            object(&mut [
-                                (keys::TYPE, Value::from(ET_CITATION_START)),
-                                (keys::INDEX, Value::from(index as u64)),
-                                (
-                                    keys::DELTA,
-                                    object(&mut [(
-                                        keys::MESSAGE,
-                                        object(&mut [(keys::CITATIONS, citation)]),
-                                    )]),
-                                ),
-                            ]),
-                        ))
-                    }
-                    crate::codec::ir::IrDelta::CitationsDelta(_) => None,
-
-                    crate::codec::ir::IrDelta::LogprobsDelta(_) => None,
-                }
-            }
-
-            IrStreamEvent::BlockStop { index } => {
-                let wire_index = self.wire_index(*index);
-
-                if self.take_tool_open(*index) {
-                    Some((
-                        "".to_string(),
-                        object(&mut [
-                            (keys::TYPE, Value::from(ET_TOOL_CALL_END)),
-                            (keys::INDEX, Value::from(wire_index as u64)),
-                        ]),
-                    ))
-                } else if self.take_text_open(*index) {
-                    Some((
-                        "".to_string(),
-                        object(&mut [
-                            (keys::TYPE, Value::from(ET_CONTENT_END)),
-                            (keys::INDEX, Value::from(wire_index as u64)),
-                        ]),
-                    ))
-                } else {
-                    None
-                }
-            }
-
-            IrStreamEvent::MessageDelta {
-                stop_reason,
-                usage,
-                stop_sequence: _,
-                stop_detail: _,
-            } => {
-                let cohere_finish_reason = stop_reason
-                    .map(write_cohere_stop_reason)
-                    .unwrap_or(COHERE_FINISH_COMPLETE);
-
-                let mut usage_obj = Map::new();
-                usage_obj.put(
-                    keys::TOKENS,
-                    object(&mut [
-                        (
-                            keys::INPUT_TOKENS,
-                            wire_total(
-                                usage,
-                                &["input", "cache_read", "cache_write"],
-                                cohere_prompt_tokens(usage),
-                            ),
-                        ),
-                        (
-                            keys::OUTPUT_TOKENS,
-                            wire_count(usage, "output", usage.output_tokens),
-                        ),
-                    ]),
+                    slot,
                 );
-
-                if let Some(cached) = usage.cache_read_input_tokens.filter(|n| *n > 0) {
-                    usage_obj.put(keys::CACHED_TOKENS, Value::from(cached));
-                }
-
-                let mut billed_units = Map::new();
-                if let Some(v) = usage.detail.billed_input_tokens {
-                    billed_units.put(keys::INPUT_TOKENS, Value::from(v));
-                }
-                if let Some(v) = usage.detail.billed_output_tokens {
-                    billed_units.put(keys::OUTPUT_TOKENS, Value::from(v));
-                }
-                if let Some(su) = usage.detail.search_units {
-                    billed_units.put(keys::SEARCH_UNITS, Value::from(su));
-                }
-                if let Some(v) = usage.detail.billed_classifications {
-                    billed_units.put(CLASSIFICATIONS, Value::from(v));
-                }
-                if let Some(exact) = &usage.detail.exact_counts {
-                    for class in ["search_units", "classifications"] {
-                        if let Some(n) = exact.get(class) {
-                            billed_units.put(class, json!(n));
+            }
+        }
+        if let Some(tc) = tool_choice {
+            obj.str(keys::TOOL_CHOICE, tc);
+        }
+        if !tools.is_empty() {
+            if let Some(mut tools_arr) = obj.arr(keys::TOOLS) {
+                for tool in &tools {
+                    let mut tool_obj = tools_arr.obj();
+                    if let Some(mut func) = tool_obj.obj(keys::FUNCTION) {
+                        if let Some(desc) = &tool.description {
+                            func.str(keys::DESCRIPTION, desc);
                         }
+                        func.str(keys::NAME, &tool.name);
+                        if !tool.input_schema.is_null() {
+                            func.canon(keys::PARAMETERS, tool.input_schema.canon());
+                        } else if let Some(p) = func.obj(keys::PARAMETERS) {
+                            p.close();
+                        }
+                        func.close();
                     }
+                    tool_obj.str(keys::TYPE, keys::FUNCTION);
+                    tool_obj.close();
                 }
-                if !billed_units.is_empty() {
-                    usage_obj.put(keys::BILLED_UNITS, Value::from(billed_units));
-                }
-                Some((
-                    "".to_string(),
-                    object(&mut [
-                        (keys::TYPE, Value::from(ET_MESSAGE_END)),
-                        (
-                            keys::DELTA,
-                            object(&mut [
-                                (keys::FINISH_REASON, Value::from(cohere_finish_reason)),
-                                (keys::USAGE, Value::from(usage_obj)),
-                            ]),
-                        ),
-                    ]),
-                ))
-            }
-
-            IrStreamEvent::MessageStop => {
-                self.finish_stream();
-                None
-            }
-            IrStreamEvent::Error(err) => {
-                self.finish_stream();
-
-                let finish_reason = COHERE_FINISH_ERROR;
-
-                if err.provider_signal.is_some() {
-                    crate::codec::plane_warn!(
-                        finish_reason,
-                        "cohere: mid-stream error terminating with native message-end frame"
-                    );
-                }
-                Some((
-                    "".to_string(),
-                    object(&mut [
-                        (keys::TYPE, Value::from(ET_MESSAGE_END)),
-                        (
-                            keys::DELTA,
-                            object(&mut [
-                                (keys::FINISH_REASON, Value::from(finish_reason)),
-                                (
-                                    keys::USAGE,
-                                    object(&mut [(
-                                        keys::TOKENS,
-                                        object(&mut [
-                                            (keys::INPUT_TOKENS, Value::from(0_u64)),
-                                            (keys::OUTPUT_TOKENS, Value::from(0_u64)),
-                                        ]),
-                                    )]),
-                                ),
-                            ]),
-                        ),
-                    ]),
-                ))
+                tools_arr.close();
             }
         }
+        obj.close();
     }
 
-    /// One stream event to its frames, as the plane's trees.
-    fn events_tree(
-        &self,
-        host: &dyn crate::codec::cells::CodecHost,
-        ev: &IrStreamEvent,
-    ) -> Vec<(String, Value)> {
-        if let IrStreamEvent::BlockDelta {
-            index,
-            delta: crate::codec::ir::IrDelta::CitationsDelta(cits),
-        } = ev
-        {
-            if cits
-                .iter()
-                .any(|citation| !self.stream_citation_representable(*index, citation))
-            {
-                return self
-                    .event_tree(host, &IrStreamEvent::Error(response_projection_error()))
-                    .into_iter()
-                    .collect();
-            }
-            let mut frames = Vec::with_capacity(cits.len() * 2);
-
-            for c in cits.iter().filter(|c| !c.is_cohere_source_projection()) {
-                let one = IrStreamEvent::BlockDelta {
-                    index: *index,
-                    delta: crate::codec::ir::IrDelta::CitationsDelta(vec![c.clone()]),
-                };
-                if let Some(start) = self.event_tree(host, &one) {
-                    if start.1[keys::TYPE] != ET_CITATION_START {
-                        frames.push(start);
-                        break;
-                    }
-                    let citation_index = start.1[keys::INDEX].clone();
-                    frames.push(start);
-                    frames.push((
-                        "".to_string(),
-                        object(&mut [
-                            (keys::TYPE, Value::from(ET_CITATION_END)),
-                            (keys::INDEX, citation_index),
-                        ]),
-                    ));
-                }
-            }
-            return frames;
-        }
-        self.event_tree(host, ev).into_iter().collect()
-    }
-
-    /// As `events_tree`, refusing what the dialect cannot project.
-    fn try_events_tree(
-        &self,
-        host: &dyn crate::codec::cells::CodecHost,
-        ev: &IrStreamEvent,
-    ) -> Result<Vec<(String, Value)>, IrError> {
-        match ev {
-            IrStreamEvent::BlockStart {
-                block: crate::codec::ir::IrBlockMeta::ToolUse { id, name },
-                ..
-            } if id.is_empty() || name.is_empty() => return Err(response_projection_error()),
-            IrStreamEvent::BlockDelta {
-                index,
-                delta: crate::codec::ir::IrDelta::CitationsDelta(citations),
-            } if citations
-                .iter()
-                .any(|citation| !self.stream_citation_representable(*index, citation)) =>
-            {
-                return Err(response_projection_error());
-            }
-            _ => {}
-        }
-
-        if let IrStreamEvent::MessageStart {
-            role: crate::codec::ir::IrRole::Assistant,
-            id,
-            ..
-        } = ev
-        {
-            self.begin_stream();
-            self.carried_stream_id(|| {
-                id.clone()
-                    .filter(|id| !id.is_empty())
-                    .map(Ok)
-                    .unwrap_or_else(|| synthesize_cohere_id(host))
-            })?;
-        }
-        Ok(self.events_tree(host, ev))
-    }
-
-    fn response_tree(
+    /// Write the whole buffered Cohere v2 response directly onto `out` in sorted key order.
+    fn write_response_bytes(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
-    ) -> Result<Value, IrError> {
-        let mut out = Map::new();
-        let mut content_arr: Vec<Value> = Vec::new();
-        let mut tool_calls_arr: Vec<Value> = Vec::new();
-
+        out: &mut Vec<u8>,
+    ) -> Result<(), IrError> {
+        use crate::codec::wire::Obj;
+        let mut scratch = crate::codec::wire::Scratch::default();
         for (block_index, block) in resp.content.iter().enumerate() {
             let _block_origin =
                 crate::codec::drops::block_scope(resp.block_origins.response.get(block_index));
-
             match block {
                 crate::codec::ir::IrBlock::ToolUse {
                     id, name, input, ..
                 } => {
                     let bad_arguments = input.canon().raw().str().is_some_and(|arguments| {
-                        crate::codec::json::RawJson::capture_embedded(
-                            arguments,
-                            &mut crate::codec::wire::Scratch::default(),
-                        )
-                        .is_none()
+                        crate::codec::json::RawJson::capture_embedded(arguments, &mut scratch)
+                            .is_none()
                     });
                     if id.is_empty() || name.is_empty() || bad_arguments {
                         return Err(response_projection_error());
@@ -1208,50 +1162,6 @@ impl CohereWriter {
                     return Err(response_projection_error());
                 }
                 _ => {}
-            }
-        }
-        for (block_index, block) in resp.content.iter().enumerate() {
-            let _block_origin =
-                crate::codec::drops::block_scope(resp.block_origins.response.get(block_index));
-
-            match block {
-                crate::codec::ir::IrBlock::Text { text, .. } => {
-                    content_arr.push(object(&mut [
-                        (keys::TYPE, Value::from(keys::TEXT)),
-                        (keys::TEXT, Value::from(text.as_str())),
-                    ]));
-                }
-                crate::codec::ir::IrBlock::ToolUse {
-                    id, name, input, ..
-                } => {
-                    tool_calls_arr.push(object(&mut [
-                        (keys::ID, Value::from(id.as_str())),
-                        (keys::TYPE, Value::from(keys::FUNCTION)),
-                        (
-                            keys::FUNCTION,
-                            crate::codec::dialect::function_call_value(name, input),
-                        ),
-                    ]));
-                }
-
-                crate::codec::ir::IrBlock::Thinking {
-                    text,
-                    redacted: false,
-                    ..
-                } => {
-                    if !text.is_empty() {
-                        content_arr.push(object(&mut [
-                            (keys::TYPE, Value::from(keys::THINKING)),
-                            (keys::THINKING, Value::from(text.as_str())),
-                        ]));
-                    }
-                }
-                crate::codec::ir::IrBlock::Thinking { .. } => {}
-                crate::codec::ir::IrBlock::Image { .. }
-                | crate::codec::ir::IrBlock::Media { .. }
-                | crate::codec::ir::IrBlock::ToolResult { .. }
-                | crate::codec::ir::IrBlock::Json(_)
-                | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {}
             }
         }
 
@@ -1270,106 +1180,157 @@ impl CohereWriter {
             );
         }
 
-        let mut tokens_map = Map::new();
-
-        tokens_map.put(
-            keys::INPUT_TOKENS,
-            wire_total(
-                &resp.usage,
-                &["input", "cache_read", "cache_write"],
-                cohere_prompt_tokens(&resp.usage),
-            ),
-        );
-        tokens_map.put(
-            keys::OUTPUT_TOKENS,
-            wire_count(&resp.usage, "output", resp.usage.output_tokens),
-        );
-
         let id = resp
             .id
             .clone()
             .filter(|id| !id.is_empty())
             .map(Ok)
             .unwrap_or_else(|| synthesize_cohere_id(host))?;
-        out.put(keys::ID, Value::from(id.as_str()));
-
-        if let Some(ref model) = resp.model {
-            out.put(keys::MODEL, Value::from(model.as_str()));
-        }
-        out.put(keys::FINISH_REASON, Value::from(cohere_finish_reason));
-
-        let mut message_obj = Map::new();
-        message_obj.put(keys::ROLE, Value::from(keys::ASSISTANT));
-        message_obj.put(keys::CONTENT, Value::from(content_arr));
 
         let citations_arr = write_cohere_citations(&resp.content);
-        if !citations_arr.is_empty() {
-            message_obj.put(keys::CITATIONS, Value::from(citations_arr));
-        }
-        if !tool_calls_arr.is_empty() {
-            message_obj.put(keys::TOOL_CALLS, Value::from(tool_calls_arr));
-        }
-        out.put(keys::MESSAGE, Value::from(message_obj));
+        let has_tool_calls = resp
+            .content
+            .iter()
+            .any(|b| matches!(b, crate::codec::ir::IrBlock::ToolUse { .. }));
 
-        let mut usage_map = Map::new();
-        usage_map.put(keys::TOKENS, Value::from(tokens_map));
-
-        if let Some(cached) = resp.usage.cache_read_input_tokens.filter(|n| *n > 0) {
-            usage_map.put(keys::CACHED_TOKENS, Value::from(cached));
-        }
-
-        let mut billed_units = Map::new();
-        if let Some(v) = resp.usage.detail.billed_input_tokens {
-            billed_units.put(keys::INPUT_TOKENS, Value::from(v));
-        }
-        if let Some(v) = resp.usage.detail.billed_output_tokens {
-            billed_units.put(keys::OUTPUT_TOKENS, Value::from(v));
-        }
-        if let Some(su) = resp.usage.detail.search_units {
-            billed_units.put(keys::SEARCH_UNITS, Value::from(su));
-        }
-        if let Some(v) = resp.usage.detail.billed_classifications {
-            billed_units.put(CLASSIFICATIONS, Value::from(v));
-        }
-        if let Some(exact) = &resp.usage.detail.exact_counts {
-            for class in ["search_units", "classifications"] {
-                if let Some(n) = exact.get(class) {
-                    billed_units.put(class, json!(n));
+        let mut root = Obj::open(out);
+        root.str(keys::FINISH_REASON, cohere_finish_reason);
+        root.str(keys::ID, &id);
+        if let Some(mut msg) = root.obj(keys::MESSAGE) {
+            if !citations_arr.is_empty() {
+                if let Some(mut list) = msg.arr(keys::CITATIONS) {
+                    for citation in &citations_arr {
+                        crate::codec::json::write_into(list.item(), citation);
+                    }
+                    list.close();
                 }
             }
+            if let Some(mut content) = msg.arr(keys::CONTENT) {
+                for (block_index, block) in resp.content.iter().enumerate() {
+                    let _block_origin = crate::codec::drops::block_scope(
+                        resp.block_origins.response.get(block_index),
+                    );
+                    match block {
+                        crate::codec::ir::IrBlock::Text { text, .. } => {
+                            let mut part = content.obj();
+                            part.str(keys::TEXT, text);
+                            part.str(keys::TYPE, keys::TEXT);
+                            part.close();
+                        }
+                        crate::codec::ir::IrBlock::Thinking {
+                            text,
+                            redacted: false,
+                            ..
+                        } if !text.is_empty() => {
+                            let mut part = content.obj();
+                            part.str(keys::THINKING, text);
+                            part.str(keys::TYPE, keys::THINKING);
+                            part.close();
+                        }
+                        _ => {}
+                    }
+                }
+                content.close();
+            }
+            msg.str(keys::ROLE, keys::ASSISTANT);
+            if has_tool_calls {
+                if let Some(mut calls) = msg.arr(keys::TOOL_CALLS) {
+                    for block in &resp.content {
+                        if let crate::codec::ir::IrBlock::ToolUse {
+                            id, name, input, ..
+                        } = block
+                        {
+                            let mut call = calls.obj();
+                            if let Some(mut func) = call.obj(keys::FUNCTION) {
+                                crate::codec::dialect::write_tool_arguments(
+                                    &mut func,
+                                    keys::ARGUMENTS,
+                                    input,
+                                );
+                                func.str(keys::NAME, name);
+                                func.close();
+                            }
+                            call.str(keys::ID, id);
+                            call.str(keys::TYPE, keys::FUNCTION);
+                            call.close();
+                        }
+                    }
+                    calls.close();
+                }
+            }
+            msg.close();
         }
-        if !billed_units.is_empty() {
-            usage_map.put(keys::BILLED_UNITS, Value::from(billed_units));
+        if let Some(ref model) = resp.model {
+            root.str(keys::MODEL, model);
         }
-        out.put(keys::USAGE, Value::from(usage_map));
-
-        Ok(Value::from(out))
+        if let Some(slot) = root.key(keys::USAGE) {
+            put_cohere_usage(&resp.usage, slot);
+        }
+        root.close();
+        Ok(())
     }
 }
 
-/// The router's shaping of a request tree for its lane, in place: the dialect-foreign shim keys are
-/// never written, and the lane's wire `model` is written where the far end reads it from the body
-/// (this dialect has no `path_base` reshape and its body names no model in the URL).
-fn shape_request_tree(tree: &mut Value, lane: &EgressLane<'_>) {
-    let Some(obj) = tree.as_object_mut() else {
-        return;
-    };
-    for dialect in crate::codec::DIALECTS {
-        if let Some(key) = dialect.decl.array_stream_shim_key {
-            obj.remove(key);
+/// Write a Cohere v2 `usage` object (`billed_units?`, `cached_tokens?`, `tokens`) directly onto
+/// `out` in sorted key order, shared by buffered responses and streaming `message-end` frames.
+fn put_cohere_usage(usage: &crate::codec::ir::IrUsage, out: &mut Vec<u8>) {
+    use crate::codec::wire::{NumOut, Obj};
+    let d = &usage.detail;
+    let exact_cls = d
+        .exact_counts
+        .as_ref()
+        .and_then(|e| e.get("classifications"))
+        .copied();
+    let exact_su = d
+        .exact_counts
+        .as_ref()
+        .and_then(|e| e.get("search_units"))
+        .copied();
+    let has_billed = d.billed_input_tokens.is_some()
+        || d.billed_output_tokens.is_some()
+        || d.search_units.is_some()
+        || d.billed_classifications.is_some()
+        || exact_cls.is_some()
+        || exact_su.is_some();
+
+    let mut obj = Obj::open(out);
+    if has_billed {
+        if let Some(mut billed) = obj.obj(keys::BILLED_UNITS) {
+            if let Some(n) = exact_cls {
+                billed.num(CLASSIFICATIONS, NumOut::Count(n));
+            } else if let Some(v) = d.billed_classifications {
+                billed.u64(CLASSIFICATIONS, v);
+            }
+            if let Some(v) = d.billed_input_tokens {
+                billed.u64(keys::INPUT_TOKENS, v);
+            }
+            if let Some(v) = d.billed_output_tokens {
+                billed.u64(keys::OUTPUT_TOKENS, v);
+            }
+            if let Some(n) = exact_su {
+                billed.num(keys::SEARCH_UNITS, NumOut::Count(n));
+            } else if let Some(su) = d.search_units {
+                billed.u64(keys::SEARCH_UNITS, su);
+            }
+            billed.close();
         }
     }
-    if lane.shape.names_model {
-        obj.remove(keys::MODEL);
-        obj.put(keys::MODEL, lane.model);
+    if let Some(cached) = usage.cache_read_input_tokens.filter(|n| *n > 0) {
+        obj.u64(keys::CACHED_TOKENS, cached);
     }
-}
-
-/// Write a document onto `out`; a document that does not write leaves `out` as it was.
-fn write_document(out: &mut Vec<u8>, tree: &Value) -> Result<(), WriteRefusal> {
-    let mark = out.len();
-    busbar_plugin_sdk::json::to_writer(&mut *out, tree).map_err(|_| {
-        out.truncate(mark);
-        WriteRefusal::Internal
-    })
+    if let Some(mut tokens) = obj.obj(keys::TOKENS) {
+        tokens.num(
+            keys::INPUT_TOKENS,
+            usage.wire_total_out(
+                &["input", "cache_read", "cache_write"],
+                cohere_prompt_tokens(usage),
+            ),
+        );
+        tokens.num(
+            keys::OUTPUT_TOKENS,
+            usage.wire_count_out("output", usage.output_tokens),
+        );
+        tokens.close();
+    }
+    obj.close();
 }

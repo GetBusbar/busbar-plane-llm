@@ -71,7 +71,7 @@ fn audio_wav_aliases_map_to_wav_format() {
 fn unsupported_audio_mime_dropped_with_warn_not_invalid_format() {
     let (cap, cap_subscriber) = warnings();
     let subscriber = cap_subscriber.clone();
-    let out = tracing::dispatcher::with_default(&subscriber, || {
+    let out = crate::codec_diagnostics::with_default(&subscriber, || {
         openai_writer().write_request(crate::codec::test_host::HOST, &audio_req("audio/ogg"))
     });
     assert!(

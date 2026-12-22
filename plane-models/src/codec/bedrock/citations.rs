@@ -1,25 +1,8 @@
 //! Converse `Citation` projection: the neutral [`crate::codec::ir::IrCitation`] to and from the Bedrock
 //! `Citation` object and the buffered `citationsContent` block.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
-/// Project an [`crate::codec::ir::IrCitation`] into the Converse `Citation` object, the same field
-/// set the streaming `citation` delta carries, so one helper serves both paths.
+#[cfg(test)]
+use crate::codec::json::Value;
 use crate::codec::keys;
 use crate::codec::wire::{Json, Kind};
 /// A borrowed projection shared by buffered and streaming writes. Deciding the union member
@@ -195,12 +178,25 @@ impl<'a> Citation<'a> {
     }
 }
 
+/// The tree API still used by the request writer. The final tree is read from the same borrowed
+/// projection the buffered response writes directly into its output, written onto the end of the
+/// caller's `scratch` and read back from there; `scratch` is left as it was given.
 #[cfg(test)]
-pub(super) use super::write_bedrock_citation;
+pub(super) fn write_bedrock_citation(
+    c: &crate::codec::ir::IrCitation,
+    scratch: &mut Vec<u8>,
+) -> Option<Value> {
+    let citation = Citation::project(c)?;
+    let mark = scratch.len();
+    citation.write(scratch);
+    let tree = crate::codec::json::parse(&scratch[mark..]).ok();
+    scratch.truncate(mark);
+    tree
+}
 
 /// Read one Converse `Citation` (buffered `citationsContent.citations[]` entry, or streamed
 /// `delta.citation`, the same field set) into [`crate::codec::ir::IrCitation`]; inverse of
-/// [`super::write_bedrock_citation`] (BED-01).
+/// [`write_bedrock_citation`] (BED-01).
 pub(super) fn read_bedrock_citation<'a, J: Json<'a>>(c: J) -> crate::codec::ir::IrCitation {
     let loc = c.member(super::LOCATION);
     let member = |k: &str| {

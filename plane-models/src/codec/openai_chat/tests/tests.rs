@@ -1434,7 +1434,7 @@ fn unknown_reasoning_effort_survives_in_extra() {
 
     let (cap, cap_subscriber) = warnings();
     let subscriber = cap_subscriber.clone();
-    let ir = tracing::dispatcher::with_default(&subscriber, || {
+    let ir = crate::codec_diagnostics::with_default(&subscriber, || {
         OpenAiReader.read_request(&body).expect("parses")
     });
 
@@ -4987,7 +4987,7 @@ fn image_detail_is_carried_and_only_an_unknown_word_warns() {
     };
     let (cap, cap_subscriber) = warnings();
     let subscriber = cap_subscriber.clone();
-    let ir = tracing::dispatcher::with_default(&subscriber, || {
+    let ir = crate::codec_diagnostics::with_default(&subscriber, || {
         OpenAiReader.read_request(&body("high")).expect("parses")
     });
     assert!(
@@ -5016,7 +5016,7 @@ fn image_detail_is_carried_and_only_an_unknown_word_warns() {
 
     let (cap2, cap2_subscriber) = warnings();
     let subscriber2 = cap2_subscriber.clone();
-    let _ir2 = tracing::dispatcher::with_default(&subscriber2, || {
+    let _ir2 = crate::codec_diagnostics::with_default(&subscriber2, || {
         OpenAiReader
             .read_request(&body("original"))
             .expect("parses")
@@ -5290,7 +5290,7 @@ fn openai_write_drops_thinking_observably() {
 
     let (cap, cap_subscriber) = warnings();
     let sub = cap_subscriber.clone();
-    let out = tracing::dispatcher::with_default(&sub, || {
+    let out = crate::codec_diagnostics::with_default(&sub, || {
         openai_writer().write_response(crate::codec::test_host::HOST, &resp)
     });
 
@@ -5358,7 +5358,7 @@ fn response_array_content_image_drop_warns() {
     });
     let (cap, cap_subscriber) = warnings();
     let sub = cap_subscriber.clone();
-    let ir = tracing::dispatcher::with_default(&sub, || {
+    let ir = crate::codec_diagnostics::with_default(&sub, || {
         OpenAiReader
             .read_response(crate::codec::test_host::HOST, &body)
             .expect("read_response")

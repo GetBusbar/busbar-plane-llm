@@ -52,7 +52,7 @@ fn translate(
         ..prep(ingress)
     };
     let (cap, cap_subscriber) = warnings();
-    let out = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let out = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         handler.translate_request(
             crate::codec::test_host::HOST,
             TranslateReqInput::Json(

@@ -70,21 +70,23 @@ impl SecretJson {
     /// is not exactly one JSON document in UTF-8; [`SecretJsonError::Overflow`] when the canonical
     /// buffer cannot be allocated.
     pub fn from_secure(text: SecureVec) -> Result<Self, SecretJsonError> {
-        let taken = Self::canonical(text);
-        // A refused text may have been read to any depth it holds (at most the maximum).
-        wipe_stack(
-            taken
-                .as_ref()
-                .map_or(json::MAX_JSON_DEPTH, |held| held.depth),
-        );
+        let max_depth = max_nesting_within(&text, json::MAX_JSON_DEPTH);
+        let taken = match max_depth {
+            Some(depth) => Self::canonical(text, depth),
+            None => Err(SecretJsonError::TooDeep),
+        };
+        // Size the stack wipe from the deepest raw nesting visited during parsing (including
+        // overwritten duplicate branches that do not survive deduplication), or MAX_JSON_DEPTH on
+        // refusal.
+        wipe_stack(match (&taken, max_depth) {
+            (Ok(_), Some(depth)) => depth,
+            _ => json::MAX_JSON_DEPTH,
+        });
         taken
     }
 
     /// [`Self::from_secure`] before its stack wipe.
-    fn canonical(text: SecureVec) -> Result<Self, SecretJsonError> {
-        if json::exceeds_max_depth(&text, json::MAX_JSON_DEPTH) {
-            return Err(SecretJsonError::TooDeep);
-        }
+    fn canonical(text: SecureVec, raw_depth: usize) -> Result<Self, SecretJsonError> {
         let mut arena = SecureVec::zeroed(text.len());
         let view: JsonView<'_> =
             json::from_slice_borrowed(&text, &mut arena).map_err(SecretJsonError::Json)?;
@@ -98,7 +100,12 @@ impl SecretJson {
             out.len() <= text.len(),
             "canonical JSON is never longer than its input"
         );
-        Ok(Self::adopt(out, view.depth()))
+        Ok(Self::adopt(out, raw_depth.max(view.depth())))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wipe_depth(&self) -> usize {
+        self.depth
     }
 
     /// The writer's bytes, adopted: they are UTF-8 by construction (strings it was handed as `&str`
@@ -116,6 +123,39 @@ impl SecretJson {
     pub fn as_json(&self) -> &str {
         self.text.as_str()
     }
+}
+
+/// Deepest container nesting in `bytes` up to `max`, or `None` when a container opens past `max`.
+fn max_nesting_within(bytes: &[u8], max: usize) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut deepest: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max {
+                    return None;
+                }
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Some(deepest)
 }
 
 /// The stack a read of secret text writes below its caller, as a base plus a step per level the

@@ -95,7 +95,7 @@ fn text_block(text: &str) -> crate::codec::ir::IrBlock {
 fn with_warns<T>(f: impl FnOnce() -> T) -> (T, DiagnosticEvents) {
     let (cap, cap_subscriber) = warnings();
     let sub = cap_subscriber.clone();
-    let out = tracing::dispatcher::with_default(&sub, f);
+    let out = crate::codec_diagnostics::with_default(&sub, f);
     (out, cap)
 }
 

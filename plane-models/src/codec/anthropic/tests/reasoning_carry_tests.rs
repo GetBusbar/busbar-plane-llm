@@ -127,7 +127,7 @@ fn dynamic_ask_uses_adaptive_thinking_or_is_dropped_observably() {
     assert_eq!(out["thinking"], serde_json::json!({"type":"adaptive"}));
     assert!(out.get("output_config").is_none(), "{out}");
     let (cap, cap_subscriber) = warnings();
-    let out = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let out = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         anthropic_writer().write_request(crate::codec::test_host::HOST, &ir)
     });
     assert!(out.get("thinking").is_none(), "{out}");
@@ -200,7 +200,7 @@ fn thinking_omits_incompatible_sampling_knobs() {
         .read_request(&body)
         .expect("parses");
     let (cap, cap_subscriber) = warnings();
-    let out = tracing::dispatcher::with_default(&cap_subscriber, || adaptive(&ir));
+    let out = crate::codec_diagnostics::with_default(&cap_subscriber, || adaptive(&ir));
     assert_eq!(out["thinking"]["type"], "adaptive");
     assert_eq!(out["output_config"]["effort"], "low");
     assert!(

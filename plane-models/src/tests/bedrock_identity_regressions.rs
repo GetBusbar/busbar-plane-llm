@@ -272,7 +272,7 @@ fn translate(
         keeps_output: false,
     };
     let (cap, cap_subscriber) = warnings();
-    let result = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let result = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         whole::translate(&Host, &ctx, 200, body)
     });
     assert_eq!(result.end, WholeEnd::Delivered, "{:?}", result.refused);
@@ -450,7 +450,7 @@ fn native_images_and_citation_responses_retain_literal_bytes() {
             translate_cap: 65536,
         };
         let (cap, cap_subscriber) = warnings();
-        let piece = tracing::dispatcher::with_default(&cap_subscriber, || {
+        let piece = crate::codec_diagnostics::with_default(&cap_subscriber, || {
             Reply::new(&Host, &ctx, 200, &[(b"content-type", b"application/json")]).feed(
                 &Host,
                 &ctx,

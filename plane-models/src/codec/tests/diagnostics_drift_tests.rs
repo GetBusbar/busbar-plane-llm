@@ -70,7 +70,7 @@ fn the_declared_errors_are_the_catalog_live_numbers() {
 #[test]
 fn a_coded_warn_carries_the_bare_number() {
     let (cap, dispatch) = crate::codec_diagnostics::warnings();
-    tracing::dispatcher::with_default(&dispatch, || {
+    crate::codec_diagnostics::with_default(&dispatch, || {
         super::diag_warn!(super::IR_DROP_UNMODELED_KEYS, path = "x", "dropped");
     });
     let seen = cap.lock().unwrap().clone();

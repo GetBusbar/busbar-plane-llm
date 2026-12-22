@@ -289,18 +289,22 @@ pub struct IrSafetyVerdict {
 impl IrSafetyVerdict {
     /// A `{"<category>": true|false, …}` map (the OpenAI family's moderation `categories`) as one
     /// flagged, non-blocking verdict per category that is `true`.
-    pub fn flagged_categories(categories: Option<&Value>) -> Vec<IrSafetyVerdict> {
-        categories
-            .and_then(|c| c.as_object())
-            .into_iter()
-            .flatten()
-            .filter(|(_, on)| on.as_bool() == Some(true))
-            .map(|(category, _)| IrSafetyVerdict {
-                category: category.clone(),
-                flagged: true,
-                blocked: false,
-            })
-            .collect()
+    pub fn flagged_categories<'a, J: crate::codec::wire::Json<'a>>(
+        categories: Option<J>,
+    ) -> Vec<IrSafetyVerdict> {
+        let mut out = Vec::new();
+        if let Some(cats) = categories {
+            cats.tree_members(|category, on| {
+                if on.as_bool() == Some(true) {
+                    out.push(IrSafetyVerdict {
+                        category: category.into_owned(),
+                        flagged: true,
+                        blocked: false,
+                    });
+                }
+            });
+        }
+        out
     }
 }
 
@@ -949,50 +953,35 @@ impl IrResponseFormat {
         }
     }
 
-    /// A `json_schema` directive read from the object holding `name`/`schema`/`strict`/`description`:
-    pub fn from_json_schema_members(js: Option<&Value>) -> Self {
-        let text = |k: &str| {
-            js.and_then(|j| j.get(k))
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        };
+    /// A `json_schema` directive read from checked wire bytes (`Raw`), capturing `schema` without
+    /// building a DOM tree.
+    pub fn from_json_schema_raw(
+        js: Option<crate::codec::wire::Raw<'_>>,
+        scratch: &mut crate::codec::wire::Scratch,
+    ) -> Self {
+        use crate::codec::wire::{Raw, Str};
+        let [name_val, schema_val, strict_val, desc_val] = js.map_or([None; 4], |j| {
+            j.pick([
+                crate::codec::keys::NAME,
+                crate::codec::keys::SCHEMA,
+                crate::codec::keys::STRICT,
+                crate::codec::keys::DESCRIPTION,
+            ])
+        });
         Self {
             json: true,
-            schema: js
-                .and_then(|j| j.get(crate::codec::keys::SCHEMA))
-                .cloned()
-                .map(crate::codec::ir::IrJson::from_tree),
-            name: text(crate::codec::keys::NAME),
-            strict: js
-                .and_then(|j| j.get(crate::codec::keys::STRICT))
-                .and_then(|s| s.as_bool()),
-            description: text(crate::codec::keys::DESCRIPTION),
+            schema: schema_val
+                .and_then(|s| crate::codec::json::RawJson::capture(s, scratch))
+                .map(crate::codec::ir::IrJson::from),
+            name: name_val.and_then(Raw::str).map(Str::decode),
+            strict: strict_val.and_then(Raw::as_bool),
+            description: desc_val.and_then(Raw::str).map(Str::decode),
         }
     }
 
-    /// Inverse of [`Self::from_json_schema_members`]. OpenAI requires `name`, so one is synthesized
+    /// Inverse of [`Self::from_json_schema_raw`]. OpenAI requires `name`, so one is synthesized
     /// when the source had none.
-    pub fn write_json_schema_members(
-        &self,
-        schema: &Value,
-        out: &mut serde_json::Map<String, Value>,
-    ) {
-        use crate::codec::keys;
-        let name = self.name.as_deref().unwrap_or(keys::RESPONSE);
-        out.insert(keys::NAME.to_string(), serde_json::Value::from(name));
-        out.insert(keys::SCHEMA.to_string(), schema.clone());
-        if let Some(s) = self.strict {
-            out.insert(keys::STRICT.to_string(), serde_json::Value::from(s));
-        }
-        if let Some(d) = &self.description {
-            out.insert(
-                keys::DESCRIPTION.to_string(),
-                serde_json::Value::from(d.as_str()),
-            );
-        }
-    }
-
-    /// [`Self::write_json_schema_members`] as bytes, in key order, onto `out` (the schema as the IR
+    /// [`Self::write_json_schema_members_into`] as bytes, in key order, onto `out` (the schema as the IR
     /// holds it, lexemes kept).
     pub fn write_json_schema_members_into(
         &self,
@@ -1258,14 +1247,7 @@ pub enum StatedTokenTotal {
 }
 
 impl StatedTokenTotal {
-    pub(crate) fn wire_total(
-        self,
-        tokens: &busbar_plugin_sdk::billing::TokenUsage,
-    ) -> serde_json::Value {
-        num_value(self.wire_total_out(tokens))
-    }
-
-    /// [`StatedTokenTotal::wire_total`] as the number a writer writes (no tree).
+    /// The stated total as the number a writer writes (no tree).
     pub(crate) fn wire_total_out(
         self,
         tokens: &busbar_plugin_sdk::billing::TokenUsage,

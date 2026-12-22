@@ -33,9 +33,10 @@ impl ProtocolReader for AnthropicReader {
         &self,
         tail: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let v = legacy::to_contract(&legacy::tree(
-            super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?,
-        ))?;
+        let v = legacy::tree(super::super::usage_tail::isolate_tail_usage_object(
+            tail,
+            b"\"usage\"",
+        )?);
 
         Some(usage::read_anthropic_usage(Some(&v)).ok()?.to_token_usage())
     }
@@ -109,48 +110,42 @@ impl ProtocolReader for AnthropicReader {
         Some(crate::codec::ir::IrSignatureOrigin::Anthropic)
     }
 
-    // Stage B: native (the document's shared tree, read once and kept, as the default bridge read it).
     fn read_request_doc(
         &self,
         doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        let wire = doc.tree().ok_or_else(ir_parse_error)?;
-        // The caller's document read through the plane's tree; `wire` itself goes to the shared
-        // carry helpers that still take the serde tree (a bridge at that boundary, #13 F4 deletes it).
-        let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
-        self.request_from(&body, wire)
+        self.request_from_raw(doc.raw())
     }
 
     fn read_request_body(
         &self,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrRequest, crate::codec::proto_codec::BodyRefused> {
-        use crate::codec::proto_codec::{read_request_tree, request_trees, BodyRefused};
-        // Every number keeps the caller's lexeme: the plane's tree is read from the bytes, not from
-        // the serde tree (whose scanner rewrites `1e2` as `1e+2` and `-0` as `0`).
-        let Some((exact, wire)) = request_trees(body) else {
+        use crate::codec::proto_codec::{read_request_tree, BodyRefused};
+        if busbar_plugin_sdk::json::exceeds_max_depth(body, 127) {
+            return read_request_tree(self, body);
+        }
+        let Some((start, end)) = crate::codec::wire::scan::valid_span(body) else {
             return read_request_tree(self, body);
         };
-        self.request_from(&exact, &wire).map_err(BodyRefused::Ir)
+        self.request_from_raw(Raw::new(&body[start..end]))
+            .map_err(BodyRefused::Ir)
     }
 
-    // Stage B: native (the answer's bridge tree).
     fn recover_response_usage_doc(
         &self,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let body = legacy::to_contract(answer.tree())?;
-        let usage = body.get(keys::USAGE)?;
+        let usage = answer.tree().get(keys::USAGE)?;
         Some(read_anthropic_usage(Some(usage)).ok()?.to_token_usage())
     }
 
-    // Stage B: native (the frame's bridge tree).
     fn recover_frame_usage(
         &self,
         frame: crate::codec::proto_codec::StreamFrame<'_>,
     ) -> Option<ReportedStreamUsage> {
         let event_type = frame.event();
-        let data = legacy::to_contract(frame.tree())?;
+        let data = frame.tree();
         let (usage, at_start) = match event_type {
             EVT_MESSAGE_START => (data.get(keys::MESSAGE)?.get(keys::USAGE)?, true),
             EVT_MESSAGE_DELTA => (data.get(keys::USAGE)?, false),
@@ -167,30 +162,22 @@ impl ProtocolReader for AnthropicReader {
         })
     }
 
-    // Stage B: native (the frame's bridge tree).
     fn read_response_frame_events(
         &self,
-        host: &dyn crate::codec::cells::CodecHost,
+        _host: &dyn crate::codec::cells::CodecHost,
         frame: crate::codec::proto_codec::StreamFrame<'_>,
         state: &mut crate::codec::ir::StreamDecodeState,
         out: &mut Vec<IrStreamEvent>,
     ) {
-        // A tree reader: its events are handed over into the caller's list.
-        if let Some(data) = legacy::to_contract(frame.tree()) {
-            out.extend(self.read_events(host, frame.event(), &data, state));
-        }
+        self.read_frame_events(frame, state, out);
     }
 
-    // Stage B: native (the answer's bridge tree, masked as the caller asked).
     fn read_response_doc(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        self.read_answer(
-            &crate::codec::proto_codec::whole_answer_tree(answer.tree())
-                .ok_or_else(ir_parse_error)?,
-        )
+        self.read_answer(crate::codec::proto_codec::whole_answer_tree(answer.tree()))
     }
 
     /// SR5 ASK-1: the answer read where it lies (`proto_codec::answer_document`), by the same
@@ -220,313 +207,294 @@ impl ProtocolReader for AnthropicReader {
 }
 
 impl AnthropicReader {
-    /// One wire event of the stream, read from its document (the trait's `read_response_event`).
-    fn read_event(
+    /// One wire event of the stream to its IR events. Hot per-token events (`content_block_start`,
+    /// `content_block_delta` except `citations_delta`, `content_block_stop`, `message_stop`) read
+    /// directly from checked wire bytes (`frame.raw()`) with zero DOM allocation; lifecycle/usage
+    /// frames (`message_start`, `message_delta`, `error`) consult `frame.tree()`.
+    fn read_frame_events(
         &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        event_type: &str,
-        data: &Value,
-    ) -> Option<IrStreamEvent> {
+        frame: crate::codec::proto_codec::StreamFrame<'_>,
+        state: &mut crate::codec::ir::StreamDecodeState,
+        out: &mut Vec<IrStreamEvent>,
+    ) {
+        use crate::codec::wire::Json;
+        let event_type = frame.event();
+        let raw = frame.raw();
         if matches!(
             event_type,
             EVT_CONTENT_BLOCK_START | EVT_CONTENT_BLOCK_DELTA | EVT_CONTENT_BLOCK_STOP
-        ) && data
-            .get(keys::INDEX)
-            .and_then(|v| v.as_u64())
+        ) && raw
+            .member(keys::INDEX)
+            .and_then(Raw::as_u64)
             .is_some_and(|index| index > MAX_ANTHROPIC_BLOCK_INDEX)
         {
-            return Some(IrStreamEvent::Error(IrError {
+            out.push(IrStreamEvent::Error(IrError {
                 class: StatusClass::ServerError,
                 provider_signal: Some(
                     "upstream content block index exceeds the supported range".into(),
                 ),
                 retry_after: None,
             }));
+            return;
         }
+
         match event_type {
             EVT_MESSAGE_START => {
-                let msg = data.get(keys::MESSAGE)?;
-                let role_str = msg.get(keys::ROLE).and_then(|r| r.as_str())?;
+                let data = frame.tree();
+                let Some(msg) = data.get(keys::MESSAGE) else {
+                    return;
+                };
+                let Some(role_str) = msg.get(keys::ROLE).and_then(|r| r.as_str()) else {
+                    return;
+                };
                 let role = match role_str {
                     keys::USER => crate::codec::ir::IrRole::User,
                     keys::ASSISTANT => crate::codec::ir::IrRole::Assistant,
-                    _ => return None,
+                    _ => return,
                 };
-
-                let usage = match data
-                    .get(keys::MESSAGE)
-                    .and_then(|m| m.get(keys::USAGE))
+                let usage = match msg
+                    .get(keys::USAGE)
                     .map(|u| read_anthropic_usage(Some(u)))
                     .transpose()
                 {
                     Ok(usage) => usage,
-                    Err(refusal) => return Some(IrStreamEvent::Error(refusal)),
+                    Err(refusal) => {
+                        out.push(IrStreamEvent::Error(refusal));
+                        return;
+                    }
                 };
-
                 let id = msg.get(keys::ID).and_then(|i| i.as_str()).map(String::from);
-
                 let model = msg
                     .get(keys::MODEL)
                     .and_then(|m| m.as_str())
                     .filter(|s| !s.is_empty())
                     .map(String::from);
-                Some(IrStreamEvent::MessageStart {
+                out.push(IrStreamEvent::MessageStart {
                     role,
                     usage,
                     id,
                     created: None,
                     model,
-                })
+                });
             }
+
             EVT_CONTENT_BLOCK_START => {
-                let index = read_clamped_block_index(data)?;
-                let block = data.get(super::CONTENT_BLOCK)?;
-                let block_type = block.get(keys::TYPE).and_then(|t| t.as_str())?;
-                let meta = match block_type {
+                let Some(index) = read_clamped_block_index(raw) else {
+                    return;
+                };
+                let block = raw.member(super::CONTENT_BLOCK);
+                let [ty_val, id_val, name_val, data_val, text_val] = block.map_or([None; 5], |b| {
+                    b.pick([keys::TYPE, keys::ID, keys::NAME, keys::DATA, keys::TEXT])
+                });
+                let block_type = ty_val.and_then(Json::text);
+                state.open_tools.remove(&index);
+                state.block_origins.remove(&index);
+                let malformed_tool = block_type.as_deref() == Some(STOP_TOOL_USE)
+                    && [id_val, name_val]
+                        .into_iter()
+                        .any(|v| !v.and_then(Raw::str).is_some_and(|value| !value.is_empty()));
+                if block_type
+                    .as_deref()
+                    .is_none_or(|t| !is_streamed_anthropic_block_type(t))
+                    || malformed_tool
+                {
+                    state.open_tools.insert(index);
+                    if malformed_tool {
+                        crate::codec::plane_warn!(
+                            index,
+                            "dropping malformed upstream tool block and its deltas: missing tool identity"
+                        );
+                    }
+                    return;
+                }
+                let kind = block_type.as_deref().unwrap_or("");
+                if kind == BLOCK_TYPE_REDACTED_THINKING {
+                    let bytes = data_val
+                        .and_then(Raw::str)
+                        .map_or_else(String::new, Str::decode);
+                    if let Some(origin) = stream_block_origin(BLOCK_TYPE_REDACTED_THINKING) {
+                        state.block_origins.insert(index, origin);
+                    }
+                    out.push(IrStreamEvent::BlockStart {
+                        index,
+                        block: IrBlockMeta::RedactedThinking,
+                        refusal: false,
+                    });
+                    out.push(IrStreamEvent::BlockDelta {
+                        index,
+                        delta: IrDelta::RedactedReasoningDelta(bytes),
+                    });
+                    return;
+                }
+                let meta = match kind {
                     keys::TEXT => IrBlockMeta::Text,
                     keys::THINKING => IrBlockMeta::Thinking { kind: None },
                     STOP_TOOL_USE => {
-                        let id = block
-                            .get(keys::ID)
-                            .and_then(|i| i.as_str())
-                            .map(String::from)?;
-                        let name = block
-                            .get(keys::NAME)
-                            .and_then(|n| n.as_str())
-                            .map(String::from)?;
+                        let Some(id) = id_val.and_then(Raw::str).map(Str::decode) else {
+                            return;
+                        };
+                        let Some(name) = name_val.and_then(Raw::str).map(Str::decode) else {
+                            return;
+                        };
                         IrBlockMeta::ToolUse { id, name }
                     }
                     keys::IMAGE => IrBlockMeta::Image,
-                    _ => return None,
+                    _ => return,
                 };
-                Some(IrStreamEvent::BlockStart {
+                let is_text = matches!(meta, IrBlockMeta::Text);
+                if let Some(origin) = stream_block_origin(kind) {
+                    state.block_origins.insert(index, origin);
+                }
+                out.push(IrStreamEvent::BlockStart {
                     index,
                     block: meta,
                     refusal: false,
-                })
+                });
+                if is_text {
+                    if let Some(text) = text_val.and_then(Raw::str).filter(|t| !t.is_empty()) {
+                        out.push(IrStreamEvent::BlockDelta {
+                            index,
+                            delta: IrDelta::TextDelta(text.decode()),
+                        });
+                    }
+                }
             }
+
             EVT_CONTENT_BLOCK_DELTA => {
-                let index = read_clamped_block_index(data)?;
-                let delta_val = data.get(keys::DELTA)?;
-                let delta_type = delta_val.get(keys::TYPE).and_then(|t| t.as_str())?;
-                let delta = match delta_type {
+                let Some(index) = read_clamped_block_index(raw) else {
+                    return;
+                };
+                if state.open_tools.contains(&index) {
+                    return;
+                }
+                let Some(delta_val) = raw.member(keys::DELTA) else {
+                    return;
+                };
+                let [ty_val, text_val, thinking_val, partial_val, input_val, sig_val] = delta_val
+                    .pick([
+                        keys::TYPE,
+                        keys::TEXT,
+                        keys::THINKING,
+                        super::PARTIAL_JSON,
+                        "input_json",
+                        keys::SIGNATURE,
+                    ]);
+                let Some(delta_type) = ty_val.and_then(Json::text) else {
+                    return;
+                };
+                let delta = match delta_type.as_ref() {
                     DELTA_TYPE_TEXT => {
-                        let text = delta_val
-                            .get(keys::TEXT)
-                            .and_then(|t| t.as_str())
-                            .map(String::from)?;
+                        let Some(text) = text_val.and_then(Raw::str).map(Str::decode) else {
+                            return;
+                        };
                         IrDelta::TextDelta(text)
                     }
                     DELTA_TYPE_THINKING => {
-                        let thinking = delta_val
-                            .get(keys::THINKING)
-                            .and_then(|t| t.as_str())
-                            .map(String::from)?;
+                        let Some(thinking) = thinking_val.and_then(Raw::str).map(Str::decode)
+                        else {
+                            return;
+                        };
                         IrDelta::ThinkingDelta(thinking)
                     }
                     DELTA_TYPE_INPUT_JSON => {
-                        let json = delta_val
-                            .get(super::PARTIAL_JSON)
-                            .or_else(|| delta_val.get("input_json"))
-                            .and_then(|j| j.as_str())
-                            .map(String::from)?;
+                        let Some(json) = partial_val
+                            .or(input_val)
+                            .and_then(Raw::str)
+                            .map(Str::decode)
+                        else {
+                            return;
+                        };
                         IrDelta::InputJsonDelta(json)
                     }
                     DELTA_TYPE_SIGNATURE => {
-                        let signature = delta_val
-                            .get(keys::SIGNATURE)
-                            .and_then(|s| s.as_str())
-                            .map(String::from)?;
+                        let Some(signature) = sig_val.and_then(Raw::str).map(Str::decode) else {
+                            return;
+                        };
                         IrDelta::SignatureDelta(signature)
                     }
-
                     DELTA_TYPE_CITATIONS => {
-                        let citation_val = delta_val.get(keys::CITATION)?;
+                        let Some(citation_val) = frame
+                            .tree()
+                            .get(keys::DELTA)
+                            .and_then(|d| d.get(keys::CITATION))
+                        else {
+                            return;
+                        };
                         IrDelta::CitationsDelta(vec![read_citation(citation_val)])
                     }
-                    _ => return None,
+                    _ => return,
                 };
-                Some(IrStreamEvent::BlockDelta { index, delta })
+                out.push(IrStreamEvent::BlockDelta { index, delta });
             }
+
             EVT_CONTENT_BLOCK_STOP => {
-                let index = read_clamped_block_index(data)?;
-                Some(IrStreamEvent::BlockStop { index })
+                let Some(index) = read_clamped_block_index(raw) else {
+                    return;
+                };
+                if state.open_tools.remove(&index) {
+                    return;
+                }
+                out.push(IrStreamEvent::BlockStop { index });
             }
+
             EVT_MESSAGE_DELTA => {
-                let delta = data.get(keys::DELTA)?;
+                let data = frame.tree();
+                let Some(delta) = data.get(keys::DELTA) else {
+                    return;
+                };
                 let stop_reason = delta
                     .get(super::STOP_REASON)
                     .and_then(|r| r.as_str())
                     .map(read_anthropic_stop_reason);
-
                 let stop_sequence = delta
                     .get(keys::STOP_SEQUENCE)
                     .and_then(|s| s.as_str())
                     .map(String::from);
-
                 let usage_val = data.get(keys::USAGE);
                 let usage = match read_anthropic_usage(usage_val) {
                     Ok(usage) => usage,
-                    Err(refusal) => return Some(IrStreamEvent::Error(refusal)),
+                    Err(refusal) => {
+                        out.push(IrStreamEvent::Error(refusal));
+                        return;
+                    }
                 };
-
                 let stop_detail = read_anthropic_stop_detail(
                     delta.get(super::STOP_REASON).and_then(|r| r.as_str()),
                     delta.get(super::STOP_DETAILS),
                 );
-                Some(IrStreamEvent::MessageDelta {
+                out.push(IrStreamEvent::MessageDelta {
                     stop_reason,
                     stop_sequence,
                     usage,
                     stop_detail,
-                })
+                });
             }
-            EVT_MESSAGE_STOP => Some(IrStreamEvent::MessageStop),
+
+            EVT_MESSAGE_STOP => {
+                out.push(IrStreamEvent::MessageStop);
+            }
+
             keys::ERROR_WORD => {
+                let data = frame.tree();
                 let Some(err_val) = data.get(keys::ERROR_WORD) else {
-                    return Some(IrStreamEvent::Error(IrError {
+                    out.push(IrStreamEvent::Error(IrError {
                         class: StatusClass::ServerError,
                         provider_signal: None,
                         retry_after: None,
                     }));
+                    return;
                 };
-
                 let type_token = err_val.get(keys::TYPE).and_then(|t| t.as_str());
                 let provider_signal = type_token.map(String::from);
-
                 let class = stream_error_class(type_token);
-                Some(IrStreamEvent::Error(IrError {
+                out.push(IrStreamEvent::Error(IrError {
                     class,
                     provider_signal,
                     retry_after: None,
-                }))
+                }));
             }
-            _ => None,
-        }
-    }
 
-    /// One wire event to its IR events, threading the stream's decode state (the trait's
-    /// `read_response_events`).
-    fn read_events(
-        &self,
-        host: &dyn crate::codec::cells::CodecHost,
-        event_type: &str,
-        data: &Value,
-        state: &mut crate::codec::ir::StreamDecodeState,
-    ) -> Vec<IrStreamEvent> {
-        if matches!(
-            event_type,
-            EVT_CONTENT_BLOCK_START | EVT_CONTENT_BLOCK_DELTA | EVT_CONTENT_BLOCK_STOP
-        ) && data
-            .get(keys::INDEX)
-            .and_then(|v| v.as_u64())
-            .is_some_and(|index| index > MAX_ANTHROPIC_BLOCK_INDEX)
-        {
-            return self
-                .read_event(host, event_type, data)
-                .into_iter()
-                .collect();
-        }
-
-        if event_type == EVT_CONTENT_BLOCK_START {
-            let block_type = data
-                .get(super::CONTENT_BLOCK)
-                .and_then(|b| b.get(keys::TYPE))
-                .and_then(|t| t.as_str());
-            if let Some(index) = read_clamped_block_index(data) {
-                state.open_tools.remove(&index);
-                state.block_origins.remove(&index);
-                let malformed_tool = block_type == Some(STOP_TOOL_USE)
-                    && [keys::ID, keys::NAME].into_iter().any(|key| {
-                        !data
-                            .get(super::CONTENT_BLOCK)
-                            .and_then(|block| block.get(key))
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|value| !value.is_empty())
-                    });
-                if block_type.is_none_or(|t| !is_streamed_anthropic_block_type(t)) || malformed_tool
-                {
-                    state.open_tools.insert(index);
-                    if malformed_tool {
-                        crate::codec::plane_warn!(index, "dropping malformed upstream tool block and its deltas: missing tool identity");
-                    }
-                    return vec![];
-                }
-            }
-        }
-        if event_type == EVT_CONTENT_BLOCK_DELTA || event_type == EVT_CONTENT_BLOCK_STOP {
-            if let Some(index) = read_clamped_block_index(data) {
-                if state.open_tools.contains(&index) {
-                    if event_type == EVT_CONTENT_BLOCK_STOP {
-                        state.open_tools.remove(&index);
-                    }
-                    return vec![];
-                }
-            }
-        }
-
-        if event_type == EVT_CONTENT_BLOCK_START {
-            if let Some(block) = data.get(super::CONTENT_BLOCK) {
-                if block.get(keys::TYPE).and_then(|t| t.as_str())
-                    == Some(BLOCK_TYPE_REDACTED_THINKING)
-                {
-                    if let Some(index) = read_clamped_block_index(data) {
-                        let bytes = block
-                            .get(keys::DATA)
-                            .and_then(|d| d.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if let Some(origin) = stream_block_origin(BLOCK_TYPE_REDACTED_THINKING) {
-                            state.block_origins.insert(index, origin);
-                        }
-                        return vec![
-                            // A redacted start: the writer must know at block-start time to emit
-                            // `redacted_thinking`, never a plaintext `thinking` seed.
-                            IrStreamEvent::BlockStart {
-                                index,
-                                block: IrBlockMeta::RedactedThinking,
-                                refusal: false,
-                            },
-                            IrStreamEvent::BlockDelta {
-                                index,
-                                delta: IrDelta::RedactedReasoningDelta(bytes),
-                            },
-                        ];
-                    }
-                }
-            }
-        }
-
-        match self.read_event(host, event_type, data) {
-            Some(ev) => {
-                if let IrStreamEvent::BlockStart { index, block, .. } = &ev {
-                    if let Some(content) = data.get(super::CONTENT_BLOCK) {
-                        if let Some(origin) = content
-                            .get(keys::TYPE)
-                            .and_then(|kind| kind.as_str())
-                            .and_then(stream_block_origin)
-                        {
-                            state.block_origins.insert(*index, origin);
-                        }
-                        if let Some(text) = content
-                            .get(keys::TEXT)
-                            .and_then(|text| text.as_str())
-                            .filter(|text| matches!(block, IrBlockMeta::Text) && !text.is_empty())
-                        {
-                            let index = *index;
-                            return vec![
-                                ev,
-                                IrStreamEvent::BlockDelta {
-                                    index,
-                                    delta: IrDelta::TextDelta(text.to_owned()),
-                                },
-                            ];
-                        }
-                    }
-                }
-                vec![ev]
-            }
-            None => vec![],
+            _ => {}
         }
     }
 
@@ -560,15 +528,13 @@ impl AnthropicReader {
         }
         let mut content: Vec<crate::codec::ir::IrBlock> = Vec::new();
         let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
+        let mut scratch = crate::codec::wire::Scratch::default();
         for block_val in content_val.elems() {
-            let block_val = block_val.tree();
-            // The grammar rows still judge the serde tree (a bridge, #13 F4 deletes it).
-            if !legacy::from_contract(&block_val)
-                .is_some_and(|b| super::RESPONSE_BLOCKS.iter().all(|g| g.models(&b)))
-            {
+            if !super::RESPONSE_BLOCKS.iter().all(|g| g.models(block_val)) {
                 continue;
             }
-            let (block, origin) = read_block_with_origin(&block_val, OriginSite::Response)?;
+            let (block, origin) =
+                read_block_with_origin_in(block_val, OriginSite::Response, &mut scratch)?;
             content.push(block);
             block_origins.response.push(origin);
         }
@@ -637,43 +603,53 @@ fn contains_lowered(hay: &str, needle: &str) -> bool {
 mod block_origin_tests;
 
 impl AnthropicReader {
-    /// The request read from the plane's tree of the caller's document (`body`) and the serde tree of the
-    /// same document (`wire`) the shared carry helpers still take.
-    fn request_from(
-        &self,
-        body: &Value,
-        wire: &serde_json::Value,
-    ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        let obj = body;
-        let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
-        if !obj.is_object() {
+    /// Zero-DOM Anthropic `/v1/messages` request reader over checked wire bytes (`Raw`).
+    fn request_from_raw(&self, doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
+        use crate::codec::wire::{Json, Kind};
+        if !doc.is_object() {
             return Err(ir_parse_error());
         }
+        let mut scratch = crate::codec::wire::Scratch::default();
+        let [sentinel_val, system_val, messages_val, tools_val, max_tokens_val, tool_choice_val, metadata_val, thinking_val, output_config_val, output_format_legacy, stream_val] =
+            doc.pick([
+                ANTHROPIC_UNMODELED_BLOCKS_SENTINEL,
+                keys::SYSTEM,
+                keys::MESSAGES,
+                keys::TOOLS,
+                keys::MAX_TOKENS,
+                keys::TOOL_CHOICE,
+                keys::METADATA,
+                keys::THINKING,
+                keys::OUTPUT_CONFIG,
+                keys::OUTPUT_FORMAT,
+                keys::STREAM,
+            ]);
 
-        if obj.get(ANTHROPIC_UNMODELED_BLOCKS_SENTINEL).is_some() {
+        if sentinel_val.is_some() {
             return Err(ir_parse_error());
         }
 
         let mut extra = crate::codec::ir::IrRequest::default().extra;
         let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
         let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
-
         let mut system_turns_folded: usize = 0;
-
         let mut system_folds: Vec<crate::codec::ir::IrSystemFold> = Vec::new();
 
-        if let Some(system_val) = obj.get(keys::SYSTEM) {
-            if system_val.is_str() {
-                let text = system_val.as_str().unwrap_or("").to_string();
+        if let Some(system_val) = system_val {
+            if let Some(text) = system_val.str() {
                 system_blocks.push(crate::codec::ir::IrBlock::Text {
-                    text,
+                    text: text.decode(),
                     cache_control: None,
                     citations: Vec::new(),
                     refusal: false,
                 });
                 block_origins.system.push(string_origin(OriginSite::System));
-            } else if let Some(arr) = system_val.as_array() {
-                let (blocks, origins) = read_blocks_with_origins(arr, OriginSite::System)?;
+            } else if system_val.is_array() {
+                let (blocks, origins) = read_blocks_with_origins_in(
+                    system_val.elems(),
+                    OriginSite::System,
+                    &mut scratch,
+                )?;
                 system_blocks.extend(blocks);
                 block_origins.system.extend(origins);
             } else {
@@ -682,12 +658,13 @@ impl AnthropicReader {
         }
 
         let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
-
         let mut unmodeled_blocks: Vec<Value> = Vec::new();
-        if let Some(messages_val) = obj.get(keys::MESSAGES) {
-            let messages_arr = messages_val.as_array().ok_or_else(ir_parse_error)?;
-            for msg_val in messages_arr {
-                let (msg, origins) = read_message_with_origins(msg_val)?;
+        if let Some(messages_val) = messages_val {
+            if !messages_val.is_array() {
+                return Err(ir_parse_error());
+            }
+            for msg_val in messages_val.elems() {
+                let (msg, origins) = read_message_with_origins(msg_val, &mut scratch)?;
                 if msg.role == crate::codec::ir::IrRole::System {
                     system_turns_folded += 1;
                     let blocks_before = system_blocks.len();
@@ -710,27 +687,27 @@ impl AnthropicReader {
         if !unmodeled_blocks.is_empty() {
             extra.insert(
                 ANTHROPIC_UNMODELED_BLOCKS_SENTINEL.to_string(),
-                legacy::from_contract(&Value::from(unmodeled_blocks)).unwrap_or_default(),
+                Value::from(unmodeled_blocks),
             );
         }
 
         let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
-
         let mut hosted_tools: Vec<crate::codec::ir::IrHostedTool> = Vec::new();
-        if let Some(tools_val) = obj.get(keys::TOOLS) {
-            let tools_arr = tools_val.as_array().ok_or_else(ir_parse_error)?;
-            for tool_val in tools_arr {
+        if let Some(tools_val) = tools_val {
+            if !tools_val.is_array() {
+                return Err(ir_parse_error());
+            }
+            for tool_val in tools_val.elems() {
                 super::slots::validate_hosted_tool(tool_val)?;
                 match read_hosted_tool(tool_val) {
                     Some(hosted) => hosted_tools.push(hosted),
-                    None => tools.push(read_tool(tool_val)?),
+                    None => tools.push(read_tool_in(tool_val, &mut scratch)?),
                 }
             }
         }
 
         // An explicit zero prewarms the prompt cache without generating a response.
-        let max_tokens = obj
-            .get(keys::MAX_TOKENS)
+        let max_tokens = max_tokens_val
             .filter(|value| !value.is_null())
             .map(|value| {
                 value
@@ -740,48 +717,37 @@ impl AnthropicReader {
             })
             .transpose()?;
 
-        let tool_choice = read_anthropic_tool_choice(obj.get(keys::TOOL_CHOICE));
-        if obj
-            .get(keys::TOOL_CHOICE)
-            .is_some_and(|value| !value.is_null())
-            && tool_choice.is_none()
-        {
+        let tool_choice = read_anthropic_tool_choice(tool_choice_val);
+        if tool_choice_val.is_some_and(|value| !value.is_null()) && tool_choice.is_none() {
             return Err(ir_parse_error());
         }
 
-        let parallel_tool_calls = obj
-            .get(keys::TOOL_CHOICE)
-            .and_then(|tc| tc.get(super::DISABLE_PARALLEL_TOOL_USE))
-            .and_then(|v| v.as_bool())
+        let disable_parallel =
+            tool_choice_val.and_then(|tc| tc.member(super::DISABLE_PARALLEL_TOOL_USE));
+        let parallel_tool_calls = disable_parallel
+            .and_then(Raw::as_bool)
             .map(|disabled| !disabled);
-        if obj
-            .get(keys::TOOL_CHOICE)
-            .and_then(|tc| tc.get(super::DISABLE_PARALLEL_TOOL_USE))
-            .is_some_and(|value| !value.is_null() && !value.is_boolean())
-        {
+        if disable_parallel.is_some_and(|value| !matches!(value.kind(), Kind::Null | Kind::Bool)) {
             return Err(ir_parse_error());
         }
 
-        let user = obj
-            .get(keys::METADATA)
-            .and_then(|m| m.get(super::USER_ID))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let user = metadata_val
+            .and_then(|m| m.member(super::USER_ID))
+            .and_then(Raw::str)
+            .map(Str::decode);
 
-        let thinking_type = obj
-            .get(keys::THINKING)
-            .and_then(|t| t.get(keys::TYPE))
-            .and_then(|v| v.as_str());
-        let effort = obj
-            .get(keys::OUTPUT_CONFIG)
-            .and_then(|c| c.get(keys::EFFORT))
-            .and_then(|v| v.as_str())
+        let thinking_type = thinking_val
+            .and_then(|t| t.member(keys::TYPE))
+            .and_then(Json::text);
+        let effort = output_config_val
+            .and_then(|c| c.member(keys::EFFORT))
+            .and_then(Json::text)
+            .as_deref()
             .and_then(read_anthropic_effort_word);
-        let reasoning = match thinking_type {
-            Some(keys::ENABLED) => obj
-                .get(keys::THINKING)
-                .and_then(|t| t.get(keys::BUDGET_TOKENS))
-                .and_then(|v| v.as_u64())
+        let reasoning = match thinking_type.as_deref() {
+            Some(keys::ENABLED) => thinking_val
+                .and_then(|t| t.member(keys::BUDGET_TOKENS))
+                .and_then(Raw::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
                 .map(crate::codec::ir::IrReasoningAsk::Budget),
             Some(THINKING_TYPE_ADAPTIVE) => Some(
@@ -796,24 +762,21 @@ impl AnthropicReader {
         let reasoning_is_budget =
             matches!(reasoning, Some(crate::codec::ir::IrReasoningAsk::Budget(_)));
 
-        let output_format_legacy = obj.get(keys::OUTPUT_FORMAT);
-        let response_format = obj
-            .get(keys::OUTPUT_CONFIG)
-            .and_then(|c| c.get(keys::FORMAT))
+        let response_format = output_config_val
+            .and_then(|c| c.member(keys::FORMAT))
             .or(output_format_legacy)
-            .and_then(read_anthropic_output_format);
-        let stream = obj
-            .get(keys::STREAM)
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if obj
-            .get(keys::STREAM)
-            .is_some_and(|value| !value.is_null() && !value.is_boolean())
-        {
+            .and_then(|v| read_anthropic_output_format(v, &mut scratch));
+        let stream = stream_val.and_then(Raw::as_bool).unwrap_or(false);
+        if stream_val.is_some_and(|value| !matches!(value.kind(), Kind::Null | Kind::Bool)) {
             return Err(ir_parse_error());
         }
 
-        crate::codec::carry::keep_unmodelled(super::map::REQUEST, wire_obj, &mut extra);
+        crate::codec::carry::keep_unmodelled_doc(
+            super::map::REQUEST,
+            doc,
+            &mut scratch,
+            &mut extra,
+        );
 
         if reasoning_is_budget {
             extra.remove(keys::THINKING);
@@ -841,7 +804,7 @@ impl AnthropicReader {
             hosted_tools,
             ..Default::default()
         };
-        crate::codec::carry::read_fields(super::map::REQUEST, wire_obj, &mut ir);
+        crate::codec::carry::read_fields_doc(super::map::REQUEST, doc, &mut ir);
         Ok(ir)
     }
 }

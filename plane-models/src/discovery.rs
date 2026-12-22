@@ -211,33 +211,17 @@ pub(crate) fn selected(
     Ok(true)
 }
 
-/// Fallible form decoding: percent_encoding alone intentionally preserves malformed escapes.
+/// Fallible form decoding: every `%` must open two ASCII hex digits and decoded bytes must be
+/// valid UTF-8, with `+` treated as a space.
 fn decode(value: &str) -> Result<Cow<'_, str>, &'static str> {
-    let bytes = value.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            if bytes.get(index + 1).is_none_or(|b| !b.is_ascii_hexdigit())
-                || bytes.get(index + 2).is_none_or(|b| !b.is_ascii_hexdigit())
-            {
-                return Err("catalog query contains malformed percent encoding");
-            }
-            index += 3;
-        } else {
-            index += 1;
-        }
+    if !value.contains(['%', '+']) {
+        return Ok(Cow::Borrowed(value));
     }
-    if value.contains('+') {
-        let replaced = value.replace('+', " ");
-        percent_encoding::percent_decode_str(&replaced)
-            .decode_utf8()
-            .map(|value| Cow::Owned(value.into_owned()))
-            .map_err(|_| "catalog query contains invalid UTF-8")
-    } else {
-        percent_encoding::percent_decode_str(value)
-            .decode_utf8()
-            .map_err(|_| "catalog query contains invalid UTF-8")
-    }
+    let decoded = busbar_plugin_sdk::codec::percent_decode(value.as_bytes(), true)
+        .ok_or("catalog query contains malformed percent encoding")?;
+    String::from_utf8(decoded.into_vec())
+        .map(Cow::Owned)
+        .map_err(|_| "catalog query contains invalid UTF-8")
 }
 
 #[derive(Serialize)]

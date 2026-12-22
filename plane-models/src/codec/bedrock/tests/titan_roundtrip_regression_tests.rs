@@ -21,7 +21,7 @@ use serde_json::Value;
 /// Run `write` under a warn capture: the wire it wrote, parsed, and the capture.
 fn written(write: impl FnOnce() -> Vec<u8>) -> (Value, DiagnosticEvents) {
     let (cap, cap_subscriber) = warnings();
-    let bytes = tracing::dispatcher::with_default(&cap_subscriber, write);
+    let bytes = crate::codec_diagnostics::with_default(&cap_subscriber, write);
     (serde_json::from_slice(&bytes).unwrap(), cap)
 }
 

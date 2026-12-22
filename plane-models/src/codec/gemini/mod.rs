@@ -1494,6 +1494,18 @@ pub struct GeminiWriter {
     stream: StreamCell<GeminiStream>,
 }
 
+/// Scoped aggregate memory cap for Gemini open + pooled streamed tool-argument buffers
+/// (`DESIGN-V18` Sec 5.3): `max(4 * translate_cap, 8 MiB)`.
+const fn gemini_multi_tool_cap(translate_cap: usize) -> usize {
+    const FLOOR: usize = 8 * 1024 * 1024;
+    let scaled = translate_cap.saturating_mul(4);
+    if scaled > FLOOR {
+        scaled
+    } else {
+        FLOOR
+    }
+}
+
 /// A Gemini stream's per-stream state (see [`GeminiWriter`]).
 #[derive(Clone)]
 struct GeminiStream {
@@ -1502,8 +1514,11 @@ struct GeminiStream {
     /// slot) without a scan; `args` is every fragment concatenated and parsed once on `BlockStop`
     /// (empty means a zero-argument call, flushed as `args:{}`). At most `MAX_GEMINI_TOOL_FRAMES`.
     open_tools: std::collections::BTreeMap<usize, GeminiOpenTool>,
-    /// Entries of flushed tool blocks, kept so the next block reuses their buffers.
-    spare_tools: Vec<GeminiOpenTool>,
+    /// Argument buffers of flushed tool blocks (`id`/`name` are dropped on flush, never pooled).
+    spare_args: Vec<String>,
+    /// Exact total capacity leased across `open_tools[*].args` + `spare_args[*]`, bounded by
+    /// [`gemini_multi_tool_cap`].
+    args_leased_bytes: usize,
     /// This stream's `responseId`, minted once and replayed on every later identity frame. A stream
     /// can carry two `MessageStart`s (the Anthropic reader emits one per upstream frame), and a fresh
     /// id for the second changed `chunk.response_id` mid-stream in the `google-genai` SDK. A native
@@ -1559,7 +1574,8 @@ impl GeminiWriter {
         GeminiWriter {
             stream: StreamCell::new(GeminiStream {
                 open_tools: std::collections::BTreeMap::new(),
-                spare_tools: Vec::new(),
+                spare_args: Vec::new(),
+                args_leased_bytes: 0,
                 response_id: None,
                 stream_text: GeminiStreamText {
                     text: String::new(),

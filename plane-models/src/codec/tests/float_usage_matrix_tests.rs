@@ -411,7 +411,7 @@ fn gemini_leaf_image_and_transcription_usage_regressions() {
         &br#"{"predictions":[{"bytesBase64Encoded":"aGk="}],"usageMetadata":{"promptTokenCount":27.0,"candidatesTokenCount":5}}"#[..],
     ] {
         let (cap, subscriber) = crate::codec_diagnostics::warnings();
-        let resp = tracing::dispatcher::with_default(&subscriber, || {
+        let resp = crate::codec_diagnostics::with_default(&subscriber, || {
             crate::codec::gemini::handler::read_image_response(wire)
         })
         .expect("imagen answer served");

@@ -18,7 +18,7 @@ fn search_source_without_coordinates_never_invents_web_or_index() {
             ..Default::default()
         };
         let (cap, cap_subscriber) = warnings();
-        let out = tracing::dispatcher::with_default(&cap_subscriber, || {
+        let out = crate::codec_diagnostics::with_default(&cap_subscriber, || {
             write_bedrock_citation(&citation, &mut Vec::new())
         })
         .unwrap();
@@ -50,7 +50,9 @@ fn direct_image_writer_warns_truthful_path_without_url_value() {
         ..Default::default()
     });
     let (cap, cap_subscriber) = warnings();
-    tracing::dispatcher::with_default(&cap_subscriber, || handler::write_image_response(&response));
+    crate::codec_diagnostics::with_default(&cap_subscriber, || {
+        handler::write_image_response(&response)
+    });
     assert!(diagnostic_texts(&cap)
         .iter()
         .any(|event| event.contains("ir.images[].url")));

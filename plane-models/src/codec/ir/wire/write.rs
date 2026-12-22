@@ -457,7 +457,6 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Member `key` as a float.
-    #[cfg(test)]
     pub fn f64(&mut self, key: &str, value: f64) {
         if let Some(out) = self.key(key) {
             put_f64(out, value);
@@ -608,7 +607,6 @@ impl<'o> Arr<'o> {
     }
 
     /// An element as a nested array.
-    #[cfg(test)]
     pub fn arr(&mut self) -> Arr<'_> {
         Arr::open(self.item())
     }

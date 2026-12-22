@@ -63,8 +63,9 @@ fn drop_index_extra_aliases_keep_first_encounter_order() {
 fn drop_index_seeded_scope_without_notes_keeps_the_vector_verbatim() {
     let mut seen = vec!["zeta".to_string(), "alpha".to_string(), "zeta".to_string()];
     let (cap, cap_subscriber) = warnings();
-    let answer =
-        tracing::dispatcher::with_default(&cap_subscriber, || scope_more(SEAM, &mut seen, || 17));
+    let answer = crate::codec_diagnostics::with_default(&cap_subscriber, || {
+        scope_more(SEAM, &mut seen, || 17)
+    });
     assert_eq!(answer, 17);
     assert_eq!(seen, ["zeta", "alpha", "zeta"]);
     assert!(diagnostic_texts(&cap).is_empty());
@@ -75,7 +76,7 @@ fn drop_index_seeded_scope_without_notes_keeps_the_vector_verbatim() {
 fn drop_index_seeded_paths_restore_after_nested_unwind() {
     let mut seen = vec!["seed".to_string(), "seed".to_string()];
     let (cap, cap_subscriber) = warnings();
-    tracing::dispatcher::with_default(&cap_subscriber, || {
+    crate::codec_diagnostics::with_default(&cap_subscriber, || {
         scope_more(SEAM, &mut seen, || {
             report("seed");
             report("new");
@@ -129,30 +130,16 @@ fn drop_index_seeded_paths_restore_after_nested_unwind() {
     assert!(!is_open());
 }
 
-struct Reentrant(Arc<AtomicUsize>);
-impl tracing::Subscriber for Reentrant {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, _: &tracing::Event<'_>) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        assert!(is_open());
-
-        report("callback_path");
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 #[test]
 fn drop_index_records_before_a_reentrant_subscriber_callback() {
     let events = Arc::new(AtomicUsize::new(0));
-    let (_, paths) = tracing::subscriber::with_default(Reentrant(events.clone()), || {
+    let counter = Arc::clone(&events);
+    let hook: crate::sdk::log::TestHook = Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        assert!(is_open());
+        report("callback_path");
+    });
+    let (_, paths) = crate::sdk::log::with_test_hook(crate::sdk::log::LEVEL_DEBUG, hook, || {
         scope(SEAM, || {
             report("callback_path");
             report("callback_path");
@@ -227,23 +214,6 @@ fn drop_index_unknown_block_kinds_reach_the_full_request_walk_in_encounter_order
     );
 }
 
-struct CountWarnings(Arc<AtomicUsize>);
-impl tracing::Subscriber for CountWarnings {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, _: &tracing::Event<'_>) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 /// Run the exact test binary under `sudo perf stat -e instructions` at 2048 and 8192 keys,
 /// three repetitions each.
 #[test]
@@ -273,7 +243,11 @@ fn drop_index_full_request_instruction_probe() {
         .operation_handler(OpVerb::CHAT)
         .unwrap();
     let warnings = Arc::new(AtomicUsize::new(0));
-    let output = tracing::subscriber::with_default(CountWarnings(warnings.clone()), || {
+    let counter = Arc::clone(&warnings);
+    let hook: crate::sdk::log::TestHook = Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+    let output = crate::sdk::log::with_test_hook(crate::sdk::log::LEVEL_DEBUG, hook, || {
         handler.translate_request(
             crate::codec::test_host::HOST,
             TranslateReqInput::Json(

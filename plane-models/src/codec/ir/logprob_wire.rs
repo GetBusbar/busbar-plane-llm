@@ -160,6 +160,7 @@ fn read_logprob_content_dyn(content: Option<&dyn DynJson<'_>>) -> Vec<IrTokenLog
 
 /// Neutral IR logprobs to OpenAI's `logprobs` object. `bytes` is synthesized from the token's UTF-8
 /// when the source protocol (Gemini) carries none; an explicit null stays null.
+#[cfg(test)]
 pub fn write_token_logprobs(lps: &[IrTokenLogprob]) -> serde_json::Value {
     let content: Vec<serde_json::Value> = lps
         .iter()
@@ -185,6 +186,7 @@ pub fn write_token_logprobs(lps: &[IrTokenLogprob]) -> serde_json::Value {
     serde_json::json!({ (keys::CONTENT): content, (keys::REFUSAL): serde_json::Value::Null })
 }
 
+#[cfg(test)]
 fn write_bytes(token: &str, bytes: Option<&[u8]>, bytes_null: bool) -> serde_json::Value {
     match bytes {
         Some(bytes) => serde_json::json!(bytes),
@@ -196,30 +198,61 @@ fn write_bytes(token: &str, bytes: Option<&[u8]>, bytes_null: bool) -> serde_jso
 /// [`write_token_logprobs`] written onto `out`, the same bytes the tree prints (members in name
 /// order), with no tree built.
 pub fn write_token_logprobs_into(lps: &[IrTokenLogprob], out: &mut Vec<u8>) {
-    use crate::codec::wire::{NumOut, Obj};
+    use crate::codec::wire::Obj;
     let mut logprobs = Obj::open(out);
     if let Some(mut content) = logprobs.arr(keys::CONTENT) {
-        for lp in lps {
-            let mut entry = content.obj();
-            write_bytes_into(&mut entry, &lp.token, lp.bytes.as_deref(), lp.bytes_null);
-            entry.num(keys::LOGPROB, NumOut::F64(lp.logprob));
-            entry.str(keys::TOKEN, &lp.token);
-            if let Some(mut top) = entry.arr(keys::TOP_LOGPROBS) {
-                for t in &lp.top {
-                    let mut alternative = top.obj();
-                    write_bytes_into(&mut alternative, &t.token, t.bytes.as_deref(), t.bytes_null);
-                    alternative.num(keys::LOGPROB, NumOut::F64(t.logprob));
-                    alternative.str(keys::TOKEN, &t.token);
-                    alternative.close();
-                }
-                top.close();
-            }
-            entry.close();
-        }
+        write_logprob_content_into(lps, &mut content);
         content.close();
     }
     logprobs.null(keys::REFUSAL);
     logprobs.close();
+}
+
+/// Neutral IR logprobs as `LogProb` entries (`bytes`, `logprob`, `token`, `top_logprobs`) written
+/// onto `content` in member name order, with no tree built.
+pub fn write_logprob_content_into(
+    lps: &[IrTokenLogprob],
+    content: &mut crate::codec::wire::Arr<'_>,
+) {
+    use crate::codec::wire::NumOut;
+    for lp in lps {
+        let mut entry = content.obj();
+        write_bytes_into(&mut entry, &lp.token, lp.bytes.as_deref(), lp.bytes_null);
+        entry.num(keys::LOGPROB, NumOut::F64(lp.logprob));
+        entry.str(keys::TOKEN, &lp.token);
+        if let Some(mut top) = entry.arr(keys::TOP_LOGPROBS) {
+            for t in &lp.top {
+                let mut alternative = top.obj();
+                write_bytes_into(&mut alternative, &t.token, t.bytes.as_deref(), t.bytes_null);
+                alternative.num(keys::LOGPROB, NumOut::F64(t.logprob));
+                alternative.str(keys::TOKEN, &t.token);
+                alternative.close();
+            }
+            top.close();
+        }
+        entry.close();
+    }
+}
+
+/// Neutral IR logprobs as Responses `ResponseLogProb` entries (`logprob`, `token`, `top_logprobs`,
+/// no `bytes`) written onto `list` in member name order, with no tree built.
+pub fn write_event_logprobs_into(lps: &[IrTokenLogprob], list: &mut crate::codec::wire::Arr<'_>) {
+    use crate::codec::wire::NumOut;
+    for lp in lps {
+        let mut entry = list.obj();
+        entry.num(keys::LOGPROB, NumOut::F64(lp.logprob));
+        entry.str(keys::TOKEN, &lp.token);
+        if let Some(mut top) = entry.arr(keys::TOP_LOGPROBS) {
+            for t in &lp.top {
+                let mut alternative = top.obj();
+                alternative.num(keys::LOGPROB, NumOut::F64(t.logprob));
+                alternative.str(keys::TOKEN, &t.token);
+                alternative.close();
+            }
+            top.close();
+        }
+        entry.close();
+    }
 }
 
 /// The `bytes` member [`write_bytes`] makes, written onto `entry`.

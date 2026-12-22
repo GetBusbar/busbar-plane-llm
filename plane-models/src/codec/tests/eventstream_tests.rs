@@ -534,11 +534,11 @@ fn test_encode_frame_oversized_event_type_is_a_coded_debug_drop() {
     let huge_event_type = "e".repeat(u16::MAX as usize + 1);
 
     let (debug_cap, debug_cap_subscriber) = debug_diagnostics();
-    let frame = tracing::dispatcher::with_default(&debug_cap_subscriber, || {
+    let frame = crate::codec_diagnostics::with_default(&debug_cap_subscriber, || {
         encode_frame(&huge_event_type, br#"{"x":1}"#)
     });
     let (warn_cap, warn_cap_subscriber) = warnings();
-    tracing::dispatcher::with_default(&warn_cap_subscriber, || {
+    crate::codec_diagnostics::with_default(&warn_cap_subscriber, || {
         encode_frame(&huge_event_type, br#"{"x":1}"#)
     });
 
@@ -571,11 +571,11 @@ fn test_encode_exception_frame_oversized_type_is_a_coded_debug_drop() {
     let huge = "x".repeat(u16::MAX as usize + 1);
 
     let (debug_cap, debug_cap_subscriber) = debug_diagnostics();
-    let frame = tracing::dispatcher::with_default(&debug_cap_subscriber, || {
+    let frame = crate::codec_diagnostics::with_default(&debug_cap_subscriber, || {
         encode_exception_frame(&huge, "msg")
     });
     let (warn_cap, warn_cap_subscriber) = warnings();
-    tracing::dispatcher::with_default(&warn_cap_subscriber, || {
+    crate::codec_diagnostics::with_default(&warn_cap_subscriber, || {
         encode_exception_frame(&huge, "msg")
     });
 

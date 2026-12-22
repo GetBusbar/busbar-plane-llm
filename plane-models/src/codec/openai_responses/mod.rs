@@ -8,12 +8,12 @@
 
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::ir::IrStreamEvent;
-use crate::codec::json::{legacy, Map, MapExt, Value};
+use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
-use busbar_plugin_sdk::json::{json, JsonValueTrait};
+use busbar_plugin_sdk::json::json;
 use http::StatusCode;
 
-use crate::codec::dialect::{bearer_error_code, CODE_INVALID_API_KEY};
+use crate::codec::dialect::{bearer_error_code_str, CODE_INVALID_API_KEY};
 use crate::codec::framework::ERR_TYPE_OVERLOADED;
 use crate::codec::framework::ERR_TYPE_SERVER_ERROR;
 use crate::codec::protocol::*;
@@ -458,50 +458,82 @@ fn synthesize_item_id(
     prefixed_token::<ITEM_ID_TOKEN_LEN>(host, prefix, "_")
 }
 
-/// Build the Responses `usage` object from [`crate::codec::ir::IrUsage`] with every member the
-/// official SDKs require: `total_tokens`, `input_tokens_details` (`cached_tokens`,
-/// `cache_write_tokens`) and `output_tokens_details` (`reasoning_tokens`).
-fn build_responses_usage(usage: &crate::codec::ir::IrUsage) -> Value {
+/// Write the Responses `usage` object from [`crate::codec::ir::IrUsage`] straight into `out` in
+/// member name order, with every member the official SDKs require: `input_tokens`,
+/// `input_tokens_details` (`cache_write_tokens`, optional `cache_write_tokens_details`,
+/// `cached_tokens`), `output_tokens`, `output_tokens_details` (`reasoning_tokens`), and
+/// `total_tokens`.
+fn write_responses_usage_into(out: &mut Vec<u8>, usage: &crate::codec::ir::IrUsage) {
+    use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
+    use crate::codec::wire::Obj;
+
     let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
     let cache_write = usage.cache_creation_input_tokens.unwrap_or(0);
-    // A far end's tool-use prompt term rides inside the caller's input (Responses has no field for
-    // it; OPENAI_PROMPT_TOKEN_CLASSES).
     let input_total = usage
         .input_tokens
         .saturating_add(cache_read)
         .saturating_add(cache_write)
         .saturating_add(usage.detail.tool_use_prompt_tokens.unwrap_or(0));
     let total = input_total.saturating_add(usage.output_tokens);
-    let mut wire = json!({
-        (keys::INPUT_TOKENS): wire_total(usage, crate::codec::ir::OPENAI_PROMPT_TOKEN_CLASSES, input_total),
-        (INPUT_TOKENS_DETAILS): {
-            (keys::CACHED_TOKENS): wire_count(usage, "cache_read", cache_read),
-            (keys::CACHE_WRITE_TOKENS): wire_count(usage, "cache_write", cache_write),
-        },
-        (keys::OUTPUT_TOKENS): wire_count(usage, "output", usage.output_tokens),
-        (keys::OUTPUT_TOKENS_DETAILS): {
-            (keys::REASONING_TOKENS): usage.detail.reasoning_tokens.unwrap_or(0),
-        },
-        "total_tokens": wire_total(usage, crate::codec::ir::RESPONSES_TOTAL_TOKEN_CLASSES, total),
-    });
-    use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
-    if usage.detail.exact_counts.as_ref().is_some_and(|e| {
+    let has_ttl_split = usage.detail.exact_counts.as_ref().is_some_and(|e| {
         e.contains_key(CACHE_WRITE_30M_CLASS) && e.contains_key(CACHE_WRITE_12H_CLASS)
-    }) {
-        wire[INPUT_TOKENS_DETAILS]["cache_write_tokens_details"] = json!({
-            "ttl_30m_tokens": wire_count(usage, CACHE_WRITE_30M_CLASS, 0),
-            "ttl_12h_tokens": wire_count(usage, CACHE_WRITE_12H_CLASS, 0),
-        });
+    });
+
+    let mut obj = Obj::open(out);
+    obj.num(
+        keys::INPUT_TOKENS,
+        usage.wire_total_out(crate::codec::ir::OPENAI_PROMPT_TOKEN_CLASSES, input_total),
+    );
+    if let Some(mut det) = obj.obj(INPUT_TOKENS_DETAILS) {
+        det.num(
+            keys::CACHE_WRITE_TOKENS,
+            usage.wire_count_out("cache_write", cache_write),
+        );
+        if has_ttl_split {
+            if let Some(mut ttl) = det.obj("cache_write_tokens_details") {
+                ttl.num(
+                    "ttl_12h_tokens",
+                    usage.wire_count_out(CACHE_WRITE_12H_CLASS, 0),
+                );
+                ttl.num(
+                    "ttl_30m_tokens",
+                    usage.wire_count_out(CACHE_WRITE_30M_CLASS, 0),
+                );
+                ttl.close();
+            }
+        }
+        det.num(
+            keys::CACHED_TOKENS,
+            usage.wire_count_out("cache_read", cache_read),
+        );
+        det.close();
     }
-    wire
+    obj.num(
+        keys::OUTPUT_TOKENS,
+        usage.wire_count_out("output", usage.output_tokens),
+    );
+    if let Some(mut det) = obj.obj(keys::OUTPUT_TOKENS_DETAILS) {
+        det.u64(
+            keys::REASONING_TOKENS,
+            usage.detail.reasoning_tokens.unwrap_or(0),
+        );
+        det.close();
+    }
+    obj.num(
+        keys::TOTAL_TOKENS,
+        usage.wire_total_out(crate::codec::ir::RESPONSES_TOTAL_TOKEN_CLASSES, total),
+    );
+    obj.close();
 }
 
-/// The `usage` object for a response that has counted nothing yet (the `response.created`
-fn zero_responses_usage() -> Value {
-    build_responses_usage(&crate::codec::ir::IrUsage::default())
+#[cfg(test)]
+fn build_responses_usage(usage: &crate::codec::ir::IrUsage) -> Value {
+    let mut bytes = Vec::new();
+    write_responses_usage_into(&mut bytes, usage);
+    crate::codec::json::parse::<Value>(&bytes).unwrap_or_default()
 }
 
-/// The request members a `Response` echoes (read by `fill_required_response_members`), and the
+/// The request members a `Response` echoes (read by `write_response_object_into`), and the
 /// `model` [`ResponsesWriter::carried_model`] falls back to; the streaming writer latches only these
 /// from the ingress body.
 const REQUEST_ECHO_MEMBERS: &[&str] = &[
@@ -523,143 +555,282 @@ const REQUEST_ECHO_MEMBERS: &[&str] = &[
     "prompt_cache_key",
 ];
 
-/// Complete the response resource's required members from the request and the gateway's defaults.
-/// A synthetic failure may have no sample at all and keeps unstated sampling values null.
-fn fill_required_response_members(
-    obj: &mut Map,
-    echo: Option<&Value>,
+/// Parameters for [`write_response_object_into`].
+struct ResponseObject<'a> {
+    id: &'a str,
+    created_at: u64,
+    status: &'a str,
+    model: &'a str,
+    output_json: &'a [u8],
+    error: Option<(&'a str, &'a str)>,
+    incomplete_reason: Option<&'a str>,
+    served_tier: Option<&'a str>,
+    usage: Option<&'a crate::codec::ir::IrUsage>,
+    echo: Option<&'a Value>,
     unstated_sampling: Option<f64>,
-    host: &dyn crate::codec::cells::CodecHost,
     full_resource: bool,
+}
+
+/// Write a `Response` resource object straight into `out` in member name order, completing every
+/// required member from `echo` and the gateway's defaults.
+fn write_response_object_into(
+    out: &mut Vec<u8>,
+    host: &dyn crate::codec::cells::CodecHost,
+    spec: ResponseObject<'_>,
 ) {
-    let echoed = |key: &str| {
-        echo.and_then(|e| e.get(key))
-            .filter(|v| !v.is_null())
-            .cloned()
+    use crate::codec::wire::{NumOut, Obj};
+
+    let ResponseObject {
+        id,
+        created_at,
+        status,
+        model,
+        output_json,
+        error,
+        incomplete_reason,
+        served_tier,
+        usage,
+        echo,
+        unstated_sampling,
+        full_resource,
+    } = spec;
+
+    let echoed = |key: &str| echo.and_then(|e| e.get(key)).filter(|v| !v.is_null());
+    let unstated_sampling =
+        unstated_sampling.or_else(|| (echo.is_some() && status != STATUS_FAILED).then_some(1.0));
+
+    let write_echo_or_null = |obj: &mut Obj<'_, '_>, key: &str| {
+        if let Some(val) = echoed(key) {
+            if let Some(slot) = obj.key(key) {
+                crate::codec::json::write_into(slot, val);
+            }
+        } else {
+            obj.null(key);
+        }
     };
-    let status = obj.get(keys::STATUS).and_then(Value::as_str);
-    let unstated_sampling = unstated_sampling
-        .or_else(|| (echo.is_some() && status != Some(STATUS_FAILED)).then_some(1.0));
-    let unstated = || unstated_sampling.map_or(Value::Null, |n| json!(n));
-    let mut tools = echoed(keys::TOOLS).unwrap_or_else(|| json!([]));
-    if let Some(tools) = tools.as_array_mut().filter(|_| full_resource) {
-        for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
-            if tool.get(keys::TYPE).and_then(Value::as_str) == Some(keys::FUNCTION) {
-                for key in [keys::DESCRIPTION, keys::PARAMETERS, keys::STRICT] {
-                    tool.entry(key).or_insert(Value::Null);
+
+    let mut obj = Obj::open(out);
+    if full_resource {
+        obj.bool("background", false);
+        if status == STATUS_COMPLETED {
+            if let Some(ts) = host.wall_clock_now() {
+                obj.u64(COMPLETED_AT, ts);
+            } else {
+                obj.null(COMPLETED_AT);
+            }
+        } else {
+            obj.null(COMPLETED_AT);
+        }
+    }
+    obj.u64(keys::CREATED_AT, created_at);
+    if let Some((code, message)) = error {
+        if let Some(mut e) = obj.obj(keys::ERROR_WORD) {
+            e.str(keys::CODE, code);
+            e.str(keys::MESSAGE, message);
+            e.close();
+        }
+    } else {
+        obj.null(keys::ERROR_WORD);
+    }
+    if full_resource {
+        obj.u64("frequency_penalty", 0);
+    }
+    obj.str(keys::ID, id);
+    if let Some(reason) = incomplete_reason {
+        if let Some(mut d) = obj.obj(INCOMPLETE_DETAILS) {
+            d.str(keys::REASON, reason);
+            d.close();
+        }
+    } else {
+        obj.null(INCOMPLETE_DETAILS);
+    }
+    write_echo_or_null(&mut obj, keys::INSTRUCTIONS);
+    if full_resource {
+        write_echo_or_null(&mut obj, "max_output_tokens");
+        write_echo_or_null(&mut obj, "max_tool_calls");
+    }
+    if let Some(meta) = echoed(keys::METADATA) {
+        if let Some(slot) = obj.key(keys::METADATA) {
+            crate::codec::json::write_into(slot, meta);
+        }
+    } else if let Some(meta) = obj.obj(keys::METADATA) {
+        meta.close();
+    }
+    obj.str(keys::MODEL, model);
+    obj.str(keys::OBJECT, OBJ_RESPONSE);
+    if let Some(slot) = obj.key(keys::OUTPUT) {
+        slot.extend_from_slice(output_json);
+    }
+    if let Some(ptc) = echoed(keys::PARALLEL_TOOL_CALLS) {
+        if let Some(slot) = obj.key(keys::PARALLEL_TOOL_CALLS) {
+            crate::codec::json::write_into(slot, ptc);
+        }
+    } else {
+        obj.bool(keys::PARALLEL_TOOL_CALLS, true);
+    }
+    if full_resource {
+        obj.u64("presence_penalty", 0);
+        write_echo_or_null(&mut obj, PREVIOUS_RESPONSE_ID);
+        write_echo_or_null(&mut obj, "prompt_cache_key");
+        write_echo_or_null(&mut obj, "reasoning");
+        write_echo_or_null(&mut obj, "safety_identifier");
+    }
+    if let Some(tier) = served_tier {
+        obj.str(keys::SERVICE_TIER, tier);
+    } else if full_resource {
+        obj.str(keys::SERVICE_TIER, "default");
+    }
+    obj.str(keys::STATUS, status);
+    if full_resource {
+        obj.bool(FIELD_STORE, false);
+    }
+    if let Some(temp) = echoed(keys::TEMPERATURE) {
+        if let Some(slot) = obj.key(keys::TEMPERATURE) {
+            crate::codec::json::write_into(slot, temp);
+        }
+    } else if let Some(n) = unstated_sampling {
+        obj.num(keys::TEMPERATURE, NumOut::F64(n));
+    } else {
+        obj.null(keys::TEMPERATURE);
+    }
+    if full_resource {
+        match echoed(keys::TEXT).filter(|v| v.is_object()) {
+            Some(text) if text.get(keys::FORMAT).is_some() => {
+                if let Some(slot) = obj.key(keys::TEXT) {
+                    crate::codec::json::write_into(slot, text);
+                }
+            }
+            Some(text) => {
+                let mut patched = text.clone();
+                if let Some(map) = patched.as_object_mut() {
+                    map.insert(keys::FORMAT.to_owned(), json!({ (keys::TYPE): keys::TEXT }));
+                }
+                if let Some(slot) = obj.key(keys::TEXT) {
+                    crate::codec::json::write_into(slot, &patched);
+                }
+            }
+            None => {
+                if let Some(mut text) = obj.obj(keys::TEXT) {
+                    if let Some(mut fmt) = text.obj(keys::FORMAT) {
+                        fmt.str(keys::TYPE, keys::TEXT);
+                        fmt.close();
+                    }
+                    text.close();
                 }
             }
         }
     }
-    let completed = status == Some(STATUS_COMPLETED);
-    let defaults = [
-        (INCOMPLETE_DETAILS, Value::Null),
-        (
-            keys::INSTRUCTIONS,
-            echoed(keys::INSTRUCTIONS).unwrap_or(Value::Null),
-        ),
-        (keys::TOOLS, tools),
-        (
-            keys::TOOL_CHOICE,
-            echoed(keys::TOOL_CHOICE).unwrap_or_else(|| json!(keys::AUTO)),
-        ),
-        (
-            keys::PARALLEL_TOOL_CALLS,
-            echoed(keys::PARALLEL_TOOL_CALLS).unwrap_or(Value::from(true)),
-        ),
-        (
-            keys::METADATA,
-            echoed(keys::METADATA).unwrap_or_else(|| json!({})),
-        ),
-        (
-            keys::TEMPERATURE,
-            echoed(keys::TEMPERATURE).unwrap_or_else(unstated),
-        ),
-        (TOP_P, echoed(TOP_P).unwrap_or_else(unstated)),
-    ];
-    for (key, value) in defaults {
-        obj.entry(key).or_insert(value);
-    }
-    // Preserve the released transport-abort frame, which has no generated response resource.
-    if !full_resource {
-        return;
-    }
-
-    let completion = if completed {
-        host.wall_clock_now()
+    if let Some(tc) = echoed(keys::TOOL_CHOICE) {
+        if let Some(slot) = obj.key(keys::TOOL_CHOICE) {
+            crate::codec::json::write_into(slot, tc);
+        }
     } else {
-        None
-    };
-    let mut text = echoed(keys::TEXT)
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    if let Some(text) = text.as_object_mut() {
-        text.entry(keys::FORMAT)
-            .or_insert_with(|| json!({ (keys::TYPE): keys::TEXT }));
+        obj.str(keys::TOOL_CHOICE, keys::AUTO);
     }
-    let defaults = [
-        (COMPLETED_AT, json!(completion)),
-        (keys::TEXT, text),
-        (
-            keys::TOP_LOGPROBS,
-            echoed(keys::TOP_LOGPROBS).unwrap_or_else(|| json!(0)),
-        ),
-        ("truncation", json!("disabled")),
-        ("presence_penalty", json!(0)),
-        ("frequency_penalty", json!(0)),
-        (FIELD_STORE, Value::from(false)),
-        ("background", Value::from(false)),
-        (keys::SERVICE_TIER, json!("default")),
-    ];
-    for (key, value) in defaults {
-        obj.entry(key).or_insert(value);
+    match echoed(keys::TOOLS) {
+        Some(tools) if full_resource && tools.is_array() => {
+            let needs_patch = tools.as_array().is_some_and(|arr| {
+                arr.iter().filter_map(Value::as_object).any(|t| {
+                    t.get(keys::TYPE).and_then(Value::as_str) == Some(keys::FUNCTION)
+                        && [keys::DESCRIPTION, keys::PARAMETERS, keys::STRICT]
+                            .iter()
+                            .any(|k| !t.contains_key(*k))
+                })
+            });
+            if needs_patch {
+                let mut patched = tools.clone();
+                if let Some(arr) = patched.as_array_mut() {
+                    for tool in arr.iter_mut().filter_map(Value::as_object_mut) {
+                        if tool.get(keys::TYPE).and_then(Value::as_str) == Some(keys::FUNCTION) {
+                            for key in [keys::DESCRIPTION, keys::PARAMETERS, keys::STRICT] {
+                                tool.entry(key).or_insert(Value::Null);
+                            }
+                        }
+                    }
+                }
+                if let Some(slot) = obj.key(keys::TOOLS) {
+                    crate::codec::json::write_into(slot, &patched);
+                }
+            } else if let Some(slot) = obj.key(keys::TOOLS) {
+                crate::codec::json::write_into(slot, tools);
+            }
+        }
+        Some(tools) => {
+            if let Some(slot) = obj.key(keys::TOOLS) {
+                crate::codec::json::write_into(slot, tools);
+            }
+        }
+        None => {
+            if let Some(arr) = obj.arr(keys::TOOLS) {
+                arr.close();
+            }
+        }
     }
-    for key in [
-        PREVIOUS_RESPONSE_ID,
-        "reasoning",
-        "max_output_tokens",
-        "max_tool_calls",
-        "safety_identifier",
-        "prompt_cache_key",
-    ] {
-        obj.entry(key)
-            .or_insert_with(|| echoed(key).unwrap_or_default());
+    if full_resource {
+        if let Some(tlp) = echoed(keys::TOP_LOGPROBS) {
+            if let Some(slot) = obj.key(keys::TOP_LOGPROBS) {
+                crate::codec::json::write_into(slot, tlp);
+            }
+        } else {
+            obj.u64(keys::TOP_LOGPROBS, 0);
+        }
     }
+    if let Some(tp) = echoed(TOP_P) {
+        if let Some(slot) = obj.key(TOP_P) {
+            crate::codec::json::write_into(slot, tp);
+        }
+    } else if let Some(n) = unstated_sampling {
+        obj.num(TOP_P, NumOut::F64(n));
+    } else {
+        obj.null(TOP_P);
+    }
+    if full_resource {
+        obj.str("truncation", "disabled");
+    }
+    if let Some(usage) = usage {
+        if let Some(slot) = obj.key(keys::USAGE) {
+            write_responses_usage_into(slot, usage);
+        }
+    }
+    obj.close();
 }
 
-/// Neutral IR logprobs in the Responses `LogProb` shape on an `output_text` part, built by the
-/// shared encoder (`crate::codec::logprob_wire`).
-fn write_responses_part_logprobs(lps: &[crate::codec::ir::IrTokenLogprob]) -> Value {
-    if lps.is_empty() {
-        return json!([]);
+/// Write a Responses `reasoning` item straight into `out` in member name order:
+/// `content` (non-summary) < `encrypted_content` (opt) < `id` < `summary` < `type`.
+fn write_reasoning_item_into(
+    out: &mut Vec<u8>,
+    item_id: &str,
+    text: &str,
+    kind: Option<crate::codec::ir::IrThinkingKind>,
+    encrypted_content: Option<&str>,
+) {
+    use crate::codec::wire::Obj;
+    let is_summary = kind == Some(crate::codec::ir::IrThinkingKind::Summary);
+    let mut obj = Obj::open(out);
+    if !is_summary {
+        if let Some(mut content) = obj.arr(keys::CONTENT) {
+            let mut part = content.obj();
+            part.str(keys::TEXT, text);
+            part.str(keys::TYPE, CONTENT_TYPE_REASONING_TEXT);
+            part.close();
+            content.close();
+        }
     }
-    // The shared encoder returns the serde tree (a bridge at that boundary, #13 F4 deletes it).
-    crate::codec::logprob_wire::write_token_logprobs(lps)
-        .get_mut(keys::CONTENT)
-        .map(serde_json::Value::take)
-        .and_then(|written| legacy::to_contract(&written))
-        .unwrap_or_else(|| json!([]))
-}
-
-/// Neutral IR logprobs in the `ResponseLogProb` shape on `output_text.delta` / `.done` events
-/// (no `bytes`).
-fn write_responses_event_logprobs(lps: &[crate::codec::ir::IrTokenLogprob]) -> Value {
-    let entries: Vec<Value> = lps
-        .iter()
-        .map(|lp| {
-            let top: Vec<Value> = lp
-                .top
-                .iter()
-                .map(|t| json!({ (keys::TOKEN): t.token, (keys::LOGPROB): t.logprob }))
-                .collect();
-            json!({
-                (keys::TOKEN): lp.token,
-                (keys::LOGPROB): lp.logprob,
-                (keys::TOP_LOGPROBS): top,
-            })
-        })
-        .collect();
-    Value::from(entries)
+    if let Some(sig) = encrypted_content {
+        obj.str(ENCRYPTED_CONTENT, sig);
+    }
+    obj.str(keys::ID, item_id);
+    if let Some(mut summary) = obj.arr(SUMMARY) {
+        if is_summary {
+            let mut part = summary.obj();
+            part.str(keys::TEXT, text);
+            part.str(keys::TYPE, SUMMARY_TEXT);
+            part.close();
+        }
+        summary.close();
+    }
+    obj.str(keys::TYPE, ITEM_TYPE_REASONING);
+    obj.close();
 }
 
 /// A Responses `logprobs` array (`LogProb`, or `ResponseLogProb` without `bytes`) into IR entries.
@@ -684,116 +855,127 @@ fn read_responses_reasoning_effort(word: &str) -> Option<crate::codec::ir::IrRea
 
 /// Accumulate a `system`/`developer` input turn's content into `system_blocks` (feeding
 /// `IrRequest.system`) so the prompt is not dropped cross-protocol.
-fn push_system_content(
+fn push_system_content_raw(
     system_blocks: &mut Vec<crate::codec::ir::IrBlock>,
     origins: &mut Vec<crate::codec::ir::IrBlockOrigin>,
-    content: Option<&Value>,
+    content: Option<crate::codec::wire::Raw<'_>>,
 ) {
-    let mut push_text = |text: &str, source: &'static crate::codec::ir::IrBlockSource| {
+    use crate::codec::wire::{Raw, Str};
+    let mut push_text = |text: String, source: &'static crate::codec::ir::IrBlockSource| {
         if !text.is_empty() {
-            system_blocks.push(crate::codec::ir::IrBlock::text(text.to_string()));
+            system_blocks.push(crate::codec::ir::IrBlock::text(text));
             origins.push(crate::codec::ir::IrBlockOrigin::at(source));
         }
     };
     match content {
-        Some(text) if text.is_str() => {
-            push_text(text.as_str().unwrap_or(""), &origin::MESSAGE_STRING);
+        Some(text) if text.is_string() => {
+            if let Some(s) = text.str() {
+                push_text(Str::decode(s), &origin::MESSAGE_STRING);
+            }
         }
-        Some(parts) => {
-            for block in parts.as_array().into_iter().flatten() {
-                if let Some(text) = block.get(keys::TEXT).and_then(|t| t.as_str()) {
-                    push_text(text, &origin::SYSTEM_PART_TEXT);
+        Some(parts) if parts.is_array() => {
+            for block in parts.elems() {
+                if let Some(text) = block.member(keys::TEXT).and_then(Raw::str) {
+                    push_text(Str::decode(text), &origin::SYSTEM_PART_TEXT);
                 }
             }
         }
-        None => {}
+        _ => {}
     }
 }
 
 /// IR content blocks for a message item's `content`, which is either a typed-block array or a bare
 /// string shorthand.
-fn message_content_blocks(
-    content: Option<&Value>,
+fn message_content_blocks_raw(
+    content: Option<crate::codec::wire::Raw<'_>>,
 ) -> Option<(
     Vec<crate::codec::ir::IrBlock>,
     Vec<crate::codec::ir::IrBlockOrigin>,
 )> {
+    use crate::codec::wire::Str;
     match content {
-        Some(text) if text.is_str() => Some((
+        Some(text) if text.is_string() => Some((
             vec![crate::codec::ir::IrBlock::text(
-                text.as_str().unwrap_or("").to_string(),
+                text.str().map_or_else(String::new, Str::decode),
             )],
             vec![crate::codec::ir::IrBlockOrigin::at(&origin::MESSAGE_STRING)],
         )),
-        Some(parts) => parts
-            .as_array()
-            .map(|arr| responses_parts_with_origins(arr, origin::PartSite::Message)),
-        None => None,
+        Some(parts) if parts.is_array() => Some(responses_parts_with_origins_raw(
+            parts,
+            origin::PartSite::Message,
+        )),
+        _ => None,
     }
 }
 
-/// Normalize the Responses `tool_choice` into the IR union. String forms match Chat, but the
-/// targeted object is flat (`{"type":"function","name":"X"}`); the nested Chat shape is accepted as
-/// a fallback.
-fn read_responses_tool_choice(
-    val: Option<&Value>,
+/// Normalize the Responses `tool_choice` into the IR union directly from checked wire bytes (`Raw`).
+fn read_responses_tool_choice_raw(
+    val: Option<crate::codec::wire::Raw<'_>>,
 ) -> (Option<crate::codec::ir::IrToolChoice>, Option<Vec<String>>) {
     let Some(val) = val else {
         return (None, None);
     };
-    if let Some((choice, names)) = read_allowed_tools_tree(val) {
+    let mut names = Vec::new();
+    if let Some(choice) = slots::read_allowed_tools(val, &mut names) {
         return (Some(choice), Some(names));
     }
-    (read_responses_tool_choice_directive(val), None)
+    (read_responses_tool_choice_directive_raw(val), None)
 }
 
-/// The single-directive forms of [`read_responses_tool_choice`].
-fn read_responses_tool_choice_directive(val: &Value) -> Option<crate::codec::ir::IrToolChoice> {
-    if let Some(s) = val.as_str() {
-        return match s {
+/// The single-directive forms of [`read_responses_tool_choice_raw`].
+fn read_responses_tool_choice_directive_raw(
+    val: crate::codec::wire::Raw<'_>,
+) -> Option<crate::codec::ir::IrToolChoice> {
+    use crate::codec::wire::{Json, Raw, Str};
+    if let Some(s) = val.text() {
+        return match s.as_ref() {
             keys::AUTO => Some(crate::codec::ir::IrToolChoice::Auto),
             keys::NONE_WORD => Some(crate::codec::ir::IrToolChoice::None),
             keys::REQUIRED => Some(crate::codec::ir::IrToolChoice::Required),
             _ => None,
         };
     }
-    match val {
-        o if o.is_object() => {
-            if o.get(keys::TYPE).and_then(|t| t.as_str()) == Some(keys::FUNCTION) {
-                o.get(keys::NAME)
-                    .and_then(|n| n.as_str())
-                    .or_else(|| {
-                        o.get(keys::FUNCTION)
-                            .and_then(|f| f.get(keys::NAME))
-                            .and_then(|n| n.as_str())
-                    })
-                    .map(|name| crate::codec::ir::IrToolChoice::Tool {
-                        name: name.to_string(),
-                    })
-            } else {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::wire(keys::TOOL_CHOICE),
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [tool_choice_type = o.get(keys::TYPE).and_then(|t| t.as_str()).unwrap_or(""),],
-                    "dropping Responses tool_choice on ir parse: this tool_choice form has no IR \
-                     carrier; the backend's default tool choice applies"
-                );
-                None
-            }
+    if val.is_object() {
+        let [ty_val, name_val, func_val] = val.pick([keys::TYPE, keys::NAME, keys::FUNCTION]);
+        let ty = ty_val.and_then(Json::text);
+        if ty.as_deref() == Some(keys::FUNCTION) {
+            return name_val
+                .and_then(Raw::str)
+                .or_else(|| {
+                    func_val
+                        .and_then(|f| f.member(keys::NAME))
+                        .and_then(Raw::str)
+                })
+                .map(|name| crate::codec::ir::IrToolChoice::Tool {
+                    name: Str::decode(name),
+                });
         }
-        _ => None,
+        let tool_choice_type = ty.as_deref().unwrap_or("");
+        crate::codec::drops::writer_drop!(
+            crate::codec::drops::wire(keys::TOOL_CHOICE),
+            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+            [tool_choice_type,],
+            "dropping Responses tool_choice on ir parse: this tool_choice form has no IR \
+             carrier; the backend's default tool choice applies"
+        );
     }
+    None
 }
 
-/// Emit the IR tool-choice union natively: strings for auto/none/required, the flat
-/// `{"type":"function","name":...}` for a targeted tool.
-fn write_responses_tool_choice(tc: &crate::codec::ir::IrToolChoice) -> Value {
+/// Write the IR tool-choice union natively onto `out`: strings for auto/none/required, the flat
+/// `{"name":...,"type":"function"}` for a targeted tool.
+fn write_responses_tool_choice_into(tc: &crate::codec::ir::IrToolChoice, out: &mut Vec<u8>) {
     match tc {
-        crate::codec::ir::IrToolChoice::Auto => json!(keys::AUTO),
-        crate::codec::ir::IrToolChoice::None => json!(keys::NONE_WORD),
-        crate::codec::ir::IrToolChoice::Required => json!(keys::REQUIRED),
+        crate::codec::ir::IrToolChoice::Auto => crate::codec::wire::put_str(out, keys::AUTO),
+        crate::codec::ir::IrToolChoice::None => crate::codec::wire::put_str(out, keys::NONE_WORD),
+        crate::codec::ir::IrToolChoice::Required => {
+            crate::codec::wire::put_str(out, keys::REQUIRED)
+        }
         crate::codec::ir::IrToolChoice::Tool { name } => {
-            json!({(keys::TYPE): keys::FUNCTION, (keys::NAME): name})
+            let mut obj = crate::codec::wire::Obj::open(out);
+            obj.str(keys::NAME, name);
+            obj.str(keys::TYPE, keys::FUNCTION);
+            obj.close();
         }
     }
 }
@@ -893,8 +1075,8 @@ pub struct ResponsesReader;
 #[cfg(test)]
 include!("tests/mod_responses_block_helper.rs");
 
-fn responses_parts_with_origins(
-    arr: &[Value],
+fn responses_parts_with_origins_raw(
+    arr: crate::codec::wire::Raw<'_>,
     site: origin::PartSite,
 ) -> (
     Vec<crate::codec::ir::IrBlock>,
@@ -902,8 +1084,8 @@ fn responses_parts_with_origins(
 ) {
     let mut blocks = Vec::new();
     let mut origins = Vec::new();
-    for value in arr {
-        if let Ok((block, origin)) = responses_block_with_origin(value, site) {
+    for value in arr.elems() {
+        if let Ok((block, origin)) = responses_block_with_origin_raw(value, site) {
             blocks.push(block);
             origins.push(origin);
         }
@@ -911,26 +1093,35 @@ fn responses_parts_with_origins(
     (blocks, origins)
 }
 
+#[cfg(test)]
 fn responses_block_with_origin(
     block_val: &Value,
     site: origin::PartSite,
 ) -> Result<(crate::codec::ir::IrBlock, crate::codec::ir::IrBlockOrigin), IrError> {
+    let bytes = crate::codec::json::to_vec(block_val).map_err(|_| ir_parse_error())?;
+    let raw = crate::codec::wire::document(&bytes).map_err(|_| ir_parse_error())?;
+    responses_block_with_origin_raw(raw, site)
+}
+
+fn responses_block_with_origin_raw(
+    block_val: crate::codec::wire::Raw<'_>,
+    site: origin::PartSite,
+) -> Result<(crate::codec::ir::IrBlock, crate::codec::ir::IrBlockOrigin), IrError> {
+    use crate::codec::wire::{Json, Raw, Str};
     if !block_val.is_object() {
         return Err(ir_parse_error());
     }
-    let obj = block_val;
-
-    let block_type = obj.get(keys::TYPE).and_then(|v| v.as_str()).unwrap_or("");
+    let block_type_cow = block_val.member(keys::TYPE).and_then(Json::text);
+    let block_type = block_type_cow.as_deref().unwrap_or("");
 
     let block = match block_type {
         CONTENT_TYPE_INPUT_TEXT | CONTENT_TYPE_OUTPUT_TEXT => {
-            let text_val = obj.get(keys::TEXT);
-            let text = text_val.and_then(|t| t.as_str()).unwrap_or("").to_string();
-
-            let citations = obj
-                .get(keys::ANNOTATIONS)
-                // The shared annotation reader takes the serde tree (a bridge, #13 F4 deletes it).
-                .map(url_annotations)
+            let [text_val, ann_val] = block_val.pick([keys::TEXT, keys::ANNOTATIONS]);
+            let text = text_val
+                .and_then(Raw::str)
+                .map_or_else(String::new, Str::decode);
+            let citations = ann_val
+                .map(super::url_citation_wire::read_url_annotations)
                 .unwrap_or_default();
             Ok(crate::codec::ir::IrBlock::Text {
                 text,
@@ -939,33 +1130,33 @@ fn responses_block_with_origin(
                 refusal: false,
             })
         }
-        INPUT_IMAGE => responses_input_image_block(block_val).ok_or_else(ir_parse_error),
+        INPUT_IMAGE => responses_input_image_block_raw(block_val).ok_or_else(ir_parse_error),
 
         INPUT_FILE => {
-            let name = obj
-                .get(keys::FILENAME)
-                .and_then(|v| v.as_str())
+            let [filename_val, file_data_val, file_url_val, file_id_val] =
+                block_val.pick([keys::FILENAME, keys::FILE_DATA, FILE_URL, keys::FILE_ID]);
+            let name = filename_val
+                .and_then(Raw::str)
                 .filter(|s| !s.is_empty())
-                .map(String::from);
-            let source = if let Some(data) = obj
-                .get(keys::FILE_DATA)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
+                .map(Str::decode);
+            let source = if let Some(data) =
+                file_data_val.and_then(Json::text).filter(|s| !s.is_empty())
             {
-                crate::codec::ir_encode::openai_file_data(data, name.as_deref())
-            } else if let Some(url) = obj
-                .get(FILE_URL)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                crate::codec::ir::IrImageSource::Url(url.to_string())
+                crate::codec::ir_encode::openai_file_data(&data, name.as_deref())
+            } else if let Some(url) = file_url_val.and_then(Raw::str).filter(|s| !s.is_empty()) {
+                crate::codec::ir::IrImageSource::Url(Str::decode(url))
             } else {
+                let fid = file_id_val
+                    .and_then(Json::text)
+                    .unwrap_or(std::borrow::Cow::Borrowed(""));
                 crate::codec::ir::IrImageSource::Vendor {
                     vendor: VENDOR_NAME,
-                    value: legacy::from_contract(&json!({
-                        (keys::FILE_ID): obj.get(keys::FILE_ID).and_then(|v| v.as_str()).unwrap_or("")
-                    }))
-                    .unwrap_or_default().into(),
+                    value: crate::codec::json::RawJson::written(|out| {
+                        let mut obj = crate::codec::wire::Obj::open(out);
+                        obj.str(keys::FILE_ID, &fid);
+                        obj.close();
+                    })
+                    .into(),
                 }
             };
             let kind = match &source {
@@ -985,27 +1176,26 @@ fn responses_block_with_origin(
         }
 
         keys::REFUSAL => Ok(crate::codec::ir::IrBlock::Text {
-            text: obj
-                .get(keys::REFUSAL)
-                .and_then(|r| r.as_str())
-                .unwrap_or("")
-                .to_string(),
+            text: block_val
+                .member(keys::REFUSAL)
+                .and_then(Raw::str)
+                .map_or_else(String::new, Str::decode),
             cache_control: None,
             citations: Vec::new(),
             refusal: true,
         }),
 
         keys::INPUT_AUDIO => {
-            let audio_obj = obj.get(keys::INPUT_AUDIO).ok_or_else(ir_parse_error)?;
-            let data = audio_obj
-                .get("data")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let format = audio_obj
-                .get(keys::FORMAT)
-                .and_then(|v| v.as_str())
-                .unwrap_or("wav");
+            let audio_obj = block_val
+                .member(keys::INPUT_AUDIO)
+                .ok_or_else(ir_parse_error)?;
+            let [data_val, format_val] = audio_obj.pick(["data", keys::FORMAT]);
+            let data = data_val
+                .and_then(Raw::str)
+                .map_or_else(String::new, Str::decode);
+            let format = format_val
+                .and_then(Json::text)
+                .unwrap_or(std::borrow::Cow::Borrowed("wav"));
             Ok(crate::codec::ir::IrBlock::Media {
                 kind: crate::codec::ir::IrMediaKind::Audio,
                 source: crate::codec::ir::IrImageSource::Base64 {
@@ -1211,30 +1401,30 @@ const STREAM_REROOT: crate::codec::drops::Reroot = crate::codec::drops::Reroot {
     answer_drops: RESPONSE_DROPS,
 };
 
-/// Build an IR `Image` from a Responses `input_image` object. Prefers inline `image_url` (via
-/// `parse_image_url`), else an uploaded-file reference as the typed `FileId` source so the writer
-/// restores `file_id`.
-fn responses_input_image_block(item: &Value) -> Option<crate::codec::ir::IrBlock> {
-    let detail = read_image_detail_tree(item);
-    let image_url = item.get(keys::IMAGE_URL).and_then(|u| u.as_str());
-    if let Some(url) = image_url.filter(|u| !u.is_empty()) {
+/// Build an IR `Image` from a Responses `input_image` object directly from checked wire bytes.
+fn responses_input_image_block_raw(
+    item: crate::codec::wire::Raw<'_>,
+) -> Option<crate::codec::ir::IrBlock> {
+    use crate::codec::wire::Json;
+    let detail = slots::read_image_detail(item);
+    let [url_val, file_id_val] = item.pick([keys::IMAGE_URL, keys::FILE_ID]);
+    if let Some(url) = url_val.and_then(Json::text).filter(|u| !u.is_empty()) {
         return Some(crate::codec::ir::IrBlock::Image {
-            source: super::ir_encode::parse_image_url(url),
+            source: super::ir_encode::parse_image_url(&url),
             cache_control: None,
             detail,
         });
     }
-    if let Some(file_id) = item
-        .get(keys::FILE_ID)
-        .and_then(|f| f.as_str())
-        .filter(|f| !f.is_empty())
-    {
+    if let Some(file_id) = file_id_val.and_then(Json::text).filter(|f| !f.is_empty()) {
         return Some(crate::codec::ir::IrBlock::Image {
             source: crate::codec::ir::IrImageSource::Vendor {
                 vendor: VENDOR_NAME,
-                value: legacy::from_contract(&json!({ (keys::FILE_ID): file_id }))
-                    .unwrap_or_default()
-                    .into(),
+                value: crate::codec::json::RawJson::written(|out| {
+                    let mut obj = crate::codec::wire::Obj::open(out);
+                    obj.str(keys::FILE_ID, &file_id);
+                    obj.close();
+                })
+                .into(),
             },
             cache_control: None,
             detail,
@@ -1245,73 +1435,42 @@ fn responses_input_image_block(item: &Value) -> Option<crate::codec::ir::IrBlock
 
 /// Chain-of-thought text from a Responses `reasoning` item: every `text` in `content[]`
 pub fn read_reasoning_text(item: &serde_json::Value) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow;
-    let mut acc: Option<Cow<'_, str>> = None;
-    for (arr_key, type_key) in [
-        (keys::CONTENT, CONTENT_TYPE_REASONING_TEXT),
-        (SUMMARY, SUMMARY_TEXT),
-    ] {
-        if let Some(arr) = item.get(arr_key).and_then(|c| c.as_array()) {
-            for part in arr {
-                let type_ok = part
-                    .get(keys::TYPE)
-                    .and_then(|t| t.as_str())
-                    .is_none_or(|t| t == type_key);
-                if !type_ok {
-                    continue;
-                }
-                let Some(t) = part.get(keys::TEXT).and_then(|t| t.as_str()) else {
-                    continue;
-                };
-                acc = Some(match acc {
-                    None => Cow::Borrowed(t),
-                    Some(Cow::Borrowed(prev)) => {
-                        let mut owned = String::with_capacity(prev.len() + t.len());
-                        owned.push_str(prev);
-                        owned.push_str(t);
-                        Cow::Owned(owned)
-                    }
-                    Some(Cow::Owned(mut owned)) => {
-                        owned.push_str(t);
-                        Cow::Owned(owned)
-                    }
-                });
-            }
-        }
-    }
-    acc.unwrap_or(Cow::Borrowed(""))
+    read_reasoning_text_json(item)
 }
 
-/// [`read_reasoning_text`] on the plane's tree (a copy while `exchange` still holds the serde tree: #13 F4 keeps one).
-fn reasoning_text(item: &Value) -> std::borrow::Cow<'_, str> {
+/// Generic chain-of-thought text reader over any `wire::Json` (`&Value` or `Raw`).
+fn read_reasoning_text_json<'a, J: crate::codec::wire::Json<'a>>(
+    item: J,
+) -> std::borrow::Cow<'a, str> {
+    use crate::codec::wire::Kind;
     use std::borrow::Cow;
-    let mut acc: Option<Cow<'_, str>> = None;
+    let mut acc: Option<Cow<'a, str>> = None;
     for (arr_key, type_key) in [
         (keys::CONTENT, CONTENT_TYPE_REASONING_TEXT),
         (SUMMARY, SUMMARY_TEXT),
     ] {
-        if let Some(arr) = item.get(arr_key).and_then(|c| c.as_array()) {
-            for part in arr {
+        if let Some(arr) = item.member(arr_key).filter(|c| c.kind() == Kind::Array) {
+            for part in arr.elems() {
                 let type_ok = part
-                    .get(keys::TYPE)
-                    .and_then(|t| t.as_str())
-                    .is_none_or(|t| t == type_key);
+                    .member(keys::TYPE)
+                    .and_then(J::text)
+                    .is_none_or(|t| t.as_ref() == type_key);
                 if !type_ok {
                     continue;
                 }
-                let Some(t) = part.get(keys::TEXT).and_then(|t| t.as_str()) else {
+                let Some(t) = part.member(keys::TEXT).and_then(J::text) else {
                     continue;
                 };
                 acc = Some(match acc {
-                    None => Cow::Borrowed(t),
+                    None => t,
                     Some(Cow::Borrowed(prev)) => {
                         let mut owned = String::with_capacity(prev.len() + t.len());
                         owned.push_str(prev);
-                        owned.push_str(t);
+                        owned.push_str(&t);
                         Cow::Owned(owned)
                     }
                     Some(Cow::Owned(mut owned)) => {
-                        owned.push_str(t);
+                        owned.push_str(&t);
                         Cow::Owned(owned)
                     }
                 });
@@ -1324,13 +1483,6 @@ fn reasoning_text(item: &Value) -> std::borrow::Cow<'_, str> {
 /// The opaque `encrypted_content` blob of a `reasoning` item: a non-empty string, else `None`. The
 /// reader drops an item with no text and no blob.
 pub fn read_reasoning_encrypted_content(item: &serde_json::Value) -> Option<&str> {
-    item.get(ENCRYPTED_CONTENT)
-        .and_then(|s| s.as_str())
-        .filter(|s| !s.is_empty())
-}
-
-/// [`read_reasoning_encrypted_content`] on the plane's tree.
-fn reasoning_encrypted_content(item: &Value) -> Option<&str> {
     item.get(ENCRYPTED_CONTENT)
         .and_then(|s| s.as_str())
         .filter(|s| !s.is_empty())
@@ -1377,43 +1529,41 @@ fn write_responses_incomplete_reason(reason: crate::codec::ir::IrStopReason) -> 
     }
 }
 
-/// Normalize a Responses `text.format` into the IR's canonical `response_format`. Responses uses a
-/// flat json_schema shape, the IR (as the Chat reader stores it) nests it under `json_schema`.
-fn read_text_format(text_val: Option<&Value>) -> Option<crate::codec::ir::IrResponseFormat> {
-    let format = text_val.and_then(|t| t.get(keys::FORMAT))?;
+/// Normalize a Responses `text.format` into the IR's canonical `response_format` directly from
+/// checked wire bytes (`Raw`).
+fn read_text_format_raw(
+    text_val: Option<crate::codec::wire::Raw<'_>>,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> Option<crate::codec::ir::IrResponseFormat> {
+    use crate::codec::wire::Json;
+    let format = text_val.and_then(|t| t.member(keys::FORMAT))?;
     if !format.is_object() {
         return None;
     }
-    match format.get(keys::TYPE).and_then(|t| t.as_str()) {
+    match format.member(keys::TYPE).and_then(Json::text).as_deref() {
         Some(keys::TEXT) => Some(crate::codec::ir::IrResponseFormat::bare(false, None)),
-
-        Some(keys::JSON_SCHEMA) => Some(
-            crate::codec::ir::IrResponseFormat::from_json_schema_members(
-                legacy::from_contract(format).as_ref(),
-            ),
-        ),
-
+        Some(keys::JSON_SCHEMA) => Some(crate::codec::ir::IrResponseFormat::from_json_schema_raw(
+            Some(format),
+            scratch,
+        )),
         Some(_) => Some(crate::codec::ir::IrResponseFormat::bare(true, None)),
         None => None,
     }
 }
 
-/// Project [`crate::codec::ir::IrResponseFormat`] into a `text.format` object (inverse of
-/// [`read_text_format`]); the json_schema form is flat.
-fn write_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Value {
+/// Write [`crate::codec::ir::IrResponseFormat`] as a `text.format` object straight into `out` in
+/// member name order (inverse of [`read_text_format`]); the `json_schema` form is flat.
+fn write_text_format_into(rf: &crate::codec::ir::IrResponseFormat, out: &mut Vec<u8>) {
+    let mut obj = crate::codec::wire::Obj::open(out);
     if !rf.json {
-        return json!({(keys::TYPE): keys::TEXT});
+        obj.str(keys::TYPE, keys::TEXT);
+    } else if let Some(schema) = &rf.schema {
+        rf.write_json_schema_members_into(schema, &mut obj);
+        obj.str(keys::TYPE, keys::JSON_SCHEMA);
+    } else {
+        obj.str(keys::TYPE, "json_object");
     }
-    match &rf.schema {
-        Some(schema) => {
-            // The IR writes the schema members into the shared serde map (a bridge at that boundary).
-            let mut f = serde_json::Map::new();
-            f.insert(keys::TYPE.to_string(), serde_json::json!(keys::JSON_SCHEMA));
-            rf.write_json_schema_members(schema.tree(), &mut f);
-            legacy::to_contract(&serde_json::Value::Object(f)).unwrap_or_default()
-        }
-        None => json!({(keys::TYPE): "json_object"}),
-    }
+    obj.close();
 }
 
 use crate::codec::ir::cache_writes;
@@ -1478,17 +1628,6 @@ const RESPONSES_USAGE_IDENTITY: &str = "openai_responses.usage";
 
 /// A Responses `usage` object (`None` when absent) to IR usage through [`USAGE`]; the served tier
 /// (RSP-17) is a word on `response`, not a count.
-fn read_usage_tree(
-    usage: Option<&Value>,
-    response: Option<&Value>,
-) -> Result<crate::codec::ir::IrUsage, IrError> {
-    // Every reader below takes the serde tree (the shared count readers, `tool_usage`, the carry words): the
-    // whole function is a bridge at that boundary, #13 F4 deletes it.
-    let usage = usage.and_then(legacy::from_contract);
-    let response = response.and_then(legacy::from_contract);
-    read_responses_usage(usage.as_ref(), response.as_ref())
-}
-
 fn read_responses_usage(
     usage: Option<&serde_json::Value>,
     response: Option<&serde_json::Value>,
@@ -1612,10 +1751,10 @@ struct ResponsesStream {
     /// native stream carries them on `output_text.done` and the finalized part, so they are held
     /// until `BlockStop`.
     logprob_accum: std::collections::BTreeMap<usize, LogprobAccum>,
-    /// Finalized `output[]` items by `output_index`, recorded at each `BlockStop` and drained into
-    /// the terminal `response.output` in index order (an empty `output` with nonzero
-    /// `usage.output_tokens` is a shape real OpenAI never emits). Falls back to an empty array.
-    output_items: std::collections::BTreeMap<usize, Value>,
+    /// Finalized `output[]` items (pre-serialized canonical JSON) by wire `output_index`, recorded
+    /// at each `BlockStop` and drained into the terminal `response.output` in index order (an empty
+    /// `output` with nonzero `usage.output_tokens` is a shape real OpenAI never emits).
+    output_items: std::collections::BTreeMap<usize, Vec<u8>>,
     /// Output indices with an open reasoning item, so the matching `BlockStop` emits a reasoning
     /// `output_item.done` and is not mistaken for a text/tool close.
     open_reasoning_indices: std::collections::BTreeSet<usize>,
@@ -1843,7 +1982,7 @@ impl ResponsesWriter {
             let mut members = Map::new();
             for &key in REQUEST_ECHO_MEMBERS {
                 if let Some(value) = body.get(key) {
-                    members.put(key, value.clone());
+                    members.insert(key.to_owned(), value.clone());
                 }
             }
             Value::from(members)
@@ -2046,23 +2185,11 @@ impl ResponsesWriter {
         self.stream().text_accum.remove(&index).unwrap_or_default()
     }
 
-    /// Record a finalized `output[]` item at `index` (as `BlockStop` assembles it) for the terminal
-    /// event's `output` array.
-    fn record_output_item(&self, index: usize, item: &Value) -> Result<(), IrError> {
-        struct Count(usize);
-        impl std::io::Write for Count {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0 = self.0.saturating_add(bytes.len());
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut bytes = Count(0);
-        self.require_accumulation(serde_json::to_writer(&mut bytes, item).is_ok())?;
+    /// Reserve accumulation budget for a finalized `output[]` item of `byte_len` bytes at `index`,
+    /// returning its dense wire `output_index`.
+    fn reserve_output_item(&self, index: usize, byte_len: usize) -> Result<usize, IrError> {
         let mut stream = self.stream();
-        let total = stream.finalized_bytes.saturating_add(bytes.0);
+        let total = stream.finalized_bytes.saturating_add(byte_len);
         self.require_accumulation(
             total <= self.accum_byte_cap()
                 && (stream.output_items.contains_key(&index)
@@ -2070,7 +2197,20 @@ impl ResponsesWriter {
         )?;
         let wire_index = stream.wire_indices.get(&index).copied().unwrap_or(index);
         stream.finalized_bytes = total;
-        stream.output_items.insert(wire_index, item.clone());
+        Ok(wire_index)
+    }
+
+    /// Store a previously reserved finalized `output[]` item at `wire_index`.
+    fn store_output_item(&self, wire_index: usize, item: Vec<u8>) {
+        self.stream().output_items.insert(wire_index, item);
+    }
+
+    #[cfg(test)]
+    fn record_output_item(&self, index: usize, item: &Value) -> Result<(), IrError> {
+        let mut bytes = Vec::new();
+        crate::codec::json::write_into(&mut bytes, item);
+        let wire_index = self.reserve_output_item(index, bytes.len())?;
+        self.store_output_item(wire_index, bytes);
         Ok(())
     }
 
@@ -2120,7 +2260,7 @@ impl ResponsesWriter {
 
     /// Drain the finalized items in `output_index` order (the `BTreeMap` order), as a native stream
     /// assembles them.
-    fn drain_output_items(&self) -> Vec<Value> {
+    fn drain_output_items(&self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.stream().output_items)
             .into_values()
             .collect()
@@ -2227,23 +2367,21 @@ impl ResponsesWriter {
             .filter(|s| !s.is_empty())
     }
 
-    /// Compact only emitted item starts; deltas and closes keep the mapping even after
-    /// their IR block closes.
-    fn compact_output_index(&self, event_type: &str, data: &mut Value) {
-        let Some(index) = data.get(OUTPUT_INDEX).and_then(|v| v.as_u64()) else {
-            return;
-        };
-        let Ok(index) = usize::try_from(index) else {
-            return;
-        };
+    /// Allocate (or return) the dense native `output_index` for an emitted item start.
+    fn alloc_wire_index(&self, index: usize) -> usize {
         let mut stream = self.stream();
-        if event_type == EVT_OUTPUT_ITEM_ADDED {
-            let next = stream.wire_indices.len();
-            stream.wire_indices.entry(index).or_insert(next);
-        }
-        if let Some(wire_index) = stream.wire_indices.get(&index) {
-            data[OUTPUT_INDEX] = json!(wire_index);
-        }
+        let next = stream.wire_indices.len();
+        *stream.wire_indices.entry(index).or_insert(next)
+    }
+
+    /// Look up the dense native `output_index` for a delta or close; falls back to `index` if no
+    /// start was recorded.
+    fn wire_index(&self, index: usize) -> usize {
+        self.stream()
+            .wire_indices
+            .get(&index)
+            .copied()
+            .unwrap_or(index)
     }
 
     /// The stream-stable opaque `item_id` for `(prefix, index)`, minted on first reference and then
@@ -2337,14 +2475,16 @@ fn read_web_search_call(item: &Value) -> crate::codec::ir::IrBlock {
     }
 }
 
-/// A hosted web-search record -> a `web_search_call` output item (`id` synthesized when the record
-/// carries none, its results as the search action's `sources`).
-fn write_web_search_call(
+/// Write a hosted web-search record as a `web_search_call` output item straight into `out` in
+/// member name order (`action`, `id`, `status`, `type`).
+fn write_web_search_call_into(
+    out: &mut Vec<u8>,
     host: &dyn crate::codec::cells::CodecHost,
     call_id: Option<&str>,
     status: Option<&str>,
     results: &[crate::codec::ir::IrSearchResult],
-) -> Result<Value, IrError> {
+) -> Result<(), IrError> {
+    use crate::codec::wire::Obj;
     let status = match status {
         Some(
             status @ (STATUS_COMPLETED | STATUS_FAILED | STATUS_IN_PROGRESS | STATUS_INCOMPLETE
@@ -2354,16 +2494,33 @@ fn write_web_search_call(
         Some(_) => STATUS_FAILED,
         None => STATUS_COMPLETED,
     };
-    let sources: Vec<Value> = results
-        .iter()
-        .map(|r| json!({ (keys::TYPE): keys::URL, (keys::URL): r.url }))
-        .collect();
-    Ok(json!({
-        (keys::TYPE): ITEM_TYPE_WEB_SEARCH_CALL,
-        (keys::ID): match call_id { Some(id) => id.to_string(), None => synthesize_item_id(host, ITEM_ID_PREFIX_WEB_SEARCH)? },
-        (keys::STATUS): status,
-        (ACTION): { (keys::TYPE): SEARCH, (SOURCES): sources },
-    }))
+    let minted;
+    let id = match call_id {
+        Some(id) => id,
+        None => {
+            minted = synthesize_item_id(host, ITEM_ID_PREFIX_WEB_SEARCH)?;
+            minted.as_str()
+        }
+    };
+    let mut obj = Obj::open(out);
+    if let Some(mut action) = obj.obj(ACTION) {
+        if let Some(mut sources) = action.arr(SOURCES) {
+            for r in results {
+                let mut src = sources.obj();
+                src.str(keys::TYPE, keys::URL);
+                src.str(keys::URL, &r.url);
+                src.close();
+            }
+            sources.close();
+        }
+        action.str(keys::TYPE, SEARCH);
+        action.close();
+    }
+    obj.str(keys::ID, id);
+    obj.str(keys::STATUS, status);
+    obj.str(keys::TYPE, ITEM_TYPE_WEB_SEARCH_CALL);
+    obj.close();
+    Ok(())
 }
 
 /// The id prefix of a synthesized web-search item.
@@ -2392,35 +2549,38 @@ fn read_file_annotations(annotations: Option<&Value>) -> Vec<crate::codec::ir::I
                     filename: text(keys::FILENAME),
                     index: a.get(keys::INDEX).and_then(|v| v.as_i64()),
                 }),
-                raw: legacy::from_contract(a).map(crate::codec::ir::IrJson::from_tree),
+                raw: Some(crate::codec::ir::IrJson::from_tree(a.clone())),
                 ..Default::default()
             })
         })
         .collect()
 }
 
-/// The IR file citations of a text block as Responses `file_citation` annotations (a citation that
-/// arrived as a container or path annotation keeps its own kind, from `raw`).
-fn file_annotations(citations: &[crate::codec::ir::IrCitation]) -> Vec<Value> {
-    citations
-        .iter()
-        .filter_map(|c| {
-            let f = c.file.as_ref()?;
-            if let Some(raw) = &c.raw {
-                return legacy::to_contract(raw.tree());
-            }
-            let mut a = Map::new();
-            a.put(keys::TYPE, json!(FILE_CITATION));
-            if let Some(id) = &f.file_id {
-                a.put(keys::FILE_ID, json!(id));
-            }
-            if let Some(name) = &f.filename {
-                a.put(keys::FILENAME, json!(name));
-            }
-            a.put(keys::INDEX, json!(f.index.unwrap_or(0)));
-            Some(Value::from(a))
-        })
-        .collect()
+/// Write IR file citations as Responses `file_citation` annotations straight onto `list` (a
+/// citation that arrived as a container or path annotation keeps its own kind, from `raw`).
+fn write_file_annotations(
+    list: &mut crate::codec::wire::Arr<'_>,
+    citations: &[crate::codec::ir::IrCitation],
+) {
+    for c in citations {
+        let Some(f) = c.file.as_ref() else {
+            continue;
+        };
+        if let Some(raw) = &c.raw {
+            crate::codec::json::write_into(list.item(), raw.tree());
+            continue;
+        }
+        let mut a = list.obj();
+        if let Some(id) = &f.file_id {
+            a.str(keys::FILE_ID, id);
+        }
+        if let Some(name) = &f.filename {
+            a.str(keys::FILENAME, name);
+        }
+        a.i64(keys::INDEX, f.index.unwrap_or(0));
+        a.str(keys::TYPE, FILE_CITATION);
+        a.close();
+    }
 }
 
 const MODERATION: &str = "moderation";
@@ -2437,9 +2597,7 @@ fn read_moderation_of(moderation: Option<&Value>) -> Vec<crate::codec::ir::IrSaf
             crate::codec::ir::IrSafetyVerdict::flagged_categories(
                 moderation
                     .and_then(|m| m.get(side))
-                    .and_then(|r| r.get(MODERATION_CATEGORIES))
-                    .and_then(legacy::from_contract)
-                    .as_ref(),
+                    .and_then(|r| r.get(MODERATION_CATEGORIES)),
             )
         })
         .collect()
@@ -2461,39 +2619,15 @@ mod audit_stream_lifetime_tests;
 #[path = "tests/audit_completion_tests.rs"]
 mod audit_completion_tests;
 
-/// The IR's wire count of a usage class, as the plane's tree (the IR hands it as a serde tree: a bridge at
-/// that boundary, #13 F4 deletes it).
-fn wire_count(usage: &crate::codec::ir::IrUsage, class: &str, whole: u64) -> Value {
-    legacy::to_contract(&usage.wire_count(class, whole)).unwrap_or_default()
-}
-
-/// As [`wire_count`], for a total over several classes.
-fn wire_total(usage: &crate::codec::ir::IrUsage, classes: &[&str], whole: u64) -> Value {
-    legacy::to_contract(&usage.wire_total(classes, whole)).unwrap_or_default()
-}
-
 /// The URL citations of an `annotations` array, read where it lies in the plane's tree.
 fn url_annotations(annotations: &Value) -> Vec<crate::codec::ir::IrCitation> {
     super::url_citation_wire::read_url_annotations(annotations)
 }
 
-/// The URL citations of an IR text block as `url_citation` annotations, as the plane's trees (the shared
-/// writer returns serde trees: a bridge at that boundary, #13 F4 deletes it).
-fn wire_url_annotations(
-    text: &str,
-    at: usize,
-    citations: &[crate::codec::ir::IrCitation],
-) -> Vec<Value> {
-    super::url_citation_wire::url_annotations(text, at, citations)
-        .iter()
-        .filter_map(legacy::to_contract)
-        .collect()
-}
-
 // ---------------------------------------------------------------------------------------------------
 // Adapters between this dialect's tree code and the tree-free `slots.rs` (marked): a tree is written to
-// its bytes and read in place, or a fragment is written and read back as a tree. Bridges at the
-// marked-file boundary (design 2.5); #13 F4, which flips the dialect to bytes, deletes them.
+// its bytes and read in place. Bridges at the marked-file boundary (design 2.5); #13 F4, which flips
+// the dialect to bytes, deletes them.
 // ---------------------------------------------------------------------------------------------------
 
 /// `f` on the document a tree writes as.
@@ -2503,63 +2637,6 @@ fn with_raw<T>(tree: &Value, f: impl FnOnce(crate::codec::wire::Raw<'_>) -> T) -
     Some(f(raw))
 }
 
-fn read_image_detail_tree(item: &Value) -> Option<crate::codec::ir::IrImageDetail> {
-    with_raw(item, slots::read_image_detail).flatten()
-}
-
 fn reasoning_kind_tree(item: &Value) -> Option<crate::codec::ir::IrThinkingKind> {
     with_raw(item, slots::reasoning_kind).flatten()
-}
-
-fn read_allowed_tools_tree(value: &Value) -> Option<(crate::codec::ir::IrToolChoice, Vec<String>)> {
-    with_raw(value, |raw| {
-        let mut names = Vec::new();
-        slots::read_allowed_tools(raw, &mut names).map(|choice| (choice, names))
-    })
-    .flatten()
-}
-
-fn read_hosted_tool_tree(tool: &Value) -> Option<crate::codec::ir::IrHostedTool> {
-    let mut scratch = crate::codec::wire::Scratch::default();
-    with_raw(tool, |raw| slots::read_hosted_tool(raw, &mut scratch)).flatten()
-}
-
-/// Write the `content` / `summary` members of a reasoning item into `item`.
-fn write_reasoning_text_tree(
-    item: &mut Map,
-    text: &str,
-    kind: Option<crate::codec::ir::IrThinkingKind>,
-) {
-    let mut bytes = Vec::new();
-    let mut obj = crate::codec::wire::Obj::open(&mut bytes);
-    slots::write_reasoning_text(text, kind, &mut obj);
-    obj.close();
-    if let Ok(fragment) = crate::codec::json::parse::<Value>(&bytes) {
-        for (member, value) in fragment.as_object().into_iter().flat_map(|o| o.iter()) {
-            item.put(member, value.clone());
-        }
-    }
-}
-
-/// A hosted tool in Responses spelling, or `None` for a kind with no tool here.
-fn write_hosted_tool_tree(tool: &crate::codec::ir::IrHostedTool) -> Option<Value> {
-    let mut bytes = Vec::new();
-    let mut arr = crate::codec::wire::Arr::open(&mut bytes);
-    let wrote = slots::write_hosted_tool(tool, &mut arr);
-    arr.close();
-    if !wrote {
-        return None;
-    }
-    let written = crate::codec::json::parse::<Value>(&bytes).ok()?;
-    written.as_array()?.first().cloned()
-}
-
-/// The `allowed_tools` tool choice.
-fn write_allowed_tools_tree(
-    names: &[String],
-    choice: Option<&crate::codec::ir::IrToolChoice>,
-) -> Value {
-    let mut bytes = Vec::new();
-    slots::write_allowed_tools(names, choice, &mut bytes);
-    crate::codec::json::parse::<Value>(&bytes).unwrap_or_default()
 }

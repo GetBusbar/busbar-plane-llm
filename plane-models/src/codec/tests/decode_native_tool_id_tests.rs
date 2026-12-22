@@ -85,7 +85,13 @@ fn bedrock_tool_ids_preserve_legacy_and_compact_boundaries() {
         }
         remap.remap_id("bedrock", &mut native).unwrap();
         if len <= 26 {
-            assert_eq!(native, format!("tooluse_bb1{}", hex::encode(&source)));
+            assert_eq!(
+                native,
+                format!(
+                    "tooluse_bb1{}",
+                    busbar_plugin_sdk::codec::hex_lower(source.as_bytes())
+                )
+            );
         } else {
             assert_eq!(native, format!("tooluse_bb1.{source}"));
         }
@@ -109,7 +115,10 @@ fn bedrock_tool_ids_preserve_legacy_and_compact_boundaries() {
     }
 
     let old = "call_01234567890123456789012";
-    let historic = format!("tooluse_bb1{}", hex::encode(old));
+    let historic = format!(
+        "tooluse_bb1{}",
+        busbar_plugin_sdk::codec::hex_lower(old.as_bytes())
+    );
     assert!(historic.len() > 64);
     assert_eq!(
         decode_native_tool_id("bedrock", &historic).as_deref(),
@@ -139,7 +148,10 @@ fn bedrock_native_ids_use_identity_unless_the_next_request_would_decode_them() {
 
     // Each source here is itself the wire spelling of a different ID. Every escape
     // removes exactly one layer, including at the final byte of Bedrock's allowance.
-    let historical = format!("tooluse_bb1{}", hex::encode("client-tool-call"));
+    let historical = format!(
+        "tooluse_bb1{}",
+        busbar_plugin_sdk::codec::hex_lower(b"client-tool-call")
+    );
     let compact = format!("tooluse_bb1.{}", "x".repeat(51));
     let binary = remap.native_for("bedrock", &"/".repeat(32));
     for source in [historical, compact, binary] {

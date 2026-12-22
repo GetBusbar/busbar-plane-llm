@@ -309,8 +309,7 @@ impl StreamTranslate {
             &mut self.decode,
             |state| {
                 if let Some(staging) = staging {
-                    // The Bedrock redacted-block staging reads the frame's bridge tree.
-                    if staging.read(frame.event(), frame.tree(), state, open_blocks, &mut events)? {
+                    if staging.read(frame.event(), frame.raw(), state, open_blocks, &mut events)? {
                         return Ok(());
                     }
                     // Not staged: the reader reads the frame afresh.

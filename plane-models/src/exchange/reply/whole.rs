@@ -569,15 +569,15 @@ fn json_inner(
         ),
         TranslatedResponse::Json(translated) => {
             let written = if ctx.operation == OpVerb::CHAT {
-                crate::codec::json::legacy::from_contract(&translated).and_then(|mut tree| {
+                crate::codec::json::to_contract(translated).and_then(|mut tree| {
                     if let Some(dialect) = decl(ctx.ingress).and_then(|d| d.dialect()) {
                         dialect.inject_response_metrics(&mut tree, ctx.elapsed_ms);
                     }
-                    crate::codec::json::legacy::to_vec(&tree).ok()
+                    crate::codec::json::to_vec(&tree).ok()
                 })
             } else {
                 // A leaf operation's answer takes no edit: it is written straight off the contract.
-                crate::codec::json::legacy::contract_to_vec(&translated).ok()
+                crate::codec::json::to_vec(&translated).ok()
             };
             match written {
                 Some(body) if ctx.json_array && ctx.wants_stream => {

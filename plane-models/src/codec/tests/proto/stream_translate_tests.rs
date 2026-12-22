@@ -4204,13 +4204,19 @@ fn test_tool_id_remap_is_a_stable_reversible_bijection() {
         None
     );
 
-    let foreign_shaped = format!("call_{TOOL_ID_REMAP_MARKER}{}", ::hex::encode("x"));
+    let foreign_shaped = format!(
+        "call_{TOOL_ID_REMAP_MARKER}{}",
+        busbar_plugin_sdk::codec::hex_lower(b"x")
+    );
     assert_eq!(
         decode_native_tool_id("anthropic", &foreign_shaped),
         None,
         "a foreign-prefix busbar-shaped id must not be decoded on a non-matching ingress"
     );
-    let bare_shaped = format!("{TOOL_ID_REMAP_MARKER}{}", ::hex::encode("y"));
+    let bare_shaped = format!(
+        "{TOOL_ID_REMAP_MARKER}{}",
+        busbar_plugin_sdk::codec::hex_lower(b"y")
+    );
     assert_eq!(
         decode_native_tool_id("anthropic", &bare_shaped),
         None,

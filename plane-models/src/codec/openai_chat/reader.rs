@@ -199,8 +199,10 @@ impl ProtocolReader for OpenAiReader {
         read_request_doc(doc).map_err(crate::codec::proto_codec::BodyRefused::Ir)
     }
 
-    /// OpenAI's flat stream → IR block-structured events. One chat.completion.chunk
-    /// may carry role + content + finish at once → up to several IR events.
+    /// OpenAI's flat stream -> IR block-structured events. One chat.completion.chunk
+    /// may carry role + content + finish at once -> up to several IR events.
+    /// Reads directly from checked wire bytes (`frame.raw()`) with zero DOM allocation on
+    /// hot per-token chunks; only cold error/usage objects consult the bridge tree.
     fn read_response_frame_events(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -208,73 +210,93 @@ impl ProtocolReader for OpenAiReader {
         state: &mut crate::codec::ir::StreamDecodeState,
         out: &mut Vec<IrStreamEvent>,
     ) {
-        // Stage B: native (the frame's bridge tree).
-        let data = frame.tree();
-
-        if let Some(error) = read_native_stream_error(data) {
-            state.chat_stream_tools.discard();
-            out.push(IrStreamEvent::Error(error));
-            return;
-        }
+        use crate::codec::wire::Json;
+        let data = frame.raw();
         if !data.is_object() {
             return refuse_tool_stream(state, "OpenAI stream frame must be an object", out);
         }
+        let [error_val, usage_val, id_val, created_val, model_val, choices_val, service_tier_val] =
+            data.pick([
+                keys::ERROR_WORD,
+                keys::USAGE,
+                keys::ID,
+                CREATED,
+                keys::MODEL,
+                CHOICES,
+                keys::SERVICE_TIER,
+            ]);
+
+        if error_val.is_some_and(Raw::is_object) {
+            if let Some(error) = read_native_stream_error(frame.tree()) {
+                state.chat_stream_tools.discard();
+                out.push(IrStreamEvent::Error(error));
+                return;
+            }
+        }
         if state.chat_stream_tools.finished {
-            if let Ok(Some(usage)) = read_stream_usage(data) {
-                out.push(usage_delta(None, usage));
+            if usage_val.is_some_and(Raw::is_object) {
+                if let Ok(Some(usage)) = read_stream_usage(frame.tree()) {
+                    out.push(usage_delta(None, usage));
+                }
             }
             return;
         }
 
+        let id_text = id_val.and_then(Json::text);
         state
             .chat_stream_tools
-            .observe_response_id(data.get(keys::ID).and_then(serde_json::Value::as_str));
+            .observe_response_id(id_text.as_deref());
         if !state.started {
             state.started = true;
             out.push(IrStreamEvent::MessageStart {
                 role: crate::codec::ir::IrRole::Assistant,
                 usage: None,
-                id: data
-                    .get(keys::ID)
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                created: data.get(CREATED).and_then(|v| v.as_u64()),
-                model: data
-                    .get(keys::MODEL)
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
+                id: id_text.map(std::borrow::Cow::into_owned),
+                created: created_val.and_then(Raw::as_u64),
+                model: model_val.and_then(Raw::str).map(Str::decode),
             });
         }
 
-        let choices_arr = data.get(CHOICES).and_then(|c| c.as_array());
-
-        if let Some(arr) = choices_arr {
-            if arr.len() > 1 && !state.multi_candidate_warned {
+        let mut choice0 = None;
+        if let Some(arr) = choices_val.filter(|c| c.is_array()) {
+            let mut elems = arr.elems();
+            choice0 = elems.next();
+            let rest = elems.count();
+            if rest > 0 && !state.multi_candidate_warned {
                 state.multi_candidate_warned = true;
                 crate::codec::drops::writer_drop!(
                     crate::codec::drops::wire("choices[]"),
                     &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [choices = arr.len(),],
-                    "openai stream chunk carried multiple choices; only choices[0] survives IR translation — a cross-protocol hop drops the rest (a same-protocol relay preserves all)"
+                    [choices = rest + 1,],
+                    "openai stream chunk carried multiple choices; only choices[0] survives IR translation - a cross-protocol hop drops the rest (a same-protocol relay preserves all)"
                 );
             }
         }
-        let choice0 = choices_arr.and_then(|a| a.first());
-        let delta = choice0.and_then(|c| c.get(keys::DELTA));
+        let [delta, logprobs_val, finish_reason_val] = choice0.map_or([None; 3], |c| {
+            c.pick([keys::DELTA, keys::LOGPROBS, keys::FINISH_REASON])
+        });
+        let [rc_val, r_val, refusal_val, content_val, annotations_val, tool_calls_val, fn_call_val] =
+            delta.map_or([None; 7], |d| {
+                d.pick([
+                    REASONING_CONTENT,
+                    keys::REASONING,
+                    keys::REFUSAL,
+                    keys::CONTENT,
+                    keys::ANNOTATIONS,
+                    keys::TOOL_CALLS,
+                    keys::FUNCTION_CALL,
+                ])
+            });
 
-        let reasoning = delta.and_then(|delta| {
-            [
-                (REASONING_CONTENT, &STREAM_REASONING_CONTENT_SOURCE),
-                (keys::REASONING, &STREAM_REASONING_SOURCE),
-            ]
-            .into_iter()
-            .find_map(|(key, source)| {
-                delta
-                    .get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|text| !text.is_empty())
-                    .map(|text| (text, source))
-            })
+        let reasoning = [
+            (rc_val, &STREAM_REASONING_CONTENT_SOURCE),
+            (r_val, &STREAM_REASONING_SOURCE),
+        ]
+        .into_iter()
+        .find_map(|(val, source)| {
+            val.and_then(Raw::str)
+                .filter(|text| !text.is_empty())
+                .map(|text| (text, source))
         });
         if let Some((reasoning, reasoning_source)) = reasoning {
             if !state.thinking_block_open {
@@ -308,20 +330,15 @@ impl ProtocolReader for OpenAiReader {
             }
             out.push(IrStreamEvent::BlockDelta {
                 index: thinking_index(state),
-                delta: crate::codec::ir::IrDelta::ThinkingDelta(reasoning.to_string()),
+                delta: crate::codec::ir::IrDelta::ThinkingDelta(reasoning.decode()),
             });
         }
 
-        let refusal_delta = delta
-            .and_then(|d| d.get(keys::REFUSAL))
-            .and_then(|c| c.as_str())
-            .filter(|s| !s.is_empty());
+        let refusal_delta = refusal_val.and_then(Raw::str).filter(|s| !s.is_empty());
         if refusal_delta.is_some() {
             state.refusal_seen = true;
         }
-        let content_delta = delta
-            .and_then(|d| d.get(keys::CONTENT))
-            .and_then(|c| c.as_str());
+        let content_delta = content_val.and_then(Raw::str);
 
         let (text_delta, is_refusal) = match (content_delta, refusal_delta) {
             (Some(c), _) if !c.is_empty() => (Some(c), false),
@@ -374,16 +391,14 @@ impl ProtocolReader for OpenAiReader {
             }
             out.push(IrStreamEvent::BlockDelta {
                 index: ti,
-                delta: crate::codec::ir::IrDelta::TextDelta(content.to_string()),
+                delta: crate::codec::ir::IrDelta::TextDelta(content.decode()),
             });
         }
 
         let lp_entries = if state.text_block_closed {
             Vec::new()
         } else {
-            crate::codec::ir::logprob_wire::read_token_logprobs(
-                choice0.and_then(|c| c.get(keys::LOGPROBS)),
-            )
+            crate::codec::ir::logprob_wire::read_token_logprobs(logprobs_val)
         };
         if !lp_entries.is_empty() {
             if !state.text_block_open {
@@ -417,8 +432,7 @@ impl ProtocolReader for OpenAiReader {
             });
         }
 
-        let citations = delta
-            .and_then(|d| d.get(keys::ANNOTATIONS))
+        let citations = annotations_val
             .map(super::super::url_citation_wire::read_url_annotations)
             .unwrap_or_default();
         if !citations.is_empty() {
@@ -465,24 +479,18 @@ impl ProtocolReader for OpenAiReader {
             }
         }
 
-        if let Some(tool_calls) = delta
-            .and_then(|d| d.get(keys::TOOL_CALLS))
-            .filter(|v| !v.is_null())
-        {
-            let Some(tool_calls) = tool_calls.as_array() else {
+        if let Some(tool_calls) = tool_calls_val.filter(|v| !v.is_null()) {
+            if !tool_calls.is_array() {
                 return refuse_tool_stream(state, "OpenAI stream tool_calls must be an array", out);
-            };
-            if !tool_calls.is_empty() {
+            }
+            if tool_calls.elems().next().is_some() {
                 close_thinking_block(state, out);
                 close_text_block(state, out);
                 if let Err(detail) = read_modern_tools(state, tool_calls, out) {
                     return refuse_tool_stream(state, detail, out);
                 }
             }
-        } else if let Some(legacy) = delta
-            .and_then(|d| d.get(keys::FUNCTION_CALL))
-            .filter(|function| function.is_object())
-        {
+        } else if let Some(legacy) = fn_call_val.filter(|function| function.is_object()) {
             close_thinking_block(state, out);
             close_text_block(state, out);
             if let Err(error) = read_legacy_tool(state, legacy, out) {
@@ -490,24 +498,25 @@ impl ProtocolReader for OpenAiReader {
             }
         }
 
-        let chunk_usage = match read_stream_usage(data) {
-            Ok(usage) => usage,
-            Err(refusal) => {
-                // The refusal alone: the frame's events read before it are discarded.
-                out.clear();
-                out.push(IrStreamEvent::Error(refusal));
-                return;
+        let chunk_usage = if usage_val.is_some_and(Raw::is_object) {
+            match read_stream_usage(frame.tree()) {
+                Ok(usage) => usage,
+                Err(refusal) => {
+                    // The refusal alone: the frame's events read before it are discarded.
+                    out.clear();
+                    out.push(IrStreamEvent::Error(refusal));
+                    return;
+                }
             }
+        } else {
+            None
         };
-        if let Some(reason) = choice0
-            .and_then(|choice| choice.get(keys::FINISH_REASON))
-            .and_then(serde_json::Value::as_str)
-        {
-            let reason = match read_openai_stop_reason(reason) {
+        if let Some(reason) = finish_reason_val.and_then(Json::text) {
+            let reason = match read_openai_stop_reason(&reason) {
                 IrStopReason::EndTurn if state.refusal_seen => IrStopReason::Refusal,
                 other => other,
             };
-            let usage = chunk_usage.unwrap_or_else(|| empty_stream_usage(data));
+            let usage = chunk_usage.unwrap_or_else(|| empty_stream_usage_raw(service_tier_val));
             if let Err(detail) = finish_chat_stream(state, reason, usage, out) {
                 refuse_tool_stream(state, detail, out);
             }
@@ -798,7 +807,7 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
             }
         } else if content_val.is_array() {
             for block_val in content_val.elems() {
-                let Some(block) = read_openai_part(&legacy::tree(block_val))? else {
+                let Some(block) = read_openai_part(block_val)? else {
                     continue;
                 };
 
@@ -905,10 +914,18 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
         stop_reason = Some(crate::codec::ir::IrStopReason::Refusal);
     }
 
-    let usage = read_openai_usage(
-        usage_val.map(legacy::tree).as_ref(),
-        tier_val.map(legacy::tree).as_ref(),
-    )?;
+    let usage = {
+        let u = read_openai_usage(usage_val, tier_val)?;
+        if u.detail.refused_counts.is_empty() {
+            u
+        } else {
+            // Cold refusal path: re-read through legacy::tree so refused-count spellings match.
+            read_openai_usage(
+                usage_val.map(legacy::tree).as_ref(),
+                tier_val.map(legacy::tree).as_ref(),
+            )?
+        }
+    };
 
     let model = model_val.and_then(Raw::str).map(Str::decode);
     let id = id_val.and_then(Raw::str).map(Str::decode);
@@ -932,8 +949,8 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
 
         request_echo: None,
         stop_detail: None,
-        safety: super::read_moderation(moderation_val.map(legacy::tree).as_ref()),
-        audio: super::read_message_audio(audio_val.map(legacy::tree).as_ref()),
+        safety: super::read_moderation(moderation_val),
+        audio: super::read_message_audio(audio_val),
     })
 }
 
@@ -953,6 +970,19 @@ fn read_stream_usage(data: &serde_json::Value) -> Result<Option<IrUsage>, IrErro
         .filter(|usage| usage.is_object())
         .map(|usage| read_openai_usage(Some(usage), data.get(keys::SERVICE_TIER)))
         .transpose()
+}
+
+fn empty_stream_usage_raw(service_tier: Option<Raw<'_>>) -> IrUsage {
+    IrUsage {
+        detail: crate::codec::ir::IrUsageDetail {
+            service_tier: crate::codec::carry::read_word(
+                super::map::WORDS_SERVED_TIER,
+                service_tier,
+            ),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 fn empty_stream_usage(data: &serde_json::Value) -> IrUsage {
@@ -1013,11 +1043,11 @@ fn refuse_tool_stream(
 
 fn read_modern_tools(
     state: &mut StreamDecodeState,
-    tools: &[serde_json::Value],
+    tools: Raw<'_>,
     out: &mut Vec<IrStreamEvent>,
 ) -> Result<(), &'static str> {
     let legacy = state.open_tools.contains(&LEGACY_FUNCTION_CALL_KEY);
-    for tool in tools {
+    for tool in tools.elems() {
         let fragment = Fragment::read(tool)?;
         state.chat_stream_tools.observe(&fragment, legacy)?;
         let mut arguments = fragment.arguments;
@@ -1025,14 +1055,14 @@ fn read_modern_tools(
             open_modern_tool(state, key, out)?;
             if key == fragment.index {
                 if let Some(args) = arguments.take() {
-                    state.chat_stream_tools.push_arguments(key, args, out)?;
+                    state.chat_stream_tools.push_arguments(key, &args, out)?;
                 }
             }
         }
         if let Some(args) = arguments {
             state
                 .chat_stream_tools
-                .push_arguments(fragment.index, args, out)?;
+                .push_arguments(fragment.index, &args, out)?;
         }
     }
     Ok(())
@@ -1055,13 +1085,15 @@ fn open_modern_tool(
 
 fn read_legacy_tool(
     state: &mut StreamDecodeState,
-    function: &serde_json::Value,
+    function: Raw<'_>,
     out: &mut Vec<IrStreamEvent>,
 ) -> Result<(), &'static str> {
+    use crate::codec::wire::Json;
+    let [name_val, args_val] = function.pick([keys::NAME, keys::ARGUMENTS]);
     if state.chat_stream_tools.len() < MAX_OPEN_TOOLS
         && !state.open_tools.contains(&LEGACY_FUNCTION_CALL_KEY)
     {
-        if let Some(name) = function.get(keys::NAME).and_then(serde_json::Value::as_str) {
+        if let Some(name) = name_val.and_then(Json::text) {
             let index = state.claim_ir_index().map_err(|_| STREAM_BLOCK_LIMIT)?;
             state.open_tools.insert(LEGACY_FUNCTION_CALL_KEY);
             state.tool_ir_index.insert(LEGACY_FUNCTION_CALL_KEY, index);
@@ -1071,21 +1103,18 @@ fn read_legacy_tool(
             out.push(IrStreamEvent::BlockStart {
                 index,
                 block: crate::codec::ir::IrBlockMeta::ToolUse {
-                    id: synth_response_tool_call_id(0, name),
-                    name: String::from(name),
+                    id: synth_response_tool_call_id(0, &name),
+                    name: name.into_owned(),
                 },
                 refusal: false,
             });
         }
     }
     if let Some(&index) = state.tool_ir_index.get(&LEGACY_FUNCTION_CALL_KEY) {
-        if let Some(arguments) = function
-            .get(keys::ARGUMENTS)
-            .and_then(serde_json::Value::as_str)
-        {
+        if let Some(arguments) = args_val.and_then(Raw::str) {
             out.push(IrStreamEvent::BlockDelta {
                 index,
-                delta: crate::codec::ir::IrDelta::InputJsonDelta(String::from(arguments)),
+                delta: crate::codec::ir::IrDelta::InputJsonDelta(arguments.decode()),
             });
         }
     }
@@ -1207,27 +1236,34 @@ fn unmodeled_tool_call<'a, J: crate::codec::wire::Json<'a>>(tc_val: J) -> bool {
 #[path = "tests/reader_native_origin_tests.rs"]
 mod native_origin_tests;
 
-/// The caller's request document read where it lies (design `DESIGN-plane-llm.md` 1.3, W0): the
-/// messages are walked as spans of `doc`, so a call's `arguments` are captured once with the numbers
-/// and strings the caller wrote. The members the shared (serde) carry and tool readers still take are
-/// handed to them as a tree (`legacy::tree`, a bridge #13 F4 deletes).
+/// The caller's request document read where it lies (design `DESIGN-plane-llm.md` 1.3, W0):
+/// top-level fields, `messages`, and `tools` are walked directly as spans of `doc` with zero DOM
+/// allocation on the common path.
 fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
     use crate::codec::json::legacy;
-    use crate::codec::wire::Json as _;
+    use crate::codec::wire::Json;
     if !doc.is_object() {
         return Err(ir_parse_error());
     }
     // One scratch for the exchange's captures and member walks, released when the read ends.
     let mut scratch = crate::codec::wire::Scratch::default();
-    // Every top-level member but `messages` (read in place below), for the shared readers.
-    let mut top = serde_json::Map::new();
-    doc.each_member(&mut scratch, |key, value, _| {
-        if !key.is(keys::MESSAGES) {
-            top.insert(key.decode(), legacy::tree(value));
-        }
-        true
-    });
-    let obj = &top;
+    let [max_tokens_val, max_completion_tokens_val, response_format_val, stream_val, messages_val, tools_val, functions_val, tool_choice_val, function_call_val, user_val, parallel_tool_calls_val, reasoning_effort_val, logprobs_val, top_logprobs_val] =
+        doc.pick([
+            keys::MAX_TOKENS,
+            MAX_COMPLETION_TOKENS,
+            keys::RESPONSE_FORMAT,
+            keys::STREAM,
+            keys::MESSAGES,
+            keys::TOOLS,
+            FUNCTIONS,
+            keys::TOOL_CHOICE,
+            keys::FUNCTION_CALL,
+            keys::USER,
+            keys::PARALLEL_TOOL_CALLS,
+            REASONING_EFFORT,
+            keys::LOGPROBS,
+            keys::TOP_LOGPROBS,
+        ]);
 
     let mut extra = crate::codec::ir::IrMembers::default();
     let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
@@ -1239,20 +1275,16 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
 
     let mut system_folds: Vec<crate::codec::ir::IrSystemFold> = Vec::new();
 
-    let selected_cap = output_cap(obj);
+    let selected_cap = output_cap_raw(max_tokens_val, max_completion_tokens_val);
     let max_tokens = selected_cap
         .and_then(|(_, cap)| u32::try_from(cap).ok())
         .filter(|&cap| cap > 0);
     let max_completion_tokens_was_source =
         selected_cap.is_some_and(|(key, _)| key == MAX_COMPLETION_TOKENS);
 
-    let response_format = obj
-        .get(keys::RESPONSE_FORMAT)
-        .and_then(read_openai_response_format);
-    let stream = obj
-        .get(keys::STREAM)
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let response_format =
+        response_format_val.and_then(|v| read_openai_response_format_raw(v, &mut scratch));
+    let stream = stream_val.and_then(Raw::as_bool).unwrap_or(false);
 
     let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
 
@@ -1261,7 +1293,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
     let mut message_extras = serde_json::Map::new();
 
     let mut legacy_calls: Vec<(std::borrow::Cow<'_, str>, String, bool)> = Vec::new();
-    if let Some(messages_val) = doc.member(keys::MESSAGES) {
+    if let Some(messages_val) = messages_val {
         if !messages_val.is_array() {
             return Err(ir_parse_error());
         }
@@ -1302,7 +1334,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                             .push(IrBlockOrigin::at(&REQUEST_CONTENT_SOURCE));
                     } else if content.is_array() {
                         for block_val in content.elems() {
-                            if let Some(block) = read_openai_part(&legacy::tree(block_val))? {
+                            if let Some(block) = read_openai_part(block_val)? {
                                 system_blocks.push(block);
                                 block_origins
                                     .system
@@ -1342,7 +1374,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                             msg_origins.push(IrBlockOrigin::at(&REQUEST_CONTENT_SOURCE));
                         } else if cv.is_array() {
                             for block_val in cv.elems() {
-                                if let Some(block) = read_openai_part(&legacy::tree(block_val))? {
+                                if let Some(block) = read_openai_part(block_val)? {
                                     msg_content.push(block);
                                     msg_origins.push(IrBlockOrigin::at(&REQUEST_PART_SOURCE));
                                 }
@@ -1465,7 +1497,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                             let mut acc = String::new();
                             for part in parts.elems() {
                                 if let Ok(Some(crate::codec::ir::IrBlock::Text { text, .. })) =
-                                    read_openai_part(&legacy::tree(part))
+                                    read_openai_part(part)
                                 {
                                     acc.push_str(&text);
                                 }
@@ -1553,50 +1585,24 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
 
     let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
     let mut custom_tools: Vec<crate::codec::ir::IrHostedTool> = Vec::new();
-    if let Some(tools_val) = obj.get(keys::TOOLS) {
-        let tools_arr = tools_val.as_array().ok_or_else(ir_parse_error)?;
-        // The same tools as spans of the caller's document: a schema keeps the caller's numbers.
-        let spans: Vec<Raw<'_>> = doc
-            .member(keys::TOOLS)
-            .map(|tools| tools.elems().collect())
-            .unwrap_or_default();
-        for (index, tool_val) in tools_arr.iter().enumerate() {
-            if let Some(custom) = spans
-                .get(index)
-                .and_then(|span| super::slots::read_custom_tool(*span))
-            {
+    if let Some(tools_val) = tools_val {
+        if !tools_val.is_array() {
+            return Err(ir_parse_error());
+        }
+        for span in tools_val.elems() {
+            if let Some(custom) = super::slots::read_custom_tool(span) {
                 custom_tools.push(custom);
                 continue;
             }
-            let mut tool = read_openai_tool(tool_val)?;
-            if tool.hosted.is_none() {
-                let source = spans.get(index).copied().map(|span| {
-                    span.member(keys::FUNCTION)
-                        .filter(|function| function.is_object())
-                        .unwrap_or(span)
-                });
-                if let Some(schema) = source
-                    .and_then(|src| {
-                        src.member(keys::PARAMETERS)
-                            .or_else(|| src.member("input_schema"))
-                    })
-                    .and_then(|schema| crate::codec::json::RawJson::capture(schema, &mut scratch))
-                {
-                    tool.input_schema = schema;
-                }
-            }
-            tools.push(tool);
+            tools.push(read_openai_tool_raw(span, &mut scratch)?);
         }
-    } else if let Some(functions) = obj.get(FUNCTIONS).and_then(|f| f.as_array()) {
-        for f in functions {
-            tools.push(read_openai_tool(&serde_json::json!({
-                (keys::TYPE): TOOL_TYPE_FUNCTION,
-                (keys::FUNCTION): f,
-            }))?);
+    } else if let Some(functions) = functions_val.filter(|f| f.is_array()) {
+        for f in functions.elems() {
+            tools.push(read_openai_function_raw(f, &mut scratch));
         }
     }
 
-    crate::codec::carry::keep_unmodelled(super::map::REQUEST, obj, &mut extra);
+    crate::codec::carry::keep_unmodelled_doc(super::map::REQUEST, doc, &mut scratch, &mut extra);
 
     if max_completion_tokens_was_source && max_tokens.is_some() {
         extra.insert(
@@ -1619,34 +1625,31 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
         );
     }
 
-    let tool_choice = read_openai_tool_choice(obj.get(keys::TOOL_CHOICE)).or_else(|| {
-        match obj.get(keys::FUNCTION_CALL)? {
-            serde_json::Value::String(s) if s == keys::AUTO => {
-                Some(crate::codec::ir::IrToolChoice::Auto)
-            }
-            serde_json::Value::String(s) if s == keys::NONE_WORD => {
-                Some(crate::codec::ir::IrToolChoice::None)
-            }
-            serde_json::Value::Object(o) => {
-                o.get(keys::NAME).and_then(|n| n.as_str()).map(|name| {
-                    crate::codec::ir::IrToolChoice::Tool {
-                        name: name.to_string(),
-                    }
-                })
-            }
-            _ => None,
+    let tool_choice = read_openai_tool_choice_raw(tool_choice_val).or_else(|| {
+        let fc = function_call_val?;
+        if let Some(s) = fc.text() {
+            return match s.as_ref() {
+                keys::AUTO => Some(crate::codec::ir::IrToolChoice::Auto),
+                keys::NONE_WORD => Some(crate::codec::ir::IrToolChoice::None),
+                _ => None,
+            };
         }
+        if fc.is_object() {
+            return fc.member(keys::NAME).and_then(Raw::str).map(|name| {
+                crate::codec::ir::IrToolChoice::Tool {
+                    name: name.decode(),
+                }
+            });
+        }
+        None
     });
 
-    let user = obj
-        .get(keys::USER)
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let parallel_tool_calls = obj.get(keys::PARALLEL_TOOL_CALLS).and_then(|v| v.as_bool());
+    let user = user_val.and_then(Raw::str).map(Str::decode);
+    let parallel_tool_calls = parallel_tool_calls_val.and_then(Raw::as_bool);
 
-    let reasoning_effort_raw = obj.get(REASONING_EFFORT).and_then(|v| v.as_str());
+    let reasoning_effort_raw = reasoning_effort_val.and_then(Json::text);
 
-    let reasoning = reasoning_effort_raw.and_then(|raw| match raw {
+    let reasoning = reasoning_effort_raw.as_deref().and_then(|raw| match raw {
         keys::NONE_WORD => Some(crate::codec::ir::IrReasoningAsk::Off),
         "xhigh" => Some(crate::codec::ir::IrReasoningAsk::Effort(
             crate::codec::ir::IrReasoningEffort::XHigh,
@@ -1655,7 +1658,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
             .map(crate::codec::ir::IrReasoningAsk::Effort),
     });
 
-    if let Some(raw) = reasoning_effort_raw {
+    if let Some(raw) = reasoning_effort_raw.as_deref() {
         if crate::codec::ir::IrReasoningEffort::parse(raw).is_none() {
             if reasoning.is_none() {
                 crate::codec::drops::writer_drop!(
@@ -1674,10 +1677,9 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
         }
     }
 
-    let logprobs = obj.get(keys::LOGPROBS).and_then(|v| v.as_bool());
-    let top_logprobs = obj
-        .get(keys::TOP_LOGPROBS)
-        .and_then(|v| v.as_u64())
+    let logprobs = logprobs_val.and_then(Raw::as_bool);
+    let top_logprobs = top_logprobs_val
+        .and_then(Raw::as_u64)
         .and_then(|v| u32::try_from(v).ok());
 
     let mut ir = crate::codec::ir::IrRequest {
@@ -1707,12 +1709,11 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
         ..Default::default()
     };
 
-    crate::codec::carry::read_fields(super::map::REQUEST, obj, &mut ir);
-    let tool_choice_member = doc.member(keys::TOOL_CHOICE);
-    if super::slots::read_tool_choice_slots(tool_choice_member, &mut ir, &mut scratch) {
+    crate::codec::carry::read_fields_doc(super::map::REQUEST, doc, &mut ir);
+    if super::slots::read_tool_choice_slots(tool_choice_val, &mut ir, &mut scratch) {
         // The IR's slots do not reproduce the caller's `tool_choice`: a same-dialect hop carries
         // it verbatim in `extra`.
-        if let Some(raw) = tool_choice_member {
+        if let Some(raw) = tool_choice_val {
             ir.extra.insert(
                 keys::TOOL_CHOICE.to_string(),
                 crate::codec::json::legacy::tree(raw),

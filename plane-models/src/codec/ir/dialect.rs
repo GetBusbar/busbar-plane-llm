@@ -6,11 +6,7 @@
 //! translator and readers, the base62 id alphabet, the message-name sentinel, the top-level `usage`
 //! stripper of the same-protocol verbatim writer, and the dropped provider-metadata report.
 
-use crate::codec::framework::ERR_TYPE_SERVER_ERROR;
-use crate::codec::protocol::{
-    ERR_TYPE_API_ERROR, ERR_TYPE_AUTHENTICATION, ERR_TYPE_INSUFFICIENT_QUOTA,
-    ERR_TYPE_INVALID_REQUEST, ERR_TYPE_NOT_FOUND, ERR_TYPE_PERMISSION, ERR_TYPE_RATE_LIMIT,
-};
+use crate::codec::protocol::{ERR_TYPE_AUTHENTICATION, ERR_TYPE_INSUFFICIENT_QUOTA};
 
 /// Machine-readable `code` in a bad-key 401 OpenAI-family envelope, used by [`bearer_error_code`] to
 /// mirror the native `authentication_error` to `invalid_api_key` pairing SDKs surface as `error.code`.
@@ -129,26 +125,22 @@ pub fn context_length_prose_scan(text: &str) -> bool {
         || (text.contains("exceeds") && (text.contains("context") || text.contains("token limit")))
 }
 
-/// Map an OpenAI-family error `type` to its canonical `code`, shared by the Chat and `/v1/responses`
-pub fn bearer_error_code(error_type: &str) -> serde_json::Value {
-    // TODO(cold): an error body names its canonical OpenAI code.
+/// Map an OpenAI-family error `type` to its canonical `code` string, or `None` when the wire
+/// `code` is `null`.
+pub fn bearer_error_code_str(error_type: &str) -> Option<&'static str> {
     match error_type {
-        ERR_TYPE_AUTHENTICATION => serde_json::Value::String(CODE_INVALID_API_KEY.to_string()),
-
-        ERR_TYPE_INSUFFICIENT_QUOTA => {
-            serde_json::Value::String(ERR_TYPE_INSUFFICIENT_QUOTA.to_string())
-        }
-        ERR_TYPE_INVALID_REQUEST
-        | ERR_TYPE_PERMISSION
-        | ERR_TYPE_NOT_FOUND
-        | ERR_TYPE_RATE_LIMIT
-        | ERR_TYPE_SERVER_ERROR
-        | ERR_TYPE_API_ERROR => serde_json::Value::Null,
-        other => {
-            let _ = other;
-            serde_json::Value::Null
-        }
+        ERR_TYPE_AUTHENTICATION => Some(CODE_INVALID_API_KEY),
+        ERR_TYPE_INSUFFICIENT_QUOTA => Some(ERR_TYPE_INSUFFICIENT_QUOTA),
+        _ => None,
     }
+}
+
+/// Map an OpenAI-family error `type` to its canonical `code`, shared by the Chat and `/v1/responses`
+#[cfg(test)]
+pub fn bearer_error_code(error_type: &str) -> serde_json::Value {
+    bearer_error_code_str(error_type).map_or(serde_json::Value::Null, |s| {
+        serde_json::Value::String(s.to_string())
+    })
 }
 
 /// The OpenAI-style SSE terminator sentinel (`data: [DONE]`). The bare token is matched by the
@@ -262,30 +254,6 @@ pub fn write_tool_arguments(
     } else {
         obj.embedded(key, canon);
     }
-}
-
-/// An OpenAI-shaped `function` member (`{"arguments":..,"name":..}`) of a tool call, written on the
-/// wire ([`write_tool_arguments`]).
-fn function_call_text(name: &str, input: &crate::codec::json::RawJson) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let mut obj = crate::codec::wire::Obj::open(&mut bytes);
-    write_tool_arguments(&mut obj, crate::codec::keys::ARGUMENTS, input);
-    obj.str(crate::codec::keys::NAME, name);
-    obj.close();
-    bytes
-}
-
-/// [`function_call_text`] read back as the plane's tree, for the writers that build one (Cohere).
-/// At F4 those writers open the member in their own `Obj` and this goes.
-pub fn function_call_value(
-    name: &str,
-    input: &crate::codec::json::RawJson,
-) -> crate::codec::json::Value {
-    crate::codec::json::parse::<crate::codec::json::Value>(&function_call_text(name, input))
-        .unwrap_or_else(|_| {
-            // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
-            busbar_plugin_sdk::json::json!({})
-        })
 }
 
 /// The `(start, end)` of every line of `bytes`, as [`sse_line_spans`] lists them (a line ends at

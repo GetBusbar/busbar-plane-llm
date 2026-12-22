@@ -32,7 +32,7 @@ fn anthropic_to_cohere_document_media_warns_not_silent() {
 
     let (cap, cap_subscriber) = warnings();
     let subscriber = cap_subscriber.clone();
-    let out = tracing::dispatcher::with_default(&subscriber, || {
+    let out = crate::codec_diagnostics::with_default(&subscriber, || {
         let w = CohereWriter;
         w.write_request(crate::codec::test_host::HOST, &ir)
     });

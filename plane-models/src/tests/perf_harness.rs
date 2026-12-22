@@ -1,17 +1,17 @@
-//! The plane's per-request cost, measured: allocations, bytes allocated and wall time per served
-//! exchange on the hot paths (arrive, attempt build, whole answer, streamed relay and streamed
-//! translation). Each scenario prints one line; `BUSBAR_PERF_ITERS` raises the iteration count for a
-//! timing run (`cargo test --release --lib perf_harness -- --nocapture`) and `BUSBAR_PERF_ONLY`
-//! keeps the scenarios whose name holds it (a profile of one path); the default keeps the ordinary
-//! test run cheap. Allocations are counted by the test-support `Watch` ([`super::measured`]). Every
-//! scenario also asserts the answer it measures is a success.
+//! The plane's per-request cost, measured: DOM build counts and wall time per served exchange on
+//! the hot paths (arrive, attempt build, whole answer, streamed relay and streamed translation).
+//! Each scenario prints one line; `BUSBAR_PERF_ITERS` raises the iteration count for a timing run
+//! (`cargo test --release --lib perf_harness -- --nocapture`) and `BUSBAR_PERF_ONLY` keeps the
+//! scenarios whose name holds it (a profile of one path); the default keeps the ordinary test run
+//! cheap. Every scenario also asserts the answer it measures is a success.
 
 use crate::codec::cells::CodecHost;
 use crate::common::tree::{self, json};
+use crate::exchange::arrive::{arrive, dom_count};
 use crate::exchange::attempt::{build, stream_intent};
+use crate::exchange::handler_of;
 use crate::exchange::reply::{At, Reply, ReplyCtx};
 use crate::exchange::shaping::Shaping;
-use crate::exchange::{arrive::arrive, handler_of};
 use std::time::Instant;
 
 struct PerfHost;
@@ -55,7 +55,7 @@ fn iters() -> usize {
         .unwrap_or(3)
 }
 
-/// Run `f` `iters` times after a warm-up; print allocations, bytes and p50/p99 nanoseconds per run.
+/// Run `f` `iters` times after a warm-up; print DOM builds and p50/p99 nanoseconds per run.
 fn measure(name: &str, mut f: impl FnMut()) {
     if std::env::var("BUSBAR_PERF_ONLY").is_ok_and(|only| !name.contains(&only)) {
         return;
@@ -63,22 +63,20 @@ fn measure(name: &str, mut f: impl FnMut()) {
     f();
     let n = iters();
     let mut times = Vec::with_capacity(n);
-    let mut min_allocs = u64::MAX;
-    let mut min_bytes = usize::MAX;
+    let mut min_doms = usize::MAX;
     for _ in 0..n {
+        dom_count::reset();
         let t0 = Instant::now();
-        let freed = super::measured(&mut f);
+        f();
         let dt = t0.elapsed().as_nanos();
-        let a = u64::try_from(freed.allocs).unwrap_or(u64::MAX);
-        let b = freed.alloc_bytes;
+        let doms = dom_count::builds();
         times.push(dt);
-        min_allocs = min_allocs.min(a);
-        min_bytes = min_bytes.min(b);
+        min_doms = min_doms.min(doms);
     }
     times.sort();
     let p = |q: f64| times[((times.len() as f64 - 1.0) * q) as usize];
     println!(
-        "perf {name}: allocs={min_allocs} bytes={min_bytes} p50_ns={} p99_ns={} iters={n}",
+        "perf {name}: dom_builds={min_doms} p50_ns={} p99_ns={} iters={n}",
         p(0.5),
         p(0.99)
     );

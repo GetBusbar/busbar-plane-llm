@@ -1050,11 +1050,47 @@ impl Carried {
 
     /// `value`, under `key`, is the default the dialect declares the far end echoes for it. A number
     /// is the default whatever its spelling (`1` and `1.0` are one value).
-    fn echoes_default(&self, key: &str, value: &Value) -> bool {
+    fn echoes_default_dyn(&self, key: &str, value: &dyn crate::codec::wire::DynJson<'_>) -> bool {
+        use crate::codec::wire::Kind;
         self.defaults.iter().any(|(k, default)| {
-            *k == key
-                && serde_json::from_str::<Value>(default)
-                    .is_ok_and(|d| d == *value || (d.is_number() && d.as_f64() == value.as_f64()))
+            if *k != key {
+                return false;
+            }
+            match *default {
+                "[]" => {
+                    let mut empty = value.kind() == Kind::Array;
+                    if empty {
+                        value.for_each_elem_while(&mut |_| {
+                            empty = false;
+                            false
+                        });
+                    }
+                    empty
+                }
+                "{}" => {
+                    let mut empty = value.kind() == Kind::Object;
+                    if empty {
+                        value.for_each_member(&mut |_, _| empty = false);
+                    }
+                    empty
+                }
+                "true" => value.as_bool() == Some(true),
+                "false" => value.as_bool() == Some(false),
+                "null" => value.kind() == Kind::Null,
+                other => {
+                    if let Some(inner) = other
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .filter(|s| !s.contains('\\'))
+                    {
+                        value.text_is(inner)
+                    } else if let Ok(n) = other.parse::<f64>() {
+                        value.kind() == Kind::Number && value.as_f64() == Some(n)
+                    } else {
+                        false
+                    }
+                }
+            }
         })
     }
 
@@ -1094,12 +1130,19 @@ impl Carried {
     /// The notation-A path of every member of `body` (read at `root`, `""` for the document's
     /// root) that this dialect does not carry, the shallowest only, each once, in the order met.
     pub fn unmapped(&self, root: &str, body: &Value) -> Vec<String> {
-        self.unmapped_in(root, body, &mut String::new())
+        self.unmapped_in_dyn(root, &body, None, &mut String::new())
     }
 
     /// [`Self::unmapped`] over `path`, a buffer the caller keeps between walks (a stream's
     /// decode state), so a walk per frame names its members without allocating a path.
-    fn unmapped_in(&self, root: &str, body: &Value, path: &mut String) -> Vec<String> {
+    #[inline(never)]
+    fn unmapped_in_dyn(
+        &self,
+        root: &str,
+        body: &dyn crate::codec::wire::DynJson<'_>,
+        root_type: Option<&str>,
+        path: &mut String,
+    ) -> Vec<String> {
         let mut out = Paths::default();
         if root.len() > MAX_DROP_PATH_BYTES {
             out.omit();
@@ -1115,37 +1158,57 @@ impl Carried {
         }
         path.clear();
         path.push_str(root);
-        self.walk(body, path, &mut out);
+        self.walk_dyn(body, root_type, path, &mut out);
         out.ordered
     }
 
     /// Walk `v`, the member at `path`; `path` is one buffer the walk extends by each step and
     /// cuts back after it, so naming a member costs no allocation of its own.
-    fn walk(&self, v: &Value, path: &mut String, out: &mut Paths) {
+    #[inline(never)]
+    fn walk_dyn(
+        &self,
+        v: &dyn crate::codec::wire::DynJson<'_>,
+        root_type: Option<&str>,
+        path: &mut String,
+        out: &mut Paths,
+    ) {
+        use crate::codec::wire::Kind;
         if out.full {
             return;
         }
         let mark = path.len();
-        match v {
-            Value::Array(items) => {
+        match v.kind() {
+            Kind::Array => {
                 if path.len() + 2 > MAX_DROP_PATH_BYTES {
                     out.omit();
                     return;
                 }
                 path.push_str("[]");
-                for item in items {
+                v.for_each_elem_while(&mut |item| {
                     if out.full {
-                        break;
+                        return false;
                     }
-                    self.walk(item, path, out);
-                }
+                    self.walk_dyn(item, None, path, out);
+                    !out.full
+                });
             }
-            Value::Object(obj) => {
-                let arm = obj
-                    .get(crate::codec::keys::TYPE)
-                    .and_then(Value::as_str)
-                    .filter(|_| self.uses_arms_at(path));
-                if let Some(kind) = arm {
+            Kind::Object => {
+                let arm: Option<Cow<'_, str>> = if self.uses_arms_at(path) {
+                    match root_type {
+                        Some("") => None,
+                        Some(ev) => Some(Cow::Borrowed(ev)),
+                        None => {
+                            let mut found = None;
+                            v.with_member(crate::codec::keys::TYPE, &mut |member| {
+                                found = member.text();
+                            });
+                            found
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(ref kind) = arm {
                     if path.len().saturating_add(kind.len()).saturating_add(6) > MAX_DROP_PATH_BYTES
                     {
                         out.omit();
@@ -1167,30 +1230,31 @@ impl Carried {
                     }
                 }
                 let base = path.len();
-                for (key, child) in obj {
+                let skip_type = arm.is_some() || root_type == Some("");
+                v.for_each_tree_member(&mut |key, child| {
                     if out.full {
-                        break;
+                        return;
                     }
-                    if child.is_null()
-                        || (arm.is_some() && key == crate::codec::keys::TYPE)
-                        || self.echoes_default(key, child)
+                    if child.kind() == Kind::Null
+                        || (skip_type && key.as_ref() == crate::codec::keys::TYPE)
+                        || self.echoes_default_dyn(&key, child)
                     {
-                        continue;
+                        return;
                     }
                     if base.saturating_add(key.len()).saturating_add(1) > MAX_DROP_PATH_BYTES {
                         out.omit();
-                        break;
+                        return;
                     }
-                    push_step(path, key);
+                    push_step(path, &key);
                     match self.cover(path) {
                         Cover::Carried => {}
                         Cover::Unmapped => {
                             out.push(path);
                         }
-                        Cover::Above => self.walk(child, path, out),
+                        Cover::Above => self.walk_dyn(child, None, path, out),
                     }
                     path.truncate(base);
-                }
+                });
             }
             _ => {}
         }
@@ -1223,13 +1287,20 @@ pub const UNMAPPED_ANSWER_MEMBER: &str =
 
 /// Drop, on the open attempt, every member of `body` (read at `root`) that `carried` does not
 /// carry.
-pub fn note_unmapped(carried: &Carried, root: &str, body: &Value) {
-    note_unmapped_in(carried, root, body, &mut String::new());
+pub fn note_unmapped<'a, J: crate::codec::wire::Json<'a>>(carried: &Carried, root: &str, body: J) {
+    note_unmapped_in_dyn(carried, root, &body, None, &mut String::new());
 }
 
-/// [`note_unmapped`] over the caller's kept path buffer ([`Carried::unmapped_in`]).
-fn note_unmapped_in(carried: &Carried, root: &str, body: &Value, path: &mut String) {
-    for path in carried.unmapped_in(root, body, path) {
+/// [`note_unmapped`] over the caller's kept path buffer ([`Carried::unmapped_in_dyn`]).
+#[inline(never)]
+fn note_unmapped_in_dyn(
+    carried: &Carried,
+    root: &str,
+    body: &dyn crate::codec::wire::DynJson<'_>,
+    root_type: Option<&str>,
+    path: &mut String,
+) {
+    for path in carried.unmapped_in_dyn(root, body, root_type, path) {
         note(Dropped::new(
             path,
             &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -1240,8 +1311,8 @@ fn note_unmapped_in(carried: &Carried, root: &str, body: &Value, path: &mut Stri
 
 /// Read one far-end stream frame on a translate attempt, for either host (the engine's stream
 /// translator, the plane's own crossing; design F7): run the wire decoder under the drop scope
-/// and use the reader's grammar to audit each dropped path once per stream (the answer walk reads
-/// the frame's bridge tree, built only when the reader's grammar carries a stream walk).
+/// and use the reader's grammar to audit each dropped path once per stream, walking the checked
+/// wire bytes in place without building a DOM tree.
 pub(super) fn read_stream_frame<T>(
     seam: Seam<'_>,
     reader: &dyn crate::codec::proto_codec::ProtocolReader,
@@ -1261,7 +1332,15 @@ pub(super) fn read_stream_frame<T>(
             } else {
                 ""
             };
-            note_unmapped_in(&carried, root, frame.tree(), &mut state.walk_path);
+            let root_type = (seam.egress == crate::codec::proto_codec::PROTO_RESPONSES)
+                .then_some(frame.event());
+            note_unmapped_in_dyn(
+                &carried,
+                root,
+                &frame.raw(),
+                root_type,
+                &mut state.walk_path,
+            );
         }
         decoded
     });

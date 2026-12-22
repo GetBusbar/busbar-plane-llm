@@ -1,13 +1,14 @@
 use super::{handler::model_and_action, STREAM_QUERY};
-use crate::codec::ir::arrival::{ModelSource, PathError, PathModel};
+use crate::codec::ir::arrival::{
+    percent_decode_into, percent_decoded_eq, ModelSource, PathError, PathModel,
+};
 
 fn query_asks_events(query: &str) -> bool {
     query
         .split('&')
         .filter_map(|pair| pair.split_once('='))
         .any(|(name, value)| {
-            percent_encoding::percent_decode_str(name).eq(STREAM_QUERY.0.bytes())
-                && percent_encoding::percent_decode_str(value).eq(STREAM_QUERY.1.bytes())
+            percent_decoded_eq(name, STREAM_QUERY.0) && percent_decoded_eq(value, STREAM_QUERY.1)
         })
 }
 
@@ -51,7 +52,7 @@ pub(crate) fn model_source(
         },
     };
     if let ModelSource::Path { model: decoded, .. } = &mut source {
-        decoded.push_str(&percent_encoding::percent_decode_str(model).decode_utf8_lossy());
+        percent_decode_into(model, decoded);
     }
     Ok(source)
 }

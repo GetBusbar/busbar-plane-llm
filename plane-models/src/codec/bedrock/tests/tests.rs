@@ -2342,7 +2342,7 @@ fn test_write_request_all_nonrepresentable_turn_omitted_and_warned() {
         ..Default::default()
     };
     let (cap, cap_subscriber) = warnings();
-    let out = tracing::dispatcher::with_default(&cap_subscriber, || {
+    let out = crate::codec_diagnostics::with_default(&cap_subscriber, || {
         writer.write_request(crate::codec::test_host::HOST, &req)
     });
 
@@ -4403,7 +4403,7 @@ fn bedrock_specific_tool_choice_warns_it_is_claude_only() {
 
     let (cap, cap_subscriber) = warnings();
     let subscriber = cap_subscriber.clone();
-    let out = tracing::dispatcher::with_default(&subscriber, || {
+    let out = crate::codec_diagnostics::with_default(&subscriber, || {
         writer.write_request(crate::codec::test_host::HOST, &req)
     });
 
@@ -4759,7 +4759,7 @@ fn test_same_protocol_cache_point_no_double_emit() {
 fn test_malformed_media_type_warns_and_drops() {
     for mt in ["image/", "garbage", "image/bmp", "image/svg+xml"] {
         let (cap, cap_subscriber) = warnings();
-        let block = tracing::dispatcher::with_default(&cap_subscriber, || {
+        let block = crate::codec_diagnostics::with_default(&cap_subscriber, || {
             bedrock_image_block(&crate::codec::ir::IrImageSource::Base64 {
                 media_type: mt.to_string(),
                 data: ("QQ==").to_string(),
