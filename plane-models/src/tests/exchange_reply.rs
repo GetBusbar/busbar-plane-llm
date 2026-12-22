@@ -2076,6 +2076,50 @@ mod rehomed_answers {
         }
     }
 
+    /// OUTPUT-GATE: a native Gemini object wrapped into the caller's JSON array states its OUTPUT
+    /// document when an output gate screens the unit, and only then; the caller's bytes and the
+    /// metered tokens are the same either way.
+    #[test]
+    fn native_gemini_whole_array_states_its_output_only_when_screened() {
+        let request = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let arrived = crate::exchange::arrive::arrive(
+            "POST",
+            "/v1beta/models/m:streamGenerateContent",
+            JSON_HEAD,
+            request,
+            &(),
+        )
+        .expect("Gemini array-stream arrival");
+        let lane = lane("gemini");
+        let mut ctx = reply_ctx(&arrived, &lane, false);
+        ctx.intent.wants_stream = true;
+        let whole = br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#;
+        let array = [&b"["[..], &whole[..], &b"]"[..]].concat();
+        let document: &[u8] = br#"{"refusal":"","text":"hi","tool_calls":[]}"#;
+
+        for (screened, expected) in [(false, None), (true, Some(document))] {
+            let mut reply = Reply::new(HOST, &ctx, 200, JSON_HEAD);
+            if screened {
+                reply.keep_output();
+            }
+            let first = reply.feed(HOST, &ctx, &whole[..25], false, AT);
+            assert!(!first.done);
+            assert!(first.bytes.is_empty());
+            let end = reply.feed(HOST, &ctx, &whole[25..], true, AT);
+            assert!(end.done);
+            assert!(end.synthesized);
+            assert_eq!(end.head.as_ref().map(|head| head.status), Some(200));
+            assert_eq!(&end.bytes[..], &array[..]);
+            assert_eq!((end.units.tokens_in, end.units.tokens_out), (5, 2));
+            assert_eq!(
+                reply.take_output().as_deref(),
+                expected,
+                "screened: {screened}"
+            );
+            assert!(reply.take_output().is_none(), "the document is stated once");
+        }
+    }
+
     #[test]
     fn native_gemini_arrays_relay_original_bytes_and_meter_each_report_at_and_above_the_whole_cap()
     {

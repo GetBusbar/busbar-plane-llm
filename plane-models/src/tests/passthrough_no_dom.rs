@@ -1,7 +1,8 @@
 //! SR5: a same-dialect passthrough builds no JSON tree (DOM) of the caller's body. The arrival
 //! validates the body with one span scan (the same refusal set as the DOM read), reads the model and
 //! the stream intent where they lie, and the attempt relays the caller's bytes with byte-level
-//! splices only. A crossing attempt still reads the tree, once. Each case also pins the wire: the
+//! splices only. A chat crossing (openai caller, anthropic far end) builds none either: the attempt
+//! and the reply's request echo read the raw bytes. The passthrough cases also pin the wire: the
 //! bytes the far end is sent and the bytes the caller is answered with.
 
 use crate::common::tree::{self, json};
@@ -203,10 +204,10 @@ fn a_same_dialect_passthrough_builds_no_request_dom() {
     }
 }
 
-/// A crossing attempt (openai caller, anthropic far end) still reads the caller's body as a tree,
-/// exactly once for the whole forward (the arrival's tree is shared by the attempt and the reply).
+/// A crossing attempt (openai caller, anthropic far end) reads both the caller's body and the
+/// reply's request echo over the raw bytes, building no request tree for the whole forward.
 #[test]
-fn a_crossing_forward_builds_the_request_dom_once() {
+fn a_crossing_forward_builds_no_request_dom() {
     let body = br#"{"model":"q","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#;
     dom_count::reset();
     let wire = forward(
@@ -221,8 +222,8 @@ fn a_crossing_forward_builds_the_request_dom_once() {
     assert_eq!(wire.status, 200, "the crossing answer status");
     assert_eq!(
         dom_count::builds(),
-        1,
-        "a crossing forward reads the caller's body as a tree once"
+        0,
+        "a crossing forward builds no request tree"
     );
 }
 
