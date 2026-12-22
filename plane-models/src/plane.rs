@@ -102,6 +102,14 @@ pub struct Session {
     kind: Kind,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Kind::Relay(relay) = std::mem::replace(&mut self.kind, Kind::Local) {
+            recycle_relay(relay);
+        }
+    }
+}
+
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match &self.kind {
@@ -170,6 +178,17 @@ struct Caller {
 }
 
 impl Caller {
+    fn empty() -> Self {
+        Self {
+            bytes: busbar_plugin_sdk::secure::SecureVec::new(),
+            ends: CallerEnds {
+                len: 0,
+                inline: [(0, 0); CALLER_STACK_HEADERS],
+                heap: None,
+            },
+        }
+    }
+
     fn of(req: &Req<'_>) -> Caller {
         let pairs = req.headers();
         let count = pairs.len();
@@ -261,8 +280,6 @@ struct Relay {
     lane: Option<Arc<Lane>>,
     /// The translation cap snapshotted when the current attempt started.
     translate_cap: usize,
-    /// The current attempt's member.
-    member: String,
     /// Whether the current attempt presented the caller's own upstream credential
     /// (`Target::flags()` carries `plane::TGT_CALLER_OWNED`, set by core).
     caller_owned: bool,
@@ -311,6 +328,82 @@ impl Relay {
     fn lane(&self) -> Option<&Lane> {
         self.lane.as_deref()
     }
+}
+
+thread_local! {
+    static RELAY_POOL: std::cell::Cell<Option<Box<Relay>>> = const { std::cell::Cell::new(None) };
+}
+
+fn take_relay(
+    arrived: Arrived,
+    caller: Caller,
+    intent: StreamIntent,
+    bills: bool,
+    screens_output: bool,
+) -> Box<Relay> {
+    if let Ok(Some(mut boxed)) = RELAY_POOL.try_with(std::cell::Cell::take) {
+        boxed.arrived = arrived;
+        boxed.caller = caller;
+        boxed.intent = intent;
+        boxed.bills = bills;
+        boxed.screens_output = screens_output;
+        return boxed;
+    }
+    Box::new(Relay {
+        arrived,
+        caller,
+        intent,
+        lane: None,
+        translate_cap: 0,
+        caller_owned: false,
+        dropped_controls: Vec::new(),
+        reply: None,
+        far_status: 0,
+        retry_after_s: 0,
+        started: None,
+        responded: false,
+        ended: false,
+        bills,
+        fee: false,
+        unread_stated: false,
+        units: None,
+        reported_classes: ReportedClassesTracker::new(),
+        failure: None,
+        refused: None,
+        screens_output,
+    })
+}
+
+/// Reset and wipe all per-request state before returning the outer `Box<Relay>` to this thread's
+/// 1-slot pool. Replacing `arrived` and `caller` runs `LazyDom::drop` (tree wipe) and
+/// `SecureVec::drop` (caller header wipe); dropping `reply` wipes any inline `CompactHead`.
+fn recycle_relay(mut relay: Box<Relay>) {
+    relay.arrived = Arrived::empty();
+    relay.caller = Caller::empty();
+    relay.intent = StreamIntent::default();
+    relay.lane = None;
+    relay.translate_cap = 0;
+    relay.caller_owned = false;
+    if relay.dropped_controls.capacity() > 8 {
+        relay.dropped_controls = Vec::new();
+    } else {
+        relay.dropped_controls.clear();
+    }
+    relay.reply = None;
+    relay.far_status = 0;
+    relay.retry_after_s = 0;
+    relay.started = None;
+    relay.responded = false;
+    relay.ended = false;
+    relay.bills = false;
+    relay.fee = false;
+    relay.unread_stated = false;
+    relay.units = None;
+    relay.reported_classes = ReportedClassesTracker::new();
+    relay.failure = None;
+    relay.refused = None;
+    relay.screens_output = false;
+    let _ = RELAY_POOL.try_with(|slot| slot.set(Some(relay)));
 }
 
 /// The plane checks no catalogue at the door (which models and providers exist is core's, and an
@@ -444,15 +537,20 @@ impl Plane for Llm {
         }
     }
 
-    fn end(&self, cx: Ctx<'_>, s: Session, out: &mut Out<'_, '_>) -> Result<(), Fail> {
+    fn end(&self, cx: Ctx<'_>, mut s: Session, out: &mut Out<'_, '_>) -> Result<(), Fail> {
         let _bridge = crate::sdk::log::enter(self.cx, crate::describe::ERRORS);
-        match s.kind {
+        match &mut s.kind {
             Kind::Relay(relay) => {
                 let rows = final_usage_rows_inline(relay.units.as_ref(), &relay.reported_classes);
                 put_usage_rows(out, rows.as_slice(), relay.fee)?;
                 Ok(())
             }
-            Kind::Native(native) => native.end(cx, out),
+            Kind::Native(_) => {
+                if let Kind::Native(native) = std::mem::replace(&mut s.kind, Kind::Local) {
+                    return native.end(cx, out);
+                }
+                Ok(())
+            }
             Kind::Probe(probe) => {
                 out.fact(
                     plane::F_PROBE_OK,
@@ -757,30 +855,13 @@ impl Llm {
             put_projection(out, &arrived.model, &view)?;
         }
         Ok(Session {
-            kind: Kind::Relay(Box::new(Relay {
+            kind: Kind::Relay(take_relay(
                 arrived,
                 caller,
                 intent,
-                lane: None,
-                translate_cap: 0,
-                member: String::new(),
-                caller_owned: false,
-                dropped_controls: Vec::new(),
-                reply: None,
-                far_status: 0,
-                retry_after_s: 0,
-                started: None,
-                responded: false,
-                ended: false,
-                bills: route_bills(req.route()),
-                fee: false,
-                unread_stated: false,
-                units: None,
-                reported_classes: ReportedClassesTracker::new(),
-                failure: None,
-                refused: None,
-                screens_output: req.flags() & plane::RQ_OUTPUT != 0,
-            })),
+                route_bills(req.route()),
+                req.flags() & plane::RQ_OUTPUT != 0,
+            )),
         })
     }
 
@@ -888,8 +969,6 @@ impl Llm {
         // An ad-hoc route's provider word is not judged here: `lane.provider` is core's
         // `Target.upstream`, the walked member's name (the model's own member), never its provider
         // entry, so no comparison with the path's word can be made by this plane.
-        relay.member.clear();
-        relay.member.push_str(&lane.provider);
         relay.caller_owned = target_caller_owned(target.flags());
         relay.reply = None;
         relay.far_status = 0;
@@ -1104,7 +1183,7 @@ impl Llm {
         let whole_end = reply.takes_time(last);
         // The one piece this call answers with. Its bytes are lent from core's own (`bytes`) whenever the reply
         // relays them unchanged, and are written to `out` from there: no copy of a relayed chunk is kept.
-        let piece = if flags & plane::P_ERROR != 0 {
+        let (plane_head, piece) = if flags & plane::P_ERROR != 0 {
             // The far end failed after its head (the bytes are core's REFUSAL): the answer is cut.
             let mut cut = reply.cut(host, &ctx, true);
             if matches!(cut.fault, Some(Fault::Transient(_))) && relay.responded {
@@ -1118,7 +1197,11 @@ impl Llm {
                 }
                 cut.fault = None;
             }
-            cut
+            let head = cut
+                .head
+                .take()
+                .map(crate::exchange::reply::PlaneHead::Owned);
+            (head, cut)
         } else if flags & plane::P_BODY != 0 || last {
             let body = if flags & plane::P_BODY != 0 && flags & plane::P_HEAD == 0 {
                 bytes
@@ -1135,13 +1218,13 @@ impl Llm {
             } else {
                 At::default()
             };
-            reply.feed(host, &ctx, body, last, time)
+            reply.feed_for_plane(host, &ctx, body, last, time)
         } else {
             return Ok(());
         };
         let dialect = lane.dialect;
         let window = lane.context_max;
-        let res = write_piece(relay, piece, dialect, window, whole_end, out);
+        let res = write_piece(relay, plane_head, piece, dialect, window, whole_end, out);
         if last {
             relay.arrived.release_tree();
         }
@@ -1262,6 +1345,7 @@ fn fault_reason(fault: Option<&Fault>, status: u16) -> String {
 /// ([`size_need`]); everything else reaches the client.
 fn write_piece(
     relay: &mut Relay,
+    plane_head: Option<crate::exchange::reply::PlaneHead>,
     piece: Piece<'_>,
     dialect: &'static str,
     window: Option<usize>,
@@ -1286,8 +1370,10 @@ fn write_piece(
                 out.fact_text(plane::W_NEEDS, &need)?;
             }
             let rendered = Rendered {
-                status: piece.head.as_ref().map_or(502, |h| h.status),
-                fields: piece.head.map(|h| h.fields).unwrap_or_default(),
+                status: plane_head.as_ref().map_or(502, |h| h.status()),
+                fields: plane_head
+                    .map(crate::exchange::reply::PlaneHead::into_fields)
+                    .unwrap_or_default(),
                 body: piece.bytes.into_owned(),
             };
             if verdict == plane::ATT_RELAY {
@@ -1333,11 +1419,12 @@ fn write_piece(
             ],
         )?;
     }
-    if let Some(head) = &piece.head {
+    let has_head = plane_head.is_some();
+    if let Some(head) = &plane_head {
         if !relay.responded {
-            put_respond(out, head.status, &head.fields)?;
+            put_respond_plane(out, head)?;
             relay.responded = true;
-            relay.fee |= fee_incurred(relay.bills, head.status);
+            relay.fee |= fee_incurred(relay.bills, head.status());
         }
     }
     // MONEY, INTERFACE-MOVE rows 11 + 20: a delivered, billed answer none of whose usage could be read
@@ -1375,7 +1462,7 @@ fn write_piece(
     } else if relay.bills && !units_empty(&piece.units) {
         // The head also writes the fee row. Otherwise, an identical cumulative report is already
         // on file in core.
-        if piece.head.is_some() || relay.units.as_ref() != Some(&piece.units) {
+        if has_head || relay.units.as_ref() != Some(&piece.units) {
             let (rows, decreases) = reconcile_usage_rows_inline(
                 &mut relay.reported_classes,
                 piece_rows,
@@ -1390,7 +1477,7 @@ fn write_piece(
             }
             relay.units = Some(piece.units);
         }
-    } else if relay.fee && piece.head.is_some() {
+    } else if relay.fee && has_head {
         after_body = Some(
             relay
                 .units
@@ -1456,11 +1543,12 @@ fn exhausted(
         }
     } else if let Some((rendered, reason)) = relay.refused.take() {
         let dialect = relay.lane().map_or("", |l| l.dialect);
+        let member = relay.lane().map_or("", |l| l.provider.as_str());
         put_audit(
             out,
             plane::AUDIT_REJECTED,
             EGRESS_UNREPRESENTABLE,
-            &[&reason, " on ", dialect, " member ", &relay.member],
+            &[&reason, " on ", dialect, " member ", member],
         )?;
         put_rendered(out, &rendered)?;
     } else {
@@ -2008,6 +2096,21 @@ pub(crate) fn put_respond(
         out.pair(name, value)?;
     }
     Ok(())
+}
+
+/// RESPOND and the client's head fields from a [`crate::exchange::reply::PlaneHead`], streaming
+/// borrowed pairs without allocating `Vec<(String, Vec<u8>)>`.
+fn put_respond_plane(
+    out: &mut impl Sink,
+    head: &crate::exchange::reply::PlaneHead,
+) -> Result<(), Full> {
+    out.respond(u32::from(head.status()), 0)?;
+    head.for_each_pair(|name, value| {
+        if HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h)) {
+            return Ok(());
+        }
+        out.pair(name, value)
+    })
 }
 
 /// An admin view's answer: 200, the view as JSON, never cached.
