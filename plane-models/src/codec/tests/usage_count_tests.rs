@@ -151,6 +151,52 @@ fn a_hostile_spelling_cannot_write_an_essay_into_the_refusal() {
     );
 }
 
+/// Every bare `as_u64` read in `text` whose `None` is defaulted: full-line comments dropped, and
+/// each run of whitespace read as one space.
+fn bare_defaulted_reads(text: &str) -> Vec<&'static str> {
+    let code: String = text
+        .lines()
+        .map(|l| {
+            let t = l.trim_start();
+            if t.starts_with("//") {
+                ""
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let flat: String = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    [
+        "as_u64() . unwrap_or(0)",
+        "as_u64() . unwrap_or_default()",
+        "as_u64() .unwrap_or(0)",
+        "as_u64() .unwrap_or_default()",
+        "as_u64().unwrap_or(0)",
+        "as_u64().unwrap_or_default()",
+    ]
+    .into_iter()
+    .filter(|bad| flat.contains(*bad))
+    .collect()
+}
+
+/// The scan reads a defaulted count however rustfmt breaks the chain.
+#[test]
+fn the_bare_read_scan_sees_every_line_break() {
+    for source in [
+        "x.as_u64().unwrap_or(0)",
+        "x.as_u64()\n    .unwrap_or(0)",
+        "x.as_u64().unwrap_or_default()",
+        "x.as_u64()\n    .unwrap_or_default()",
+    ] {
+        assert_eq!(
+            bare_defaulted_reads(source).len(),
+            1,
+            "the scan must flag {source:?} exactly once"
+        );
+    }
+}
+
 /// NO DIALECT MAY REINTRODUCE THE BARE READ.
 #[test]
 fn no_dialect_reads_a_count_with_the_bare_defaulting_idiom() {
@@ -195,29 +241,8 @@ fn no_dialect_reads_a_count_with_the_bare_defaulting_idiom() {
             continue;
         };
 
-        let code: String = text
-            .lines()
-            .map(|l| {
-                let t = l.trim_start();
-                if t.starts_with("//") {
-                    ""
-                } else {
-                    l
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let flat: String = code.split_whitespace().collect::<Vec<_>>().join(" ");
-        for bad in [
-            "as_u64() . unwrap_or(0)",
-            "as_u64() . unwrap_or_default()",
-            "as_u64() .unwrap_or(0)",
-            "as_u64().unwrap_or(0)",
-            "as_u64().unwrap_or_default()",
-        ] {
-            if flat.contains(bad) {
-                offenders.push(format!("{}: {bad}", f.display()));
-            }
+        for bad in bare_defaulted_reads(&text) {
+            offenders.push(format!("{}: {bad}", f.display()));
         }
     }
     assert!(
@@ -431,6 +456,7 @@ fn lenient_defaults(flat: &str) -> Vec<String> {
         ".unwrap_or_default(",
         ".unwrap_or_else(",
         ".map_or(",
+        ".map_or_else(",
     ];
     let mut hits = Vec::new();
     for w in &wrappers {
@@ -454,7 +480,9 @@ fn lenient_defaults(flat: &str) -> Vec<String> {
                 continue;
             }
 
-            while let Some(t) = tail.strip_prefix(".map") {
+            // Only `.map(` keeps the `None`; `.map_or(` and `.map_or_else(` default it.
+            while tail.starts_with(".map(") {
+                let t = &tail[".map".len()..];
                 let Some(end) = past_balanced(t, '(', ')') else {
                     break;
                 };
@@ -639,9 +667,10 @@ fn lenient_struct_maps(flat: &str) -> Vec<String> {
                 continue;
             }
 
-            let Some(t) = tail.strip_prefix(".map") else {
+            if !tail.starts_with(".map(") {
                 continue;
-            };
+            }
+            let t = &tail[".map".len()..];
             let Some(end) = past_balanced(t, '(', ')') else {
                 continue;
             };
@@ -657,6 +686,7 @@ fn lenient_struct_maps(flat: &str) -> Vec<String> {
                 ".unwrap_or_default(",
                 ".unwrap_or_else(",
                 ".map_or(",
+                ".map_or_else(",
             ];
             if DEFAULTS.iter().any(|d| after.starts_with(d)) {
                 continue;
@@ -666,6 +696,19 @@ fn lenient_struct_maps(flat: &str) -> Vec<String> {
         }
     }
     hits
+}
+
+/// `map_or` and `map_or_else` default a `None` themselves: the scan flags them, and never steps over
+/// one as if it were a plain `.map(..)`.
+#[test]
+fn the_lenient_default_scan_flags_the_map_or_forms() {
+    for source in [
+        "x: read_count_u64(&n).map_or(0, |v| v),",
+        "x: read_count_u64(&n).map_or_else(|| 0, |v| v),",
+    ] {
+        let hits = lenient_defaults(&squash(source));
+        assert_eq!(hits.len(), 1, "{source:?} defaults an unreadable count");
+    }
 }
 
 #[test]

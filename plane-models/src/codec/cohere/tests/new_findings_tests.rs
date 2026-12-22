@@ -86,3 +86,28 @@ fn citation_anchor_lookup_handles_sparse_indices_and_interleaving() {
         .citation_blocks
         .contains_key(&usize::MAX));
 }
+
+#[test]
+fn a_streamed_blocks_citations_share_one_bound_on_the_searching() {
+    let quoting = |quote: &str| crate::codec::ir::IrCitation {
+        cited_text: Some(quote.to_owned()),
+        ..Default::default()
+    };
+    let writer = CohereWriter::new();
+    writer.record_citation_text(0, "one two");
+    assert_eq!(writer.citation_span(0, &quoting("two")), Some((4, 7)));
+    assert_eq!(writer.citation_span(0, &quoting("absent")), None);
+    let searched = |writer: &CohereWriter| writer.stream.lock().citation_blocks[&0].searched;
+    assert_eq!(searched(&writer), 2 * "one two".len());
+
+    if let Some(block) = writer.stream.lock().citation_blocks.get_mut(&0) {
+        block.searched = usize::MAX;
+    }
+    assert_eq!(writer.citation_span(0, &quoting("two")), None);
+    let carried = crate::codec::ir::IrCitation {
+        start_index: Some(0),
+        end_index: Some(3),
+        ..Default::default()
+    };
+    assert_eq!(writer.citation_span(0, &carried), Some((0, 3)));
+}

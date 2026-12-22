@@ -296,10 +296,12 @@ fn assert_carried_stream_usage(media_type: &[u8]) {
     let pieces: Vec<&[u8]> = wire.chunks(50).collect();
     let mut out = Vec::new();
     let mut last_piece = None;
+    let mut heads = 0usize;
     for (i, p) in pieces.iter().enumerate() {
         let last = i + 1 == pieces.len();
         let piece = reply.feed(HOST, &ctx, p, last, At::default());
         if let Some(h) = &piece.head {
+            heads += 1;
             assert!(h
                 .fields
                 .iter()
@@ -324,6 +326,7 @@ fn assert_carried_stream_usage(media_type: &[u8]) {
             last_piece = Some((piece.units.clone(), piece.verdict, piece.done));
         }
     }
+    assert_eq!(heads, 1, "the reply answers exactly one head");
     let (units, verdict, done) = last_piece.expect("a last piece");
     assert!(done);
     assert_eq!(verdict, Verdict::Ok);

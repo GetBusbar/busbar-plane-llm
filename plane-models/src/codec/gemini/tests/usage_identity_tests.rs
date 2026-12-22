@@ -333,6 +333,8 @@ fn a_total_that_closes_or_is_absent_adds_nothing() {
             .read_response(crate::codec::test_host::HOST, &body)
             .expect("read");
         assert_eq!((ir.usage.input_tokens, ir.usage.output_tokens), (10, out));
+        let billed = ir.usage.to_token_usage();
+        assert!(billed.open_units.is_empty(), "{:?}", billed.open_units);
     }
 }
 

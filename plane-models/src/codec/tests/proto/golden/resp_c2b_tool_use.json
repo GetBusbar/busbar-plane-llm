@@ -1,1 +1,1 @@
-{"metrics":{"latencyMs":123},"output":{"message":{"content":[{"text":"hello"}],"role":"assistant"}},"stopReason":"tool_use","usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15}}
+{"metrics":{"latencyMs":123},"output":{"message":{"content":[{"text":"hello"},{"toolUse":{"input":{"location":"SF"},"name":"get_weather","toolUseId":"tooluse_bb17431"}}],"role":"assistant"}},"stopReason":"tool_use","usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15}}

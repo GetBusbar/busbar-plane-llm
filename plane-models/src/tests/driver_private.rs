@@ -39,15 +39,15 @@ fn empty_and_non_chat_rewrites_leave_arrivals_unchanged() {
     let head: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
     let rewrite = br#"{"messages":[{"role":"user","content":"compressed"}],"tools":[]}"#;
     let non_chat = br#"{"model":"m0","contents":[{"parts":[]}]}"#;
-    if let Ok(mut arrived) = arrive("POST", "/v1/chat/completions", head, non_chat, &()) {
-        let before = arrived.body.clone();
-        assert_eq!(
-            apply_rewrite(&mut arrived, rewrite),
-            None,
-            "non-chat body left untouched (fail-safe)"
-        );
-        assert_eq!(arrived.body, before);
-    }
+    let mut arrived = arrive("POST", "/v1/chat/completions", head, non_chat, &())
+        .expect("a body that names a model arrives");
+    let before = arrived.body.clone();
+    assert_eq!(
+        apply_rewrite(&mut arrived, rewrite),
+        None,
+        "non-chat body left untouched (fail-safe)"
+    );
+    assert_eq!(arrived.body, before);
     let chat = br#"{"model":"m0","messages":[{"role":"user","content":"x"}]}"#;
     let mut arrived = arrive("POST", "/v1/chat/completions", head, chat, &()).expect("arrives");
     let before = arrived.body.clone();

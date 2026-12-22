@@ -369,14 +369,20 @@ fn explicit_aws_error_headers_fail_the_reply_independently_of_payload_and_code()
 
 #[test]
 fn an_unknown_normal_aws_event_is_still_skipped_without_failing_the_reply() {
+    use crate::codec::eventstream::encode_frame;
     use crate::exchange::reply::Verdict;
-    let far = aws_frame(
+    let mut far = aws_frame(
         &[
             (":message-type", "event"),
             (":event-type", "InternalFailure"),
         ],
         b"not JSON",
     );
+    far.extend(encode_frame("messageStop", br#"{"stopReason":"end_turn"}"#));
+    far.extend(encode_frame(
+        "metadata",
+        br#"{"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}"#,
+    ));
     let piece = reply_from(
         "openai",
         "bedrock",

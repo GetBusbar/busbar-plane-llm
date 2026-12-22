@@ -76,9 +76,10 @@ pub(crate) fn lock_counts(dialect: &str, section: &str, prefix: &str) -> Vec<Str
         .collect()
 }
 
-/// The one ledgered reading of a usage, through BOTH projections a ledger row is built from (the
-/// governance ledger's `tier_usage` and the plane's `Units`); they must agree, class for class, and
-/// neither may hold a class the plane does not declare.
+/// The one ledgered reading of a usage: the plane's `Units`, checked class for class against two
+/// other readings. One is `tier_usage`, an independent projection this file keeps on the test side;
+/// the other is the LEDGER rows the plane states to core (`usage_rows`, in millionths, a class with
+/// no row counting zero). No reading may hold a class the plane does not declare.
 pub(crate) fn ledgered(u: &TokenUsage) -> Ledgered {
     let n = |x: u64| i64::try_from(x).expect("small fixture");
     let map = tier_usage(u).usage_units;
@@ -114,7 +115,35 @@ pub(crate) fn ledgered(u: &TokenUsage) -> Ledgered {
         "an undeclared class: {:?}",
         units.open
     );
-    assert_eq!(tiers, plane, "the two ledger projections disagree");
+    assert_eq!(
+        tiers, plane,
+        "the plane's units disagree with the independent test-side projection"
+    );
+    let rows = crate::plane::usage_rows(&units);
+    assert!(
+        rows.iter().all(|row| declared(&row.class.to_string())),
+        "an undeclared class: {rows:?}"
+    );
+    let classes = [
+        crate::codec::ir::open_class::INPUT_CLASS,
+        crate::codec::ir::open_class::OUTPUT_CLASS,
+        crate::codec::ir::open_class::CACHE_READ_CLASS,
+        crate::codec::ir::open_class::CACHE_WRITE_CLASS,
+    ]
+    .into_iter()
+    .chain(OPEN_CLASSES.iter().map(|(class, _)| *class));
+    for (i, class) in classes.enumerate() {
+        let stated: u64 = rows
+            .iter()
+            .filter(|row| row.class == class)
+            .map(|row| row.total_micros)
+            .sum();
+        assert_eq!(
+            n(stated),
+            plane[i] * 1_000_000,
+            "the LEDGER rows disagree with the units on {class}: {rows:?}"
+        );
+    }
     tiers
 }
 

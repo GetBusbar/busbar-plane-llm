@@ -110,17 +110,33 @@ fn format_echo_uses_the_same_bounded_named_fields_as_transcription_decoding() {
     let shaping = shaping("gemini");
     let caller: &[(&[u8], &[u8])] = &[(b"content-type", CONTENT_TYPE)];
     for (early, late, expected_type, expected_body) in [
-        ("text", "json", "text/plain", "hello"),
-        ("json", "text", "application/json", "{\"text\":\"hello\"}"),
+        ("text", "json", "application/json", "{\"text\":\"hello\"}"),
+        ("json", "text", "text/plain", "hello"),
     ] {
-        let mut body = multipart(early);
-        body.truncate(body.len() - b"--fixture--\r\n".len());
-
+        let mut over = multipart(early);
+        over.truncate(over.len() - b"--fixture--\r\n".len());
         for index in 0..61 {
-            body.extend_from_slice(format!("--fixture\r\nContent-Disposition: form-data; name=\"extra{index}\"\r\n\r\nx\r\n").as_bytes());
+            over.extend_from_slice(format!("--fixture\r\nContent-Disposition: form-data; name=\"extra{index}\"\r\n\r\nx\r\n").as_bytes());
         }
-        body.extend_from_slice(format!("--fixture\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\n{late}\r\n--fixture--\r\n").as_bytes());
-        let arrived = arrive("POST", "/v1/audio/transcriptions", caller, &body, &shaping).unwrap();
+        over.extend_from_slice(format!("--fixture\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\n{late}\r\n--fixture--\r\n").as_bytes());
+        let arrived = arrive("POST", "/v1/audio/transcriptions", caller, &over, &shaping).unwrap();
+        let err = build(&Host, &arrived, caller, &shaping, "", "model").unwrap_err();
+        assert_eq!(err.status, 400);
+
+        let mut at_cap = multipart(early);
+        at_cap.truncate(at_cap.len() - b"--fixture--\r\n".len());
+        for index in 0..60 {
+            at_cap.extend_from_slice(format!("--fixture\r\nContent-Disposition: form-data; name=\"extra{index}\"\r\n\r\nx\r\n").as_bytes());
+        }
+        at_cap.extend_from_slice(format!("--fixture\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\n{late}\r\n--fixture--\r\n").as_bytes());
+        let arrived = arrive(
+            "POST",
+            "/v1/audio/transcriptions",
+            caller,
+            &at_cap,
+            &shaping,
+        )
+        .unwrap();
         build(&Host, &arrived, caller, &shaping, "", "model").unwrap();
         let ctx = ReplyCtx {
             arrived: &arrived,

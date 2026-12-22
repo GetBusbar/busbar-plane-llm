@@ -1392,15 +1392,20 @@ fn responses_drops_penalties_seed_n_observably() {
         ..Default::default()
     };
     let (_out, cap) = with_warns(|| write_req(&ir));
+    // The structured field, whole: nearly any text contains an `n`.
+    let seen = cap.lock().expect("codec diagnostics");
     for field in ["frequency_penalty", "presence_penalty", "seed", "n"] {
         assert!(
-            diagnostic_texts(&cap)
-                .iter()
-                .any(|event| event.contains(field)),
-            "dropping {field} on Responses egress must warn: {:?}",
-            diagnostic_texts(&cap)
+            seen.iter().any(|event| {
+                event
+                    .fields
+                    .iter()
+                    .any(|(name, value)| name == "parameter" && value.trim_matches('"') == field)
+            }),
+            "dropping {field} on Responses egress must warn: {seen:?}"
         );
     }
+    drop(seen);
 
     let w = ResponsesWriter;
     let dropped = w.dropped_egress_controls(&ir);

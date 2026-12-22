@@ -5648,6 +5648,10 @@ fn test_inline_error_chunk_reaches_anthropic_ingress_as_an_error_frame() {
         wire.contains("event: error"),
         "the Anthropic client must receive a native error frame, not a silent success: {wire}"
     );
+    assert!(
+        !wire.contains("message_stop"),
+        "a failed stream must not end on a success terminator: {wire}"
+    );
 }
 
 #[test]

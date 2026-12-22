@@ -1125,7 +1125,7 @@ fn openai_single_pass_usage_matches_dom_across_edge_cases() {
     }
 
     // Explicit regression check for fractional itemized counts summing to a whole `total_tokens`:
-    // both the fast path and independent DOM reference must emit `open_units["unitemized_tokens"] = 1`.
+    // 0.5 + 0.5 is the stated 1, so nothing is left over to ledger as `unitemized_tokens`.
     let fractional_whole_body = br#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":0.5,"completion_tokens":0.5,"total_tokens":1}}"#;
     let (_, fast_frac_usage, _) = inspect_response_usage_validated(
         HOST,
@@ -1140,8 +1140,8 @@ fn openai_single_pass_usage_matches_dom_across_edge_cases() {
         .expect("usage present");
     assert_eq!(
         fast_frac_usage.open_units.get("unitemized_tokens"),
-        Some(&1),
-        "fractional counts summing to whole total_tokens must preserve open_units[unitemized_tokens]"
+        None,
+        "fractional counts that add up to the stated total_tokens leave no unitemized_tokens"
     );
 
     // Explicit regression check for refused scientific-notation counts: both fast and DOM paths
@@ -1253,6 +1253,12 @@ fn openai_single_pass_usage_matches_dom_across_edge_cases() {
 #[test]
 fn thread_local_stage_wipes_and_caps_at_64kib_including_on_panic() {
     use crate::codec::wire::stage::{stage_capacity, with_stage, SCRATCH_KEEP_BYTES};
+
+    // The wipe every guard below calls zeroes each byte it is given. Whether a guard calls it on
+    // unwind is not observable here: a released allocation cannot be read back.
+    let mut secret = [b'S'; 64];
+    crate::codec::wire::stage::wipe_bytes(&mut secret);
+    assert_eq!(secret, [0; 64], "wipe_bytes must zero the whole slice");
 
     // Within 64 KiB: capacity is retained, cleared, and wiped before reuse.
     with_stage(|out| out.extend_from_slice(&[b'A'; 1024]));
@@ -1710,3 +1716,6 @@ fn swar_string_special_has_zero_false_negatives() {
         }
     }
 }
+
+#[path = "fix1_llm_guards.rs"]
+mod fix1_llm_guards;

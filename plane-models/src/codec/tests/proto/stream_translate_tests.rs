@@ -1229,8 +1229,19 @@ fn test_gemini_json_array_surfaces_upstream_translate_abort() {
 
     let mut clean_st = StreamTranslate::new("gemini", "openai").expect("translator");
     let mut clean_framer = GeminiJsonArrayFramer::new();
-    let mut clean_out = clean_framer.feed(&clean_st.feed(crate::codec::test_host::HOST, chunk));
-    let _ = clean_st.finish(crate::codec::test_host::HOST);
+    let mut clean_out = Vec::new();
+    let finished =
+        b"data: {\"choices\":[{\"delta\":{},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
+    for piece in [&chunk[..], &finished[..], &b"data: [DONE]\n\n"[..]] {
+        let translated = clean_st.feed(crate::codec::test_host::HOST, piece);
+        clean_out.extend_from_slice(&clean_framer.feed(&translated));
+    }
+    let tail = clean_st.finish(crate::codec::test_host::HOST);
+    assert!(
+        !clean_st.aborted(),
+        "a stream that reached its own terminal is not aborted"
+    );
+    clean_out.extend_from_slice(&clean_framer.feed(&tail));
     clean_out.extend_from_slice(&clean_framer.finish_for_translate(clean_st.aborted()));
     let clean: Value = tree::read(&clean_out);
     assert!(
@@ -1531,23 +1542,9 @@ fn redacted_reasoning_drops_on_writers_without_a_native_form() {
     );
 }
 
-/// Encode one AWS event-stream frame (`:event-type` string header + JSON payload) for tests.
+/// One AWS event-stream frame of `event_type` carrying the JSON `payload`, both checksums real.
 fn es_frame(event_type: &str, payload: &[u8]) -> Vec<u8> {
-    let name = b":event-type";
-    let mut headers = vec![name.len() as u8];
-    headers.extend_from_slice(name);
-    headers.push(7);
-    headers.extend_from_slice(&(event_type.len() as u16).to_be_bytes());
-    headers.extend_from_slice(event_type.as_bytes());
-    let total = 12 + headers.len() + payload.len() + 4;
-    let mut f = Vec::new();
-    f.extend_from_slice(&(total as u32).to_be_bytes());
-    f.extend_from_slice(&(headers.len() as u32).to_be_bytes());
-    f.extend_from_slice(&[0, 0, 0, 0]);
-    f.extend_from_slice(&headers);
-    f.extend_from_slice(payload);
-    f.extend_from_slice(&[0, 0, 0, 0]);
-    f
+    crate::codec::eventstream::encode_frame(event_type, payload)
 }
 
 /// HIGH/conformance regression (eventstream.rs): a Bedrock EGRESS that sends a mid-stream
@@ -1836,9 +1833,12 @@ fn openai_egress_without_include_usage_emits_no_usage_chunk() {
     let out = String::from_utf8(raw).expect("utf8 SSE");
 
     assert!(
-        out.contains("\"finish_reason\":\"end_turn\"")
-            || out.contains("\"finish_reason\":\"stop\""),
+        out.contains("\"finish_reason\":\"stop\""),
         "a terminal finish chunk must still be emitted; got\n{out}"
+    );
+    assert!(
+        !out.contains("end_turn"),
+        "the anthropic stop reason must not reach an openai caller; got\n{out}"
     );
 
     for data in out.lines().filter_map(|l| l.strip_prefix("data: ")) {
@@ -2421,8 +2421,9 @@ fn bedrock_gemini_abort_discards_staged_success_frames() {
     let mut out = t.finish(host);
     let frames = crate::codec::eventstream::drain_frames(&mut out);
     assert!(out.is_empty());
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].0, "internalServerException");
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].0, "contentBlockStop");
+    assert_eq!(frames[1].0, "internalServerException");
 }
 
 /// Bedrock *ingress* streaming, TOOL-CALL path: an Anthropic SSE `content_block_start` with a
@@ -2858,7 +2859,7 @@ fn anthropic_image_stream_to_bedrock_ingress_has_no_orphan_content_block_stop() 
         ] {
             raw.extend(t.feed(crate::codec::test_host::HOST, frame.as_bytes()));
         }
-    t.finish(crate::codec::test_host::HOST);
+    raw.extend(t.finish(crate::codec::test_host::HOST));
 
     let mut buf = raw.clone();
     let frames = crate::codec::eventstream::drain_frames(&mut buf);
@@ -2867,6 +2868,13 @@ fn anthropic_image_stream_to_bedrock_ingress_has_no_orphan_content_block_stop() 
         "all emitted frames must decode cleanly; {} bytes left",
         buf.len()
     );
+    for expected in ["messageStart", "messageStop"] {
+        assert_eq!(
+            frames.iter().filter(|(et, _)| et == expected).count(),
+            1,
+            "the stream must carry exactly one {expected} frame"
+        );
+    }
 
     let started: std::collections::BTreeSet<u64> = frames
         .iter()
@@ -4648,14 +4656,15 @@ fn same_proto_openai_opted_out_strips_trailing_usage_chunk() {
             continue;
         }
         let v: Value = tree::read(data.as_bytes());
-        let usage_obj = v.get("usage").is_some_and(|u| u.is_object());
-        let choices_empty = v
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .is_some_and(|a| a.is_empty());
         assert!(
-            !(usage_obj && choices_empty),
-            "opted-out client must NOT receive the trailing usage-only chunk; got:\n{data}"
+            v.get("choices")
+                .and_then(|c| c.as_array())
+                .is_some_and(|a| !a.is_empty()),
+            "opted-out client must NOT receive a chunk with no choices; got:\n{data}"
+        );
+        assert!(
+            !v.get("usage").is_some_and(|u| u.is_object()),
+            "opted-out client must NOT receive a usage object on any chunk; got:\n{data}"
         );
     }
 

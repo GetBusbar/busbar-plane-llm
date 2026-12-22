@@ -107,13 +107,14 @@ fn anthropic_parked_service_tier_crosses_as_its_slot_or_drops() {
         json!({"model": "m", "max_tokens": 64, "service_tier": tier,
                "messages": [{"role": "user", "content": "hi"}]})
     };
-    for (tier, openai, bedrock) in [
+    for (tier, openai, bedrock, gemini) in [
         (
             "standard_only",
             Some("default"),
             Some(json!({"type": "default"})),
+            Some("standard"),
         ),
-        ("auto", Some("auto"), None),
+        ("auto", Some("auto"), None, None),
     ] {
         for egress in ["openai", "responses"] {
             let out = cross("anthropic", egress, &body(tier));
@@ -127,9 +128,16 @@ fn anthropic_parked_service_tier_crosses_as_its_slot_or_drops() {
         assert_eq!(out.get("service_tier"), Some(&json!(tier)), "{out}");
         let out = cross("anthropic", "bedrock", &body(tier));
         assert_eq!(out.get("serviceTier").cloned(), bedrock, "{tier}: {out}");
-        for egress in ["gemini", "cohere"] {
-            let out = cross("anthropic", egress, &body(tier));
-            assert!(out.get("service_tier").is_none(), "{tier} {egress}: {out}");
+        let out = cross("anthropic", "gemini", &body(tier));
+        assert_eq!(
+            out.get("serviceTier").and_then(|v| v.as_str()),
+            gemini,
+            "{tier} gemini: {out}"
+        );
+        assert!(out.get("service_tier").is_none(), "{tier} gemini: {out}");
+        let out = cross("anthropic", "cohere", &body(tier));
+        for key in ["service_tier", "serviceTier"] {
+            assert!(out.get(key).is_none(), "{tier} cohere {key}: {out}");
         }
     }
 }

@@ -2048,7 +2048,7 @@ fn test_read_request_empty_role_defaults_to_user() {
 fn test_read_request_unknown_nonempty_role_still_rejected() {
     let reader = GeminiReader;
     let body = serde_json::json!({
-        "contents": [{"role": "function", "parts": [{"text": "hi"}]}]
+        "contents": [{"role": "system", "parts": [{"text": "hi"}]}]
     });
     assert!(
         reader.read_request(&body).is_err(),
@@ -6252,9 +6252,24 @@ fn value_depth(v: &serde_json::Value) -> usize {
     max
 }
 
-/// A cycle-free "diamond" of chained `$defs` — each level references the next TWICE — has no cycle
+/// Count the nodes of a `Value` iteratively, for the reason [`value_depth`] gives.
+fn value_nodes(v: &serde_json::Value) -> usize {
+    let mut nodes = 0usize;
+    let mut stack = vec![v];
+    while let Some(node) = stack.pop() {
+        nodes += 1;
+        match node {
+            serde_json::Value::Object(m) => stack.extend(m.values()),
+            serde_json::Value::Array(a) => stack.extend(a),
+            _ => {}
+        }
+    }
+    nodes
+}
+
+/// A cycle-free "diamond" of chained `$defs` (each level references the next TWICE) has no cycle
 /// for the `active` stack to catch, so an unbudgeted inliner expands it into 2^N nodes and never
-/// returns.
+/// returns. It is refused whole, and the walk itself stops at the node allowance.
 #[test]
 fn gemini_schema_ref_diamond_stays_within_budget() {
     const LEVELS: usize = 40;
@@ -6276,10 +6291,15 @@ fn gemini_schema_ref_diamond_stays_within_budget() {
     let schema = serde_json::json!({ "$defs": defs, "$ref": "#/$defs/D0" });
 
     let out = resolve_gemini_schema_refs(&schema);
-    let depth = value_depth(&out);
+    assert_eq!(out, serde_json::json!({"allOf": [false]}));
+
+    let mut budget = GeminiInlineBudget::default();
+    let walked = value_nodes(&inline_gemini_schema_refs(&schema, &mut budget));
+    // Past the allowance each level still open may close over one `{}` in a refused child's place.
+    let bound = GEMINI_SCHEMA_INLINE_MAX_NODES + GEMINI_SCHEMA_INLINE_MAX_DEPTH;
     assert!(
-        depth <= 256,
-        "diamond must not expand without bound, got depth {depth}"
+        walked <= bound,
+        "diamond must not expand without bound, got {walked} nodes"
     );
 }
 

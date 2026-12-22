@@ -355,7 +355,7 @@ const COHERE_RESPONSE_CORPUS: &[(&str, &str)] = &[
     ),
     (
         "tool_use",
-        r#"{"id":"c2","finish_reason":"TOOL_CALL","message":{"role":"assistant","content":[{"type":"text","text":"hello"},{"type":"tool_use","id":"t1","name":"get_weather","input":{"location":"SF"}}]},"usage":{"tokens":{"input_tokens":10,"output_tokens":5}}}"#,
+        r#"{"id":"c2","finish_reason":"TOOL_CALL","message":{"role":"assistant","content":[{"type":"text","text":"hello"}],"tool_calls":[{"id":"t1","type":"function","function":{"name":"get_weather","arguments":"{\"location\":\"SF\"}"}}]},"usage":{"tokens":{"input_tokens":10,"output_tokens":5}}}"#,
     ),
     (
         "tool_plan",
@@ -366,6 +366,29 @@ const COHERE_RESPONSE_CORPUS: &[(&str, &str)] = &[
         r#"{"id":"c4","finish_reason":"COMPLETE","message":{"role":"assistant","content":[{"type":"text","text":"Paris is the capital."}],"citations":[{"start":0,"end":5,"text":"Paris","sources":[{"type":"document","id":"d1","document":{"title":"Atlas","url":"https://atlas"}}]}]}}"#,
     ),
 ];
+
+/// The Cohere `tool_use` corpus entry must reach every ingress as a tool call: a golden recorded
+/// from a body whose call the reader never saw pins the loss of the call, not its translation.
+#[test]
+fn cohere_tool_use_corpus_carries_its_tool_call_to_every_ingress() {
+    let (_, body) = COHERE_RESPONSE_CORPUS
+        .iter()
+        .find(|(name, _)| *name == "tool_use")
+        .expect("the cohere corpus has a tool_use entry");
+    let mut lost = Vec::new();
+    for ingress in ["anthropic", "bedrock", "openai"] {
+        let out = translate_response("cohere", ingress, body);
+        let text = String::from_utf8(out).expect("utf8 JSON");
+        if !text.contains("get_weather") {
+            lost.push(format!("{ingress}: {text}"));
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "the cohere tool_use corpus entry loses its tool call:\n{}",
+        lost.join("\n")
+    );
+}
 
 /// OpenAI Chat RESPONSE bodies (backend=openai) for the `resp_o2b`/`resp_o2c` writer lanes: plain,
 /// tool_calls, reasoning_content.

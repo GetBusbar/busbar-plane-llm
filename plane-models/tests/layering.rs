@@ -98,6 +98,12 @@ impl Layer<'_> {
                 TokenTree::Ident(id) if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ':' && p.spacing() == proc_macro2::Spacing::Joint) =>
                 {
                     self.dependency(&id.to_string());
+                    if id == "crate" {
+                        // Past the two colons: the crate child, as `visit_path` reads it.
+                        if let Some(TokenTree::Ident(child)) = iter.clone().nth(2) {
+                            self.crate_child(&child.to_string());
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -253,6 +259,39 @@ fn file_stems(dir: &Path, suffix: &str) -> BTreeSet<String> {
         dir.display()
     );
     names
+}
+
+/// What the walk records for `source` as a codec module no dialect owns.
+fn codec_violations(source: &str) -> BTreeSet<String> {
+    let rules = Rules {
+        src: PathBuf::from("src"),
+        dialects: BTreeSet::new(),
+        wire_names: BTreeSet::new(),
+    };
+    let ast = syn::parse_file(source).expect("the source parses");
+    let mut violations = BTreeSet::new();
+    let mut layer = Layer {
+        file: PathBuf::from("src/codec/probe.rs"),
+        rules: &rules,
+        core: false,
+        owner: None,
+        violations: &mut violations,
+    };
+    layer.visit_file(&ast);
+    violations
+}
+
+#[test]
+fn a_codec_module_reaching_the_plane_core_is_flagged() {
+    let found = codec_violations("fn f() { let _ = crate::exchange::x(); }");
+    assert!(!found.is_empty(), "a plain path into the plane core");
+}
+
+/// The same path inside a macro body is the same dependency.
+#[test]
+fn a_codec_macro_body_reaching_the_plane_core_is_flagged() {
+    let found = codec_violations("fn f() { let _ = vec![crate::exchange::x()]; }");
+    assert!(!found.is_empty(), "a macro body hides a plane core path");
 }
 
 #[test]

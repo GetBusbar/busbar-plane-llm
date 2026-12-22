@@ -144,6 +144,11 @@ impl Dialect {
 }
 
 fn shaping() -> Shaping {
+    shaping_with(false)
+}
+
+/// One provider, model and pool per dialect; `reasoning` is every model's declared capability.
+fn shaping_with(reasoning: bool) -> Shaping {
     Shaping::from_settings(&tree::shared(&json!({
         "providers": {
             "oai": { "protocol": "openai", "base_url": "https://openai.invalid" },
@@ -154,12 +159,14 @@ fn shaping() -> Shaping {
             "coh": { "protocol": "cohere", "base_url": "https://cohere.invalid" }
         },
         "models": {
-            "gpt-4o": { "provider": "oai" },
-            "gpt-4.1": { "provider": "resp" },
-            "claude-sonnet": { "provider": "ant", "default_max_tokens": 256 },
-            "gemini-2.5-pro": { "provider": "gem" },
-            "anthropic.claude-3-5": { "provider": "bed" },
-            "command-a": { "provider": "coh" }
+            "gpt-4o": { "provider": "oai", "reasoning": reasoning },
+            "gpt-4.1": { "provider": "resp", "reasoning": reasoning },
+            "claude-sonnet": {
+                "provider": "ant", "default_max_tokens": 256, "reasoning": reasoning
+            },
+            "gemini-2.5-pro": { "provider": "gem", "reasoning": reasoning },
+            "anthropic.claude-3-5": { "provider": "bed", "reasoning": reasoning },
+            "command-a": { "provider": "coh", "reasoning": reasoning }
         },
         "pools": {
             "pool-openai": { "members": ["gpt-4o"] },
@@ -507,6 +514,208 @@ fn thinking_response(d: Dialect) -> Vec<u8> {
         Dialect::Gemini => r#"{"responseId":"gem_think","candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Step 1: check pixel."},{"text":"It is a 1x1 PNG café 🚀."}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":25,"candidatesTokenCount":14,"totalTokenCount":39}}"#.as_bytes().to_vec(),
         Dialect::Bedrock => r#"{"output":{"message":{"role":"assistant","content":[{"reasoningContent":{"reasoningText":{"text":"Step 1: check pixel.","signature":"sig_abc123"}}},{"text":"It is a 1x1 PNG café 🚀."}]}},"stopReason":"end_turn","usage":{"inputTokens":25,"outputTokens":14,"totalTokens":39},"metrics":{"latencyMs":12}}"#.as_bytes().to_vec(),
         Dialect::Cohere => r#"{"id":"coh-think","finish_reason":"COMPLETE","message":{"role":"assistant","tool_plan":"Step 1: check pixel.","content":[{"type":"text","text":"It is a 1x1 PNG café 🚀."}]},"usage":{"billed_units":{"input_tokens":25,"output_tokens":14},"tokens":{"input_tokens":25,"output_tokens":14}}}"#.as_bytes().to_vec(),
+    }
+}
+
+/// `bytes` as a plain JSON tree the assertions can point into and take members out of.
+fn plain_json(bytes: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(bytes).expect("valid JSON")
+}
+
+/// The tool choice `outbound` must receive for `choice` as [`tools_request`] spells it for
+/// `inbound`, or `None` where the request must state none.
+fn expected_tool_choice(
+    inbound: Dialect,
+    outbound: Dialect,
+    choice: ChoiceMode,
+) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let choice = match (inbound, choice) {
+        // Bedrock has no "none" spelling, so its request states no choice at all.
+        (Dialect::Bedrock, ChoiceMode::None) => return None,
+        // Cohere's "AUTO" reads as its default: only its own relay repeats it.
+        (Dialect::Cohere, ChoiceMode::Auto) if outbound != Dialect::Cohere => return None,
+        // Cohere cannot name one tool, so its named request is a required one.
+        (Dialect::Cohere, ChoiceMode::Named) => ChoiceMode::Required,
+        (_, choice) => choice,
+    };
+    match outbound {
+        Dialect::OpenAi | Dialect::Responses => Some(match choice {
+            ChoiceMode::Auto => json!("auto"),
+            ChoiceMode::None => json!("none"),
+            ChoiceMode::Required => json!("required"),
+            ChoiceMode::Named if outbound == Dialect::OpenAi => {
+                json!({"type": "function", "function": {"name": "get_weather"}})
+            }
+            ChoiceMode::Named => json!({"type": "function", "name": "get_weather"}),
+        }),
+        Dialect::Anthropic => Some(match choice {
+            ChoiceMode::Auto => json!({"type": "auto"}),
+            ChoiceMode::None => json!({"type": "none"}),
+            ChoiceMode::Required => json!({"type": "any"}),
+            ChoiceMode::Named => json!({"type": "tool", "name": "get_weather"}),
+        }),
+        Dialect::Gemini => Some(match choice {
+            ChoiceMode::Auto => json!({"mode": "AUTO"}),
+            ChoiceMode::None => json!({"mode": "NONE"}),
+            ChoiceMode::Required => json!({"mode": "ANY"}),
+            ChoiceMode::Named => json!({"mode": "ANY", "allowedFunctionNames": ["get_weather"]}),
+        }),
+        Dialect::Bedrock => match choice {
+            ChoiceMode::Auto => Some(json!({"auto": {}})),
+            ChoiceMode::None => None,
+            ChoiceMode::Required => Some(json!({"any": {}})),
+            ChoiceMode::Named => Some(json!({"tool": {"name": "get_weather"}})),
+        },
+        Dialect::Cohere => match choice {
+            ChoiceMode::Auto => (inbound == Dialect::Cohere).then(|| json!("AUTO")),
+            ChoiceMode::None => Some(json!("NONE")),
+            ChoiceMode::Required | ChoiceMode::Named => Some(json!("REQUIRED")),
+        },
+    }
+}
+
+/// The reasoning ask `outbound` must receive for [`multimodal_thinking_request`] of `inbound` on a
+/// lane that reasons, or `None` where the request must state none.
+fn expected_reasoning_ask(inbound: Dialect, outbound: Dialect) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let (effort, budget) = match inbound {
+        Dialect::OpenAi | Dialect::Responses => ("medium", 8192),
+        Dialect::Anthropic | Dialect::Gemini => ("low", 1024),
+        // These two requests ask for no reasoning.
+        Dialect::Bedrock | Dialect::Cohere => return None,
+    };
+    match outbound {
+        Dialect::OpenAi | Dialect::Responses => Some(json!(effort)),
+        // The caller's own ask, relayed as written.
+        Dialect::Anthropic if inbound == outbound => {
+            Some(json!({"type": "enabled", "budget_tokens": budget}))
+        }
+        Dialect::Gemini if inbound == outbound => Some(json!({"thinkingBudget": budget})),
+        Dialect::Gemini => Some(json!({"includeThoughts": true, "thinkingBudget": budget})),
+        Dialect::Cohere => Some(json!({"type": "enabled", "token_budget": budget})),
+        // The translated 256-token answer has no room for the 1024-token minimum budget, and the
+        // Bedrock lane states no thinking field of its own.
+        Dialect::Anthropic | Dialect::Bedrock => None,
+    }
+}
+
+/// The text `pick` finds in each entry of `list`, joined.
+fn joined(
+    list: Option<&serde_json::Value>,
+    pick: impl Fn(&serde_json::Value) -> Option<&str>,
+) -> String {
+    list.and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(pick)
+        .collect()
+}
+
+/// The text of `entry[field]` when `entry` is of type `kind`.
+fn typed<'a>(entry: &'a serde_json::Value, kind: &str, field: &str) -> Option<&'a str> {
+    if entry.get("type").and_then(serde_json::Value::as_str) == Some(kind) {
+        entry.get(field).and_then(serde_json::Value::as_str)
+    } else {
+        None
+    }
+}
+
+/// The items of type `kind` in a Responses answer.
+fn output_items<'a>(
+    answer: &'a serde_json::Value,
+    kind: &'a str,
+) -> impl Iterator<Item = &'a serde_json::Value> {
+    answer
+        .get("output")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(move |item| item.get("type").and_then(serde_json::Value::as_str) == Some(kind))
+}
+
+/// The answer text a caller of `d` reads, reasoning excluded.
+fn visible_text(d: Dialect, answer: &serde_json::Value) -> String {
+    match d {
+        Dialect::OpenAi => answer
+            .pointer("/choices/0/message/content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        Dialect::Responses => output_items(answer, "message")
+            .map(|item| {
+                joined(item.get("content"), |part| {
+                    typed(part, "output_text", "text")
+                })
+            })
+            .collect(),
+        Dialect::Anthropic => joined(answer.get("content"), |part| typed(part, "text", "text")),
+        Dialect::Gemini => joined(answer.pointer("/candidates/0/content/parts"), |part| {
+            if part.get("thought") == Some(&serde_json::Value::Bool(true)) {
+                None
+            } else {
+                part.get("text").and_then(serde_json::Value::as_str)
+            }
+        }),
+        Dialect::Bedrock => joined(answer.pointer("/output/message/content"), |part| {
+            part.get("text").and_then(serde_json::Value::as_str)
+        }),
+        Dialect::Cohere => joined(answer.pointer("/message/content"), |part| {
+            typed(part, "text", "text")
+        }),
+    }
+}
+
+/// The reasoning a caller of `d` reads from the dialect's own carrier.
+fn reasoning_text(d: Dialect, answer: &serde_json::Value) -> String {
+    match d {
+        Dialect::OpenAi => answer
+            .pointer("/choices/0/message/reasoning_content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        Dialect::Responses => output_items(answer, "reasoning")
+            .map(|item| {
+                let full = joined(item.get("content"), |part| {
+                    typed(part, "reasoning_text", "text")
+                });
+                if full.is_empty() {
+                    joined(item.get("summary"), |part| {
+                        typed(part, "summary_text", "text")
+                    })
+                } else {
+                    full
+                }
+            })
+            .collect(),
+        Dialect::Anthropic => joined(answer.get("content"), |part| {
+            typed(part, "thinking", "thinking")
+        }),
+        Dialect::Gemini => joined(answer.pointer("/candidates/0/content/parts"), |part| {
+            if part.get("thought") == Some(&serde_json::Value::Bool(true)) {
+                part.get("text").and_then(serde_json::Value::as_str)
+            } else {
+                None
+            }
+        }),
+        Dialect::Bedrock => joined(answer.pointer("/output/message/content"), |part| {
+            part.pointer("/reasoningContent/reasoningText/text")
+                .and_then(serde_json::Value::as_str)
+        }),
+        Dialect::Cohere => {
+            let blocks = joined(answer.pointer("/message/content"), |part| {
+                typed(part, "thinking", "thinking")
+            });
+            if blocks.is_empty() {
+                answer
+                    .pointer("/message/tool_plan")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                blocks
+            }
+        }
     }
 }
 
@@ -916,6 +1125,42 @@ fn matrix_36_parallel_tools_nested_args_and_tool_choices() {
                     sent_str.contains("18C sunny"),
                     "{pair}: outbound request dropped tool result: {sent_str}"
                 );
+                assert!(
+                    sent_str.contains("12:00 UTC"),
+                    "{pair}: outbound request dropped the second tool result: {sent_str}"
+                );
+
+                // The raw bytes, not the reparsed tree: number lexemes must survive as written.
+                let raw = String::from_utf8_lossy(&res.sent_body);
+                assert!(
+                    raw.contains(":1e2") && raw.contains(":-0"),
+                    "{pair}: outbound request rewrote a tool-argument number lexeme: {raw}"
+                );
+
+                let mut sent = plain_json(&res.sent_body);
+                let choice_at = match outbound {
+                    Dialect::OpenAi | Dialect::Responses | Dialect::Anthropic | Dialect::Cohere => {
+                        "/tool_choice"
+                    }
+                    Dialect::Gemini => "/toolConfig/functionCallingConfig",
+                    Dialect::Bedrock => "/toolConfig/toolChoice",
+                };
+                assert_eq!(
+                    sent.pointer(choice_at),
+                    expected_tool_choice(inbound, outbound, choice).as_ref(),
+                    "{pair}: tool choice at {choice_at}: {sent_str}"
+                );
+
+                // Without the definitions and the choice, only the history can name the tools.
+                let members = sent.as_object_mut().expect("request object");
+                for definitions in ["tools", "toolConfig", "tool_choice"] {
+                    members.remove(definitions);
+                }
+                let history = sent.to_string();
+                assert!(
+                    history.contains("get_weather") && history.contains("get_time"),
+                    "{pair}: outbound request dropped a historical tool call: {history}"
+                );
 
                 let ans: Value = tree::read(&res.answered);
                 let ans_str = ans.to_string();
@@ -934,7 +1179,8 @@ fn matrix_36_parallel_tools_nested_args_and_tool_choices() {
 
 #[test]
 fn matrix_36_thinking_and_multimodal_images() {
-    let shaping = shaping();
+    // Reasoning lanes: a lane that does not declare the capability has the ask cleared.
+    let shaping = shaping_with(true);
     for inbound in ALL_DIALECTS {
         for outbound in ALL_DIALECTS {
             let pair = format!("{}->{}", inbound.name(), outbound.name());
@@ -973,11 +1219,39 @@ fn matrix_36_thinking_and_multimodal_images() {
                 "{pair}: outbound request dropped base64 PNG image data: {sent_str}"
             );
 
-            let ans: Value = tree::read(&res.answered);
-            let ans_str = ans.to_string();
-            assert!(
-                ans_str.contains("It is a 1x1 PNG café 🚀."),
-                "{pair}: answer dropped visible text after thinking block: {ans_str}"
+            let ask_at = match outbound {
+                Dialect::OpenAi => "/reasoning_effort",
+                Dialect::Responses => "/reasoning/effort",
+                Dialect::Anthropic | Dialect::Cohere => "/thinking",
+                Dialect::Gemini => "/generationConfig/thinkingConfig",
+                Dialect::Bedrock => "/additionalModelRequestFields/thinking",
+            };
+            assert_eq!(
+                plain_json(&res.sent_body).pointer(ask_at),
+                expected_reasoning_ask(inbound, outbound).as_ref(),
+                "{pair}: reasoning ask at {ask_at}: {sent_str}"
+            );
+
+            let ans = plain_json(&res.answered);
+            assert_eq!(
+                visible_text(inbound, &ans),
+                "It is a 1x1 PNG café 🚀.",
+                "{pair}: visible text after the thinking block: {ans}"
+            );
+            // Chat Completions has no standard reasoning member, so a translated answer has none.
+            let expected_reasoning = if inbound == Dialect::OpenAi && outbound != Dialect::OpenAi {
+                assert!(
+                    !ans.to_string().contains("Step 1"),
+                    "{pair}: reasoning leaked into the answer: {ans}"
+                );
+                ""
+            } else {
+                "Step 1: check pixel."
+            };
+            assert_eq!(
+                reasoning_text(inbound, &ans),
+                expected_reasoning,
+                "{pair}: reasoning in its native carrier: {ans}"
             );
         }
     }
@@ -1190,12 +1464,51 @@ fn matrix_36_mid_stream_cancel_and_in_band_provider_errors() {
                 };
                 let frames = rich_stream_frames(outbound);
                 let mut reply = Reply::new(HOST, &ctx, 200, outbound.stream_head());
-                // Feed only the first 2 frames (incomplete stream), then cut transport.
-                for frame in frames.iter().take(2) {
+                // Feed up to and including the first tool-argument fragment, then cut transport.
+                // Gemini sends a tool call whole and only in its terminal frame, so its stream is
+                // cut after the partial text instead.
+                let fed_frames = match outbound {
+                    Dialect::OpenAi => 3,
+                    Dialect::Responses => 9,
+                    Dialect::Anthropic => 7,
+                    Dialect::Gemini => 2,
+                    Dialect::Bedrock | Dialect::Cohere => 6,
+                };
+                assert!(
+                    fed_frames < frames.len(),
+                    "{pair}: the cut must be mid-stream"
+                );
+                let mut fed = Vec::new();
+                for frame in frames.iter().take(fed_frames) {
                     let piece = reply.feed(HOST, &ctx, frame, false, AT);
                     assert!(!piece.done, "{pair}: should not finish before cut");
+                    fed.extend_from_slice(&piece.bytes);
+                }
+                let fed = String::from_utf8_lossy(&fed);
+                assert!(
+                    fed.contains("Hel"),
+                    "{pair}: partial text must reach the caller before the cut: {fed}"
+                );
+                // A Gemini caller receives a functionCall only once its arguments are complete.
+                if outbound != Dialect::Gemini && inbound != Dialect::Gemini {
+                    assert!(
+                        fed.contains("get_weather"),
+                        "{pair}: the open tool call must reach the caller before the cut: {fed}"
+                    );
                 }
                 let cut_piece = reply.cut(HOST, &ctx, true);
+                let closing = String::from_utf8_lossy(&cut_piece.bytes);
+                // Cohere states a failed stream as its own message-end; the others carry an error.
+                let expected_closing = if inbound == Dialect::Cohere {
+                    r#""finish_reason":"ERROR""#
+                } else {
+                    crate::codec::framework::STREAM_ABORT_DETAIL
+                };
+                assert!(
+                    closing.contains(expected_closing),
+                    "{pair}: the cut must tell the caller the stream failed \
+                     ({expected_closing}): {closing}"
+                );
                 assert!(cut_piece.done, "{pair}: cut must complete reply");
                 assert!(
                     matches!(cut_piece.fault, Some(Fault::Transient(_))),
@@ -1634,19 +1947,68 @@ fn matrix_36_json_edge_cases_escaped_keys_duplicates_and_depth_129() {
     }
 
     // 2. Escaped top-level key (`\u006dodel`) resolves model cleanly and translates to all 6 targets.
-    let escaped_oai =
-        br#"{"\u006dodel":"pool-anthropic","messages":[{"role":"user","content":"hi"}]}"#;
-    let resp = plain_response(Dialect::Anthropic);
-    let res = run_exchange(
-        &shaping,
-        (Dialect::OpenAi, Dialect::Anthropic),
-        false,
-        escaped_oai,
-        200,
-        JSON_HEAD,
-        &[&resp],
-    );
-    assert!(res.done && res.status == 200 && res.fault.is_none());
+    for outbound in ALL_DIALECTS {
+        let pair = format!("openai->{}[escaped model key]", outbound.name());
+        let pool = outbound.pool();
+        let escaped_oai =
+            format!(r#"{{"\u006dodel":"{pool}","messages":[{{"role":"user","content":"hi"}}]}}"#);
+        let resp = plain_response(outbound);
+        let res = run_exchange(
+            &shaping,
+            (Dialect::OpenAi, outbound),
+            false,
+            escaped_oai.as_bytes(),
+            200,
+            JSON_HEAD,
+            &[&resp],
+        );
+        assert!(
+            res.done && res.status == 200 && res.fault.is_none(),
+            "{pair}: exchange failed"
+        );
+
+        let raw = String::from_utf8_lossy(&res.sent_body);
+        assert!(
+            !raw.contains(pool) && !res.sent_path.contains(pool),
+            "{pair}: the caller's pool name reached the upstream: {} {raw}",
+            res.sent_path
+        );
+        let escaped_keys = raw.matches(r#""\u006dodel""#).count();
+        if outbound != Dialect::OpenAi {
+            // The same-dialect relay replaces only the value and keeps the caller's key spelling.
+            assert_eq!(escaped_keys, 0, "{pair}: escaped key survived: {raw}");
+        }
+        let model_keys = raw.matches(r#""model""#).count() + escaped_keys;
+        let sent = plain_json(&res.sent_body);
+        match outbound {
+            Dialect::OpenAi | Dialect::Responses | Dialect::Anthropic | Dialect::Cohere => {
+                assert_eq!(
+                    sent.get("model").and_then(serde_json::Value::as_str),
+                    Some(outbound.member()),
+                    "{pair}: upstream model"
+                );
+                assert_eq!(model_keys, 1, "{pair}: exactly one model member: {raw}");
+            }
+            Dialect::Gemini => {
+                assert!(
+                    res.sent_path.contains(outbound.member()),
+                    "{pair}: upstream path must name the model: {}",
+                    res.sent_path
+                );
+                if let Some(model) = sent.get("model").and_then(serde_json::Value::as_str) {
+                    assert_eq!(model, outbound.member(), "{pair}: upstream model");
+                }
+            }
+            Dialect::Bedrock => {
+                assert!(
+                    res.sent_path.contains(outbound.member()),
+                    "{pair}: upstream path must name the model: {}",
+                    res.sent_path
+                );
+                assert_eq!(model_keys, 0, "{pair}: model belongs in the path: {raw}");
+            }
+        }
+    }
 
     // 3. Governed-key duplicate shadow on same-dialect OpenAI relay must be refused cleanly.
     let shadowed = br#"{"model":"pool-openai","stream":true,"messages":[{"role":"user","content":"hi"}],"stream":false}"#;

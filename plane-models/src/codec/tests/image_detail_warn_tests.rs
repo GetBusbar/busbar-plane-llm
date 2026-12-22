@@ -41,7 +41,7 @@ fn warns(egress: &str, blocks: Vec<IrBlock>) -> Vec<String> {
 }
 
 #[test]
-fn a_dialect_without_the_slot_warns_once_per_dropped_detail() {
+fn a_dialect_without_the_slot_warns_once_per_request() {
     for egress in ["anthropic", "gemini", "bedrock"] {
         for (detail, word) in [(IrImageDetail::High, "high"), (IrImageDetail::Low, "low")] {
             assert_eq!(
@@ -59,8 +59,27 @@ fn a_dialect_without_the_slot_warns_once_per_dropped_detail() {
                 ]
             )
             .len(),
-            2,
-            "{egress}: one per image"
+            1,
+            "{egress}: one per request, not one per image"
+        );
+    }
+}
+
+#[test]
+fn many_images_log_one_line_naming_the_first_dropped_detail() {
+    let mut blocks = vec![image(None), image(Some(IrImageDetail::Auto))];
+    blocks.push(IrBlock::ToolResult {
+        tool_use_id: "t1".to_string(),
+        content: vec![image(Some(IrImageDetail::Low))],
+        is_error: false,
+        cache_control: None,
+    });
+    blocks.extend((0..500).map(|_| image(Some(IrImageDetail::High))));
+    for egress in ["anthropic", "gemini", "bedrock"] {
+        assert_eq!(
+            warns(egress, blocks.clone()),
+            vec![format!("{LINE} detail=low")],
+            "{egress}"
         );
     }
 }

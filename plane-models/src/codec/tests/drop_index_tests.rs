@@ -282,7 +282,9 @@ fn drop_index_full_request_instruction_probe() {
     assert_eq!(warnings.load(Ordering::Relaxed), n.min(MAX_DROP_PATHS - 1));
     assert_eq!(wire["messages"][0]["content"][0]["text"], "hello");
     println!(
-        "probe_kind={mode} entries={n} body_bytes={} warnings={n} audited={n}",
-        encoded.len()
+        "probe_kind={mode} entries={n} body_bytes={} warnings={} audited={}",
+        encoded.len(),
+        warnings.load(Ordering::Relaxed),
+        output.dropped_controls.len()
     );
 }
