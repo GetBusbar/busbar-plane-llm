@@ -1869,7 +1869,8 @@ fn matrix_subtle_protocol_quirks_accounting_and_eventstream_dispatch() {
         }
     }
 
-    // 3. Cohere finish_reason:"ERROR" continues draining subsequent message-end usage (7,3)->(7,5).
+    // 3. Cohere finish_reason:"ERROR" seals settled billing usage at the first message-end (7,3);
+    // trailing post-terminal message-end frames must not overwrite settled usage.
     let coh_drain = [
         b"event: message-start\ndata: {\"type\":\"message-start\",\"id\":\"coh-d\",\"delta\":{\"message\":{\"role\":\"assistant\",\"content\":[]}}}\n\n".as_slice(),
         b"event: message-end\ndata: {\"type\":\"message-end\",\"delta\":{\"finish_reason\":\"ERROR\",\"usage\":{\"billed_units\":{\"input_tokens\":7,\"output_tokens\":3}}}}\n\n".as_slice(),
@@ -1889,8 +1890,8 @@ fn matrix_subtle_protocol_quirks_accounting_and_eventstream_dispatch() {
         assert!(res.done && res.fault.is_some());
         assert_eq!(
             (res.tokens_in, res.tokens_out),
-            (7, 5),
-            "Cohere ERROR drain -> {} must reconcile trailing message-end counts",
+            (7, 3),
+            "Cohere ERROR terminal -> {} must seal settled message-end counts against post-terminal mutation",
             inbound.name()
         );
     }
