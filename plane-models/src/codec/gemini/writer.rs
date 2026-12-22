@@ -888,7 +888,10 @@ impl GeminiWriter {
         args.clear();
         let mut stream = self.stream.lock();
         let cap = args.capacity();
-        if cap > 0 && stream.args_leased_bytes <= gemini_multi_tool_cap(stream.translate_cap) {
+        if !tool.overflowed
+            && cap > 0
+            && stream.args_leased_bytes <= gemini_multi_tool_cap(stream.translate_cap)
+        {
             stream.spare_args.push(args);
         } else {
             stream.args_leased_bytes = stream.args_leased_bytes.saturating_sub(cap);
@@ -1566,18 +1569,10 @@ impl GeminiWriter {
                         }
                         let Some(needed) = args.len().checked_add(json_str.len()) else {
                             *overflowed = true;
-                            let freed = args.capacity();
-                            *args = String::new();
-                            stream.args_leased_bytes =
-                                stream.args_leased_bytes.saturating_sub(freed);
                             return Ok(());
                         };
                         if needed > cap {
                             *overflowed = true;
-                            let freed = args.capacity();
-                            *args = String::new();
-                            stream.args_leased_bytes =
-                                stream.args_leased_bytes.saturating_sub(freed);
                             return Ok(());
                         }
                         if needed > args.capacity() {
