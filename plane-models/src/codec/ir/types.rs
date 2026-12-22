@@ -289,18 +289,22 @@ pub struct IrSafetyVerdict {
 impl IrSafetyVerdict {
     /// A `{"<category>": true|false, …}` map (the OpenAI family's moderation `categories`) as one
     /// flagged, non-blocking verdict per category that is `true`.
-    pub fn flagged_categories(categories: Option<&Value>) -> Vec<IrSafetyVerdict> {
-        categories
-            .and_then(|c| c.as_object())
-            .into_iter()
-            .flatten()
-            .filter(|(_, on)| on.as_bool() == Some(true))
-            .map(|(category, _)| IrSafetyVerdict {
-                category: category.clone(),
-                flagged: true,
-                blocked: false,
-            })
-            .collect()
+    pub fn flagged_categories<'a, J: crate::codec::wire::Json<'a>>(
+        categories: Option<J>,
+    ) -> Vec<IrSafetyVerdict> {
+        let mut out = Vec::new();
+        if let Some(cats) = categories {
+            cats.tree_members(|category, on| {
+                if on.as_bool() == Some(true) {
+                    out.push(IrSafetyVerdict {
+                        category: category.into_owned(),
+                        flagged: true,
+                        blocked: false,
+                    });
+                }
+            });
+        }
+        out
     }
 }
 

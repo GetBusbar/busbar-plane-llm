@@ -646,7 +646,7 @@ fn write_schema_str_into(
         }
         None => {
             let mark = scratch.len();
-            legacy::write_into(scratch, schema.tree());
+            crate::codec::json::write_into(scratch, schema.tree());
             wire::put_str(
                 out,
                 std::str::from_utf8(&scratch[mark..]).unwrap_or_default(),

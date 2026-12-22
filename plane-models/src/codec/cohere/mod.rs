@@ -129,93 +129,150 @@ const PATH_UPSTREAM: &str = "/v2/chat";
 
 const CITATION_CONTENT_INDEX: &str = "content_index";
 
-fn read_cohere_citation(entry: &Value) -> Option<crate::codec::ir::IrCitation> {
-    let start_index = entry.get(keys::START).and_then(|v| v.as_i64());
-    let end_index = entry.get(keys::END).and_then(|v| v.as_i64());
+fn read_cohere_citation_with_scratch<'a, J: crate::codec::ir::JsonBridge<'a>>(
+    entry: J,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> Option<crate::codec::ir::IrCitation> {
+    let start_index = entry.member(keys::START).and_then(|v| v.as_i64());
+    let end_index = entry.member(keys::END).and_then(|v| v.as_i64());
     let cited_text = entry
-        .get(keys::TEXT)
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+        .member(keys::TEXT)
+        .and_then(|v| v.string())
+        .filter(|s| !s.is_empty());
     if start_index.is_none()
         && end_index.is_none()
         && cited_text.is_none()
-        && entry.get(SOURCES).is_none()
+        && entry.member(SOURCES).is_none()
     {
         return None;
     }
 
+    let group = entry
+        .capture_json(scratch)
+        .map(crate::codec::ir::IrJson::from);
     let mut citation = crate::codec::ir::IrCitation {
         kind: Some(std::borrow::Cow::Borrowed("web_search_result_location")),
         cited_text,
         start_index,
         end_index,
         cohere: Some(IrCohereCitation {
-            group: Some(entry.clone().into()),
+            group,
             answer_start: 0,
         }),
         ..Default::default()
     };
-    let source = cohere_document_sources(&citation)
-        .next()
-        .map(|(url, title)| (url.map(str::to_owned), title.map(str::to_owned)));
-    if let Some((url, title)) = source {
+    let mut first_source = None;
+    for_each_cohere_document_source(&citation, |url, title| {
+        if first_source.is_none() {
+            first_source = Some((
+                url.map(std::borrow::Cow::into_owned),
+                title.map(std::borrow::Cow::into_owned),
+            ));
+        }
+    });
+    if let Some((url, title)) = first_source {
         citation.url = url;
         citation.title = title;
     }
     Some(citation)
 }
 
-fn read_cohere_citations(citations: &Value) -> Vec<crate::codec::ir::IrCitation> {
+fn read_cohere_citation<'a, J: crate::codec::ir::JsonBridge<'a>>(
+    entry: J,
+) -> Option<crate::codec::ir::IrCitation> {
+    let mut scratch = crate::codec::wire::Scratch::default();
+    read_cohere_citation_with_scratch(entry, &mut scratch)
+}
+
+fn read_cohere_citations<'a, J: crate::codec::ir::JsonBridge<'a>>(
+    citations: J,
+) -> Vec<crate::codec::ir::IrCitation> {
+    if citations.kind() != crate::codec::wire::Kind::Array {
+        return Vec::new();
+    }
+    let mut scratch = crate::codec::wire::Scratch::default();
     citations
-        .as_array()
-        .into_iter()
-        .flat_map(|entries| entries.iter())
-        .filter_map(read_cohere_citation)
+        .elems()
+        .filter_map(|entry| read_cohere_citation_with_scratch(entry, &mut scratch))
         .collect()
 }
 
-fn cohere_document_sources(
-    citation: &crate::codec::ir::IrCitation,
-) -> impl Iterator<Item = (Option<&str>, Option<&str>)> {
-    citation
-        .cohere_group()
-        .and_then(|raw| raw.tree().get(SOURCES))
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|source| {
-            match source.get(keys::TYPE) {
-                Some(kind) if kind.as_str() == Some(keys::DOCUMENT) => {}
-                None if source.get("tool_output").is_none() => {}
-                _ => return None,
-            }
-            let doc = source.get(keys::DOCUMENT)?.as_object()?;
-            let url = doc
-                .get(keys::URL)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty());
-            let title = doc
-                .get(keys::TITLE)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty());
-            (url.is_some() || title.is_some()).then_some((url, title))
-        })
+fn for_each_cohere_document_source_json<'a, J: crate::codec::wire::Json<'a>>(
+    raw: J,
+    mut f: impl FnMut(Option<std::borrow::Cow<'a, str>>, Option<std::borrow::Cow<'a, str>>),
+) {
+    use crate::codec::wire::{Json, Kind};
+    let Some(sources) = raw.member(SOURCES).filter(|s| s.kind() == Kind::Array) else {
+        return;
+    };
+    for source in sources.elems() {
+        match source.member(keys::TYPE) {
+            Some(kind) if kind.text_is(keys::DOCUMENT) => {}
+            None if source.member("tool_output").is_none() => {}
+            _ => continue,
+        }
+        let Some(doc) = source
+            .member(keys::DOCUMENT)
+            .filter(|d| d.kind() == Kind::Object)
+        else {
+            continue;
+        };
+        let url = doc
+            .member(keys::URL)
+            .and_then(Json::text)
+            .filter(|s| !s.is_empty());
+        let title = doc
+            .member(keys::TITLE)
+            .and_then(Json::text)
+            .filter(|s| !s.is_empty());
+        if url.is_some() || title.is_some() {
+            f(url, title);
+        }
+    }
+}
+
+fn for_each_cohere_document_source<'a>(
+    citation: &'a crate::codec::ir::IrCitation,
+    f: impl FnMut(Option<std::borrow::Cow<'a, str>>, Option<std::borrow::Cow<'a, str>>),
+) {
+    let Some(raw) = citation.cohere_group() else {
+        return;
+    };
+    match raw.canon() {
+        Some(canon) => for_each_cohere_document_source_json(canon.raw(), f),
+        None => for_each_cohere_document_source_json(raw.tree(), f),
+    }
 }
 
 fn cohere_text_citation(citation: &crate::codec::ir::IrCitation) -> bool {
-    citation
-        .cohere_group()
-        .and_then(|raw| raw.tree().get(keys::TYPE))
-        .is_none_or(|kind| kind.as_str() == Some("TEXT_CONTENT"))
+    use crate::codec::wire::Json;
+    let Some(raw) = citation.cohere_group() else {
+        return true;
+    };
+    match raw.canon() {
+        Some(canon) => canon
+            .raw()
+            .member(keys::TYPE)
+            .is_none_or(|kind| kind.text_is("TEXT_CONTENT")),
+        None => raw
+            .tree()
+            .get(keys::TYPE)
+            .is_none_or(|kind| kind.as_str() == Some("TEXT_CONTENT")),
+    }
 }
 
 fn cohere_citation_index(citation: &crate::codec::ir::IrCitation) -> Option<Option<usize>> {
-    citation
-        .cohere_group()?
-        .tree()
-        .get(CITATION_CONTENT_INDEX)
-        .map(|index| index.as_u64().and_then(|index| usize::try_from(index).ok()))
+    let raw = citation.cohere_group()?;
+    match raw.canon() {
+        Some(canon) => canon
+            .raw()
+            .member(CITATION_CONTENT_INDEX)
+            .map(|index| index.as_u64().and_then(|index| usize::try_from(index).ok())),
+        None => raw
+            .tree()
+            .get(CITATION_CONTENT_INDEX)
+            .map(|index| index.as_u64().and_then(|index| usize::try_from(index).ok())),
+    }
 }
 
 fn note_citation_drop(path: &'static str, message: &'static str) {
@@ -246,11 +303,18 @@ fn note_cohere_citation_projection(
             (_, PROTO_OPENAI | PROTO_RESPONSES) => {
                 let has_span = citation.start_index.zip(citation.end_index).is_some()
                     || citation.cited_text.is_some();
+                let mut any_none_url = false;
+                let mut any_some_url = false;
+                for_each_cohere_document_source(citation, |url, _| {
+                    if url.is_some() {
+                        any_some_url = true;
+                    } else {
+                        any_none_url = true;
+                    }
+                });
                 if !has_text || !has_span {
                     Some("dropping a Cohere citation without a visible text span required by OpenAI URL annotations")
-                } else if cohere_document_sources(citation).any(|(url, _)| url.is_none())
-                    || !cohere_document_sources(citation).any(|(url, _)| url.is_some())
-                {
+                } else if any_none_url || !any_some_url {
                     Some("dropping a Cohere citation source without a URL required by OpenAI URL annotations")
                 } else {
                     None
@@ -290,12 +354,17 @@ fn push_cohere_citation(
 ) {
     let first = out.len();
     if citation.url.is_some() || citation.title.is_some() {
-        for (url, title) in cohere_document_sources(&citation).skip(1) {
+        let mut idx = 0usize;
+        for_each_cohere_document_source(&citation, |url, title| {
+            idx += 1;
+            if idx == 1 {
+                return;
+            }
             out.push(crate::codec::ir::IrCitation {
                 kind: citation.kind.clone(),
                 cited_text: citation.cited_text.clone(),
-                title: title.map(str::to_owned),
-                url: url.map(str::to_owned),
+                title: title.map(std::borrow::Cow::into_owned),
+                url: url.map(std::borrow::Cow::into_owned),
                 start_index: citation.start_index,
                 end_index: citation.end_index,
                 cohere: citation.cohere.as_ref().map(|source| IrCohereCitation {
@@ -304,7 +373,7 @@ fn push_cohere_citation(
                 }),
                 ..Default::default()
             });
-        }
+        });
     }
     out.insert(first, citation);
 }
@@ -378,30 +447,43 @@ impl CohereCitationBudget {
     }
 }
 
-// Count owned allocations conservatively once, without serializing or copying the source.
 fn cohere_citation_cost(citation: &crate::codec::ir::IrCitation) -> Result<usize, IrError> {
-    // Walks the IR's own `raw` member, still a serde tree until #13 F4: serde names stay here, without
-    // a copy of it (the budget exists to bound that copy).
-    fn value_cost(
-        value: &serde_json::Value,
+    fn value_cost<'a, J: crate::codec::wire::Json<'a>>(
+        value: J,
         budget: &mut CohereCitationBudget,
         depth: usize,
     ) -> Result<(), IrError> {
+        use crate::codec::wire::Kind;
         if depth > 128 {
             return Err(crate::codec::dialect::ir_parse_error());
         }
         budget.charge(std::mem::size_of::<serde_json::Value>(), 0)?;
-        match value {
-            serde_json::Value::String(text) => budget.charge(text.len(), 0)?,
-            serde_json::Value::Array(values) => {
-                for value in values {
-                    value_cost(value, budget, depth + 1)?;
+        match value.kind() {
+            Kind::String => {
+                if let Some(text) = value.text() {
+                    budget.charge(text.len(), 0)?;
                 }
             }
-            serde_json::Value::Object(values) => {
-                for (key, value) in values {
-                    budget.charge(key.len().saturating_add(128), 0)?;
-                    value_cost(value, budget, depth + 1)?;
+            Kind::Array => {
+                for elem in value.elems() {
+                    value_cost(elem, budget, depth + 1)?;
+                }
+            }
+            Kind::Object => {
+                let mut err = None;
+                value.tree_members(|key, val| {
+                    if err.is_some() {
+                        return;
+                    }
+                    if let Err(e) = budget
+                        .charge(key.len().saturating_add(128), 0)
+                        .and_then(|()| value_cost(val, budget, depth + 1))
+                    {
+                        err = Some(e);
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
                 }
             }
             _ => {}
@@ -431,7 +513,10 @@ fn cohere_citation_cost(citation: &crate::codec::ir::IrCitation) -> Result<usize
         }
     }
     for raw in citation.raw.iter().chain(citation.cohere_group()) {
-        value_cost(raw.tree(), &mut budget, 0)?;
+        match raw.canon() {
+            Some(canon) => value_cost(canon.raw(), &mut budget, 0)?,
+            None => value_cost(raw.tree(), &mut budget, 0)?,
+        }
     }
     Ok(budget.bytes)
 }
@@ -448,13 +533,18 @@ fn charge_cohere_citation(
         let overhead = std::mem::size_of::<crate::codec::ir::IrCitation>()
             .saturating_add(citation.kind.as_deref().map_or(0, str::len))
             .saturating_add(citation.cited_text.as_ref().map_or(0, String::len));
-        for (url, title) in cohere_document_sources(citation).skip(1) {
+        let mut idx = 0usize;
+        for_each_cohere_document_source(citation, |url, title| {
+            idx += 1;
+            if idx == 1 {
+                return;
+            }
             bytes = bytes
                 .saturating_add(overhead)
-                .saturating_add(url.map_or(0, str::len))
-                .saturating_add(title.map_or(0, str::len));
+                .saturating_add(url.as_deref().map_or(0, str::len))
+                .saturating_add(title.as_deref().map_or(0, str::len));
             items = items.saturating_add(1);
-        }
+        });
     }
     budget.charge(bytes.saturating_mul(copies), items.saturating_mul(copies))?;
     Ok(items)

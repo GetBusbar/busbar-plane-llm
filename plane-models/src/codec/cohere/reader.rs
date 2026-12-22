@@ -696,7 +696,7 @@ fn read_cohere_answer<'a, J: crate::codec::proto_codec::AnswerValue<'a>>(
 
     let response_citations = message_val
         .member(keys::CITATIONS)
-        .map(|citations| super::read_cohere_citations(&citations.tree()))
+        .map(super::read_cohere_citations)
         .unwrap_or_default();
 
     let mut text_parts = Vec::new();
@@ -1167,8 +1167,7 @@ impl CohereReader {
 
             if role != crate::codec::ir::IrRole::Tool {
                 if let Some(cits_val) = citations_val {
-                    let cits_tree = crate::codec::json::legacy::tree(cits_val);
-                    let cits = super::read_cohere_citations(&cits_tree);
+                    let cits = super::read_cohere_citations(cits_val);
                     if super::attach_cohere_citations(
                         &mut msg_content,
                         cits,

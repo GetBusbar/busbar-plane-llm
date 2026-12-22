@@ -807,7 +807,7 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
             }
         } else if content_val.is_array() {
             for block_val in content_val.elems() {
-                let Some(block) = read_openai_part(&legacy::tree(block_val))? else {
+                let Some(block) = read_openai_part(block_val)? else {
                     continue;
                 };
 
@@ -949,8 +949,8 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
 
         request_echo: None,
         stop_detail: None,
-        safety: super::read_moderation(moderation_val.map(legacy::tree).as_ref()),
-        audio: super::read_message_audio(audio_val.map(legacy::tree).as_ref()),
+        safety: super::read_moderation(moderation_val),
+        audio: super::read_message_audio(audio_val),
     })
 }
 
@@ -1334,7 +1334,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                             .push(IrBlockOrigin::at(&REQUEST_CONTENT_SOURCE));
                     } else if content.is_array() {
                         for block_val in content.elems() {
-                            if let Some(block) = read_openai_part(&legacy::tree(block_val))? {
+                            if let Some(block) = read_openai_part(block_val)? {
                                 system_blocks.push(block);
                                 block_origins
                                     .system
@@ -1374,7 +1374,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                             msg_origins.push(IrBlockOrigin::at(&REQUEST_CONTENT_SOURCE));
                         } else if cv.is_array() {
                             for block_val in cv.elems() {
-                                if let Some(block) = read_openai_part(&legacy::tree(block_val))? {
+                                if let Some(block) = read_openai_part(block_val)? {
                                     msg_content.push(block);
                                     msg_origins.push(IrBlockOrigin::at(&REQUEST_PART_SOURCE));
                                 }
@@ -1497,7 +1497,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                             let mut acc = String::new();
                             for part in parts.elems() {
                                 if let Ok(Some(crate::codec::ir::IrBlock::Text { text, .. })) =
-                                    read_openai_part(&legacy::tree(part))
+                                    read_openai_part(part)
                                 {
                                     acc.push_str(&text);
                                 }
