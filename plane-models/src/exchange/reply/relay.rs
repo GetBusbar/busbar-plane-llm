@@ -15,10 +15,11 @@ use gemini_array::GeminiArray;
 #[path = "root_usage.rs"]
 mod root_usage;
 
-use super::wire;
+use super::{extend_wiped, wire};
 use crate::codec::ir::proto_stream::StreamTranslate;
 use crate::codec::proto_codec::{PROTO_GEMINI, PROTO_OPENAI};
 use crate::codec::usage_tail::StopKeyScanner;
+use crate::codec::wire::stage::wipe_vec;
 use crate::codec::DECLS;
 use crate::exchange::decl;
 
@@ -134,6 +135,8 @@ pub struct Relay {
     translate_cap: usize,
     translate: Option<Box<StreamTranslate>>,
     json_array: Option<Box<dyn ArrayStreamFramer>>,
+    /// The bounded copy of a whole answer's body. Grown by [`extend_wiped`] and wiped with the relay; a
+    /// release hands the allocation itself to the caller's piece, whose owner wipes it.
     nonstream_buf: Vec<u8>,
     nonstream_buf_truncated: bool,
     /// Cached `(buf_len, span_start, span_end)` from `scan::valid_span(&nonstream_buf)` when an
@@ -154,6 +157,13 @@ pub struct Relay {
     /// The translator's usage as [`Relay::streamed_usage_update`] last reported it, so a piece that
     /// moved no count re-derives nothing.
     reported_usage: Option<Box<crate::codec::ir::IrUsage>>,
+}
+
+/// The answer's body goes with the relay on every path that ends it; the translator wipes its own.
+impl Drop for Relay {
+    fn drop(&mut self) {
+        wipe_vec(&mut self.nonstream_buf);
+    }
 }
 
 impl std::fmt::Debug for Relay {
@@ -430,7 +440,7 @@ impl Relay {
             // Release it once, alongside the first native array bytes.
             if std::mem::take(&mut self.defer_nonstream) && !self.nonstream_buf.is_empty() {
                 let mut prefix = std::mem::take(&mut self.nonstream_buf);
-                prefix.extend_from_slice(chunk);
+                extend_wiped(&mut prefix, chunk);
                 return (Fed::Bytes(Cow::Owned(prefix)), false);
             }
             return (Fed::Bytes(Cow::Borrowed(chunk)), false);
@@ -460,7 +470,7 @@ impl Relay {
                 if let Some(scan) = self.ensure_stop_scan() {
                     scan.feed(chunk);
                 }
-                self.nonstream_buf.extend_from_slice(&chunk[..available]);
+                extend_wiped(&mut self.nonstream_buf, &chunk[..available]);
                 self.nonstream_buf_truncated = true;
                 self.nonstream_valid = None;
                 truncated_now = true;
@@ -478,7 +488,7 @@ impl Relay {
                 if let Some(scan) = self.stop_scan.as_deref_mut() {
                     scan.feed(chunk);
                 }
-                self.nonstream_buf.extend_from_slice(chunk);
+                extend_wiped(&mut self.nonstream_buf, chunk);
                 self.root_depth.feed(chunk);
                 if !chunk.is_empty() {
                     self.nonstream_valid = None;
@@ -491,7 +501,7 @@ impl Relay {
                 self.defer_nonstream = false;
                 // What the tap held up to its cap goes out as it is: the buffer is moved, not copied.
                 let mut released = std::mem::take(&mut self.nonstream_buf);
-                released.extend_from_slice(&chunk[available..]);
+                extend_wiped(&mut released, &chunk[available..]);
                 return (Fed::Bytes(Cow::Owned(released)), truncated_now);
             }
         } else if let Some(scan) = self.stop_scan.as_deref_mut() {
@@ -613,7 +623,7 @@ impl Relay {
         let defer = std::mem::take(&mut self.defer_nonstream);
         let move_deferred_buf = defer && tail.is_empty() && self.json_array.is_none();
         if defer && !move_deferred_buf {
-            tail.extend_from_slice(&self.nonstream_buf);
+            extend_wiped(&mut tail, &self.nonstream_buf);
         }
         let translate_aborted = self.translate.as_deref().is_some_and(|t| t.aborted());
         let encoding_failed = self
@@ -643,6 +653,7 @@ impl Relay {
                 framer.feed(&tail, &mut wrapped);
             }
             framer.finish_for_translate(translate_aborted, &mut wrapped);
+            wipe_vec(&mut tail);
             wrapped
         } else {
             tail
@@ -703,7 +714,7 @@ impl Relay {
             unread = Some(super::Unread::BadJson);
             None
         } else if !self.far_is_stream && self.nonstream_buf_truncated {
-            self.nonstream_buf.clear();
+            wipe_vec(&mut self.nonstream_buf);
             // The tap kept only what fit under its cap: what the complete root it projected reports,
             // and nothing else. No usage readable in it is the `truncated` mark, never a floor.
             match self.projected_billing(host) {
@@ -736,7 +747,7 @@ impl Relay {
                 .nonstream_valid
                 .take()
                 .and_then(|(len, s, e)| (len == self.nonstream_buf.len()).then_some((s, e)));
-            let buf = std::mem::take(&mut self.nonstream_buf);
+            let mut buf = std::mem::take(&mut self.nonstream_buf);
             let inspected = self.inspect_whole_buf(host, &buf, validated_span);
             open_billing = inspected.open_billing;
             tap_fault = inspected.tap_fault;
@@ -744,6 +755,8 @@ impl Relay {
             unread = inspected.unread;
             if move_deferred_buf {
                 bytes = buf;
+            } else {
+                wipe_vec(&mut buf);
             }
             inspected.usage
         } else if !self.far_is_stream && self.handler.taps_usage() {
@@ -909,6 +922,31 @@ impl Relay {
                 .is_some_and(|array| array.ended())
     }
 
+    /// The far end answered a stream, which reports its usage in the stream itself.
+    pub(super) fn is_stream(&self) -> bool {
+        self.far_is_stream
+    }
+
+    /// The answer is complete as it stands, whatever its transfer does next: a stream (or a native Gemini
+    /// array) past its own terminal, or a metered whole body whose root value closed. A body that states no
+    /// usage of its own has no such end to read.
+    pub(super) fn answer_complete(&self) -> bool {
+        if self.source_ended() || self.responses_source_ended() {
+            return true;
+        }
+        if self.far_is_stream || self.translate.is_some() || !self.root_usage_enabled {
+            return false;
+        }
+        if self.nonstream_buf_truncated {
+            return self
+                .root_usage
+                .as_deref()
+                .and_then(root_usage::RootUsage::finish)
+                .is_some();
+        }
+        crate::codec::wire::scan::valid_span(&self.nonstream_buf).is_some()
+    }
+
     /// Whether the stream's terminal error is its far end's failed generation: the far dialect's own
     /// stop token that reads as one (a Gemini `MALFORMED_FUNCTION_CALL`, a Cohere `ERROR`), which its
     /// reader surfaces as an error beside the reported usage, which is billed.
@@ -986,7 +1024,11 @@ impl Relay {
         if now == self.reported_usage.as_deref() {
             return None;
         }
-        self.reported_usage = now.cloned().map(Box::new);
+        // The report's own copy is rewritten where it lies: a moving count allocates no second one.
+        match (now, self.reported_usage.as_deref_mut()) {
+            (Some(now), Some(held)) => crate::codec::usage_count::refresh_usage(held, now),
+            _ => self.reported_usage = now.cloned().map(Box::new),
+        }
         now.map(crate::codec::ir::IrUsage::to_token_usage)
     }
 

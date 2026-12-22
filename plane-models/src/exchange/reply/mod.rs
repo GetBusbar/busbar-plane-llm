@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 
 use crate::codec::cells::UsageTapFault;
 use crate::codec::protocol::HeadFields;
+use crate::codec::wire::stage::wipe_vec;
 use busbar_plugin_sdk::billing::TokenUsage;
+use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
 
 use super::arrive::Arrived;
@@ -59,11 +61,32 @@ pub struct Head {
     pub fields: Vec<(String, Vec<u8>)>,
 }
 
+/// Append `bytes` to a buffer that holds an answer: when it must grow, the allocation it leaves is wiped
+/// whole before it is freed (a plain `Vec` growth frees the old copy as it is).
+pub(crate) fn extend_wiped(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let need = buf.len().saturating_add(bytes.len());
+    if need > buf.capacity() {
+        let mut grown = Vec::with_capacity(need.max(buf.capacity().saturating_mul(2)));
+        grown.extend_from_slice(buf);
+        wipe_vec(buf);
+        *buf = grown;
+    }
+    buf.extend_from_slice(bytes);
+}
+
+/// Wipe a piece's bytes once they are written, copied on or refused. Bytes lent by core are core's and
+/// stay as they are.
+pub(crate) fn wipe_owned(bytes: &mut Cow<'_, [u8]>) {
+    if let Cow::Owned(owned) = bytes {
+        wipe_vec(owned);
+    }
+}
+
 const COMPACT_HEAD_BYTES: usize = 184;
 const COMPACT_HEAD_PAIRS: usize = 6;
 
 struct CompactHeadOverflow {
-    buf: Vec<u8>,
+    buf: SecureVec,
     pairs: Vec<(usize, usize)>,
 }
 
@@ -145,11 +168,12 @@ impl CompactHead {
             }
             let cur_len = usize::from(self.inline_len);
             let cur_count = usize::from(self.inline_count);
-            let mut buf = Vec::with_capacity(
+            let mut buf = SecureVec::with_capacity(
                 cur_len
                     .saturating_add(name.len())
                     .saturating_add(value.len()),
-            );
+            )
+            .unwrap_or_default();
             buf.extend_from_slice(&self.inline_buf[..cur_len]);
             let mut pairs = Vec::with_capacity(cur_count + 1);
             for &(ne, ve) in &self.inline_pairs[..cur_count] {
@@ -161,10 +185,9 @@ impl CompactHead {
             self.overflow = Some(Box::new(CompactHeadOverflow { buf, pairs }));
         }
         if let Some(boxed) = &mut self.overflow {
-            boxed.buf.reserve(name.len().saturating_add(value.len()));
-            for b in name.bytes() {
-                boxed.buf.push(b.to_ascii_lowercase());
-            }
+            let start = boxed.buf.len();
+            boxed.buf.extend_from_slice(name.as_bytes());
+            boxed.buf[start..].make_ascii_lowercase();
             let name_end = boxed.buf.len();
             boxed.buf.extend_from_slice(value);
             boxed.pairs.push((name_end, boxed.buf.len()));
@@ -215,15 +238,13 @@ impl CompactHead {
     }
 }
 
+/// The overflow buffer wipes itself.
 impl Drop for CompactHead {
     fn drop(&mut self) {
         let len = usize::from(self.inline_len);
         if len > 0 {
             crate::codec::wire::stage::wipe_bytes(&mut self.inline_buf[..len]);
             self.inline_len = 0;
-        }
-        if let Some(mut boxed) = self.overflow.take() {
-            crate::codec::wire::stage::wipe_bytes(boxed.buf.as_mut_slice());
         }
     }
 }
@@ -465,11 +486,27 @@ impl From<UsageTapFault> for Unread {
     }
 }
 
+/// WHAT AN ANSWER THAT DELIVERED NOTHING STILL OWES: the far end finished (and bills) a generation the
+/// caller cannot read, because it ran past the translation cap or does not translate. Its piece states no
+/// units, for nothing was delivered; the door takes these beside it ([`Reply::take_owed`]) and states them
+/// on the unit.
+#[derive(Debug, Default)]
+pub(crate) struct Owed {
+    /// What the far end reported.
+    pub(crate) units: Units,
+    /// Why its usage could not be read, or not all of it.
+    pub(crate) unread: Option<Unread>,
+}
+
+/// The usage reader of a body past the translation cap keeps at most this much of its front, and of each
+/// billing member (or the cap itself, when smaller): a usage block is far smaller.
+const OVER_CAP_METER_BYTES: usize = 64 * 1024;
+
 enum State {
     Error {
         status: u16,
         head: Vec<(Vec<u8>, Vec<u8>)>,
-        body: Vec<u8>,
+        body: SecureVec,
         /// The invoke envelope's error body re-stated in the carried dialect, written when judged.
         restated: Vec<u8>,
     },
@@ -477,9 +514,16 @@ enum State {
         /// The native Gemini caller is already reading whitespace under an array response head.
         committed_array: bool,
         status: u16,
-        body: Vec<u8>,
+        body: SecureVec,
         /// The far end's head, kept for a same-dialect answer to relay (empty across dialects).
         head: Vec<(Vec<u8>, Vec<u8>)>,
+    },
+    /// A whole answer past the translation cap. Nothing of it is kept or delivered; the rest of the
+    /// transfer is read only for the usage it reports, which sits at the end of the body.
+    OverCap {
+        committed_array: bool,
+        /// `None` when the far end's dialect reads no usage off this operation's answer.
+        meter: Option<Box<relay::Relay>>,
     },
     GeminiArrayProbe {
         committed_array: bool,
@@ -509,6 +553,8 @@ pub struct Reply {
     invoke: Option<invoke::Transcoder>,
     /// OUTPUT-GATE: what this answer keeps for core's output gate (RQ_OUTPUT), set by [`Reply::keep_output`].
     output: Output,
+    /// What an answer that delivered nothing still owes, until the door takes it.
+    owed: Option<Box<Owed>>,
 }
 
 /// The OUTPUT document an answer keeps: nothing unless its unit asked (RQ_OUTPUT), so every other unit
@@ -521,7 +567,7 @@ enum Output {
     /// An output gate screens this unit; the answer has not been read whole yet.
     Wanted,
     /// The answer's document ([`output::document`]), until the plane states it with END.
-    Stated(Vec<u8>),
+    Stated(SecureVec),
 }
 
 impl std::fmt::Debug for Reply {
@@ -529,6 +575,7 @@ impl std::fmt::Debug for Reply {
         let shape = match &self.state {
             State::Error { .. } => "error",
             State::Whole { .. } => "whole",
+            State::OverCap { .. } => "over cap",
             State::GeminiArrayProbe { .. } => "gemini array probe",
             State::FastSameDialect { .. } => "fast same-dialect",
             State::Relay { .. } => "relay",
@@ -602,6 +649,7 @@ fn after_array_head(mut piece: Piece<'_>, committed: bool) -> Piece<'_> {
             body.push(b'[');
             body.extend_from_slice(&piece.bytes);
             body.push(b']');
+            wipe_owned(&mut piece.bytes);
             piece.bytes = Cow::Owned(body);
             piece.verdict = Verdict::Committed;
         }
@@ -634,11 +682,12 @@ impl Reply {
                 state: State::Error {
                     status,
                     head: head.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect(),
-                    body: Vec::new(),
+                    body: SecureVec::new(),
                     restated: Vec::new(),
                 },
                 invoke: None,
                 output: Output::Off,
+                owed: None,
             };
         }
         let far_ct = wire::head_value(head, "content-type");
@@ -662,11 +711,12 @@ impl Reply {
                 state: State::Whole {
                     committed_array: false,
                     status,
-                    body: Vec::new(),
+                    body: SecureVec::new(),
                     head: Vec::new(),
                 },
                 invoke: None,
                 output: Output::Off,
+                owed: None,
             };
         };
 
@@ -686,6 +736,7 @@ impl Reply {
                 },
                 invoke: None,
                 output: Output::Off,
+                owed: None,
             };
         }
 
@@ -694,7 +745,7 @@ impl Reply {
                 state: State::Whole {
                     committed_array: false,
                     status,
-                    body: Vec::new(),
+                    body: SecureVec::new(),
                     head: if ingress == egress {
                         head.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect()
                     } else {
@@ -703,6 +754,7 @@ impl Reply {
                 },
                 invoke: None,
                 output: Output::Off,
+                owed: None,
             };
         }
         if !invoke_stream
@@ -716,6 +768,7 @@ impl Reply {
                 state: State::FastSameDialect { head, op },
                 invoke: None,
                 output: Output::Off,
+                owed: None,
             };
         }
         let mut fields = Vec::with_capacity(head.len().min(8));
@@ -787,6 +840,7 @@ impl Reply {
             },
             invoke: invoke_stream.then(invoke::Transcoder::new),
             output: Output::Off,
+            owed: None,
         }
     }
 
@@ -844,7 +898,7 @@ impl Reply {
             relay::Fed::Nothing => Cow::Borrowed(&[]),
         };
         if let Some(document) = end.output {
-            self.output = Output::Stated(document);
+            self.output = Output::Stated(SecureVec::from(document));
         }
         let fault = end
             .generation_failed
@@ -992,12 +1046,16 @@ impl Reply {
             } => {
                 let committed = *committed_array;
                 if bytes.len() > ctx.translate_cap.saturating_sub(body.len()) {
-                    self.state = State::Done;
-                    let w = whole::over_cap(host, ctx.arrived.dialect);
-                    return after_array_head(
-                        answered(w.answer, Units::default(), Verdict::Hard, None),
-                        committed,
-                    );
+                    let mut meter = over_cap_meter(ctx);
+                    if let Some(meter) = meter.as_deref_mut() {
+                        meter_over_cap(host, meter, body);
+                    }
+                    // Drops (and wipes) what was held of the body.
+                    self.state = State::OverCap {
+                        committed_array: committed,
+                        meter,
+                    };
+                    return self.read(host, ctx, bytes, last, at);
                 }
                 body.extend_from_slice(bytes);
                 if !last {
@@ -1010,12 +1068,30 @@ impl Reply {
                     .map(|(n, v)| (n.as_slice(), v.as_slice()))
                     .collect();
                 let keeps_output = matches!(self.output, Output::Wanted);
-                let (piece, output) =
+                let (piece, output, owed) =
                     whole_piece(host, ctx, status, &body, &far_head, at, keeps_output);
                 if let Some(document) = output {
-                    self.output = Output::Stated(document);
+                    self.output = Output::Stated(SecureVec::from(document));
+                }
+                if let Some(owed) = owed {
+                    self.owe(ctx, owed);
                 }
                 after_array_head(piece, committed)
+            }
+            State::OverCap {
+                committed_array,
+                meter,
+            } => {
+                if let Some(meter) = meter.as_deref_mut() {
+                    meter_over_cap(host, meter, bytes);
+                }
+                if !last {
+                    return pending();
+                }
+                let (committed, meter) = (*committed_array, meter.take());
+                self.state = State::Done;
+                self.owe(ctx, over_cap_owed(host, ctx, meter, true));
+                over_cap_piece(host, ctx, committed)
             }
             State::FastSameDialect { .. } => {
                 if last && bytes.len() <= ctx.translate_cap {
@@ -1088,7 +1164,7 @@ impl Reply {
                         unread: None,
                     };
                 }
-                let (fed, end) = relay.feed_end(host, bytes);
+                let (fed, mut end) = relay.feed_end(host, bytes);
                 let mut out: Cow<'a, [u8]> = match fed {
                     relay::Fed::Bytes(b) => b,
                     relay::Fed::Nothing => Cow::Borrowed(&[]),
@@ -1098,13 +1174,14 @@ impl Reply {
                 *refunded |= newly_refunded;
                 let failed_generation = relay.failed_generation();
                 if let Some(document) = end.output {
-                    self.output = Output::Stated(document);
+                    self.output = Output::Stated(SecureVec::from(document));
                 }
                 if !end.bytes.is_empty() {
                     if out.is_empty() {
                         out = Cow::Owned(end.bytes);
                     } else {
-                        out.to_mut().extend_from_slice(&end.bytes);
+                        extend_wiped(out.to_mut(), &end.bytes);
+                        wipe_vec(&mut end.bytes);
                     }
                 }
                 let fault = end.stream_fault.map(Fault::Transient).or_else(|| {
@@ -1304,13 +1381,14 @@ impl Reply {
             let mut piece = self.read(host, ctx, bytes, last, at);
             if !held.is_empty() {
                 held.extend_from_slice(&piece.bytes);
+                wipe_owned(&mut piece.bytes);
                 piece.bytes = Cow::Owned(held);
             }
             piece
         } else if !committed {
             self.state = State::Whole {
                 status,
-                body: held,
+                body: SecureVec::from(held),
                 head: far_head,
                 committed_array: false,
             };
@@ -1319,13 +1397,20 @@ impl Reply {
             let mut piece = if token == Some(b'{') {
                 self.state = State::Whole {
                     status,
-                    body: Vec::new(),
+                    body: SecureVec::new(),
                     head: Vec::new(),
                     committed_array: true,
                 };
                 self.read(host, ctx, &bytes[pad..], last, at)
             } else {
                 self.state = State::Done;
+                self.owe(
+                    ctx,
+                    Owed {
+                        units: Units::default(),
+                        unread: Some(Unread::Decode),
+                    },
+                );
                 // No valid element began. Return the same dialect error as the bounded
                 // decoder would for a malformed whole body without forwarding malformed bytes.
                 after_array_head(
@@ -1344,6 +1429,7 @@ impl Reply {
                 } else {
                     held.extend_from_slice(&bytes[..pad]);
                     held.extend_from_slice(&piece.bytes);
+                    wipe_owned(&mut piece.bytes);
                     piece.bytes = Cow::Owned(held);
                 }
             }
@@ -1383,12 +1469,132 @@ impl Reply {
 
     /// OUTPUT-GATE: the answer's OUTPUT document, once, for the plane to state with the to-client END.
     /// `None` when no output gate screens the unit, or the answer stated none (a stream, an operation
-    /// with no models IR): core's gate then refuses it (fail closed).
+    /// with no models IR): core's gate then refuses it (fail closed). The caller wipes what it is handed.
     pub fn take_output(&mut self) -> Option<Vec<u8>> {
         match std::mem::take(&mut self.output) {
-            Output::Stated(document) => Some(document),
+            Output::Stated(document) => Some(document.into_vec()),
             _ => None,
         }
+    }
+
+    /// What an answer that delivered nothing still owes, once, for the door to state with the piece that
+    /// ended it. `None` for every answer whose own piece states its units.
+    pub(crate) fn take_owed(&mut self) -> Option<Box<Owed>> {
+        self.owed.take()
+    }
+
+    /// Keep `owed` for the door, under the lane's accounting contract as any piece's units are.
+    fn owe(&mut self, ctx: &ReplyCtx<'_>, owed: Owed) {
+        let mut piece = Piece {
+            units: owed.units,
+            ..pending()
+        };
+        super::cache::enforce_usage(ctx, &mut piece);
+        self.owed = Some(Box::new(Owed {
+            units: piece.units,
+            unread: owed.unread,
+        }));
+    }
+
+    /// THE CALLER IS GONE (`P_CLIENT_GONE`): settle what this answer owes and write nothing for anyone.
+    /// The piece carries units, how they replace the earlier ones and why usage went unread; its head and
+    /// bytes are always empty. The reply is done after it: every later piece of it is pending.
+    ///
+    /// An answer whose own end is already in hand (its stream's terminal, a complete whole body) settles
+    /// exactly as if the transfer had ended there. Any other success answer settles what was read of it and
+    /// is `Truncated`: its final report never came. A failed answer owes nothing.
+    pub(crate) fn client_gone(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ctx: &ReplyCtx<'_>,
+    ) -> Piece<'static> {
+        let complete = match &self.state {
+            State::Relay { relay, .. } => relay.answer_complete(),
+            State::Whole { body, .. } => crate::codec::wire::scan::valid_span(body).is_some(),
+            State::Error { .. }
+            | State::OverCap { .. }
+            | State::GeminiArrayProbe { .. }
+            | State::FastSameDialect { .. }
+            | State::Done => false,
+        };
+        let mut piece = if complete {
+            // What the re-framer still holds follows the answer's own end: it reports nothing.
+            self.invoke = None;
+            self.feed(host, ctx, &[], true, At::default())
+        } else {
+            self.settle_interrupted(host, ctx)
+        };
+        self.output = Output::Off;
+        // A complete answer that does not translate: its piece states nothing, and it is owed.
+        if let Some(owed) = self.owed.take() {
+            piece.units = owed.units;
+            piece.unread = owed.unread;
+        }
+        piece.head = None;
+        wipe_owned(&mut piece.bytes);
+        piece.bytes = Cow::Borrowed(&[]);
+        piece
+    }
+
+    /// [`Self::client_gone`] for an answer that had not reached its own end.
+    fn settle_interrupted(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ctx: &ReplyCtx<'_>,
+    ) -> Piece<'static> {
+        let (mut relay, refunded) = match std::mem::replace(&mut self.state, State::Done) {
+            State::Done | State::Error { .. } => return pending(),
+            State::OverCap { meter, .. } => {
+                let owed = over_cap_owed(host, ctx, meter, false);
+                let mut piece = Piece {
+                    units: owed.units,
+                    unread: owed.unread,
+                    ..pending()
+                };
+                super::cache::enforce_usage(ctx, &mut piece);
+                return piece;
+            }
+            // A success answer none of whose usage was read yet.
+            State::Whole { .. }
+            | State::GeminiArrayProbe { .. }
+            | State::FastSameDialect { .. } => {
+                return Piece {
+                    unread: Some(Unread::Truncated),
+                    ..pending()
+                };
+            }
+            State::Relay {
+                relay, refunded, ..
+            } => (relay, refunded),
+        };
+        let mut cut = relay.cut(host, true);
+        if let Some(bytes) = &mut cut.bytes {
+            wipe_vec(bytes);
+        }
+        let refund = refunded || cut.refund_usage;
+        let mut piece = Piece::default();
+        if refund {
+            piece.usage_update = UsageUpdate::Refund;
+        } else {
+            piece.units = Units::of_owned(cut.usage, cut.open_units);
+            piece.unread = cut.unread;
+        }
+        relay.append_array_refusals(&mut piece.units.refused_counts);
+        super::cache::enforce_usage(ctx, &mut piece);
+        if !refund && !relay.is_stream() {
+            // A speech answer relayed as bare audio is metered by the request, not by its bytes: the
+            // characters are owed in full however much of the audio was relayed, and nothing is unread.
+            piece.verdict = Verdict::Ok;
+            piece.done = true;
+            let counted = !piece.units.open.is_empty();
+            speech_characters(ctx, &mut piece);
+            if !counted && !piece.units.open.is_empty() {
+                piece.unread = None;
+            }
+            piece.verdict = Verdict::None;
+            piece.done = false;
+        }
+        piece
     }
 
     /// CUT the answer: the far end's transfer failed (`transport`) or the kernel's ceiling for it
@@ -1422,6 +1628,14 @@ impl Reply {
             state @ State::Error { .. } => {
                 self.state = state;
                 self.judge(host, ctx)
+            }
+            // Our cap had already refused the answer; the cut only ends what its usage is read from.
+            State::OverCap {
+                committed_array,
+                meter,
+            } => {
+                self.owe(ctx, over_cap_owed(host, ctx, meter, false));
+                over_cap_piece(host, ctx, committed_array)
             }
             State::Whole {
                 committed_array, ..
@@ -1497,8 +1711,9 @@ impl Reply {
             .collect();
 
         let body = if ctx.lane.invoke && invoke::restate_error(&pairs, &body, &mut restated) {
-            restated
+            SecureVec::from(restated)
         } else {
+            wipe_vec(&mut restated);
             body
         };
         let far = failure::FarError {
@@ -1589,6 +1804,125 @@ fn speech_characters(ctx: &ReplyCtx<'_>, piece: &mut Piece<'_>) {
     }
 }
 
+/// The caller's 500 for a whole answer past the translation cap: our limit, no fault of the far end.
+fn over_cap_piece<'a>(
+    host: &dyn crate::codec::cells::CodecHost,
+    ctx: &ReplyCtx<'_>,
+    committed_array: bool,
+) -> Piece<'a> {
+    let w = whole::over_cap(host, ctx.arrived.dialect);
+    after_array_head(
+        answered(w.answer, Units::default(), Verdict::Hard, None),
+        committed_array,
+    )
+}
+
+/// The reader of the usage a body past the translation cap reports: the far end's own dialect's relay,
+/// which reads a body of any length in bounded memory. Its bytes go to no one.
+fn over_cap_meter(ctx: &ReplyCtx<'_>) -> Option<Box<relay::Relay>> {
+    let (egress, operation) = (ctx.lane.dialect, ctx.arrived.operation);
+    let handler = whole::handler(egress, operation).filter(|h| h.taps_usage())?;
+    Some(Box::new(relay::Relay::new_for_operation(
+        relay::RelayCtx {
+            ingress: egress,
+            egress,
+            far_is_stream: false,
+            json_array: false,
+            client_include_usage: false,
+            request: None,
+            handler,
+            meter: true,
+            translate_cap: ctx.translate_cap.min(OVER_CAP_METER_BYTES),
+            reported_model: "",
+        },
+        operation,
+    )))
+}
+
+/// Read `bytes` of a body past the translation cap for its usage alone.
+fn meter_over_cap(
+    host: &dyn crate::codec::cells::CodecHost,
+    meter: &mut relay::Relay,
+    bytes: &[u8],
+) {
+    if let (relay::Fed::Bytes(mut relayed), _) = meter.feed(host, bytes) {
+        wipe_owned(&mut relayed);
+    }
+}
+
+/// What an answer past the translation cap owes: the usage its body reported, else `Truncated`, never a
+/// silent zero. `ended` says the far end's transfer reached its end.
+fn over_cap_owed(
+    host: &dyn crate::codec::cells::CodecHost,
+    ctx: &ReplyCtx<'_>,
+    meter: Option<Box<relay::Relay>>,
+    ended: bool,
+) -> Owed {
+    let (units, unread) = match meter {
+        None => (Units::default(), Some(Unread::Truncated)),
+        Some(mut meter) if ended || meter.answer_complete() => {
+            let mut end = meter.end(host);
+            wipe_vec(&mut end.bytes);
+            (Units::of_owned(end.usage, end.open_units), end.unread)
+        }
+        Some(mut meter) => {
+            let mut cut = meter.cut(host, true);
+            if let Some(bytes) = &mut cut.bytes {
+                wipe_vec(bytes);
+            }
+            (Units::of_owned(cut.usage, cut.open_units), cut.unread)
+        }
+    };
+    // A speech answer that counts nothing itself is metered by the request: its characters are owed in
+    // full, and nothing is unread.
+    let mut piece = Piece {
+        units,
+        unread,
+        verdict: Verdict::Ok,
+        done: true,
+        ..pending()
+    };
+    let counted = !piece.units.open.is_empty();
+    speech_characters(ctx, &mut piece);
+    if !counted && !piece.units.open.is_empty() {
+        piece.unread = None;
+    }
+    Owed {
+        units: piece.units,
+        unread: piece.unread,
+    }
+}
+
+/// What a finished answer the caller's dialect could not be written from owes: the usage its dialect's
+/// reader read or recovered; else the usage block the body itself reports; else `Decode`, never a silent
+/// zero. A body that repeats a member name states no one usage, and none is picked for it.
+fn untranslated_owed(ctx: &ReplyCtx<'_>, w: &whole::Whole, body: &[u8]) -> Owed {
+    use busbar_plugin_sdk::billing::Billing;
+
+    let units = if w.usage.is_some() {
+        Units::of(
+            wire::token_usage_of(&w.usage).as_ref(),
+            wire::open_units_of(&w.usage),
+        )
+    } else {
+        let reported = crate::codec::json::validate_unique_json(body)
+            .is_ok()
+            .then(|| wire::reported_usage(ctx.lane.dialect, body))
+            .flatten();
+        Units::of_owned(reported, BTreeMap::new())
+    };
+    // Usage billed by the request itself (`Flat`) has no count to read; any other that reads none is unread.
+    let counts = units.tokens_in != 0
+        || units.tokens_out != 0
+        || units.cache_read != 0
+        || units.cache_write != 0
+        || !units.open.is_empty()
+        || units.exact_counts.as_ref().is_some_and(|e| !e.is_empty());
+    let unread =
+        (!counts && matches!(w.usage, None | Some(Billing::Tokens(_)))).then_some(Unread::Decode);
+    Owed { units, unread }
+}
+
 fn whole_piece<'a>(
     host: &dyn crate::codec::cells::CodecHost,
     ctx: &ReplyCtx<'_>,
@@ -1597,7 +1931,7 @@ fn whole_piece<'a>(
     far_head: HeadFields<'_>,
     at: At,
     keeps_output: bool,
-) -> (Piece<'a>, Option<Vec<u8>>) {
+) -> (Piece<'a>, Option<Vec<u8>>, Option<Owed>) {
     let multipart_echo = (ctx.arrived.operation == crate::sdk::operation::OpVerb::TRANSCRIPTION)
         .then(|| {
             super::multipart::multipart_field(
@@ -1656,9 +1990,10 @@ fn whole_piece<'a>(
     }
 
     wire::relay_far_head(ctx.arrived.dialect, &mut w.answer.fields, far_head);
-    // A recovered provider report remains on Whole for observation, but an undelivered
-    // buffered translation abort is not billable (M3 parity). Streaming usage is settled
-    // on its separate path, including reports received before a midstream abort or cancel.
+    // An answer that does not translate delivers nothing, so its piece states no units. The far end
+    // finished (and bills) the generation all the same: what it reported is owed beside the piece.
+    let owed =
+        (w.end == whole::WholeEnd::NotTranslatable).then(|| untranslated_owed(ctx, &w, body));
     let units = if w.end == whole::WholeEnd::NotTranslatable {
         Units::default()
     } else {
@@ -1693,5 +2028,5 @@ fn whole_piece<'a>(
         synthesized,
         ..answered(w.answer, units, verdict, fault)
     };
-    (piece, output)
+    (piece, output, owed)
 }

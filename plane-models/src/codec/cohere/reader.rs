@@ -624,7 +624,7 @@ impl ProtocolReader for CohereReader {
         _host: &dyn crate::codec::cells::CodecHost,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        read_cohere_answer(crate::codec::proto_codec::whole_answer_tree(answer.tree()))
+        read_cohere_answer(answer.raw())
     }
 
     /// SR5 ASK-1: the answer read where it lies (`proto_codec::answer_document`), by the same

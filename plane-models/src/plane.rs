@@ -30,17 +30,18 @@ use busbar_plugin_sdk::fail::{fact, refused, Fail};
 use busbar_plugin_sdk::host::HostExt as _;
 use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::plugin::{BootLines, Describe, Endpoints, Lanes};
+use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::plane::{Answer, Answers, Body, Out, Plane, Req, Sink, Target};
 use busbar_plugin_sdk::typed::{Ctx, Full, Plugin, Settled};
 use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
 
+use crate::codec::wire::stage::wipe_vec;
 use crate::describe::{self, id, FEE_CLASS, TOKEN_CLASSES};
 use crate::exchange::arrive::{self, envelope_for, Arrived, Catalogue};
 use crate::exchange::attempt::{self, stream_intent_arrived, StreamIntent};
 use crate::exchange::refuse::{self, Rendered};
 use crate::exchange::reply::{
-    At, Fault, Piece, Reply, ReplyCtx, Units, Unread, UsageUpdate, Verdict, FAILED_GENERATION,
-    MID_STREAM,
+    wipe_owned, At, Fault, Piece, Reply, ReplyCtx, Units, Unread, UsageUpdate, Verdict, MID_STREAM,
 };
 use crate::exchange::shaping::Lane;
 use crate::exchange::{catalog, handler_of, probe, project, webhook};
@@ -304,15 +305,19 @@ struct Relay {
     /// The unit's LEDGER_UNREAD record is stated (INTERFACE-MOVE row 11): set once, never reset, so a
     /// unit carries one.
     unread_stated: bool,
-    /// The far end's last cumulative units.
+    /// The current attempt's last cumulative units.
     units: Option<Units>,
-    /// Last amounts published to core, including authoritative withdrawals.
+    /// The current attempt's last amounts published to core, including authoritative withdrawals.
     reported_classes: ReportedClassesTracker,
+    /// What the request's earlier attempts reported before they failed, summed by class. Core keeps one
+    /// running total per class for the whole request, so every row a later attempt states stands on
+    /// top of these ([`with_prior`]).
+    prior: UsageRows,
     /// The last failure the plane classified: written if core's walk ends on it.
-    failure: Option<SavedFailure>,
+    failure: Option<WipedAnswer>,
     /// An attempt this plane declined because the member's dialect cannot carry the request: written
     /// (and audited) if core's walk ends without a member that can.
-    refused: Option<(Rendered, Cow<'static, str>)>,
+    refused: Option<(WipedAnswer, Cow<'static, str>)>,
     /// Whether `Plane::rewrite` replaced the request body (never emit `UP_BODY_UNCHANGED` when true).
     rewrote: bool,
     /// OUTPUT-GATE: core set RQ_OUTPUT (an output gate screens this unit): each attempt's answer keeps its
@@ -320,15 +325,64 @@ struct Relay {
     screens_output: bool,
 }
 
-struct SavedFailure {
-    rendered: Rendered,
-    /// Reported units from a buffered cross-dialect failed generation.
-    units: Option<Units>,
+/// A rendered answer this plane holds: its body (a completion, a far end's error quoting the prompt) is
+/// wiped whole when it is dropped, on every path.
+struct WipedAnswer(Rendered);
+
+impl std::ops::Deref for WipedAnswer {
+    type Target = Rendered;
+
+    fn deref(&self) -> &Rendered {
+        &self.0
+    }
+}
+
+impl Drop for WipedAnswer {
+    fn drop(&mut self) {
+        wipe_vec(&mut self.0.body);
+    }
+}
+
+/// A piece's bytes while they are written: the ones this plane built are wiped on every path out; the
+/// ones core lent are core's.
+struct Carried<'a>(Cow<'a, [u8]>);
+
+impl Drop for Carried<'_> {
+    fn drop(&mut self) {
+        wipe_owned(&mut self.0);
+    }
 }
 
 impl Relay {
     fn lane(&self) -> Option<&Lane> {
         self.lane.as_deref()
+    }
+
+    /// Let go of the caller's request body, and its bridge tree, once no attempt can be written from it
+    /// again and nothing reads it: a stream runs for minutes, and the body would stay pinned beside it.
+    /// Before the caller's answer opens core may still walk to another member, which is written from it.
+    /// A speech answer is metered by the request's own characters at its end, so it keeps the body until
+    /// then.
+    fn release_spent_request(&mut self) {
+        use crate::sdk::operation::OpVerb;
+        let spent = self.ended || (self.responded && self.arrived.operation != OpVerb::SPEECH);
+        if spent && !self.arrived.body.is_empty() {
+            self.arrived.release_tree();
+            self.arrived.body = bytes::Bytes::new();
+        }
+    }
+
+    /// End the current attempt's own accounting: what it published to core joins what the earlier
+    /// attempts reported, and the next attempt starts from nothing. Whether it had published anything.
+    fn carry_attempt(&mut self) -> bool {
+        self.units = None;
+        let own = tracked_usage_rows(&self.reported_classes);
+        if own.is_empty() {
+            return false;
+        }
+        self.reported_classes = ReportedClassesTracker::new();
+        self.prior = with_prior(&self.prior, own);
+        true
     }
 }
 
@@ -370,6 +424,7 @@ fn take_relay(
         unread_stated: false,
         units: None,
         reported_classes: ReportedClassesTracker::new(),
+        prior: UsageRows::new(),
         failure: None,
         refused: None,
         rewrote: false,
@@ -379,7 +434,9 @@ fn take_relay(
 
 /// Reset and wipe all per-request state before returning the outer `Box<Relay>` to this thread's
 /// 1-slot pool. Replacing `arrived` and `caller` runs `LazyDom::drop` (tree wipe) and
-/// `SecureVec::drop` (caller header wipe); dropping `reply` wipes any inline `CompactHead`.
+/// `SecureVec::drop` (caller header wipe); dropping `reply` wipes its `CompactHead` (inline and
+/// overflow), its held body, its relay's buffers and its OUTPUT document; dropping `failure` and
+/// `refused` wipes their rendered bodies ([`WipedAnswer`]). No buffer of the request is kept.
 fn recycle_relay(mut relay: Box<Relay>) {
     relay.arrived = Arrived::empty();
     relay.caller = Caller::empty();
@@ -403,6 +460,7 @@ fn recycle_relay(mut relay: Box<Relay>) {
     relay.unread_stated = false;
     relay.units = None;
     relay.reported_classes = ReportedClassesTracker::new();
+    relay.prior = UsageRows::new();
     relay.failure = None;
     relay.refused = None;
     relay.rewrote = false;
@@ -552,6 +610,7 @@ impl Plane for Llm {
         match &mut s.kind {
             Kind::Relay(relay) => {
                 let rows = final_usage_rows_inline(relay.units.as_ref(), &relay.reported_classes);
+                let rows = with_prior(&relay.prior, rows);
                 put_usage_rows(out, rows.as_slice(), relay.fee)?;
                 Ok(())
             }
@@ -890,8 +949,8 @@ impl Llm {
             }
         }
         if req.flags() & plane::RQ_PROJECT != 0 {
-            let view = project::project(&arrived);
-            put_projection(out, &arrived.model, &view)?;
+            let view = project::Shown(project::project(&arrived));
+            put_projection(out, &arrived.model, &view.0)?;
         }
         let mut relay = take_relay(
             arrived,
@@ -1010,6 +1069,11 @@ impl Llm {
             Kind::Native(native) => return native.upstream(cx, &self.settings, target, out),
             _ => return decline(out, plane::FC_PROTOCOL, "the request has no upstream"),
         };
+        if relay.ended {
+            // The caller left between attempts and the unit is settled ([`client_gone`]): a member dialled
+            // now would be paid for work no one reads and nothing states.
+            return decline(out, plane::FC_CLIENT, "the client's answer has ended");
+        }
         let view = target_view(target);
         self.write_upstream_for_view(cx, &host, relay, &view, target.flags(), false, out)
     }
@@ -1044,6 +1108,11 @@ impl Llm {
         // An ad-hoc route's provider word is not judged here: `lane.provider` is core's
         // `Target.upstream`, the walked member's name (the model's own member), never its provider
         // entry, so no comparison with the path's word can be made by this plane.
+        if !inline {
+            // An attempt core gave up on without its own end keeps what it had already published. An
+            // inline build is the request's first: nothing came before it.
+            relay.carry_attempt();
+        }
         let translate_cap = self
             .settings
             .request_body_max_bytes
@@ -1202,7 +1271,7 @@ impl Llm {
         refusal: &attempt::Answer,
         out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
-        let rendered = refuse::answered(host, refusal);
+        let rendered = WipedAnswer(refuse::answered(host, refusal));
         let reason = refusal
             .audit
             .clone()
@@ -1311,6 +1380,9 @@ impl Llm {
                 }
                 self.far_body_piece(cx, &host, relay, body_flags, &[], &[], out)
             }
+            plane::FROM_CORE if piece.flags & plane::P_CLIENT_GONE != 0 => {
+                client_gone(&host, relay, out)
+            }
             plane::FROM_CORE if piece.flags & plane::P_EXHAUSTED != 0 => {
                 exhausted(&host, relay, piece.bytes, out)
             }
@@ -1388,10 +1460,13 @@ impl Llm {
         let dialect = lane.dialect;
         let window = lane.context_max;
         let res = write_piece(
-            relay, plane_head, piece, raw_body, last, dialect, window, whole_end, out,
+            relay, plane_head, piece, raw_body, last, dialect, window, out,
         );
         if last {
             relay.arrived.release_tree();
+        }
+        if res.is_ok() {
+            relay.release_spent_request();
         }
         res
     }
@@ -1507,19 +1582,28 @@ fn fault_reason(fault: Option<&Fault>, status: u16) -> String {
 
 /// Write one reply piece: a failure before the client's response is classified for core's walk (and kept
 /// for the caller should the walk end on it), a size refusal raising a larger `window` for the later members
-/// ([`size_need`]); everything else reaches the client.
+/// ([`size_need`]) and its reported usage stated with it ([`settle_attempt`]); everything else reaches the
+/// client.
 #[allow(clippy::too_many_arguments)]
 fn write_piece(
     relay: &mut Relay,
     plane_head: Option<crate::exchange::reply::PlaneHead>,
-    piece: Piece<'_>,
+    mut piece: Piece<'_>,
     raw_body: &[u8],
     last: bool,
     dialect: &'static str,
     window: Option<usize>,
-    whole_end: bool,
     out: &mut Out<'_, '_>,
 ) -> Result<(), Fail> {
+    let mut carried = Carried(std::mem::take(&mut piece.bytes));
+    // A finished generation the caller cannot read (past the translation cap, or untranslatable) states
+    // no units on its piece; what it owes is stated on the unit from here.
+    let owed = relay.reply.as_mut().and_then(Reply::take_owed);
+    let is_owed = owed.is_some();
+    if let Some(owed) = owed {
+        piece.units = owed.units;
+        piece.unread = owed.unread;
+    }
     for refusal in &piece.units.refused_counts {
         crate::plane_warn!(%refusal, "exact usage ingress REFUSED; no floor substitutes for the count");
         put_audit(out, plane::AUDIT_REJECTED, COUNT_REFUSED, &[refusal])?;
@@ -1537,13 +1621,14 @@ fn write_piece(
             if let Some(need) = size_need(verdict, class, window) {
                 out.fact_text(plane::W_NEEDS, &need)?;
             }
-            let rendered = Rendered {
+            settle_attempt(relay, &piece, is_owed, dialect, out)?;
+            let rendered = WipedAnswer(Rendered {
                 status: plane_head.as_ref().map_or(502, |h| h.status()),
                 fields: plane_head
                     .map(crate::exchange::reply::PlaneHead::into_fields)
                     .unwrap_or_default(),
-                body: piece.bytes.into_owned(),
-            };
+                body: std::mem::take(&mut carried.0).into_owned(),
+            });
             if verdict == plane::ATT_RELAY {
                 put_rendered(out, &rendered)?;
                 relay.responded = true;
@@ -1552,20 +1637,7 @@ fn write_piece(
                     out.finish_closed()?;
                 }
             } else {
-                let gemini_array = relay.intent.wants_stream
-                    && dialect == crate::codec::proto_codec::PROTO_GEMINI
-                    && relay
-                        .arrived
-                        .path_model
-                        .as_ref()
-                        .is_some_and(|path| path.json_array);
-                let units = (relay.bills
-                    && whole_end
-                    && (dialect != relay.arrived.dialect || gemini_array)
-                    && piece.fault == Some(Fault::Transient(FAILED_GENERATION))
-                    && !units_empty(&piece.units))
-                .then_some(piece.units);
-                relay.failure = Some(SavedFailure { rendered, units });
+                relay.failure = Some(rendered);
             }
             return Ok(());
         }
@@ -1629,7 +1701,8 @@ fn write_piece(
             piece.usage_update,
         );
         relay.units = None;
-        put_usage_rows(out, rows.as_slice(), relay.fee)?;
+        // The refund is this attempt's own: what the earlier ones reported stands.
+        put_usage_rows(out, with_prior(&relay.prior, rows).as_slice(), relay.fee)?;
     } else if relay.bills && !units_empty(&piece.units) {
         // The head also writes the fee row. Otherwise, an identical cumulative report is already
         // on file in core.
@@ -1639,6 +1712,7 @@ fn write_piece(
                 piece_rows,
                 piece.usage_update,
             );
+            let rows = with_prior(&relay.prior, rows);
             // A client may cancel as soon as it sees this body. Publish the whole corrected
             // snapshot, including any withdrawals, before exposing the contradicting evidence.
             if decreases {
@@ -1649,44 +1723,28 @@ fn write_piece(
             relay.units = Some(piece.units);
         }
     } else if relay.fee && has_head {
-        after_body = Some(
-            relay
-                .units
-                .as_ref()
-                .map(|units| collect_usage_rows(units).0)
-                .unwrap_or_else(UsageRows::new),
-        );
+        let rows = relay
+            .units
+            .as_ref()
+            .map(|units| collect_usage_rows(units).0)
+            .unwrap_or_else(UsageRows::new);
+        after_body = Some(with_prior(&relay.prior, rows));
     }
-    if !piece.bytes.is_empty() && relay.responded {
+    if !carried.0.is_empty() && relay.responded {
         if !raw_body.is_empty()
-            && piece.bytes.as_ptr() == raw_body.as_ptr()
-            && piece.bytes.len() == raw_body.len()
+            && carried.0.as_ptr() == raw_body.as_ptr()
+            && carried.0.len() == raw_body.len()
         {
             out.body_unchanged()?;
         } else {
-            out.body(&piece.bytes)?;
+            out.body(&carried.0)?;
         }
     }
     if let Some(rows) = after_body {
         put_usage_rows(out, rows.as_slice(), relay.fee)?;
     }
     if let Some(unread) = unread {
-        let reason = unread.reason();
-        if unread_warn_fresh(dialect, reason) {
-            crate::plane_warn!(
-                dialect,
-                reason,
-                "usage of a delivered answer could not be read; the unit states the request fee, \
-                 no usage class (never an estimate) and LEDGER_UNREAD; later cases of this dialect \
-                 and reason log at debug"
-            );
-        } else {
-            crate::plane_debug!(
-                dialect,
-                reason,
-                "usage of a delivered answer could not be read"
-            );
-        }
+        log_unread(dialect, unread.reason());
         out.ledger_unread(unread.wire_reason())?;
         relay.unread_stated = true;
     }
@@ -1694,7 +1752,8 @@ fn write_piece(
         // OUTPUT-GATE: the answer's OUTPUT document rides the answer that carries END (core holds the
         // attempt's records until then and gates it); only an answer kept under RQ_OUTPUT has one.
         if let Some(document) = relay.reply.as_mut().and_then(Reply::take_output) {
-            out.output(&document)?;
+            // Wiped once written, and when it does not fit.
+            out.output(&SecureVec::from(document))?;
         }
         out.end()?;
         relay.ended = true;
@@ -1702,6 +1761,136 @@ fn write_piece(
             out.finish_closed()?;
         }
     }
+    Ok(())
+}
+
+/// An attempt that ended before the caller's answer opened: state the usage its far end reported beside the
+/// attempt's verdict, and keep it under whatever a later attempt states. The far end bills a generation it
+/// finished whether or not the caller could read it, and core's walk may end on another member's answer. A
+/// failed attempt never incurs the request fee.
+///
+/// `owed` says the piece's units are a finished generation's that delivered nothing ([`Reply::take_owed`]):
+/// only then does its unread usage mark the unit. An attempt cut before its answer opened stays unmarked, for
+/// the walk goes on.
+fn settle_attempt(
+    relay: &mut Relay,
+    piece: &Piece<'_>,
+    owed: bool,
+    dialect: &'static str,
+    out: &mut impl Sink,
+) -> Result<(), Fail> {
+    if !relay.bills {
+        return Ok(());
+    }
+    let (rows, overflow) = collect_usage_rows(&piece.units);
+    let unread = piece
+        .unread
+        .filter(|_| owed)
+        .or(overflow.then_some(Unread::Decode))
+        .filter(|_| !relay.unread_stated);
+    if piece.usage_update == UsageUpdate::Refund {
+        reconcile_usage_rows_inline(
+            &mut relay.reported_classes,
+            UsageRows::new(),
+            piece.usage_update,
+        );
+    } else if !units_empty(&piece.units) {
+        reconcile_usage_rows_inline(&mut relay.reported_classes, rows, piece.usage_update);
+    }
+    if relay.carry_attempt() {
+        put_usage_rows(out, relay.prior.as_slice(), false)?;
+    }
+    if let Some(unread) = unread {
+        log_unread(dialect, unread.reason());
+        out.ledger_unread(unread.wire_reason())?;
+        relay.unread_stated = true;
+    }
+    Ok(())
+}
+
+/// The caller left (`P_CLIENT_GONE`) while its answer was still being read: settle the unit now, from what
+/// the far end reported so far, and write nothing for the caller (no RESPOND, BODY or END). The rows are the
+/// unit's final ones; an answer whose final report had not come is marked LEDGER_UNREAD(LU_TRUNCATED), so a
+/// disconnect never leaves the work unstated ([`Reply::client_gone`]).
+///
+/// The unit is settled once: a caller that leaves after its answer ended, a repeated notice, a far-end piece
+/// still in flight and `end` all find nothing left to state. The fee is stated only when the answer had
+/// opened; a buffered answer the caller never saw a byte of still owes the far end's usage, and so does every
+/// earlier attempt that failed ([`settle_attempt`]).
+fn client_gone(host: &PlaneHost<'_>, relay: &mut Relay, out: &mut impl Sink) -> Result<(), Fail> {
+    if relay.ended {
+        return Ok(());
+    }
+    relay.ended = true;
+    let settled = match (relay.lane.as_deref(), relay.reply.as_mut()) {
+        (Some(lane), Some(reply)) => {
+            let ctx = ReplyCtx {
+                arrived: &relay.arrived,
+                lane,
+                intent: relay.intent,
+                caller_owned: relay.caller_owned,
+                translate_cap: relay.translate_cap,
+            };
+            Some((reply.client_gone(host, &ctx), lane.dialect))
+        }
+        _ => None,
+    };
+    relay.reply = None;
+    relay.release_spent_request();
+    let (piece, dialect) = settled.unwrap_or_default();
+    for refusal in &piece.units.refused_counts {
+        let audited = relay
+            .units
+            .as_ref()
+            .is_some_and(|units| units.refused_counts.contains(refusal));
+        if !audited {
+            crate::plane_warn!(%refusal, "exact usage ingress REFUSED; no floor substitutes for the count");
+            put_audit(out, plane::AUDIT_REJECTED, COUNT_REFUSED, &[refusal])?;
+        }
+    }
+    if !relay.bills {
+        return Ok(());
+    }
+    let refunds = piece.usage_update == UsageUpdate::Refund;
+    let (rows, overflow) = collect_usage_rows(&piece.units);
+    // [`write_piece`]'s rule, but for the fee: an answer still held had not opened, and is owed.
+    let unread = piece
+        .unread
+        .or(overflow.then_some(Unread::Decode))
+        .filter(|reason| {
+            !relay.unread_stated
+                && (*reason == Unread::Truncated
+                    || overflow
+                    || (rows.is_empty()
+                        && relay
+                            .units
+                            .as_ref()
+                            .is_none_or(|units| !units_have_any_row(units))))
+        });
+    if refunds {
+        reconcile_usage_rows_inline(
+            &mut relay.reported_classes,
+            UsageRows::new(),
+            piece.usage_update,
+        );
+        relay.units = None;
+    } else if !units_empty(&piece.units) {
+        reconcile_usage_rows_inline(&mut relay.reported_classes, rows, piece.usage_update);
+        relay.units = Some(piece.units);
+    }
+    let rows = final_usage_rows_inline(relay.units.as_ref(), &relay.reported_classes);
+    let rows = with_prior(&relay.prior, rows);
+    put_usage_rows(out, rows.as_slice(), relay.fee)?;
+    if let Some(unread) = unread {
+        log_unread(dialect, unread.reason());
+        out.ledger_unread(unread.wire_reason())?;
+        relay.unread_stated = true;
+    }
+    // Stated whole: `end` has nothing to repeat.
+    relay.units = None;
+    relay.reported_classes = ReportedClassesTracker::new();
+    relay.prior = UsageRows::new();
+    relay.fee = false;
     Ok(())
 }
 
@@ -1714,14 +1903,13 @@ fn exhausted(
     bytes: &[u8],
     out: &mut Out<'_, '_>,
 ) -> Result<(), Fail> {
-    if relay.responded {
+    if relay.responded || relay.ended {
         return Ok(());
     }
     if let Some(failure) = &relay.failure {
-        put_rendered_with_usage(out, &failure.rendered, failure.units.as_ref())?;
-        if let Some(units) = relay.failure.take().and_then(|failure| failure.units) {
-            relay.units = Some(units);
-        }
+        // Every failed attempt's usage is already stated beside its own verdict ([`settle_attempt`]).
+        put_rendered(out, failure)?;
+        relay.failure = None;
     } else if let Some((rendered, reason)) = relay.refused.take() {
         let dialect = relay.lane().map_or("", |l| l.dialect);
         let member = relay.lane().map_or("", |l| l.provider.as_str());
@@ -1766,6 +1954,7 @@ fn exhausted(
     }
     relay.responded = true;
     relay.ended = true;
+    relay.release_spent_request();
     Ok(())
 }
 
@@ -2142,6 +2331,47 @@ fn final_usage_rows_inline(
     rows
 }
 
+/// What core has on file from the current attempt: each class it published, at its last total (zero once
+/// withdrawn).
+fn tracked_usage_rows(reported_classes: &ReportedClassesTracker) -> UsageRows {
+    let mut rows = UsageRows::new();
+    for &(class, total) in reported_classes.as_slice() {
+        rows.push(UsageRow {
+            class,
+            total_micros: total.unwrap_or(0),
+        });
+    }
+    rows
+}
+
+/// `rows` of the current attempt as the request's running totals: each on top of what the earlier attempts
+/// reported for its class (`prior`), then every class only they reported. The sum stays inside what a total
+/// holds.
+fn with_prior(prior: &UsageRows, rows: UsageRows) -> UsageRows {
+    if prior.is_empty() {
+        return rows;
+    }
+    let mut totals = UsageRows::new();
+    for row in rows.as_slice() {
+        let before = prior
+            .as_slice()
+            .iter()
+            .find(|earlier| earlier.class == row.class)
+            .map_or(0, |earlier| earlier.total_micros);
+        let total = row.total_micros.saturating_add(before);
+        totals.push(UsageRow {
+            class: row.class,
+            total_micros: total.min(i64::MAX.unsigned_abs()),
+        });
+    }
+    for earlier in prior.as_slice() {
+        if !rows.as_slice().iter().any(|r| r.class == earlier.class) {
+            totals.push(*earlier);
+        }
+    }
+    totals
+}
+
 /// The total last stated for each class; `None` once a refund or snapshot took it back to zero.
 #[cfg(test)]
 type ReportedClasses = BTreeMap<&'static str, Option<u64>>;
@@ -2193,6 +2423,7 @@ fn zero_usage_row(class: &'static str) -> UsageRow {
 
 /// The far end's cumulative units as LEDGER rows (each states the running total of its class and core keeps
 /// the latest; [`collect_usage_rows`]), and the request fee once it is incurred.
+#[cfg(test)]
 pub(crate) fn put_usage(out: &mut impl Sink, units: Option<&Units>, fee: bool) -> Result<(), Full> {
     let rows = units
         .map(|u| collect_usage_rows(u).0)
@@ -2222,6 +2453,25 @@ pub(crate) fn put_audit(
         resource.push_str(part);
     }
     out.audit(verdict, action, cut(&resource, AUDIT_RESOURCE_MAX))
+}
+
+/// Log one answer's unread usage: a WARN the first time this process sees the pair, debug after it.
+fn log_unread(dialect: &'static str, reason: &'static str) {
+    if unread_warn_fresh(dialect, reason) {
+        crate::plane_warn!(
+            dialect,
+            reason,
+            "usage of a delivered answer could not be read; the unit states the request fee, \
+             no usage class (never an estimate) and LEDGER_UNREAD; later cases of this dialect \
+             and reason log at debug"
+        );
+    } else {
+        crate::plane_debug!(
+            dialect,
+            reason,
+            "usage of a delivered answer could not be read"
+        );
+    }
 }
 
 /// Whether an unread usage of `dialect` and `reason` is the first this process saw (it WARNs; every later
@@ -2315,20 +2565,9 @@ fn admin_json(view: &serde_json::Value, out: &mut Out<'_, '_>) -> Result<(), Fai
 
 /// A whole answer to the client: RESPOND, its head, its body and END.
 pub(crate) fn put_rendered(out: &mut impl Sink, rendered: &Rendered) -> Result<(), Full> {
-    put_rendered_with_usage(out, rendered, None)
-}
-
-fn put_rendered_with_usage(
-    out: &mut impl Sink,
-    rendered: &Rendered,
-    units: Option<&Units>,
-) -> Result<(), Full> {
     put_respond(out, rendered.status, &rendered.fields)?;
     if !rendered.body.is_empty() {
         out.body(&rendered.body)?;
-    }
-    if let Some(units) = units {
-        put_usage(out, Some(units), false)?;
     }
     out.end()
 }
@@ -2376,12 +2615,16 @@ fn put_projection(
     for (role, text) in &view.turns {
         messages.push(serde_json::json!({"role": role, "content": text}));
     }
-    let mut conversation = serde_json::json!({ "messages": messages });
-    if let (Some(system), Some(object)) = (view.system.as_deref(), conversation.as_object_mut()) {
+    let mut object = serde_json::Map::new();
+    object.insert("messages".into(), serde_json::Value::Array(messages));
+    if let Some(system) = view.system.as_deref() {
         object.insert("system".into(), serde_json::Value::from(system));
     }
-    let bytes = crate::codec::json::legacy::to_vec(&conversation)
-        .map_err(|_| Fail::failed(busbar_plugin_sdk::fail::failed::F_INTERNAL))?;
+    // The prompt twice over, as a tree and as its text: both are wiped, written or not.
+    let conversation = serde_json::Value::Object(object);
+    let written = crate::codec::json::legacy::to_vec(&conversation).map(SecureVec::from);
+    crate::codec::ir::ir_json::wipe_json_value(conversation);
+    let bytes = written.map_err(|_| Fail::failed(busbar_plugin_sdk::fail::failed::F_INTERNAL))?;
     out.conversation(&bytes)?;
     Ok(())
 }

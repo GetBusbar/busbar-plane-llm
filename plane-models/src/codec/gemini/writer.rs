@@ -1089,7 +1089,8 @@ fn write_gemini_request(
         COUNT_LABEL,
     );
     let has_func_tools = req.tools.iter().any(offered);
-    // One set of buffers for every schema this request projects (tools, response format).
+    // One set of buffers and one inlining allowance for every schema this request projects (each
+    // tool's, then the response format's): the ceiling is the request's, not each schema's.
     let mut schema_work = SchemaWork::default();
     let any_hosted = note_gemini_hosted_tool_drops(&req.hosted_tools);
     // tools: the offered function declarations in one entry, then one `{key: {}}` per hosted tool.

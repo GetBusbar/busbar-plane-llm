@@ -42,6 +42,9 @@
 //! - **A failed record publication**: the held answer is dropped whole, its request fee included
 //!   (R13), but the run's statement it carried rides the failure answer: RUN_USAGE is keyed by core's
 //!   work id, not by the plane's index, so a finished run's bill is never dropped with the index.
+//! - **A caller that leaves**: the notice (P_CLIENT_GONE, a detached session's) is no answer to anything
+//!   this session asked and changes nothing: the run, its record and its bill are not the caller's
+//!   connection. Whatever is still owed when core ends the session is stated by [`Native::end`].
 //! - **Request fee**: every caller answer that opens under a success status (create, GET, cancel,
 //!   DELETE, whole or streamed) states `per_request` 1 once, by the relay's rule (`fee_incurred`); it is
 //!   the request's, never the run's usage, and stays on the unit beside any RUN_USAGE. A recovery poll
@@ -54,13 +57,16 @@
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::{Digest, Hash, HostExt as _};
 use busbar_plugin_sdk::plane;
+use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::plane::{Answer, Answers, Body, Out, Req, Sink, Staged, Target};
 use busbar_plugin_sdk::typed::{Ctx, Full};
 use serde::{Deserialize, Serialize};
 
+use crate::codec::wire::stage::wipe_vec;
 use crate::describe::{self, id};
 use crate::exchange::attempt::{self, FarRequest};
 use crate::exchange::refuse::{self, Rendered};
+use crate::exchange::reply::extend_wiped;
 use crate::host::PlaneHost;
 use crate::observations::inline::Inline;
 use crate::observations::interactions::{
@@ -75,7 +81,7 @@ mod index;
 use self::index::{Change, Publication};
 
 use super::lane;
-use super::{put_audit, put_rendered, put_respond};
+use super::{put_audit, put_rendered, put_respond, WipedAnswer};
 
 use crate::codec::registry::INTERACTIONS_DIALECT;
 /// The largest buffered provider answer.
@@ -280,6 +286,17 @@ pub struct Native {
     statement: Option<Staged>,
 }
 
+/// The far end's buffered answer and the caller's own head values are wiped whole when the session ends,
+/// on every path (the body it keeps is wiped by its owner, [`kept_body`]; a held answer by [`Staged`]).
+impl Drop for Native {
+    fn drop(&mut self) {
+        wipe_vec(&mut self.response);
+        for (_, value) in &mut self.caller {
+            wipe_vec(value);
+        }
+    }
+}
+
 /// A streamed answer's state.
 struct StreamState {
     parser: Option<NativeStream>,
@@ -288,6 +305,30 @@ struct StreamState {
     terminal: Vec<u8>,
     created: Option<Inline<MAX_ID>>,
     head_sent: bool,
+}
+
+/// The frames a stream still holds are wiped whole when it ends, is cut or is given up on.
+impl Drop for StreamState {
+    fn drop(&mut self) {
+        wipe_vec(&mut self.prelude);
+        wipe_vec(&mut self.terminal);
+        for frame in &mut self.frames {
+            wipe_vec(&mut frame.wire);
+        }
+    }
+}
+
+/// The live frames of one piece on their way into the answer: each wiped whole once this is dropped, on
+/// every path out.
+#[derive(Default)]
+struct LiveFrames(Vec<Vec<u8>>);
+
+impl Drop for LiveFrames {
+    fn drop(&mut self) {
+        for wire in &mut self.0 {
+            wipe_vec(wire);
+        }
+    }
 }
 
 /// A gemini error envelope answered by the plane itself.
@@ -931,6 +972,12 @@ impl Native {
         bytes: &[u8],
         out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
+        if from == plane::FROM_CORE && flags & plane::P_CLIENT_GONE != 0 {
+            // Not the answer a stage or a pending publication waits for: read as one, it would fail the
+            // record's commit or the run's WORK. The session goes on; core drops what the caller would
+            // have read, and [`Self::end`] states what is still owed.
+            return Ok(());
+        }
         let host = PlaneHost::new(h);
         if let Some(mut publication) = self.publication.take() {
             let result = publication.advance(from, flags, bytes, out);
@@ -971,8 +1018,9 @@ impl Native {
                     Ok(())
                 }
                 Ok(true) => {
+                    index::send(&publication.held, out)?;
                     self.statement = None;
-                    index::send(&publication.held, out)
+                    Ok(())
                 }
                 Ok(false) => {
                     self.publication = Some(publication);
@@ -1469,7 +1517,7 @@ impl Native {
                 "native response exceeds buffered limit; accounting remains unresolved",
             );
         }
-        self.response.extend_from_slice(body);
+        extend_wiped(&mut self.response, body);
         if !last {
             return Ok(());
         }
@@ -1478,12 +1526,12 @@ impl Native {
 
     /// A buffered answer, complete.
     fn whole(&mut self, h: Ctx<'_>, out: &mut dyn NativeSink) -> Result<(), Fail> {
-        let body = std::mem::take(&mut self.response);
-        let rendered = Rendered {
+        // Wiped when it is dropped, on every path below.
+        let rendered = WipedAnswer(Rendered {
             status: self.status,
             fields: std::mem::take(&mut self.fields),
-            body,
-        };
+            body: std::mem::take(&mut self.response),
+        });
         if !(200..300).contains(&self.status) {
             // A create's own run (a continuation's too: its create is new work) is closed by its own
             // answer. Only a definite refusal (a 4xx other than 408: a timed-out request may have
@@ -1528,9 +1576,13 @@ impl Native {
             let id = serde_json::from_slice::<serde_json::Value>(&rendered.body)
                 .ok()
                 .and_then(|v| {
-                    v.get("id")
+                    let id = v
+                        .get("id")
                         .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
+                        .map(str::to_owned);
+                    // The tree is a copy of the whole answer.
+                    crate::codec::ir::ir_json::wipe_json_value(v);
+                    id
                 })
                 .filter(|id| interactions::valid_id(id));
             let Some(id) = id else {
@@ -1568,8 +1620,9 @@ impl Native {
         out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
         let Some(change) = self.change.take() else {
+            index::send(&held, out)?;
             self.statement = None;
-            return index::send(&held, out);
+            return Ok(());
         };
         let record = self
             .record
@@ -1731,12 +1784,29 @@ impl Native {
         }
     }
 
-    /// Bind validated creation before processing later frames in the same callback.
+    /// Take the frames the parser wrote into `state.frames`. Every frame not handed on in `output` is
+    /// wiped, whether or not all were taken, and the list is left empty for the next piece.
     fn add_frames(
         &mut self,
         state: &mut StreamState,
-        output: &mut Vec<Vec<u8>>,
-        frames: impl Iterator<Item = StreamFrame>,
+        output: &mut LiveFrames,
+    ) -> Result<(), &'static str> {
+        let mut frames = std::mem::take(&mut state.frames);
+        let added = self.take_frames(state, output, &mut frames);
+        for frame in &mut frames {
+            wipe_vec(&mut frame.wire);
+        }
+        frames.clear();
+        state.frames = frames;
+        added
+    }
+
+    /// Bind validated creation before processing later frames in the same callback.
+    fn take_frames(
+        &mut self,
+        state: &mut StreamState,
+        output: &mut LiveFrames,
+        frames: &mut [StreamFrame],
     ) -> Result<(), &'static str> {
         for frame in frames {
             if matches!(
@@ -1766,7 +1836,7 @@ impl Native {
             } else if self.record.as_ref().is_some_and(|r| !r.id.is_empty()) {
                 // Live frames belong to this answer. They may include a previous piece's
                 // incomplete frame as well as every complete frame in the new input.
-                output.push(frame.wire);
+                output.0.push(std::mem::take(&mut frame.wire));
             } else {
                 append(&mut state.prelude, &frame.wire)?;
             }
@@ -1820,15 +1890,14 @@ impl Native {
                 return Err("native stream did not return event-stream framing");
             }
         }
-        let mut output = Vec::new();
-        let mut frames = std::mem::take(&mut state.frames);
+        let mut output = LiveFrames::default();
         if !body.is_empty() {
             let parsed = state
                 .parser
                 .as_mut()
                 .ok_or("native stream already ended")?
-                .push_into(body, &mut frames);
-            self.add_frames(state, &mut output, frames.drain(..))?;
+                .push_into(body, &mut state.frames);
+            self.add_frames(state, &mut output)?;
             parsed.map_err(|_| "native stream exceeds bounded framing")?;
         }
         let mut completion = None;
@@ -1838,15 +1907,19 @@ impl Native {
                 .record
                 .as_ref()
                 .map(|record| (record.wire_model.as_str(), record.pricing_mode.as_str()));
-            let done = parser.finish_into(&mut frames, binding);
-            self.add_frames(state, &mut output, frames.drain(..))?;
+            let done = parser.finish_into(&mut state.frames, binding);
+            // The completion's own copies of the answer, wiped when dropped on every path below.
+            let tail = SecureVec::from(done.tail);
+            let interaction = done
+                .terminal
+                .map(|terminal| SecureVec::from(terminal.interaction));
+            self.add_frames(state, &mut output)?;
             // A partial line cannot precede the locally generated terminal error as a complete SSE event.
-            if done.terminal.is_some() {
-                append(&mut state.terminal, &done.tail)?;
+            if interaction.is_some() {
+                append(&mut state.terminal, &tail)?;
             }
-            completion = Some(done);
+            completion = Some((interaction, done.profile));
         }
-        state.frames = frames;
         let bound = self.record.as_ref().is_some_and(|r| !r.id.is_empty());
         if !bound && !last {
             return Ok(());
@@ -1854,8 +1927,7 @@ impl Native {
         if !bound {
             return Err("native stream ended without attributable provider identity");
         }
-        let prelude = std::mem::take(&mut state.prelude);
-        let has_output = !prelude.is_empty() || !output.is_empty();
+        let has_output = !state.prelude.is_empty() || !output.0.is_empty();
         if !state.head_sent && (has_output || last) {
             out.respond(self.status, &self.fields)
                 .map_err(|_| "answer does not fit")?;
@@ -1867,19 +1939,23 @@ impl Native {
         if has_output {
             // The writer reserves the whole BODY before copying any frame. First-ID
             // publication can then hold this answer until its conditional write succeeds.
-            let parts: Vec<_> = std::iter::once(prelude.as_slice())
-                .chain(output.iter().map(Vec::as_slice))
+            let parts: Vec<_> = std::iter::once(state.prelude.as_slice())
+                .chain(output.0.iter().map(Vec::as_slice))
                 .collect();
             out.body_parts(&parts).map_err(|_| "answer does not fit")?;
         }
-        let Some(completion) = completion else {
+        if !state.prelude.is_empty() {
+            // Written once, above.
+            wipe_vec(&mut state.prelude);
+        }
+        let Some((interaction, profile)) = completion else {
             return Ok(());
         };
-        let mut tail = std::mem::take(&mut state.terminal);
-        let Some(terminal) = completion.terminal else {
+        // The terminal frames stay in `state`, which wipes them when it is dropped.
+        let Some(interaction) = interaction else {
             error_event(
                 "native stream ended without authoritative completion",
-                &mut tail,
+                &mut state.terminal,
             );
             out.audit(
                 plane::AUDIT_DEGRADED,
@@ -1887,27 +1963,38 @@ impl Native {
                 &["stream does not establish supported complete final usage evidence"],
             )
             .map_err(|_| "answer does not fit")?;
-            out.body(&tail).map_err(|_| "answer does not fit")?;
+            out.body(&state.terminal)
+                .map_err(|_| "answer does not fit")?;
             out.end().map_err(|_| "answer does not fit")?;
             self.stage = Stage::Done;
             return Ok(());
         };
         let supported = matches!(
-            completion.profile,
+            profile,
             crate::observations::native_stream::ProfileVerdict::Supported(_)
         );
         let status = self.status;
         // The run's usage is stated beside the terminal frames; the tail is never held for core.
-        self.settle_usage(h, out, status, &terminal.interaction, supported)
+        self.settle_usage(h, out, status, &interaction, supported)
             .map_err(|_| "cannot settle the stream's usage")?;
-        out.body(&tail).map_err(|_| "answer does not fit")?;
+        out.body(&state.terminal)
+            .map_err(|_| "answer does not fit")?;
         out.end().map_err(|_| "answer does not fit")?;
         self.stage = Stage::Done;
         Ok(())
     }
 
-    /// The session is over: a run's final usage, if read, was stated in an answer; nothing more is owed.
-    pub fn end(self, _h: Ctx<'_>, _out: &mut Out<'_, '_>) -> Result<(), Fail> {
+    /// The session is over. A run's final usage, if read, was stated in an answer that left, unless core
+    /// ended the session (its caller left, its deadline passed) while that answer waited for its record's
+    /// commit: the run's statement is then stated here, alone, once. A create cut after its far end began
+    /// to answer and before it named its run settles as any other cut does ([`Self::abandon`]).
+    pub fn end(mut self, h: Ctx<'_>, out: &mut Out<'_, '_>) -> Result<(), Fail> {
+        if let Some(statement) = self.statement.take() {
+            return put_statement(out, &statement);
+        }
+        if self.stage == Stage::Forwarded && self.status != 0 {
+            return self.abandon(h, out, &[]);
+        }
         Ok(())
     }
 }
@@ -1943,16 +2030,16 @@ fn append(target: &mut Vec<u8>, bytes: &[u8]) -> Result<(), &'static str> {
     if target.len().saturating_add(bytes.len()) > MAX_RESPONSE {
         return Err("native stream retention limit exceeded");
     }
-    target.extend_from_slice(bytes);
+    extend_wiped(target, bytes);
     Ok(())
 }
 
 /// The SSE error event a failed native stream ends on, appended to `bytes`.
 fn error_event(message: &str, bytes: &mut Vec<u8>) {
-    bytes.extend_from_slice(b"event: error\ndata: ");
+    extend_wiped(bytes, b"event: error\ndata: ");
     let event = serde_json::to_vec(&serde_json::json!({"event_type":"error","error":{"code":"internal_error","message":message}})).unwrap_or_default();
-    bytes.extend_from_slice(&event);
-    bytes.extend_from_slice(b"\n\n");
+    extend_wiped(bytes, &event);
+    extend_wiped(bytes, b"\n\n");
 }
 
 #[cfg(test)]

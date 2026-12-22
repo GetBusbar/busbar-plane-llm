@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 use serde_json::Map;
 
@@ -281,63 +281,103 @@ fn lane_key_hash(target: &TargetView<'_>, ingress: &'static str, asked: &str) ->
     ))
 }
 
-const THREAD_LANE_CACHE_CAP: usize = 16;
+/// Maximum entries one worker thread's front cache holds, over every live [`LaneCache`] it serves.
+const THREAD_LANE_CACHE_CAP: usize = 128;
 
 static NEXT_LANE_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
-struct ThreadLaneEntry {
+/// What a lookup reads of one entry. Kept apart from the entry itself, so a scan of the whole front
+/// cache walks a few kilobytes and touches an entry only on a match.
+#[derive(Clone, Copy)]
+struct ThreadLaneTag {
     cache_id: u64,
     hash: u64,
+    /// The tick of the entry's last use: the lowest is the least recently used.
+    used: u64,
+}
+
+struct ThreadLaneEntry {
+    /// The [`LaneCache`] that filled the entry: dead once that cache (its instance) is dropped.
+    owner: Weak<()>,
     key: LaneKey,
     lane: Arc<Lane>,
 }
 
+/// One worker thread's front cache: `tags[i]` describes `entries[i]`.
 struct ThreadLaneCache {
+    tags: Vec<ThreadLaneTag>,
     entries: Vec<ThreadLaneEntry>,
-    next_evict: usize,
+    tick: u64,
 }
 
 impl ThreadLaneCache {
     const fn new() -> Self {
         Self {
+            tags: Vec::new(),
             entries: Vec::new(),
-            next_evict: 0,
+            tick: 0,
         }
     }
 
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    /// The lane held for the key, marked as the most recently used.
     fn get(
-        &self,
+        &mut self,
         cache_id: u64,
         hash: u64,
         target: &TargetView<'_>,
         ingress: &'static str,
         asked: &str,
     ) -> Option<Arc<Lane>> {
-        for entry in &self.entries {
-            if entry.cache_id == cache_id
-                && entry.hash == hash
+        let used = self.next_tick();
+        for (tag, entry) in self.tags.iter_mut().zip(&self.entries) {
+            if tag.cache_id == cache_id
+                && tag.hash == hash
                 && entry.key.matches(target, ingress, asked)
             {
+                tag.used = used;
                 return Some(Arc::clone(&entry.lane));
             }
         }
         None
     }
 
-    fn insert(&mut self, cache_id: u64, hash: u64, key: LaneKey, lane: Arc<Lane>) {
-        let entry = ThreadLaneEntry {
+    /// Hold `entry` as the most recently used. Every entry whose cache is gone (a reload opens a new
+    /// instance and drops the old one) goes first; then, if the cache is still full, the least
+    /// recently used one.
+    fn insert(&mut self, cache_id: u64, hash: u64, entry: ThreadLaneEntry) {
+        for i in (0..self.entries.len()).rev() {
+            if self.entries[i].owner.strong_count() == 0 {
+                self.evict(i);
+            }
+        }
+        if self.entries.len() >= THREAD_LANE_CACHE_CAP {
+            let oldest = self
+                .tags
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, tag)| tag.used)
+                .map(|(i, _)| i);
+            if let Some(oldest) = oldest {
+                self.evict(oldest);
+            }
+        }
+        let used = self.next_tick();
+        self.tags.push(ThreadLaneTag {
             cache_id,
             hash,
-            key,
-            lane,
-        };
-        if self.entries.len() < THREAD_LANE_CACHE_CAP {
-            self.entries.push(entry);
-        } else {
-            let slot = self.next_evict % THREAD_LANE_CACHE_CAP;
-            self.entries[slot] = entry;
-            self.next_evict = self.next_evict.wrapping_add(1);
-        }
+            used,
+        });
+        self.entries.push(entry);
+    }
+
+    fn evict(&mut self, i: usize) {
+        self.tags.swap_remove(i);
+        self.entries.swap_remove(i);
     }
 }
 
@@ -352,12 +392,16 @@ struct LaneCacheInner {
 }
 
 /// Per-instance bounded cache of parsed [`Lane`] configurations keyed by the full target inputs.
-/// Uses a bounded 16-entry worker-local front cache with thread-private `Arc<Lane>` clones to
-/// eliminate global `RwLock` acquisition and cross-core refcount bouncing on hot requests.
+/// Uses a bounded worker-local front cache (`THREAD_LANE_CACHE_CAP` entries, the least recently
+/// used evicted first) to keep hot requests off the global `RwLock`. Both caches share one parsed
+/// [`Lane`] per key: neither a hit nor a miss copies one.
 /// Compares every key field byte-for-byte on lookup so one member can never read another's lane,
-/// and drops with the owning [`crate::Llm`] instance.
+/// and drops with the owning [`crate::Llm`] instance; a worker's front entries of a dropped instance
+/// go on that worker's next fill.
 pub struct LaneCache {
     id: u64,
+    /// Held only here, so a front entry's [`Weak`] to it tells whether this cache still lives.
+    alive: Arc<()>,
     inner: RwLock<LaneCacheInner>,
 }
 
@@ -365,6 +409,7 @@ impl Default for LaneCache {
     fn default() -> Self {
         Self {
             id: NEXT_LANE_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            alive: Arc::new(()),
             inner: RwLock::new(LaneCacheInner::default()),
         }
     }
@@ -382,24 +427,21 @@ impl LaneCache {
         asked: &str,
     ) -> Result<Arc<Lane>, Unservable> {
         let hash = lane_key_hash(target, ingress, asked);
-        if let Ok(Some(hit)) =
-            THREAD_LANE_CACHE.try_with(|c| c.borrow().get(self.id, hash, target, ingress, asked))
-        {
+        let hit = THREAD_LANE_CACHE.try_with(|c| {
+            let mut front = c.borrow_mut();
+            front.get(self.id, hash, target, ingress, asked)
+        });
+        if let Ok(Some(hit)) = hit {
             return Ok(hit);
         }
-        let global = self.get_or_build_global(hash, target, ingress, asked)?;
-        // Clone into a thread-private `Arc<Lane>` so worker hits never bounce a shared refcount
-        // cacheline across cores while still keeping `Session: Send`.
-        let local = Arc::new((*global).clone());
-        let _ = THREAD_LANE_CACHE.try_with(|c| {
-            c.borrow_mut().insert(
-                self.id,
-                hash,
-                LaneKey::from_view(target, ingress, asked),
-                Arc::clone(&local),
-            );
-        });
-        Ok(local)
+        let lane = self.get_or_build_global(hash, target, ingress, asked)?;
+        let entry = ThreadLaneEntry {
+            owner: Arc::downgrade(&self.alive),
+            key: LaneKey::from_view(target, ingress, asked),
+            lane: Arc::clone(&lane),
+        };
+        let _ = THREAD_LANE_CACHE.try_with(|c| c.borrow_mut().insert(self.id, hash, entry));
+        Ok(lane)
     }
 
     fn get_or_build_global(

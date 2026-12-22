@@ -16,8 +16,9 @@ use super::failure::request_id_field;
 use super::wire;
 use crate::codec::drops;
 use crate::codec::translate::{TranslateCodec as _, TranslateRespInput};
+use crate::codec::wire::stage::wipe_vec;
 
-fn handler(dialect: &str, operation: OpVerb) -> Option<&'static dyn OperationHandler> {
+pub(super) fn handler(dialect: &str, operation: OpVerb) -> Option<&'static dyn OperationHandler> {
     decl(dialect)
         .and_then(|d| d.handler)
         .and_then(|rh| rh.operation_handler(operation))
@@ -47,7 +48,8 @@ pub enum WholeEnd {
 pub struct Whole {
     /// How it ended.
     pub end: WholeEnd,
-    /// What the far end reported it used: set on a delivery and on a failed generation.
+    /// What the far end reported it used: set on a delivery and on a failed generation, and on an
+    /// untranslatable answer when its dialect's reader could still read it.
     pub usage: Option<Billing>,
     /// What the caller reads.
     pub answer: Rendered,
@@ -192,8 +194,8 @@ fn native_gemini_array(
     match read {
         Ok(ir) => {
             let failed = ir.stop_reason == Some(crate::codec::ir::IrStopReason::Error);
-            let usage =
-                crate::codec::chat_handle::ChatRespHandle(ir, ctx.translate_cap, false).billing();
+            let handle = crate::codec::chat_handle::ChatRespHandle(ir, ctx.translate_cap, false);
+            let usage = handle.billing();
             if failed {
                 whole(
                     WholeEnd::FailedGeneration,
@@ -207,7 +209,14 @@ fn native_gemini_array(
                     internal(host, ctx.ingress, 500),
                 )
             } else {
-                synthesized_array(host, ctx, status, usage, body)
+                // OUTPUT-GATE: built from the IR, and only when an output gate asked.
+                Whole {
+                    output: ctx
+                        .keeps_output
+                        .then(|| super::output::document(&handle.0))
+                        .flatten(),
+                    ..synthesized_array(host, ctx, status, usage, body)
+                }
             }
         }
         Err(BodyRefused::Ir(error))
@@ -243,7 +252,8 @@ fn native_gemini_array(
     }
 }
 
-/// The body over the translation cap: our limit, not the far end's fault, and nothing delivered.
+/// The body over the translation cap: our limit, not the far end's fault, and nothing delivered. The
+/// body itself is not held, so its usage is read apart from this answer (`super::over_cap_owed`).
 #[must_use]
 pub fn over_cap(host: &dyn crate::codec::cells::CodecHost, ingress: &str) -> Whole {
     whole(WholeEnd::OverCap, None, internal(host, ingress, 500))
@@ -559,8 +569,10 @@ fn json_inner(
             ),
         ),
         // The caller's dialect wrote the final answer, its response metrics already in place.
-        TranslatedResponse::Body(body) if ctx.json_array && ctx.wants_stream => {
-            synthesized_array(host, ctx, status, usage, &body)
+        TranslatedResponse::Body(mut body) if ctx.json_array && ctx.wants_stream => {
+            let array = synthesized_array(host, ctx, status, usage, &body);
+            wipe_vec(&mut body);
+            array
         }
         TranslatedResponse::Body(body) => whole(
             WholeEnd::Delivered,
@@ -580,8 +592,10 @@ fn json_inner(
                 crate::codec::json::to_vec(&translated).ok()
             };
             match written {
-                Some(body) if ctx.json_array && ctx.wants_stream => {
-                    synthesized_array(host, ctx, status, usage, &body)
+                Some(mut body) if ctx.json_array && ctx.wants_stream => {
+                    let array = synthesized_array(host, ctx, status, usage, &body);
+                    wipe_vec(&mut body);
+                    array
                 }
                 Some(body) => whole(
                     WholeEnd::Delivered,

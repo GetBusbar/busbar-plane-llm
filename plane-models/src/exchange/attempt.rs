@@ -137,6 +137,9 @@ pub const DETAIL_MODEL_UNSUPPORTED_OPERATION: &str = "This model does not suppor
 /// The message an operation the caller's dialect does not serve is answered with.
 pub const DETAIL_ENDPOINT_UNSUPPORTED_OPERATION: &str =
     "This endpoint does not support that operation.";
+/// The message a body whose content type leaves its model unwritable is answered with.
+const DETAIL_BODY_NOT_REWRITABLE: &str =
+    "The request's Content-Type is not supported for this operation.";
 
 fn answer(
     envelope: &'static str,
@@ -195,9 +198,9 @@ pub(crate) fn translate_reject(envelope: &'static str, reject: TranslateReqRejec
     }
 }
 
-/// Whether a caller's body is JSON, by the arrival's own rule: a path-model arrival always is (its
-/// model and stream were spliced into it), a body-model one when its content type says so or names
-/// none.
+/// Whether a caller's body is JSON, by the arrival's own rule: a path-model arrival always is (the
+/// door refuses one that is not a JSON object), a body-model one when its content type says so or
+/// names none.
 fn relays_json(ingress: &str, content_type: &str) -> bool {
     decl(ingress).is_some_and(|d| d.has_model_in_url)
         || super::arrive::json_or_unspecified(crate::codec::ir::media_type_essence(content_type))
@@ -681,10 +684,7 @@ fn relay_request_indexed<'a>(
     };
     if !relays_json(lane.dialect, content_type) {
         if crate::codec::registry::multipart_transcription(lane.dialect)
-            && content_type
-                .split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/form-data"))
+            && super::arrive::is_form_data(crate::codec::ir::media_type_essence(content_type))
         {
             // The rewritten body is the hop's own: written once, straight into the bytes it sends.
             let mut bytes = Vec::new();
@@ -710,7 +710,20 @@ fn relay_request_indexed<'a>(
                 false,
             ));
         }
-        return Ok((unchanged, false));
+        if hop_bytes.is_empty() {
+            return Ok((unchanged, false));
+        }
+        // The lane's model cannot be written into a body that is neither JSON nor a form, and the
+        // caller's own may be in it. The arrival refuses such a body; it is never relayed either.
+        return Err(Answer {
+            audit: Some(Cow::Borrowed(DETAIL_BODY_NOT_REWRITABLE)),
+            ..answer(
+                far.name,
+                400,
+                KIND_INVALID_REQUEST,
+                DETAIL_BODY_NOT_REWRITABLE,
+            )
+        });
     }
     let scan = match scan_index {
         Some(idx) => RelayScan::of_index(lane.wire_model, hop_bytes, idx),

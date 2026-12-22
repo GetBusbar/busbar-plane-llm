@@ -177,13 +177,13 @@ pub(crate) fn chat_stream_usage(frame: proto_codec::StreamFrame<'_>) -> Option<s
     openai_chat::read_native_stream_usage(frame.tree())
 }
 
-/// A native Gemini stream frame observed for its usage and failure (the dialect's tree read, over
-/// the frame's bridge tree).
+/// A native Gemini stream frame observed for its usage and failure, read where it lies (no bridge
+/// tree).
 pub(crate) fn observe_stream_frame_usage(
     frame: proto_codec::StreamFrame<'_>,
     usage: &mut StreamUsage,
 ) -> Option<super::protocol::IrError> {
-    observe_native_stream_usage(frame.tree(), usage)
+    observe_native_stream_usage(frame.raw(), usage)
 }
 pub(crate) use openai_responses::stream_event_name as responses_stream_event_name;
 pub(crate) const MIN_RESPONSES_OUTPUT_TOKENS: u32 = openai_responses::MIN_OUTPUT_TOKENS;

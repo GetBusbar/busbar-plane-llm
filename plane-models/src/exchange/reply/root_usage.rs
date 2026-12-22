@@ -3,8 +3,10 @@
 
 //! A bounded, validating projection of billing members from the original JSON root.
 //!
-//! Every byte is walked from the opening root object, including discarded payloads. A fixed
-//! nesting limit and bounded scalar/capture buffers make memory independent of response size.
+//! Every byte is walked from the opening root object, including discarded payloads. A fixed stack
+//! and bounded scalar/capture buffers make memory independent of response size. The nesting limit
+//! refuses a member that is captured or counted; one that is only read past may nest to any depth,
+//! and past the limit it is checked for strings and bracket balance alone, by one counter.
 
 use crate::codec::registry::{stream_field, StreamField};
 use serde_json::{Map, Value};
@@ -108,6 +110,9 @@ impl Number {
     }
 }
 
+/// The containers whose grammar is tracked, one [`Frame`] each: the plane's nesting bound.
+const MAX_FRAMES: usize = crate::codec::json::MAX_JSON_DEPTH;
+
 /// Incremental root-member custody with bounded usage fields and slim tool-call metadata.
 pub(super) struct RootUsage {
     cap: usize,
@@ -120,6 +125,8 @@ pub(super) struct RootUsage {
     output_items: Vec<Value>,
     output_item: Option<Box<RootUsage>>,
     stack: Vec<Frame>,
+    // Containers open past MAX_FRAMES inside a member that is only read past.
+    deep: usize,
     started: bool,
     done: bool,
     bad: bool,
@@ -165,6 +172,7 @@ impl RootUsage {
             output_items: Vec::new(),
             output_item: None,
             stack: Vec::new(),
+            deep: 0,
             started: false,
             done: false,
             bad: false,
@@ -267,6 +275,11 @@ impl RootUsage {
         if self.string {
             self.record(byte);
             self.string_byte(byte);
+            return;
+        }
+        if self.deep > 0 {
+            self.record(byte);
+            self.deep_byte(byte);
             return;
         }
         if let Some(number) = self.number {
@@ -428,8 +441,14 @@ impl RootUsage {
                 self.record(byte);
                 match byte {
                     b'{' | b'[' => {
-                        if self.stack.len() == 128 {
-                            self.bad = true;
+                        if self.stack.len() == MAX_FRAMES {
+                            // A captured or counted member keeps the bound; any other is only
+                            // read past, and its nesting must not lose the usage beside it.
+                            if self.name.is_none() && self.array_key.is_none() {
+                                self.deep = 1;
+                            } else {
+                                self.bad = true;
+                            }
                             return;
                         }
                         self.stack.push(if byte == b'{' {
@@ -453,6 +472,28 @@ impl RootUsage {
                     _ => self.bad = true,
                 }
             }
+        }
+    }
+
+    // One byte outside a string, past MAX_FRAMES: the containers are counted, not kept, and the
+    // tracked walk resumes when the outermost of them closes. Strings are validated as anywhere.
+    fn deep_byte(&mut self, byte: u8) {
+        match byte {
+            b'"' => {
+                self.string = true;
+                self.key = false;
+            }
+            b'{' | b'[' => self.deep += 1,
+            b'}' | b']' => {
+                self.deep -= 1;
+                if self.deep == 0 {
+                    self.finished_value();
+                }
+            }
+            // Whitespace, separators, and the bytes of numbers, `true`, `false` and `null`.
+            b' ' | b'\n' | b'\r' | b'\t' | b',' | b':' | b'-' | b'+' | b'.' | b'E' => {}
+            b'0'..=b'9' | b'a'..=b'z' => {}
+            _ => self.bad = true,
         }
     }
 
@@ -531,7 +572,7 @@ impl RootUsage {
                             };
                         }
                         *self.stack.last_mut().unwrap() = Frame::Colon;
-                    } else {
+                    } else if self.deep == 0 {
                         self.finished_value();
                     }
                 }
@@ -841,3 +882,84 @@ fn escape_reads(escape: &[u8]) -> bool {
 #[cfg(test)]
 #[path = "root_usage_tests.rs"]
 mod tests;
+
+/// CRIT-06: the nesting of a member that is only read past never loses the usage beside it.
+#[cfg(test)]
+mod deep_sibling_tests {
+    use super::{RootUsage, MAX_FRAMES};
+    use serde_json::{json, Value};
+
+    fn nested(depth: usize, inside: &str) -> String {
+        format!("{}{inside}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    /// The projection of `body`, the same at every chunk size, with the stack within its bound.
+    fn project(scan: fn(usize) -> RootUsage, body: &str) -> Option<Value> {
+        let read = |chunk: usize| {
+            let mut scan = scan(4096);
+            for piece in body.as_bytes().chunks(chunk) {
+                scan.feed(piece);
+                assert!(scan.stack.len() <= MAX_FRAMES);
+            }
+            scan.finish()
+                .map(|bytes| serde_json::from_slice::<Value>(&bytes).expect("a projection"))
+        };
+        let whole = read(body.len());
+        for chunk in [1, 7, 64] {
+            assert_eq!(read(chunk), whole, "{chunk}-byte chunks");
+        }
+        whole
+    }
+
+    #[test]
+    fn a_skipped_member_nests_to_any_depth_on_either_side_of_usage() {
+        let usage = json!({"usage": {"input_tokens": 123, "output_tokens": 456}});
+        for depth in [MAX_FRAMES - 1, MAX_FRAMES, 150, 10_000] {
+            let deep = nested(
+                depth,
+                r#"{"usage":{"input_tokens":9},"t":"]}\"\u00e9","n":[-1.5E+3,true,null]}"#,
+            );
+            for body in [
+                format!(
+                    r#"{{"content":{deep},"usage":{{"input_tokens":123,"output_tokens":456}}}}"#
+                ),
+                format!(
+                    r#"{{"usage":{{"input_tokens":123,"output_tokens":456}},"content":{deep}}}"#
+                ),
+            ] {
+                assert_eq!(
+                    project(RootUsage::new, &body),
+                    Some(usage.clone()),
+                    "{depth}"
+                );
+                assert_eq!(
+                    project(RootUsage::openai, &body),
+                    Some(usage.clone()),
+                    "{depth}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_deep_member_left_open_or_malformed_reports_nothing() {
+        let usage = r#""usage":{"input_tokens":1}"#;
+        for body in [
+            format!(r#"{{{usage},"content":{}"#, "[".repeat(150)),
+            format!(r#"{{{usage},"content":{}}}"#, nested(150, "\"open")),
+            format!(r#"{{{usage},"content":{}}}"#, nested(150, "\"\\x\"")),
+            format!(r#"{{{usage},"content":{}}}"#, nested(150, "\"\n\"")),
+            format!(r#"{{{usage},"content":{}}}"#, nested(150, "#")),
+            format!(r#"{{{usage},"content":{}}}"#, nested(150, "]")),
+        ] {
+            assert_eq!(project(RootUsage::new, &body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_captured_member_keeps_the_nesting_bound() {
+        let deep = nested(150, "");
+        let body = format!(r#"{{"usage":{{"input_tokens":1,"x":{deep}}}}}"#);
+        assert_eq!(project(RootUsage::new, &body), None);
+    }
+}

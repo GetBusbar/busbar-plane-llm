@@ -3,7 +3,8 @@
 
 //! Reading a document where it lies: [`document`] checks a body once, [`Raw`] is one value of it as
 //! spelled, [`Str`] and [`Num`] are the two scalars that keep their spelling. Nothing here builds a
-//! tree or allocates (but [`Str::decode`], the one way a reader makes a `String`).
+//! tree or allocates (but [`Str::decode`], the one way a reader makes a `String`, and the name
+//! order [`Raw::same`] puts two wide objects in).
 
 use super::canon::{each_sorted, Scratch};
 use busbar_plugin_sdk::spans::{scan, value_end};
@@ -739,27 +740,51 @@ pub(super) fn past_ws(b: &[u8], mut at: usize) -> usize {
     at
 }
 
-/// Where the last member of `object` named as `raw_key` (as written) has its value.
-fn last_value(object: &[u8], raw_key: &[u8]) -> Option<(usize, usize)> {
-    let mut found = None;
-    scan(object, 0, |m| {
-        if key_is(m.raw_key, raw_key) {
-            found = Some((m.value_start, m.value_end));
-        }
-    })?;
-    found
+/// How many distinct names an object may hold and still be compared where it lies, each name looked
+/// for among the others. A wider object is put in name order first ([`same_wide_objects`]).
+const FEW_MEMBERS: usize = 8;
+
+/// The members of one object a tree would hold (the last of a repeated name), name and value as
+/// written, while they are few: gathered in one pass, on the stack.
+struct FewMembers<'o> {
+    held: [(&'o [u8], &'o [u8]); FEW_MEMBERS],
+    len: usize,
+    /// The object holds more distinct names than fit; `held` is then not all of them.
+    wide: bool,
 }
 
-/// How many names `object` holds, a repeated one counted once.
-fn distinct_keys(object: &[u8]) -> Option<usize> {
-    let mut count = 0;
-    let mut sound = true;
-    scan(object, 0, |m| match last_value(object, m.raw_key) {
-        Some((at, _)) if at == m.value_start => count += 1,
-        Some(_) => {}
-        None => sound = false,
-    })?;
-    sound.then_some(count)
+impl<'o> FewMembers<'o> {
+    /// The members of `object`; `None` when it cannot be read.
+    fn of(object: &'o [u8]) -> Option<Self> {
+        let unused: &'o [u8] = &[];
+        let mut members = Self {
+            held: [(unused, unused); FEW_MEMBERS],
+            len: 0,
+            wide: false,
+        };
+        scan(object, 0, |m| {
+            if !members.wide {
+                members.put(m.raw_key, &object[m.value_start..m.value_end]);
+            }
+        })?;
+        Some(members)
+    }
+
+    fn put(&mut self, name: &'o [u8], value: &'o [u8]) {
+        let known = self.all().iter().position(|held| key_is(held.0, name));
+        let at = known.unwrap_or(self.len);
+        match self.held.get_mut(at) {
+            Some(slot) => {
+                *slot = (name, value);
+                self.len = self.len.max(at + 1);
+            }
+            None => self.wide = true,
+        }
+    }
+
+    fn all(&self) -> &[(&'o [u8], &'o [u8])] {
+        &self.held[..self.len]
+    }
 }
 
 /// The elements of an array, in order, where they lie.
@@ -856,21 +881,43 @@ fn same_arrays(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
+/// Whether two objects hold the same names, the last of a repeat, with the same values. No member
+/// is looked for by reading its object again, so the work grows with the objects' text and not with
+/// the square of their member count: a caller's object may be megabytes of names.
 fn same_objects(a: &[u8], b: &[u8]) -> bool {
-    let mut equal = true;
-    let walked = scan(a, 0, |m| {
-        if !equal {
-            return;
-        }
-        match last_value(a, m.raw_key) {
-            Some((at, end)) if at == m.value_start => match last_value(b, m.raw_key) {
-                Some((other, other_end)) => equal = same(&a[at..end], &b[other..other_end]),
-                None => equal = false,
-            },
-            Some(_) => {}
-            None => equal = false,
-        }
+    let (Some(few_a), Some(few_b)) = (FewMembers::of(a), FewMembers::of(b)) else {
+        return false;
+    };
+    if few_a.wide || few_b.wide {
+        // One wide and one not: they differ in how many names they hold.
+        return few_a.wide && few_b.wide && same_wide_objects(a, b);
+    }
+    few_a.len == few_b.len
+        && few_a.all().iter().all(|&(name, value)| {
+            few_b
+                .all()
+                .iter()
+                .any(|&(other, held)| key_is(name, other) && same(value, held))
+        })
+}
+
+/// [`same_objects`] for two objects of many names: both walked in name order, side by side.
+#[inline(never)]
+fn same_wide_objects(a: &[u8], b: &[u8]) -> bool {
+    let mut scratch = Scratch::default();
+    let mut members = Vec::new();
+    let read = each_sorted(b, &mut scratch, |name, value, _| {
+        members.push((name, value));
+        true
     });
-    let (names_a, names_b) = (distinct_keys(a), distinct_keys(b));
-    walked.is_some() && equal && names_a.is_some() && names_a == names_b
+    if !read {
+        return false;
+    }
+    let mut others = members.iter();
+    let equal = each_sorted(a, &mut scratch, |name, value, _| {
+        others
+            .next()
+            .is_some_and(|&(other, held)| key_is(name, other) && same(value, held))
+    });
+    equal && others.next().is_none()
 }

@@ -22,6 +22,7 @@ use crate::codec::proto_codec::RewriteOutcome;
 use crate::codec::registry::{
     MAX_COMPLETION_TOKENS_SENTINEL, PROTO_BEDROCK, PROTO_OPENAI, PROTO_RESPONSES,
 };
+use crate::codec::wire::stage::wipe_string;
 use crate::codec::wire::Raw;
 use crate::sdk::ir::facts::{ContentItem, IrFacts, Shape, Slot};
 use crate::sdk::operation::OpVerb;
@@ -55,6 +56,29 @@ pub struct HookView {
     pub turns: Vec<(String, String)>,
     /// The end user, as the dialect spells it.
     pub end_user: Option<String>,
+}
+
+impl HookView {
+    /// Wipe and empty every text of the prompt this view holds: the system field, each turn's text and
+    /// the end user. The counts stand.
+    pub(crate) fn wipe(&mut self) {
+        for text in self.system.iter_mut().chain(self.end_user.iter_mut()) {
+            wipe_string(text);
+        }
+        for (_, text) in &mut self.turns {
+            wipe_string(text);
+        }
+    }
+}
+
+/// A view held while it is shown to core, its texts wiped on every path out of the call. A guard beside
+/// [`HookView`] rather than its own `Drop`, which would forbid moving a field out of a view.
+pub(crate) struct Shown(pub(crate) HookView);
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        self.0.wipe();
+    }
 }
 
 /// The operation's reader refused the body.

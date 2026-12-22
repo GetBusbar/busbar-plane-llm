@@ -223,6 +223,114 @@ pub fn add_exact_count(
     true
 }
 
+/// Make `held` equal to `latest` in the allocations `held` already owns: while a stream reports the
+/// same classes, its exact counts are overwritten where they lie. The patterns name every field, so
+/// a new one cannot be left stale.
+pub(crate) fn refresh_usage(
+    held: &mut crate::codec::ir::IrUsage,
+    latest: &crate::codec::ir::IrUsage,
+) {
+    let crate::codec::ir::IrUsage {
+        input_tokens,
+        output_tokens,
+        cache_creation_input_tokens,
+        cache_read_input_tokens,
+        detail: latest_detail,
+    } = latest;
+    let crate::codec::ir::IrUsageDetail {
+        refused_counts,
+        token_count_refusals,
+        stated_token_total,
+        openai_prompt,
+        openai_cache_evidence,
+        openai_prompt_refusals,
+        openai_total_refusal,
+        exact_tool_use_prompt_tokens,
+        exact_counts,
+        reasoning_tokens,
+        cache_creation_5m_input_tokens,
+        cache_creation_1h_input_tokens,
+        cache_creation_30m_input_tokens,
+        cache_creation_12h_input_tokens,
+        search_units,
+        web_search_requests,
+        web_fetch_requests,
+        code_execution_requests,
+        service_tier,
+        input_audio_tokens,
+        output_audio_tokens,
+        accepted_prediction_tokens,
+        rejected_prediction_tokens,
+        tool_use_prompt_tokens,
+        traffic_type,
+        create_time,
+        billed_input_tokens,
+        billed_output_tokens,
+        billed_classifications,
+        usage_identity_note,
+        open_units,
+        residual_units,
+        by_modality,
+    } = latest_detail;
+    held.input_tokens = *input_tokens;
+    held.output_tokens = *output_tokens;
+    held.cache_creation_input_tokens = *cache_creation_input_tokens;
+    held.cache_read_input_tokens = *cache_read_input_tokens;
+
+    let detail = &mut held.detail;
+    detail.refused_counts.clone_from(refused_counts);
+    detail.token_count_refusals = *token_count_refusals;
+    detail.stated_token_total = *stated_token_total;
+    detail.openai_prompt = *openai_prompt;
+    detail.openai_cache_evidence = *openai_cache_evidence;
+    detail
+        .openai_prompt_refusals
+        .clone_from(openai_prompt_refusals);
+    detail.openai_total_refusal.clone_from(openai_total_refusal);
+    detail.exact_tool_use_prompt_tokens = *exact_tool_use_prompt_tokens;
+    refresh_exact_counts(&mut detail.exact_counts, exact_counts.as_ref());
+    detail.reasoning_tokens = *reasoning_tokens;
+    detail.cache_creation_5m_input_tokens = *cache_creation_5m_input_tokens;
+    detail.cache_creation_1h_input_tokens = *cache_creation_1h_input_tokens;
+    detail.cache_creation_30m_input_tokens = *cache_creation_30m_input_tokens;
+    detail.cache_creation_12h_input_tokens = *cache_creation_12h_input_tokens;
+    detail.search_units = *search_units;
+    detail.web_search_requests = *web_search_requests;
+    detail.web_fetch_requests = *web_fetch_requests;
+    detail.code_execution_requests = *code_execution_requests;
+    detail.service_tier.clone_from(service_tier);
+    detail.input_audio_tokens = *input_audio_tokens;
+    detail.output_audio_tokens = *output_audio_tokens;
+    detail.accepted_prediction_tokens = *accepted_prediction_tokens;
+    detail.rejected_prediction_tokens = *rejected_prediction_tokens;
+    detail.tool_use_prompt_tokens = *tool_use_prompt_tokens;
+    detail.traffic_type.clone_from(traffic_type);
+    detail.create_time.clone_from(create_time);
+    detail.billed_input_tokens = *billed_input_tokens;
+    detail.billed_output_tokens = *billed_output_tokens;
+    detail.billed_classifications = *billed_classifications;
+    detail.usage_identity_note.clone_from(usage_identity_note);
+    detail.open_units.clone_from(open_units);
+    detail.residual_units.clone_from(residual_units);
+    detail.by_modality.clone_from(by_modality);
+}
+
+/// The exact counts of [`refresh_usage`]: values written in place under the same classes, the map
+/// cloned only when the classes themselves changed.
+fn refresh_exact_counts(
+    held: &mut Option<std::collections::BTreeMap<String, Count>>,
+    latest: Option<&std::collections::BTreeMap<String, Count>>,
+) {
+    match (held.as_mut(), latest) {
+        (Some(counts), Some(latest)) if counts.keys().eq(latest.keys()) => {
+            for (count, n) in counts.values_mut().zip(latest.values()) {
+                *count = *n;
+            }
+        }
+        _ => *held = latest.cloned(),
+    }
+}
+
 /// Read a reporting total without putting a priced parent beside its priced children.
 /// Split cache writes are stored only as open classes in the authoritative billed map.
 pub fn exact_class(
