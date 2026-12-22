@@ -6560,3 +6560,110 @@ mod stream_identity {
         assert!(numbers.windows(2).all(|w| w[0] < w[1]), "{numbers:?}");
     }
 }
+
+mod fast_same_dialect_reply_tests {
+    use super::*;
+    use crate::exchange::attempt::StreamIntent;
+    use std::borrow::Cow;
+
+    #[test]
+    fn openai_same_dialect_nonstream_2xx_uses_fast_reply_and_preserves_parity() {
+        let arrived = arrival("openai", false);
+        let lane = lane("openai");
+        let ctx = ReplyCtx {
+            arrived: &arrived,
+            lane: &lane,
+            intent: StreamIntent::default(),
+            caller_owned: false,
+            translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        };
+        let far_head: &[(&[u8], &[u8])] = &[
+            (b"Content-Type", b"application/json"),
+            (b"x-request-id", b"req-fast-1"),
+            (b"x-ratelimit-remaining-requests", b"99"),
+            (b"X-Custom-Trace", b"ok"),
+        ];
+        let mut reply = Reply::new(HOST, &ctx, 200, far_head);
+        assert!(
+            format!("{reply:?}").contains("fast same-dialect"),
+            "same-dialect non-stream 2xx must open in fast same-dialect state, got {reply:?}"
+        );
+
+        let body = br#"{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}"#;
+        let piece = reply.feed(HOST, &ctx, body, true, AT);
+        assert!(piece.done);
+        assert_eq!(piece.verdict, Verdict::Ok);
+        assert!(piece.fault.is_none());
+        assert!(piece.unread.is_none());
+        assert!(matches!(piece.bytes, Cow::Borrowed(_)));
+        assert_eq!(piece.bytes.as_ref(), body);
+        assert_eq!(piece.units.tokens_in, 11);
+        assert_eq!(piece.units.tokens_out, 7);
+
+        let head = piece.head.expect("head must be present on final piece");
+        assert_eq!(head.status, 200);
+        assert!(head
+            .fields
+            .iter()
+            .any(|(k, v)| k == "content-type" && v == b"application/json"));
+        assert!(head
+            .fields
+            .iter()
+            .any(|(k, v)| k == "x-request-id" && v == b"req-fast-1"));
+        assert!(head
+            .fields
+            .iter()
+            .any(|(k, v)| k == "x-custom-trace" && v == b"ok"));
+        assert!(
+            !head
+                .fields
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-ratelimit-remaining-requests")),
+            "governed response header must be stripped: {:?}",
+            head.fields
+        );
+    }
+
+    #[test]
+    fn fast_same_dialect_reply_promotes_cleanly_on_multi_chunk_and_cut() {
+        let arrived = arrival("openai", false);
+        let lane = lane("openai");
+        let ctx = ReplyCtx {
+            arrived: &arrived,
+            lane: &lane,
+            intent: StreamIntent::default(),
+            caller_owned: false,
+            translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        };
+        let far_head: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+
+        let mut reply = Reply::new(HOST, &ctx, 200, far_head);
+        assert!(format!("{reply:?}").contains("fast same-dialect"));
+        let body = br#"{"id":"chatcmpl-2","object":"chat.completion","created":1700000000,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"split"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}"#;
+        let mid = body.len() / 2;
+        let p1 = reply.feed(HOST, &ctx, &body[..mid], false, AT);
+        assert!(!p1.done);
+        assert!(p1.head.is_none());
+        assert!(p1.bytes.is_empty());
+        assert!(
+            format!("{reply:?}").contains("relay"),
+            "multi-chunk feed must promote to full relay state, got {reply:?}"
+        );
+        let p2 = reply.feed(HOST, &ctx, &body[mid..], true, AT);
+        assert!(p2.done);
+        assert_eq!(p2.verdict, Verdict::Ok);
+        assert_eq!(p2.bytes.as_ref(), body);
+        assert_eq!(p2.units.tokens_in, 5);
+        assert_eq!(p2.units.tokens_out, 3);
+
+        let mut cut_reply = Reply::new(HOST, &ctx, 200, far_head);
+        assert!(format!("{cut_reply:?}").contains("fast same-dialect"));
+        let cut = cut_reply.cut(HOST, &ctx, true);
+        assert!(cut.done);
+        assert_eq!(cut.verdict, Verdict::Hard);
+        assert_eq!(
+            cut.fault,
+            Some(Fault::Transient("pre-first-byte-transport"))
+        );
+    }
+}
