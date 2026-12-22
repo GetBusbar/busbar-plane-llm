@@ -407,14 +407,23 @@ impl<'a, J: crate::codec::ir::JsonBridge<'a>> RequestDocument<'a> for J {}
 
 impl BedrockReader {
     /// Read the caller's borrowed document directly; owned values belong to the resulting IR.
-    fn request_from<'a, J: RequestDocument<'a>>(
-        &self,
-        body: J,
-    ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        if body.kind() != crate::codec::wire::Kind::Object {
+    fn request_from(&self, body: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
+        if !body.is_object() {
             return Err(ir_parse_error());
         }
-        let obj = body;
+        // One pass per object: every member this reader models is picked where it lies.
+        let [model_val, system_val, messages_val, tool_config_val, inference_config_val, model_fields_val, stream_val, output_config_val, metadata_val] =
+            body.pick([
+                "model",
+                keys::SYSTEM,
+                keys::MESSAGES,
+                keys::TOOL_CONFIG,
+                super::INFERENCE_CONFIG,
+                super::ADDITIONAL_MODEL_REQUEST_FIELDS,
+                "stream",
+                super::OUTPUT_CONFIG_CAMEL,
+                super::FIELD_REQUEST_METADATA,
+            ]);
 
         let mut ir = crate::codec::ir::IrRequest::default();
         let mut scratch = crate::codec::wire::Scratch::default();
@@ -423,19 +432,23 @@ impl BedrockReader {
         let mut media_records = ParkedKind::default();
 
         let signature_origin_here =
-            bedrock_signature_origin(obj.member("model").and_then(Json::text).as_deref());
+            bedrock_signature_origin(model_val.and_then(Json::text).as_deref());
 
         let system_blocks = &mut ir.system;
         let block_origins = &mut ir.block_origins;
-        if let Some(system_arr) = obj
-            .member(keys::SYSTEM)
-            .and_then(|s| (s.kind() == crate::codec::wire::Kind::Array).then_some(s))
-        {
+        if let Some(system_arr) = system_val.filter(|s| !s.is_null()) {
+            // A `system` this reader cannot read is refused: dropping it would send the
+            // conversation without its instructions.
+            if !system_arr.is_array() {
+                return Err(ir_parse_error());
+            }
             for (idx, sys_val) in system_arr.elems().enumerate() {
-                if let Some(text_val) = sys_val.member(keys::TEXT).and_then(Json::string) {
+                let [text_val, cache_point_val, guard_content_val] =
+                    sys_val.pick([keys::TEXT, super::CACHE_POINT, super::GUARD_CONTENT]);
+                if let Some(text_val) = text_val.and_then(Json::string) {
                     system_blocks.push(crate::codec::ir::IrBlock::text(text_val));
                     block_origins.system.push(BlockOrigin::at(&SYSTEM_TEXT));
-                } else if let Some(cache_point) = sys_val.member(super::CACHE_POINT) {
+                } else if let Some(cache_point) = cache_point_val {
                     cache_records.put(
                         keys::SYSTEM,
                         None,
@@ -449,7 +462,7 @@ impl BedrockReader {
                         system_blocks,
                         read_bedrock_cache_point(cache_point),
                     );
-                } else if let Some(guard_content) = sys_val.member(super::GUARD_CONTENT) {
+                } else if let Some(guard_content) = guard_content_val {
                     let modelled = guard_content_block(guard_content, &mut scratch);
                     guard_records.put(
                         keys::SYSTEM,
@@ -469,15 +482,14 @@ impl BedrockReader {
         }
 
         let messages = &mut ir.messages;
-        if let Some(messages_val) = obj.member(keys::MESSAGES) {
-            let msgs_arr = (messages_val.kind() == crate::codec::wire::Kind::Array)
+        if let Some(messages_val) = messages_val {
+            let msgs_arr = messages_val
+                .is_array()
                 .then_some(messages_val)
                 .ok_or_else(ir_parse_error)?;
             for (msg_idx, msg_val) in msgs_arr.elems().enumerate() {
-                let role_str = msg_val
-                    .member(keys::ROLE)
-                    .and_then(Json::text)
-                    .unwrap_or_default();
+                let [role_val, content_val] = msg_val.pick([keys::ROLE, keys::CONTENT]);
+                let role_str = role_val.and_then(Json::text).unwrap_or_default();
 
                 let role = match role_str.as_ref() {
                     keys::USER => crate::codec::ir::IrRole::User,
@@ -493,33 +505,37 @@ impl BedrockReader {
                 let msg_content = &mut messages.last_mut().expect("current message").content;
                 let msg_origins = block_origins.messages.last_mut().expect("current origins");
 
-                if let Some(cv) = msg_val.member(keys::CONTENT) {
-                    if cv.kind() != crate::codec::wire::Kind::Array {
+                if let Some(content_arr) = content_val {
+                    if !content_arr.is_array() {
                         return Err(ir_parse_error());
                     }
-                }
-                if let Some(content_arr) = msg_val
-                    .member(keys::CONTENT)
-                    .and_then(|c| (c.kind() == crate::codec::wire::Kind::Array).then_some(c))
-                {
-                    for (block_idx, content_val) in content_arr.elems().enumerate() {
-                        if let Some(text_val) =
-                            content_val.member(keys::TEXT).and_then(Json::string)
-                        {
+                    for (block_idx, block_val) in content_arr.elems().enumerate() {
+                        let [text_val, tool_use_val, tool_result_val, image_val, reasoning_val, citations_val, cache_point_val, guard_content_val, document_val, video_val, search_result_val] =
+                            block_val.pick([
+                                keys::TEXT,
+                                super::TOOL_USE_CAMEL,
+                                super::TOOL_RESULT,
+                                keys::IMAGE,
+                                super::REASONING_CONTENT,
+                                super::CITATIONS_CONTENT,
+                                super::CACHE_POINT,
+                                super::GUARD_CONTENT,
+                                keys::DOCUMENT,
+                                super::VIDEO,
+                                super::SEARCH_RESULT_CAMEL,
+                            ]);
+                        if let Some(text_val) = text_val.and_then(Json::string) {
                             msg_content.push(crate::codec::ir::IrBlock::text(text_val));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_TEXT));
-                        } else if let Some(tool_use) = content_val.member(super::TOOL_USE_CAMEL) {
-                            let tu_id = tool_use
-                                .member(super::TOOL_USE_ID)
+                        } else if let Some(tool_use) = tool_use_val {
+                            let [id_val, name_val, input_val] =
+                                tool_use.pick([super::TOOL_USE_ID, keys::NAME, keys::INPUT]);
+                            let tu_id = id_val
                                 .and_then(Json::string)
                                 .filter(|s| !s.is_empty())
                                 .ok_or_else(ir_parse_error)?;
-                            let name = tool_use
-                                .member(keys::NAME)
-                                .and_then(Json::string)
-                                .unwrap_or_default();
-                            let input = tool_use
-                                .member(keys::INPUT)
+                            let name = name_val.and_then(Json::string).unwrap_or_default();
+                            let input = input_val
                                 .map_or_else(crate::codec::json::RawJson::null, |value| {
                                     value.capture_input(&mut scratch)
                                 });
@@ -533,18 +549,15 @@ impl BedrockReader {
                                 thought_signature: None,
                             });
                             msg_origins.push(BlockOrigin::at(&MESSAGE_TOOL_USE));
-                        } else if let Some(tool_result) = content_val.member(super::TOOL_RESULT) {
-                            let tu_id = tool_result
-                                .member(super::TOOL_USE_ID)
-                                .and_then(Json::string)
-                                .unwrap_or_default();
+                        } else if let Some(tool_result) = tool_result_val {
+                            let [id_val, status_val, inner_content_val] =
+                                tool_result.pick([super::TOOL_USE_ID, keys::STATUS, keys::CONTENT]);
+                            let tu_id = id_val.and_then(Json::string).unwrap_or_default();
 
                             let mut result = crate::codec::ir::IrBlock::ToolResult {
                                 tool_use_id: tu_id,
                                 content: Vec::new(),
-                                is_error: tool_result
-                                    .member(keys::STATUS)
-                                    .is_some_and(|s| s.text_is(keys::ERROR_WORD)),
+                                is_error: status_val.is_some_and(|s| s.text_is(keys::ERROR_WORD)),
                                 cache_control: None,
                             };
                             let mut origin = BlockOrigin {
@@ -559,48 +572,48 @@ impl BedrockReader {
                                 unreachable!("constructed a tool result")
                             };
                             let inner_origins = &mut origin.children;
-                            if let Some(inner_arr) =
-                                tool_result.member(keys::CONTENT).and_then(|c| {
-                                    (c.kind() == crate::codec::wire::Kind::Array).then_some(c)
-                                })
-                            {
+                            if let Some(inner_arr) = inner_content_val.filter(|c| c.is_array()) {
                                 for inner_val in inner_arr.elems() {
-                                    if let Some(text_val) =
-                                        inner_val.member(keys::TEXT).and_then(Json::string)
-                                    {
+                                    let [text_val, json_val, image_val, document_val, video_val, search_result_val] =
+                                        inner_val.pick([
+                                            keys::TEXT,
+                                            keys::JSON,
+                                            keys::IMAGE,
+                                            keys::DOCUMENT,
+                                            super::VIDEO,
+                                            super::SEARCH_RESULT_CAMEL,
+                                        ]);
+                                    if let Some(text_val) = text_val.and_then(Json::string) {
                                         inner_content
                                             .push(crate::codec::ir::IrBlock::text(text_val));
                                         inner_origins.push(BlockOrigin::at(&RESULT_TEXT));
-                                    } else if let Some(json_val) = inner_val.member(keys::JSON) {
+                                    } else if let Some(json_val) = json_val {
                                         inner_content.push(crate::codec::ir::IrBlock::Json(
                                             super::owned_json(json_val),
                                         ));
                                         inner_origins.push(BlockOrigin::at(&RESULT_JSON));
-                                    } else if let Some(image) = inner_val.member(keys::IMAGE) {
+                                    } else if let Some(image) = image_val {
                                         if let Some(block) =
                                             read_bedrock_image_block(image, &mut scratch)
                                         {
                                             inner_content.push(block);
                                             inner_origins.push(BlockOrigin::at(&RESULT_IMAGE));
                                         }
-                                    } else if let Some(document) = inner_val.member(keys::DOCUMENT)
-                                    {
+                                    } else if let Some(document) = document_val {
                                         inner_content.push(bedrock_media_block(
                                             crate::codec::ir::IrMediaKind::Document,
                                             document,
                                             &mut scratch,
                                         ));
                                         inner_origins.push(BlockOrigin::at(&RESULT_DOCUMENT));
-                                    } else if let Some(video) = inner_val.member(super::VIDEO) {
+                                    } else if let Some(video) = video_val {
                                         inner_content.push(bedrock_media_block(
                                             crate::codec::ir::IrMediaKind::Video,
                                             video,
                                             &mut scratch,
                                         ));
                                         inner_origins.push(BlockOrigin::at(&RESULT_VIDEO));
-                                    } else if let Some(sr) =
-                                        inner_val.member(super::SEARCH_RESULT_CAMEL)
-                                    {
+                                    } else if let Some(sr) = search_result_val {
                                         inner_content.push(super::read_bedrock_search_result(sr));
                                         inner_origins.push(BlockOrigin::at(&RESULT_SEARCH));
                                     }
@@ -609,13 +622,12 @@ impl BedrockReader {
 
                             msg_content.push(result);
                             msg_origins.push(origin);
-                        } else if let Some(image) = content_val.member(keys::IMAGE) {
+                        } else if let Some(image) = image_val {
                             if let Some(block) = read_bedrock_image_block(image, &mut scratch) {
                                 msg_content.push(block);
                                 msg_origins.push(BlockOrigin::at(&MESSAGE_IMAGE));
                             }
-                        } else if let Some(reasoning) = content_val.member(super::REASONING_CONTENT)
-                        {
+                        } else if let Some(reasoning) = reasoning_val {
                             if let Some(mut block) = read_bedrock_reasoning_block(reasoning) {
                                 if let crate::codec::ir::IrBlock::Thinking {
                                     signature: Some(_),
@@ -630,10 +642,10 @@ impl BedrockReader {
                                 msg_content.push(block);
                                 msg_origins.push(BlockOrigin::at(&MESSAGE_REASONING));
                             }
-                        } else if let Some(cc) = content_val.member(super::CITATIONS_CONTENT) {
+                        } else if let Some(cc) = citations_val {
                             msg_content.push(read_bedrock_citations_content(cc));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_CITATIONS));
-                        } else if let Some(cache_point) = content_val.member(super::CACHE_POINT) {
+                        } else if let Some(cache_point) = cache_point_val {
                             cache_records.put(
                                 keys::MESSAGES,
                                 Some(msg_idx),
@@ -647,8 +659,7 @@ impl BedrockReader {
                                 msg_content,
                                 read_bedrock_cache_point(cache_point),
                             );
-                        } else if let Some(guard_content) = content_val.member(super::GUARD_CONTENT)
-                        {
+                        } else if let Some(guard_content) = guard_content_val {
                             let modelled = guard_content_block(guard_content, &mut scratch);
                             guard_records.put(
                                 keys::MESSAGES,
@@ -663,7 +674,7 @@ impl BedrockReader {
                                 msg_content.push(block);
                                 msg_origins.push(BlockOrigin::at(&MESSAGE_GUARD));
                             }
-                        } else if let Some(document) = content_val.member(keys::DOCUMENT) {
+                        } else if let Some(document) = document_val {
                             media_records.put(
                                 keys::MESSAGES,
                                 Some(msg_idx),
@@ -679,7 +690,7 @@ impl BedrockReader {
                                 &mut scratch,
                             ));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_DOCUMENT));
-                        } else if let Some(video) = content_val.member(super::VIDEO) {
+                        } else if let Some(video) = video_val {
                             media_records.put(
                                 keys::MESSAGES,
                                 Some(msg_idx),
@@ -695,7 +706,7 @@ impl BedrockReader {
                                 &mut scratch,
                             ));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_VIDEO));
-                        } else if let Some(sr) = content_val.member(super::SEARCH_RESULT_CAMEL) {
+                        } else if let Some(sr) = search_result_val {
                             media_records.put(
                                 keys::MESSAGES,
                                 Some(msg_idx),
@@ -713,29 +724,22 @@ impl BedrockReader {
         }
 
         let tools = &mut ir.tools;
-        if let Some(tool_config) = obj
-            .member(keys::TOOL_CONFIG)
-            .filter(|t| t.kind() == crate::codec::wire::Kind::Object)
-        {
-            if let Some(tools_arr) = tool_config
-                .member(keys::TOOLS)
-                .and_then(|t| (t.kind() == crate::codec::wire::Kind::Array).then_some(t))
-            {
+        if let Some(tool_config) = tool_config_val.filter(|t| t.is_object()) {
+            if let Some(tools_arr) = tool_config.member(keys::TOOLS).filter(|t| t.is_array()) {
                 for tool_val in tools_arr.elems() {
-                    if let Some(tool_spec) = tool_val
-                        .member(super::TOOL_SPEC)
-                        .filter(|t| t.kind() == crate::codec::wire::Kind::Object)
-                    {
-                        let name = tool_spec
-                            .member(keys::NAME)
-                            .and_then(Json::string)
-                            .unwrap_or_default();
-                        let description =
-                            tool_spec.member(keys::DESCRIPTION).and_then(Json::string);
+                    let [spec_val, cache_point_val] =
+                        tool_val.pick([super::TOOL_SPEC, super::CACHE_POINT]);
+                    if let Some(tool_spec) = spec_val.filter(|t| t.is_object()) {
+                        let [name_val, description_val, schema_val, strict_val] = tool_spec.pick([
+                            keys::NAME,
+                            keys::DESCRIPTION,
+                            super::INPUT_SCHEMA_CAMEL,
+                            keys::STRICT,
+                        ]);
+                        let name = name_val.and_then(Json::string).unwrap_or_default();
+                        let description = description_val.and_then(Json::string);
 
-                        let input_schema = if let Some(input_schema) =
-                            tool_spec.member(super::INPUT_SCHEMA_CAMEL)
-                        {
+                        let input_schema = if let Some(input_schema) = schema_val {
                             input_schema
                                 .member(keys::JSON)
                                 .map_or_else(crate::codec::json::RawJson::null, |schema| {
@@ -752,10 +756,10 @@ impl BedrockReader {
                             cache_control: None,
                             hosted: None,
 
-                            strict: tool_spec.member(keys::STRICT).and_then(|v| v.as_bool()),
+                            strict: strict_val.and_then(Raw::as_bool),
                         });
                     } else if let (Some(cache_point), Some(last)) =
-                        (tool_val.member(super::CACHE_POINT), tools.last_mut())
+                        (cache_point_val, tools.last_mut())
                     {
                         last.cache_control = Some(read_bedrock_cache_point(cache_point));
                     }
@@ -763,13 +767,13 @@ impl BedrockReader {
             }
         }
 
-        let tool_choice = read_bedrock_tool_choice(obj.member(keys::TOOL_CONFIG));
+        let tool_choice = read_bedrock_tool_choice(tool_config_val);
 
-        let max_tokens = match obj.member(super::INFERENCE_CONFIG) {
+        let max_tokens = match inference_config_val {
             Some(config) => {
-                let config = (config.kind() == crate::codec::wire::Kind::Object)
-                    .then_some(config)
-                    .ok_or_else(ir_parse_error)?;
+                if !config.is_object() {
+                    return Err(ir_parse_error());
+                }
                 config
                     .member(super::MAX_TOKENS_CAMEL)
                     .map(|value| {
@@ -784,43 +788,38 @@ impl BedrockReader {
             None => None,
         };
 
-        let amrf = obj
-            .member(super::ADDITIONAL_MODEL_REQUEST_FIELDS)
-            .filter(|v| v.kind() == crate::codec::wire::Kind::Object);
-        let mut top_k_was_camel = false;
-        let top_k = amrf
-            .and_then(|amrf| {
-                amrf.member(super::TOP_K).or_else(|| {
-                    top_k_was_camel = true;
-                    amrf.member(super::TOP_K_CAMEL)
-                })
-            })
-            .and_then(|v| v.as_u64())
+        let [top_k_val, top_k_camel_val] = model_fields_val.map_or([None; 2], |fields| {
+            fields.pick([super::TOP_K, super::TOP_K_CAMEL])
+        });
+        let top_k = top_k_val
+            .or(top_k_camel_val)
+            .and_then(Raw::as_u64)
             .and_then(|v| u32::try_from(v).ok());
-
-        top_k_was_camel &= top_k.is_some();
+        let top_k_was_camel = top_k_val.is_none() && top_k.is_some();
 
         ir.max_tokens = max_tokens;
         ir.top_k = top_k;
         ir.tool_choice = tool_choice;
-        ir.stream = obj
-            .member("stream")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        ir.response_format = read_bedrock_response_format(obj);
-        read_bedrock_request_metadata(obj, &mut ir.metadata);
+        ir.stream = stream_val.and_then(Raw::as_bool).unwrap_or(false);
+        ir.response_format = read_bedrock_response_format(output_config_val);
+        read_bedrock_request_metadata(metadata_val, &mut ir.metadata);
         // What this dialect does not model stays as it was written, with the parked records beside it,
-        // staged in the read's reused scratch text (cleared first, handed back after the capture).
+        // staged in the read's scratch text (cleared first; the read ends with it).
         let mut text = std::mem::take(&mut scratch.text);
         text.clear();
         text.push(b'{');
         let mut first = true;
         body.members(|key, value| {
-            let sentinel_replaced = (key == CACHE_POINTS_SENTINEL && cache_records.started())
-                || (key == GUARD_CONTENT_SENTINEL && guard_records.started())
-                || (key == DOC_VIDEO_SENTINEL && media_records.started())
-                || (key == TOP_K_CAMEL_SENTINEL && top_k_was_camel);
-            if sentinel_replaced || crate::codec::carry::models(super::map::REQUEST, &key) {
+            // The sentinels are this reader's own records: a caller's member of the name is never
+            // taken for one.
+            let sentinel = matches!(
+                key.as_ref(),
+                CACHE_POINTS_SENTINEL
+                    | GUARD_CONTENT_SENTINEL
+                    | DOC_VIDEO_SENTINEL
+                    | TOP_K_CAMEL_SENTINEL
+            );
+            if sentinel || crate::codec::carry::models(super::map::REQUEST, &key) {
                 return;
             }
             if !first {
@@ -858,12 +857,11 @@ impl BedrockReader {
             .ok()
             .and_then(|document| crate::codec::json::RawJson::capture(document, &mut scratch))
         {
+            // Only the members a mapped row names are built; the kept text, which may hold megabytes
+            // of base64, never becomes a tree here.
+            crate::codec::carry::read_fields_doc(super::map::REQUEST, kept.canon().raw(), &mut ir);
             ir.extra = crate::codec::ir::IrMembers::from_raw(kept);
         }
-        scratch.text = text;
-        let extra = std::mem::take(&mut ir.extra);
-        crate::codec::carry::read_fields(super::map::REQUEST, extra.tree(), &mut ir);
-        ir.extra = extra;
         Ok(ir)
     }
 
@@ -1342,62 +1340,99 @@ impl BedrockReader {
     }
 }
 
+/// The usage of a whole answer read without decoding its content. `None` for every answer
+/// [`BedrockReader::answer_from`] refuses: the caller then takes that read, which alone decides a
+/// refusal.
+pub(crate) fn response_usage_only(doc: Raw<'_>) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+    let [output, usage, trace] = doc.pick([keys::OUTPUT, keys::USAGE, TRACE]);
+    output?
+        .at(&[keys::MESSAGE, keys::CONTENT])
+        .filter(|content| content.is_array())?;
+    let mut usage = read_bedrock_usage(usage).ok()?;
+    read_served_tier(doc, &mut usage.detail.service_tier);
+    apply_guardrail_usage(&mut usage, guardrail_trace_units(trace).ok()?);
+    Some(usage.to_token_usage())
+}
+
 #[cfg(test)]
 #[path = "tests/reader_block_origin_tests.rs"]
 mod block_origin_tests;
 
 /// The wire records of one kind the reader parks in `extra` (`cachePoint`, `guardContent`, and the
-/// document, video and search-result blocks), as the JSON text of their carrier
-/// `{"messages":[..],"system":[..]}`.
+/// document, video and search-result blocks), each block borrowed where the caller wrote it until
+/// the carrier `{"messages":[..],"system":[..]}` is written.
 #[derive(Default)]
-struct ParkedKind {
-    messages: Vec<u8>,
-    system: Vec<u8>,
+struct ParkedKind<'a> {
+    messages: Vec<ParkedRecord<'a>>,
+    system: Vec<ParkedRecord<'a>>,
 }
 
-impl ParkedKind {
-    /// Whether a record was parked: a wire record replaces any caller-supplied member of the same
-    /// name; without one the member stays untouched.
+/// One parked block and where it stood.
+struct ParkedRecord<'a> {
+    /// The message it was in; `None` in `system`.
+    m: Option<usize>,
+    /// Its index in the native array.
+    i: usize,
+    /// Absent (`None`), `null` (`Some(None)`) or the index of the block the reader modelled out of
+    /// it.
+    b: Option<Option<usize>>,
+    /// The block's kind member.
+    kind: &'static str,
+    /// The kind member's value.
+    value: Raw<'a>,
+}
+
+impl ParkedRecord<'_> {
+    /// `{b?, block: {kind: value}, i, m?}`.
+    fn write(&self, out: &mut Vec<u8>) {
+        let mut record = crate::codec::wire::Obj::open(out);
+        match self.b {
+            Some(Some(index)) => record.u64(super::B, index as u64),
+            Some(None) => record.null(super::B),
+            None => {}
+        }
+        if let Some(mut block) = record.obj(keys::BLOCK) {
+            if let Some(out) = block.key(self.kind) {
+                write_json(out, self.value);
+            }
+            block.close();
+        }
+        record.u64(keys::I, self.i as u64);
+        if let Some(m) = self.m {
+            record.u64(keys::M, m as u64);
+        }
+        record.close();
+    }
+}
+
+impl<'a> ParkedKind<'a> {
+    /// Whether a record was parked.
     fn started(&self) -> bool {
         !self.messages.is_empty() || !self.system.is_empty()
     }
 
-    /// Park `{b?, block: {kind: value}, i, m?}` in `lane`. `b` is absent (`None`), `null`
-    /// (`Some(None)`) or the index of the block the reader modelled out of it.
-    fn put<'a, J: Json<'a>>(
+    /// Park the block `{kind: value}` that stood at `i` of `lane` (of message `m`).
+    fn put(
         &mut self,
         lane: &'static str,
         m: Option<usize>,
         i: usize,
         b: Option<Option<usize>>,
-        kind: &str,
-        value: J,
+        kind: &'static str,
+        value: Raw<'a>,
     ) {
         let records = if lane == keys::SYSTEM {
             &mut self.system
         } else {
             &mut self.messages
         };
-        if !records.is_empty() {
-            records.push(b',');
-        }
-        let mut record = crate::codec::wire::Obj::open(records);
-        match b {
-            Some(Some(index)) => record.u64(super::B, index as u64),
-            Some(None) => record.null(super::B),
-            None => {}
-        }
-        if let Some(mut block) = record.obj(keys::BLOCK) {
-            if let Some(out) = block.key(kind) {
-                write_json(out, value);
-            }
-            block.close();
-        }
-        record.u64(keys::I, i as u64);
-        if let Some(m) = m {
-            record.u64(keys::M, m as u64);
-        }
-        record.close();
+        records.push(ParkedRecord {
+            m,
+            i,
+            b,
+            kind,
+            value,
+        });
     }
 
     /// The carrier, written as the lanes that hold a record.
@@ -1417,7 +1452,12 @@ impl ParkedKind {
             first = false;
             crate::codec::wire::put_str(out, lane);
             out.extend_from_slice(b":[");
-            out.extend_from_slice(records);
+            for (at, record) in records.iter().enumerate() {
+                if at > 0 {
+                    out.push(b',');
+                }
+                record.write(out);
+            }
             out.push(b']');
         }
         out.push(b'}');

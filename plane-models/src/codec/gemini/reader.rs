@@ -47,11 +47,13 @@ fn function_response_text(
     }
 }
 
-/// The native call id on a `functionCall` / `functionResponse` object read in place (IR audit
-/// GEM-08): its `id` when that is a non-empty string.
-fn gemini_wire_call_id(obj: crate::codec::wire::Raw<'_>) -> Option<crate::codec::wire::Str<'_>> {
-    obj.member(keys::ID)
-        .and_then(crate::codec::wire::Raw::str)
+/// The native call id of a `functionCall` / `functionResponse` object (IR audit GEM-08): its `id`
+/// member, as picked, when that is a non-empty string. Both are optional; when populated, the
+/// response is paired with its call by it.
+fn gemini_wire_call_id(
+    id: Option<crate::codec::wire::Raw<'_>>,
+) -> Option<crate::codec::wire::Str<'_>> {
+    id.and_then(crate::codec::wire::Raw::str)
         .filter(|id| !id.is_empty())
 }
 
@@ -336,16 +338,21 @@ impl ProtocolReader for GeminiReader {
     /// Read usage reports and terminal signals. Content-only frames still relay without a decode.
     fn same_proto_reads(&self, _event_type: &str, payload: &[u8]) -> bool {
         use crate::codec::json_splice::{any_member, first_element};
+        let finishes = |candidate: &[u8]| {
+            any_member(candidate, |m, v| {
+                m.is(FIELD_FINISH_REASON) && v.starts_with(b"\"")
+            })
+        };
         any_member(payload, |m, v| {
             (m.is(keys::ERROR_WORD) && v.starts_with(b"{"))
                 || m.is(FIELD_PROMPT_FEEDBACK)
                 || (m.is(FIELD_USAGE_METADATA) && v.starts_with(b"{"))
                 || (m.is(FIELD_CANDIDATES)
-                    && first_element(v).is_some_and(|candidate| {
-                        any_member(candidate, |m, v| {
-                            m.is(FIELD_FINISH_REASON) && v.starts_with(b"\"")
-                        })
-                    }))
+                    && (first_element(v).is_some_and(finishes)
+                        || Raw::new(v)
+                            .elems()
+                            .skip(1)
+                            .any(|candidate| finishes(candidate.bytes()))))
         })
     }
 
@@ -356,6 +363,17 @@ impl ProtocolReader for GeminiReader {
     fn grammar(&self) -> &'static crate::codec::drops::Grammar {
         &GRAMMAR
     }
+}
+
+/// The candidate of a stream frame the plane follows: the first whose `index` is 0 or not stated
+/// (proto3 JSON omits a zero). A frame of an answer with several candidates may carry only a later
+/// one, whose text and finish belong to another answer.
+fn followed_candidate<'a, J: crate::codec::wire::Json<'a>>(candidates: J) -> Option<J> {
+    candidates.elems().find(|candidate| {
+        candidate.member(keys::INDEX).is_none_or(|index| {
+            index.kind() == crate::codec::wire::Kind::Null || index.as_u64() == Some(0)
+        })
+    })
 }
 
 /// Observe billing and native terminal signals without projecting content into translation IR.
@@ -370,7 +388,7 @@ pub(crate) fn observe_native_stream_usage<'a, J: crate::codec::wire::Json<'a>>(
     if let Some(reason) = data
         .member(FIELD_CANDIDATES)
         .filter(|c| c.kind() == crate::codec::wire::Kind::Array)
-        .and_then(|candidates| candidates.elems().next())
+        .and_then(followed_candidate)
         .and_then(|candidate| candidate.member(FIELD_FINISH_REASON))
         .and_then(J::text)
     {
@@ -614,12 +632,35 @@ fn tool_input_of_args(
 /// The caller's request document read where it lies (design `DESIGN-plane-llm.md` 1.3, W0): the
 /// contents are walked as spans of `doc`, so a call's `args` are captured once with the numbers and
 /// strings the caller wrote. The members the shared (serde) carry, tool and slot readers still take
-/// are handed to them as a tree (`legacy::tree`, a bridge #13 F4 deletes).
+/// are handed to them as a tree (`legacy::tree`, a bridge #13 F4 deletes). Each object is scanned
+/// once for every member read from it.
 fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
-    use crate::codec::json::RawJson;
     if !doc.is_object() {
         return Err(ir_parse_error());
     }
+    // A request in proto names (`generation_config`) is read from its respelled copy in the
+    // reused thread-local staging buffer (wiped on release).
+    crate::codec::wire::stage::with_stage(|respelled| {
+        let doc = if super::names::respell_request(doc, respelled) {
+            Raw::new(respelled)
+        } else {
+            doc
+        };
+        read_request_doc_camel(doc)
+    })
+}
+
+fn read_request_doc_camel(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
+    use crate::codec::json::RawJson;
+    let [system, contents, tools, gen_config, stream, tool_config, labels] = doc.pick([
+        FIELD_SYSTEM_INSTRUCTION,
+        FIELD_CONTENTS,
+        keys::TOOLS,
+        FIELD_GENERATION_CONFIG,
+        keys::STREAM,
+        keys::TOOL_CONFIG,
+        FIELD_LABELS,
+    ]);
     // One scratch for the exchange's captures and member walks, released when the read ends.
     let mut scratch = crate::codec::wire::Scratch::default();
 
@@ -631,8 +672,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
 
     let mut call_ledger = GeminiCallLedger::default();
 
-    for part in doc
-        .member(FIELD_SYSTEM_INSTRUCTION)
+    for part in system
         .and_then(|instruction| instruction.member(FIELD_PARTS))
         .filter(|parts| parts.is_array())
         .into_iter()
@@ -647,21 +687,28 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
         }
     }
 
-    if let Some(contents_val) = doc.member(FIELD_CONTENTS) {
+    if let Some(contents_val) = contents {
         if !contents_val.is_array() {
             return Err(ir_parse_error());
         }
         for (turn, content_val) in contents_val.elems().enumerate() {
-            let role = match content_val.member(keys::ROLE).and_then(Raw::str) {
+            let [role, parts_val] = content_val.pick([keys::ROLE, FIELD_PARTS]);
+            let role = match role.and_then(Raw::str) {
                 None => crate::codec::ir::IrRole::User,
-                Some(role) if role.is(keys::USER) || role.is_empty() => {
+                // `function` and `tool` name the turn that answers the model's calls: the
+                // caller's side of the conversation, as a `user` turn of results is.
+                Some(role)
+                    if role.is_empty()
+                        || role.is(keys::USER)
+                        || role.is(keys::FUNCTION)
+                        || role.is(keys::TOOL) =>
+                {
                     crate::codec::ir::IrRole::User
                 }
                 Some(role) if role.is(keys::MODEL) => crate::codec::ir::IrRole::Assistant,
                 Some(_) => return Err(ir_parse_error()),
             };
 
-            let parts_val = content_val.member(FIELD_PARTS);
             if parts_val.is_some_and(|pv| !pv.is_array()) {
                 return Err(ir_parse_error());
             }
@@ -680,16 +727,20 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
             };
             let msg_content = &mut message.content;
             for part in parts_val.into_iter().flat_map(Raw::elems) {
-                if part.member(FIELD_THOUGHT).and_then(Raw::as_bool) == Some(true) {
-                    let text = part
-                        .member(keys::TEXT)
-                        .and_then(Raw::str)
-                        .map(Str::decode)
-                        .unwrap_or_default();
-                    let signature = part
-                        .member(FIELD_THOUGHT_SIGNATURE)
-                        .and_then(Raw::str)
-                        .map(Str::decode);
+                let [thought, text, part_signature, func_call, func_resp, inline_data, file_data] =
+                    part.pick([
+                        FIELD_THOUGHT,
+                        keys::TEXT,
+                        FIELD_THOUGHT_SIGNATURE,
+                        FIELD_FUNCTION_CALL,
+                        FIELD_FUNCTION_RESPONSE,
+                        FIELD_INLINE_DATA,
+                        FIELD_FILE_DATA,
+                    ]);
+                let text = text.and_then(Raw::str);
+                if thought.and_then(Raw::as_bool) == Some(true) {
+                    let text = text.map(Str::decode).unwrap_or_default();
+                    let signature = part_signature.and_then(Raw::str).map(Str::decode);
 
                     let (signature, signature_origin) =
                         crate::codec::ir::sig_envelope::read_carried_opt(signature, None);
@@ -702,16 +753,17 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                         signature_origin,
                     });
                     msg_origins.push(IrBlockOrigin::at(&REQUEST_PART_SOURCE));
-                } else if let Some(text_val) = part.member(keys::TEXT).and_then(Raw::str) {
-                    msg_content.push(crate::codec::ir::IrBlock::text(text_val.decode()));
+                } else if let Some(text) = text {
+                    msg_content.push(crate::codec::ir::IrBlock::text(text.decode()));
                     msg_origins.push(IrBlockOrigin::at(&REQUEST_PART_SOURCE));
-                } else if let Some(func_call) = part.member(FIELD_FUNCTION_CALL) {
-                    let name_text = func_call.member(keys::NAME).and_then(Raw::str);
+                } else if let Some(func_call) = func_call {
+                    let [name, args, id] = func_call.pick([keys::NAME, FIELD_ARGS, keys::ID]);
+                    let name_text = name.and_then(Raw::str);
                     let name = name_text.map(Str::decode).unwrap_or_default();
 
-                    let args = tool_input_of_args(func_call.member(FIELD_ARGS), &mut scratch);
+                    let args = tool_input_of_args(args, &mut scratch);
 
-                    let wire_id = gemini_wire_call_id(func_call);
+                    let wire_id = gemini_wire_call_id(id);
                     let id = wire_id
                         .map(Str::decode)
                         .unwrap_or_else(|| synth_tool_call_id(tool_call_index, &name, ""));
@@ -728,8 +780,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                         turn,
                     );
 
-                    let thought_signature = part
-                        .member(FIELD_THOUGHT_SIGNATURE)
+                    let thought_signature = part_signature
                         .and_then(Raw::str)
                         .filter(|s| !s.is_empty())
                         .map(Str::decode);
@@ -741,19 +792,15 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                         thought_signature,
                     });
                     msg_origins.push(IrBlockOrigin::at(&REQUEST_PART_SOURCE));
-                } else if let Some(func_resp) = part.member(FIELD_FUNCTION_RESPONSE) {
-                    let name = func_resp
-                        .member(keys::NAME)
-                        .and_then(Raw::str)
-                        .map(ledger_text)
-                        .unwrap_or_default();
-                    let explicit_id = gemini_call_id(func_resp);
-                    let response = func_resp.member(keys::RESPONSE);
+                } else if let Some(func_resp) = func_resp {
+                    let [name, id, response, media] =
+                        func_resp.pick([keys::NAME, keys::ID, keys::RESPONSE, FIELD_PARTS]);
+                    let name = name.and_then(Raw::str).map(ledger_text).unwrap_or_default();
+                    let explicit_id = gemini_wire_call_id(id).map(ledger_text);
 
-                    let is_error = response.is_some_and(|o| {
-                        o.is_object()
-                            && o.member(keys::ERROR_WORD).is_some_and(|e| !e.is_null())
-                            && o.member(keys::OUTPUT).is_none()
+                    let is_error = response.is_some_and(|response| {
+                        let [error, output] = response.pick([keys::ERROR_WORD, keys::OUTPUT]);
+                        error.is_some_and(|e| !e.is_null()) && output.is_none()
                     });
                     let response_origin = if response.is_some() {
                         IrBlockOrigin::at(&FUNCTION_RESPONSE_SOURCE)
@@ -790,11 +837,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                             function_response_text(response, &mut scratch, text);
                         }
                         origin.children.push(response_origin);
-                        for part in func_resp
-                            .member(FIELD_PARTS)
-                            .into_iter()
-                            .flat_map(Raw::elems)
-                        {
+                        for part in media.into_iter().flat_map(Raw::elems) {
                             if let Some(block) = read_gemini_media_part(part) {
                                 content.push(block);
                                 origin
@@ -803,7 +846,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                             }
                         }
                     }
-                } else if let Some(block) = read_gemini_media_part(part) {
+                } else if let Some(block) = read_gemini_media(inline_data, file_data) {
                     msg_content.push(block);
                     msg_origins.push(IrBlockOrigin::at(&REQUEST_PART_SOURCE));
                 }
@@ -811,8 +854,8 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
         }
     }
 
-    for tool_val in doc
-        .member(keys::TOOLS)
+    let mut warned_hosted = false;
+    for tool_val in tools
         .filter(|tools| tools.is_array())
         .into_iter()
         .flat_map(Raw::elems)
@@ -846,31 +889,40 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                 strict: None,
             });
         }
-        read_gemini_hosted_tools(tool_val, &mut scratch, &mut ir.hosted_tools, &mut ir.tools);
+        read_gemini_hosted_tools(
+            tool_val,
+            &mut scratch,
+            &mut ir.hosted_tools,
+            &mut ir.tools,
+            &mut warned_hosted,
+        );
     }
 
-    let gen_config = doc.member(FIELD_GENERATION_CONFIG);
-    ir.max_tokens = gen_config
-        .and_then(|gc| gc.member(FIELD_MAX_OUTPUT_TOKENS))
+    let [max_tokens, logprobs, top_logprobs, thinking_config] =
+        gen_config.map_or([None; 4], |gc| {
+            gc.pick([
+                FIELD_MAX_OUTPUT_TOKENS,
+                FIELD_RESPONSE_LOGPROBS,
+                keys::LOGPROBS,
+                FIELD_THINKING_CONFIG,
+            ])
+        });
+    ir.max_tokens = max_tokens
         .and_then(Raw::as_i64)
         .filter(|&v| v > 0)
         .and_then(|v| u32::try_from(v).ok());
 
     ir.response_format = read_gemini_response_format(gen_config, &mut scratch);
 
-    ir.logprobs = gen_config
-        .and_then(|gc| gc.member(FIELD_RESPONSE_LOGPROBS))
-        .and_then(Raw::as_bool);
-    ir.top_logprobs = gen_config
-        .and_then(|gc| gc.member(keys::LOGPROBS))
+    ir.logprobs = logprobs.and_then(Raw::as_bool);
+    ir.top_logprobs = top_logprobs
         .and_then(Raw::as_u64)
         .and_then(|v| u32::try_from(v).ok());
 
-    let thinking_config = gen_config.and_then(|gc| gc.member(FIELD_THINKING_CONFIG));
-    ir.reasoning = match thinking_config
-        .and_then(|tc| tc.member(FIELD_THINKING_BUDGET))
-        .filter(|b| !b.is_null())
-    {
+    let [thinking_budget, thinking_level] = thinking_config.map_or([None; 2], |tc| {
+        tc.pick([FIELD_THINKING_BUDGET, "thinkingLevel"])
+    });
+    ir.reasoning = match thinking_budget.filter(|b| !b.is_null()) {
         Some(budget) => match read_gemini_thinking_budget(budget).ok_or_else(ir_parse_error)? {
             -1 => Some(crate::codec::ir::IrReasoningAsk::Dynamic),
 
@@ -878,22 +930,20 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
             n => Some(crate::codec::ir::IrReasoningAsk::Budget(n.unsigned_abs())),
         },
 
-        None => thinking_config
-            .and_then(|tc| tc.member("thinkingLevel"))
+        None => thinking_level
             .and_then(Raw::str)
             .and_then(|level| short_text(level, read_gemini_thinking_level))
             .flatten(),
     };
-    ir.stream = doc.member("stream").and_then(Raw::as_bool).unwrap_or(false);
+    ir.stream = stream.and_then(Raw::as_bool).unwrap_or(false);
 
-    let tool_config = doc.member(keys::TOOL_CONFIG);
     ir.tool_choice = read_gemini_tool_choice(tool_config);
 
     read_gemini_allowed_tools(tool_config, &mut ir.allowed_tools);
 
     ir.extra = read_gemini_unmodelled(doc, &mut scratch);
 
-    ir.metadata = read_gemini_labels(doc.member(FIELD_LABELS), &mut scratch);
+    ir.metadata = read_gemini_labels(labels, &mut scratch);
 
     read_gemini_response_modalities(gen_config, &mut ir.output_modalities);
     crate::codec::carry::read_fields_doc(super::map::REQUEST, doc, &mut ir);
@@ -994,12 +1044,15 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
         .filter(|p| p.is_array())
     {
         for part in parts_arr.elems() {
-            let [thought, text, thought_signature, func_call] = part.pick([
-                FIELD_THOUGHT,
-                keys::TEXT,
-                FIELD_THOUGHT_SIGNATURE,
-                FIELD_FUNCTION_CALL,
-            ]);
+            let [thought, text, thought_signature, func_call, inline_data, file_data] =
+                part.pick([
+                    FIELD_THOUGHT,
+                    keys::TEXT,
+                    FIELD_THOUGHT_SIGNATURE,
+                    FIELD_FUNCTION_CALL,
+                    FIELD_INLINE_DATA,
+                    FIELD_FILE_DATA,
+                ]);
             if thought.and_then(|t| t.as_bool()) == Some(true) {
                 let text = text_of(text).unwrap_or_default();
 
@@ -1061,7 +1114,7 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
                     .push(IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
             }
 
-            if let Some(block) = read_gemini_media_part(part) {
+            if let Some(block) = read_gemini_media(inline_data, file_data) {
                 response.content.push(block);
                 response
                     .block_origins
@@ -1114,6 +1167,19 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
     response.request_echo = None;
     response.stop_detail = None;
     Ok(response)
+}
+
+/// The usage of a whole answer read without decoding its candidates. `None` for every answer
+/// [`read_response_doc`] refuses (no candidate, and no blocked prompt that explains it): the caller
+/// then takes that read, which alone decides a refusal.
+pub(crate) fn response_usage_only(doc: Raw<'_>) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+    let answered = doc
+        .member(FIELD_CANDIDATES)
+        .is_some_and(|candidates| candidates.elems().next().is_some());
+    if !answered && prompt_block_reason(doc).is_none() {
+        return None;
+    }
+    Some(read_gemini_usage(doc).ok()?.to_token_usage())
 }
 
 /// Whether `needle` (lower-case ASCII) occurs in `body`, ASCII letters compared without case.
@@ -1200,19 +1266,21 @@ fn read_frame_events(
         .member(FIELD_CANDIDATES)
         .filter(|candidates| candidates.is_array());
 
-    if let Some(cands) = candidates {
-        if cands.elems().nth(1).is_some() && !state.multi_candidate_warned {
+    let candidate = candidates.and_then(followed_candidate);
+    if !state.multi_candidate_warned {
+        let carried = candidates.map_or(0, |cands| cands.elems().count());
+        if carried > usize::from(candidate.is_some()) {
             state.multi_candidate_warned = true;
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::wire("candidates[]"),
                 &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                [candidates = cands.elems().count(),],
-                "gemini stream chunk carried multiple candidates; only candidates[0] survives IR translation — a cross-protocol hop drops the rest (a same-protocol relay preserves all)"
+                [candidates = carried,],
+                "gemini stream carried more than one candidate; only the one at index 0 survives IR translation: a cross-protocol hop drops the rest (a same-protocol relay preserves all)"
             );
         }
     }
 
-    let Some(candidate) = candidates.and_then(|cands| cands.elems().next()) else {
+    let Some(candidate) = candidate else {
         return;
     };
     if let Some(content) = candidate.member(keys::CONTENT) {
@@ -1330,10 +1398,14 @@ fn read_frame_events(
     if !state.gemini_frame_logprobs.is_empty() {
         let ti = match state.text_index {
             Some(ti) if !state.text_block_closed => ti,
-            _ => match state.claim_ir_index() {
-                Ok(index) => index,
-                Err(error) => return only_error(out, error),
-            },
+            _ => {
+                // The block opened here starts where the answer stands, as one opened by its text.
+                state.text_block_start = state.streamed_chars;
+                match state.claim_ir_index() {
+                    Ok(index) => index,
+                    Err(error) => return only_error(out, error),
+                }
+            }
         };
         if !state.text_block_open {
             state.text_block_closed = false;
@@ -1390,7 +1462,7 @@ fn read_frame_events(
     }
 }
 
-/// One part of a frame's first candidate to its IR stream events. `Err`: the stream's block
+/// One part of a frame's followed candidate to its IR stream events. `Err`: the stream's block
 /// index space is exhausted (the frame is then that refusal alone).
 fn read_frame_part(
     part_index: usize,
@@ -1399,15 +1471,34 @@ fn read_frame_part(
     state: &mut crate::codec::ir::StreamDecodeState,
     out: &mut Vec<IrStreamEvent>,
 ) -> Result<(), IrError> {
-    if part.member(FIELD_THOUGHT).and_then(Raw::as_bool) == Some(true) {
-        let text = part.member(keys::TEXT).and_then(Raw::str);
-        let signature = part.member(FIELD_THOUGHT_SIGNATURE).and_then(Raw::str);
+    let [thought, text, signature, func_call, inline_data, file_data] = part.pick([
+        FIELD_THOUGHT,
+        keys::TEXT,
+        FIELD_THOUGHT_SIGNATURE,
+        FIELD_FUNCTION_CALL,
+        FIELD_INLINE_DATA,
+        FIELD_FILE_DATA,
+    ]);
+    let text = text.and_then(Raw::str);
+    let signature = signature.and_then(Raw::str);
+    if thought.and_then(Raw::as_bool) == Some(true) {
         let text_present = text.is_some_and(|t| !t.is_empty());
-        if (text_present || signature.is_some_and(|s| !s.is_empty()))
-            && !state.text_block_open
-            && state.open_tools.is_empty()
-            && state.next_ir_index == 0
-        {
+        if !text_present && signature.is_none_or(Str::is_empty) {
+            return Ok(());
+        }
+        let opening =
+            !state.text_block_open && state.open_tools.is_empty() && state.next_ir_index == 0;
+        if !opening {
+            // The stream's one thinking block opens it. A thought that follows other content has no
+            // block to go to, so it is named as dropped (once per translated stream).
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::wire("candidates[].content.parts[].thought"),
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [],
+                "dropping a streamed Gemini thought that follows answer content: the translated \
+                 stream carries thinking only before the answer starts"
+            );
+        } else {
             state.reasoning_seen = true;
             if !state.thinking_block_open {
                 state.thinking_block_open = true;
@@ -1439,11 +1530,7 @@ fn read_frame_part(
         return Ok(());
     }
 
-    if let Some(text) = part
-        .member(keys::TEXT)
-        .and_then(Raw::str)
-        .filter(|text| !text.is_empty())
-    {
+    if let Some(text) = text.filter(|text| !text.is_empty()) {
         let text = text.decode();
         let ti = match state.text_index {
             Some(ti) if !state.text_block_closed => ti,
@@ -1496,12 +1583,9 @@ fn read_frame_part(
         });
     }
 
-    if let Some(func_call) = part.member(FIELD_FUNCTION_CALL) {
-        let name_val = func_call
-            .member(keys::NAME)
-            .and_then(Raw::str)
-            .map(Str::decode)
-            .unwrap_or_default();
+    if let Some(func_call) = func_call {
+        let [name, args, id] = func_call.pick([keys::NAME, FIELD_ARGS, keys::ID]);
+        let name_val = name.and_then(Raw::str).map(Str::decode).unwrap_or_default();
 
         if !name_val.is_empty()
             && state.open_tools.len() >= MAX_GEMINI_TOOL_FRAMES
@@ -1536,22 +1620,20 @@ fn read_frame_part(
             // The call's `args` as canonical text, the numbers and strings the provider wrote;
             // absent, `{}`.
             let mut scratch = crate::codec::wire::Scratch::default();
-            let args = match func_call.member(FIELD_ARGS) {
+            let args = match args {
                 Some(args) => crate::codec::json::RawJson::capture(args, &mut scratch)
                     .unwrap_or_else(crate::codec::json::RawJson::null),
                 None => crate::codec::json::RawJson::empty_object(),
             };
 
-            let id = gemini_wire_call_id(func_call)
-                .map(Str::decode)
-                .unwrap_or_else(|| {
-                    let salt = data
-                        .member(FIELD_RESPONSE_ID)
-                        .and_then(Raw::str)
-                        .map(Str::decode)
-                        .unwrap_or_default();
-                    synth_tool_call_id(tool_call_index, &name_val, &salt)
-                });
+            let id = gemini_wire_call_id(id).map(Str::decode).unwrap_or_else(|| {
+                let salt = data
+                    .member(FIELD_RESPONSE_ID)
+                    .and_then(Raw::str)
+                    .map(Str::decode)
+                    .unwrap_or_default();
+                synth_tool_call_id(tool_call_index, &name_val, &salt)
+            });
             state
                 .block_origins
                 .insert(ir_idx, IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
@@ -1562,7 +1644,7 @@ fn read_frame_part(
             });
 
             if state.carries_tool_signatures {
-                if let Some(sig) = part.member(FIELD_THOUGHT_SIGNATURE).and_then(Raw::str) {
+                if let Some(sig) = signature {
                     out.push(IrStreamEvent::BlockDelta {
                         index: ir_idx,
                         delta: crate::codec::ir::IrDelta::SignatureDelta(sig.decode()),
@@ -1577,7 +1659,7 @@ fn read_frame_part(
         }
     }
 
-    if let Some(block) = read_gemini_media_part(part) {
+    if let Some(block) = read_gemini_media(inline_data, file_data) {
         if state.thinking_block_open {
             state.thinking_block_open = false;
             out.push(IrStreamEvent::BlockStop { index: 0 });

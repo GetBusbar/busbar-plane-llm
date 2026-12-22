@@ -52,7 +52,17 @@ tp_stage_git() { # tp_stage_git <dir> <url> <commit>: the pinned revision, unmod
   [ -d "$d/.git" ] || git clone -q "$u" "$d"
   [ "$(git -C "$d" rev-parse HEAD)" = "$s" ] || { git -C "$d" fetch -q origin "$s" || true; git -C "$d" checkout -q "$s"; }
   [ "$(git -C "$d" rev-parse HEAD)" = "$s" ] || tp_die "$d is not at $s"
-  git -C "$d" diff --quiet || tp_die "$d has edits to tracked files: a third-party suite is not ours to edit"
+  # against HEAD, not the index: a staged edit is an edit too
+  git -C "$d" diff --quiet HEAD -- || tp_die "$d has edits to tracked files: a third-party suite is not ours to edit"
+}
+
+tp_fetch() { # tp_fetch <file> <sha256> <seconds> <url>: the pinned file, fetched again when the cached copy is not at
+  # its digest. A download reaches <file> only whole and verified, so an interrupted one never stays in the cache.
+  local t="$1.part.$$"
+  if [ -f "$1" ] && echo "$2  $1" | sha256sum -c - > /dev/null 2>&1; then return 0; fi
+  if curl -fsSL --max-time "$3" -o "$t" "$4" && echo "$2  $t" | sha256sum -c - > /dev/null 2>&1 && mv -f "$t" "$1"; then return 0; fi
+  rm -f "$t"
+  return 1
 }
 
 tp_source() { # tp_source <bundle> <dir> <url> <commit>: the pinned source dir on stdout. The CI job's staged bundle
@@ -103,8 +113,12 @@ tp_plugins() { # tp_plugins <engine dir>: the packs the job hands over, staged i
   local d="$1/plugins" f v sum packs=()
   TP_BUSBAR=$BUSBAR_BIN; TP_PLUGINS=""
   if [ -n "${BUSBAR_CONFORMANCE_SUBJECT:-}" ]; then
+    # sha256sum -c skips a line it cannot read and still exits 0 when another line verified: each digest must be one
+    for sum in "${BUSBAR_CONFORMANCE_SUBJECT_SHA256:-}" "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256:-}"; do
+      [[ $sum =~ ^[0-9a-f]{64}$ ]] || tp_die "the gate states no SHA-256 for its subject or candidate pack (got '$sum')"
+    done
     printf '%s  %s\n%s  %s\n' "${BUSBAR_CONFORMANCE_SUBJECT_SHA256:-}" "$BUSBAR_CONFORMANCE_SUBJECT" \
-      "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256:-}" "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN:-}" | sha256sum -c --quiet > /dev/null 2>&1 \
+      "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256:-}" "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN:-}" | sha256sum -c - > /dev/null 2>&1 \
       || tp_die "the gate's subject or candidate pack does not hash to the SHA-256 the gate states"
     TP_BUSBAR=$BUSBAR_CONFORMANCE_SUBJECT
     packs=("$BUSBAR_CONFORMANCE_SUBJECT_PLUGIN")
@@ -142,7 +156,10 @@ tp_engine() { # tp_engine <name> <data port> <admin port> <providers.yaml text> 
   # The harness core reads the job's throwaway first-party key from its environment (busbar root/boot.rs); docker passes
   # the value through by name, never on a command line.
   if [ -n "${BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY:-}" ]; then envs+=(-e BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY); fi
-  docker run --rm -u "$(id -u):$(id -g)" -v "$TP_BUSBAR:/busbar:ro" "$TP_ENGINE_IMAGE" /busbar --generate-signing-key > "$w/signing.key" 2> /dev/null
+  # a new file under a tight umask: the key is never readable by others, not even before the chmod
+  rm -f "$w/signing.key"
+  ( umask 077
+    docker run --rm -u "$(id -u):$(id -g)" -v "$TP_BUSBAR:/busbar:ro" "$TP_ENGINE_IMAGE" /busbar --generate-signing-key > "$w/signing.key" 2> /dev/null )
   chmod 600 "$w/signing.key"
   [ -s "$w/signing.key" ] || tp_die "the binary generated no signing key"
   TP_ADMIN_TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -354,20 +371,21 @@ tp_beranekio() { # builds $TP_HOME/beranekio/{tester,mock} once, one builder at 
       || tp_die "the staged beranekio $name differs from its manifest"
   done
 }
-tp_beranekio_build() {
+tp_beranekio_build() { # every step dies by itself: the caller's `|| exit 1` turns errexit off in here
   local d="$TP_HOME/beranekio" a
   if [ -x "$d/tester" ] && [ -x "$d/mock" ] && [ "$(cat "$d/revision" 2> /dev/null)" = "$TP_BERANEKIO_REF" ]; then return 0; fi
   mkdir -p "$d/src"
   a="$d/beranekio-$TP_BERANEKIO_REF.tar.gz"
-  [ -f "$a" ] || curl -fsSL --max-time 120 -o "$a" "https://codeload.github.com/beranekio/openai-compatibility-tester/tar.gz/$TP_BERANEKIO_REF"
-  echo "$TP_BERANEKIO_SHA256  $a" | sha256sum -c - > /dev/null || tp_die "the beranekio archive does not match its pinned digest"
-  tar -xzf "$a" -C "$d/src" --strip-components 1
+  tp_fetch "$a" "$TP_BERANEKIO_SHA256" 120 "https://codeload.github.com/beranekio/openai-compatibility-tester/tar.gz/$TP_BERANEKIO_REF" \
+    || tp_die "the beranekio archive could not be fetched at its pinned digest"
+  tar -xzf "$a" -C "$d/src" --strip-components 1 || tp_die "the beranekio archive did not unpack"
   docker run --rm -u "$(id -u):$(id -g)" -v "$d:/b" -w /b/src -e GOCACHE=/b/go-cache -e GOMODCACHE=/b/go-mod -e GOPATH=/b/go-path \
     -e GOFLAGS=-mod=readonly -e CGO_ENABLED=0 "${TP_GO_IMAGE:-golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62}" \
     sh -c 'go build -modcacherw -o /b/tester ./cmd/openai-compatibility-tester && go build -modcacherw -o /b/mock ./cmd/mockserver' \
     || tp_die "the tester did not build"
   OUT="$d" SCRATCH="$d" sh "${P:?the policy checkout}/conformance/instruments/manifest.sh" beranekio \
-    "https://codeload.github.com/beranekio/openai-compatibility-tester/tar.gz/$TP_BERANEKIO_REF" "$TP_BERANEKIO_SHA256"
+    "https://codeload.github.com/beranekio/openai-compatibility-tester/tar.gz/$TP_BERANEKIO_REF" "$TP_BERANEKIO_SHA256" \
+    || tp_die "the beranekio manifest was not written"
   echo "$TP_BERANEKIO_REF" > "$d/revision"
 }
 

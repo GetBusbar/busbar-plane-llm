@@ -320,6 +320,9 @@ struct Relay {
     refused: Option<(WipedAnswer, Cow<'static, str>)>,
     /// Whether `Plane::rewrite` replaced the request body (never emit `UP_BODY_UNCHANGED` when true).
     rewrote: bool,
+    /// A member's request was written for core to send: the walk did not end refused-unspent, whatever an
+    /// earlier or later member declined.
+    dialed: bool,
     /// OUTPUT-GATE: core set RQ_OUTPUT (an output gate screens this unit): each attempt's answer keeps its
     /// OUTPUT document from the IR, stated with the to-client END. `false` = today's path, nothing kept.
     screens_output: bool,
@@ -428,6 +431,7 @@ fn take_relay(
         failure: None,
         refused: None,
         rewrote: false,
+        dialed: false,
         screens_output,
     })
 }
@@ -464,6 +468,7 @@ fn recycle_relay(mut relay: Box<Relay>) {
     relay.failure = None;
     relay.refused = None;
     relay.rewrote = false;
+    relay.dialed = false;
     relay.screens_output = false;
     let _ = RELAY_POOL.try_with(|slot| slot.set(Some(relay)));
 }
@@ -1203,6 +1208,7 @@ impl Llm {
             }
             out.up_body(&request.body)?;
             relay.dropped_controls = request.dropped_controls;
+            relay.dialed = true;
             return Ok(());
         }
         let body_matches_arrived =
@@ -1259,6 +1265,7 @@ impl Llm {
             out.up_body(&built.body)?;
         }
         relay.dropped_controls = built.dropped_controls;
+        relay.dialed = true;
         Ok(())
     }
 
@@ -1895,8 +1902,8 @@ fn client_gone(host: &PlaneHost<'_>, relay: &mut Relay, out: &mut impl Sink) -> 
 }
 
 /// Core stopped trying (P_EXHAUSTED): the caller reads the last failure this plane classified, else the
-/// refusal of a request no member's dialect could carry (audited, refused-unspent), else core's own
-/// refusal in the caller's dialect.
+/// refusal of a request no member's dialect could carry (audited, refused-unspent; never once a member
+/// was dialled), else core's own refusal in the caller's dialect.
 fn exhausted(
     host: &PlaneHost<'_>,
     relay: &mut Relay,
@@ -1910,7 +1917,7 @@ fn exhausted(
         // Every failed attempt's usage is already stated beside its own verdict ([`settle_attempt`]).
         put_rendered(out, failure)?;
         relay.failure = None;
-    } else if let Some((rendered, reason)) = relay.refused.take() {
+    } else if let Some((rendered, reason)) = relay.refused.take().filter(|_| !relay.dialed) {
         let dialect = relay.lane().map_or("", |l| l.dialect);
         let member = relay.lane().map_or("", |l| l.provider.as_str());
         put_audit(

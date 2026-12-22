@@ -40,8 +40,8 @@ BUN_DIR=bun-linux-$BUN_ARCH
 
 O="$TP_HOME/openresponses"; mkdir -p "$O"
 a="$O/openresponses-$OR_REF.tar.gz"
-[ -f "$a" ] || curl -fsSL --max-time 120 -o "$a" "https://codeload.github.com/openresponses/openresponses/tar.gz/$OR_REF"
-echo "$OR_SHA256  $a" | sha256sum -c - > /dev/null || tp_die "the Open Responses archive does not match its pinned digest"
+tp_fetch "$a" "$OR_SHA256" 120 "https://codeload.github.com/openresponses/openresponses/tar.gz/$OR_REF" \
+  || tp_die "the Open Responses archive could not be fetched at its pinned digest"
 if [ "$(cat "$O/revision" 2> /dev/null)" != "$OR_REF" ]; then
   find "$O/src" -mindepth 1 -delete 2> /dev/null || true
   mkdir -p "$O/src"; tar -xzf "$a" -C "$O/src" --strip-components 1; echo "$OR_REF" > "$O/revision"
@@ -49,14 +49,17 @@ fi
 SRC="$O/src"
 [ "$(awk '$1=="bun"{print $2}' "$SRC/.tool-versions")" = "$BUN_VERSION" ] || tp_die "the runner's .tool-versions does not pin bun $BUN_VERSION"
 z="$O/bun-$BUN_VERSION-linux-$BUN_ARCH.zip"
-[ -f "$z" ] || curl -fsSL --max-time 180 -o "$z" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/$BUN_DIR.zip"
-echo "$BUN_SHA256  $z" | sha256sum -c - > /dev/null || tp_die "the bun zip does not match its pinned digest"
-if [ ! -x "$O/bun/$BUN_DIR/bun" ]; then
+tp_fetch "$z" "$BUN_SHA256" 180 "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/$BUN_DIR.zip" \
+  || tp_die "the bun zip could not be fetched at its pinned digest"
+if [ ! -x "$O/bun/$BUN_DIR/bun" ] || [ "$(cat "$O/bun/revision" 2> /dev/null)" != "$BUN_SHA256" ]; then
+  # the stamp is the zip's digest: a new pin replaces the unpacked binary, whose path names only the architecture
+  find "$O/bun" -mindepth 1 -delete 2> /dev/null || true
   mkdir -p "$O/bun"
   if command -v unzip > /dev/null; then unzip -qo "$z" -d "$O/bun"
   elif command -v bsdtar > /dev/null; then bsdtar -xf "$z" -C "$O/bun"
   else tp_die "neither unzip nor bsdtar is installed to unpack the bun zip"; fi
   chmod +x "$O/bun/$BUN_DIR/bun"
+  echo "$BUN_SHA256" > "$O/bun/revision"
 fi
 mkdir -p "$O/home"
 bun() { # bun <args>: the staged bun in the pinned ubuntu image, in the runner's checkout, on the host network

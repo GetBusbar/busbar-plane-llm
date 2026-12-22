@@ -1,6 +1,6 @@
 //! The one seam every usage/billing count read in this crate goes through.
 
-use crate::codec::wire::{with_path, DynJson, Json, Kind};
+use crate::codec::wire::{with_path, DynJson, Json, Kind, Scratch};
 use busbar_plugin_sdk::count::Count;
 
 #[inline(never)]
@@ -389,7 +389,7 @@ fn spelling_string_prefix(s: &str) -> &str {
 /// array or object stops at the member that crosses it (each level writes a byte before it goes
 /// down one, so a hostile depth is bounded by the budget too).
 #[inline(never)]
-fn spell_dyn(value: &dyn DynJson<'_>, out: &mut Vec<u8>) {
+fn spell_dyn(value: &dyn DynJson<'_>, out: &mut Vec<u8>, scratch: &mut Scratch) {
     if out.len() > SPELLING_BUDGET {
         return;
     }
@@ -417,7 +417,7 @@ fn spell_dyn(value: &dyn DynJson<'_>, out: &mut Vec<u8>) {
                     out.push(b',');
                 }
                 i += 1;
-                spell_dyn(element, out);
+                spell_dyn(element, out, scratch);
                 true
             });
             if stopped {
@@ -428,7 +428,7 @@ fn spell_dyn(value: &dyn DynJson<'_>, out: &mut Vec<u8>) {
         Kind::Object => {
             out.push(b'{');
             let mut first = true;
-            value.for_each_tree_member(&mut |name, member| {
+            value.for_each_tree_member(scratch, &mut |name, member, scratch| {
                 if out.len() > SPELLING_BUDGET {
                     return;
                 }
@@ -438,7 +438,7 @@ fn spell_dyn(value: &dyn DynJson<'_>, out: &mut Vec<u8>) {
                 first = false;
                 crate::codec::wire::put_str(out, spelling_string_prefix(&name));
                 out.push(b':');
-                spell_dyn(member, out);
+                spell_dyn(member, out, scratch);
             });
             out.push(b'}');
         }
@@ -450,7 +450,7 @@ fn spell_dyn(value: &dyn DynJson<'_>, out: &mut Vec<u8>) {
 #[inline(never)]
 pub(crate) fn bounded_spelling_dyn(value: &dyn DynJson<'_>) -> String {
     let mut bytes = Vec::with_capacity(SPELLING_BUDGET);
-    spell_dyn(value, &mut bytes);
+    spell_dyn(value, &mut bytes, &mut Scratch::default());
     let truncated = bytes.len() > SPELLING_BUDGET;
     bytes.truncate(SPELLING_BUDGET);
     let valid = match std::str::from_utf8(&bytes) {
@@ -766,12 +766,19 @@ pub(crate) fn read_usage_dyn(
                             let mut matches = false;
                             entry.with_member(key, &mut |k| matches = k.text_is(value));
                             if matches {
-                                if let Some(n) = kept(exact_count_opt_dyn(Some(entry), count)) {
+                                let read = exact_count_opt_dyn(Some(entry), count);
+                                // One unreadable entry refuses the whole sum: the rest of the list
+                                // can add nothing but repeats of the refusal.
+                                let unreadable = read.is_err();
+                                if let Some(n) = kept(read) {
                                     sum = Some(
                                         sum.unwrap_or(Count::ZERO)
                                             .checked_add(n)
                                             .expect("sum of store-bounded usage counts"),
                                     );
+                                }
+                                if unreadable {
+                                    return false;
                                 }
                             }
                             true
@@ -1115,6 +1122,7 @@ pub fn reconcile_stated_total(
     reported: Count,
     ledgered: &mut crate::codec::ir::IrUsage,
 ) -> Option<crate::codec::ir::UsageIdentityNote> {
+    let mut exact_total: Option<u64> = None;
     if let Some(exact) = &mut ledgered.detail.exact_counts {
         let summed = Count::total(
             STATED_TOTAL_TERMS
@@ -1135,16 +1143,21 @@ pub fn reconcile_stated_total(
             }
             return None;
         }
+        exact_total = u64::try_from(summed.micros() / 1_000_000).ok();
     }
     if reported.micros() % 1_000_000 != 0 {
         return None;
     }
     let reported_total = u64::try_from(reported.micros() / 1_000_000).ok()?;
     // The tool-use prompt count is its own class beside the four token classes (never inside
-    // `input`): a stated total that counts it closes against it, never leaving it as a gap.
-    let summed_total = ledgered
-        .billable_tokens()
-        .saturating_add(ledgered.detail.tool_use_prompt_tokens.unwrap_or(0));
+    // `input`): a stated total that counts it closes against it, never leaving it as a gap. The
+    // exact counts are summed where they are known: fractional classes can add up to a whole total,
+    // and their integer views read as zero.
+    let summed_total = exact_total.unwrap_or_else(|| {
+        ledgered
+            .billable_tokens()
+            .saturating_add(ledgered.detail.tool_use_prompt_tokens.unwrap_or(0))
+    });
     if summed_total == reported_total {
         return None;
     }

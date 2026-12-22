@@ -42,6 +42,7 @@ mod origin;
 mod projection;
 mod provider;
 mod reader;
+pub(super) use reader::response_usage_only;
 mod response_id;
 pub(super) mod routes;
 mod slots;
@@ -267,6 +268,10 @@ fn citation_bytes(c: &crate::codec::ir::IrCitation) -> usize {
         .saturating_add(len(&c.url))
         .saturating_add(len(&c.encrypted_index))
         .saturating_add(raw.0)
+        .saturating_add(c.file.as_ref().map_or(0, |file| {
+            len(&file.file_id).saturating_add(len(&file.filename))
+        }))
+        .saturating_add(len(&c.domain))
 }
 
 /// One message item's buffered citations with their carried text weight, kept per append so
@@ -536,7 +541,7 @@ fn build_responses_usage(usage: &crate::codec::ir::IrUsage) -> Value {
 /// The request members a `Response` echoes (read by `write_response_object_into`), and the
 /// `model` [`ResponsesWriter::carried_model`] falls back to; the streaming writer latches only these
 /// from the ingress body.
-const REQUEST_ECHO_MEMBERS: &[&str] = &[
+const REQUEST_ECHO_MEMBERS: [&str; 16] = [
     keys::MODEL,
     keys::INSTRUCTIONS,
     keys::TOOLS,
@@ -991,7 +996,11 @@ fn class_for_response_failed(signal: &str) -> StatusClass {
             StatusClass::ContextLength
         }
         "invalid_prompt"
+        | "bio_policy"
         | "empty_image_file"
+        | "failed_to_download_image"
+        | "image_content_policy_violation"
+        | "image_file_not_found"
         | "image_file_too_large"
         | "image_parse_error"
         | "image_too_large"
@@ -1001,6 +1010,7 @@ fn class_for_response_failed(signal: &str) -> StatusClass {
         | "invalid_image_format"
         | "invalid_image_mode"
         | "invalid_image_url"
+        | "misalignment_policy_violation"
         | "unsupported_image_media_type" => StatusClass::ClientError,
         _ => StatusClass::ServerError,
     }
@@ -1767,12 +1777,13 @@ struct ResponsesStream {
     /// Thinking signature by `output_index` (`IrDelta::SignatureDelta`). Responses has no signature
     /// frame; the blob is the finalized item's `encrypted_content` (RSP-01). Bounded like `reasoning_accum`.
     reasoning_sig_accum: std::collections::BTreeMap<usize, String>,
-    /// The original ingress request body, captured via [`ProtocolWriter::set_request_echo_doc`] before
-    /// the first event. The spec requires every `Response` to mirror certain request members
-    /// (`temperature`, `top_p`, `instructions`, `metadata`, `tool_choice`, `parallel_tool_calls`,
-    /// `tools`). Streaming twin of `IrResponse::request_echo`. `None` when never set; the spec
-    /// defaults then apply.
-    request_echo: Option<Value>,
+    /// The [`REQUEST_ECHO_MEMBERS`] of the original ingress request body, captured via
+    /// [`ProtocolWriter::set_request_echo_doc`] before the first event. The spec requires every
+    /// `Response` to mirror certain request members (`temperature`, `top_p`, `instructions`,
+    /// `metadata`, `tool_choice`, `parallel_tool_calls`, `tools`). Shared, since every lifecycle
+    /// event reads it. Streaming twin of `IrResponse::request_echo`. `None` when never set; the
+    /// spec defaults then apply.
+    request_echo: Option<std::sync::Arc<Value>>,
 }
 
 /// A retired Gemini text item awaiting late citations. Move its existing accumulators out of
@@ -1974,25 +1985,28 @@ impl ResponsesWriter {
 
     /// Store the request-echo members of the original ingress request body (see
     /// [`ProtocolWriter::set_request_echo_doc`]): only the [`REQUEST_ECHO_MEMBERS`] that
-    /// `fill_required_response_members` reads, not the whole body (its `input` can be megabytes).
-    /// A non-object body echoes nothing, as it did when stored whole. A poisoned lock is a no-op
-    /// (echo members take the spec defaults).
-    fn store_request_echo(&self, body: &Value) {
+    /// `write_response_object_into` reads, picked out of the body where it lies: no tree of the
+    /// whole body is built (its `input` can be megabytes). A non-object body echoes nothing. A
+    /// poisoned lock is a no-op (echo members take the spec defaults).
+    fn store_request_echo(&self, body: crate::codec::wire::Raw<'_>) {
         let echo = body.is_object().then(|| {
             let mut members = Map::new();
-            for &key in REQUEST_ECHO_MEMBERS {
-                if let Some(value) = body.get(key) {
-                    members.insert(key.to_owned(), value.clone());
+            for (key, value) in REQUEST_ECHO_MEMBERS
+                .into_iter()
+                .zip(body.pick(REQUEST_ECHO_MEMBERS))
+            {
+                if let Some(value) = value {
+                    members.insert(key.to_owned(), legacy::tree(value));
                 }
             }
-            Value::from(members)
+            std::sync::Arc::new(Value::from(members))
         });
         self.stream().request_echo = echo;
     }
 
-    /// The captured request echo, or `None` if never set. `fill_required_response_members` treats
-    /// `None` like an empty object.
-    fn carried_request_echo(&self) -> Option<Value> {
+    /// The captured request echo (shared, not copied), or `None` if never set.
+    /// `write_response_object_into` then answers with the spec defaults.
+    fn carried_request_echo(&self) -> Option<std::sync::Arc<Value>> {
         self.stream().request_echo.clone()
     }
 

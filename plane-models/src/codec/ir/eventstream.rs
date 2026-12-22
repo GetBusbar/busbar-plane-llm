@@ -6,8 +6,10 @@
 //! (CRC-32/ISO-HDLC); the drift test beside this module holds every encoded frame byte-identical to
 //! the frames the host's (now deleted) copy wrote.
 //!
-//! `drain_frames_signaled` decodes ordinary events and header-only AWS errors for both production
-//! stream consumers. A trailing partial frame stays buffered. The decoder trusts its input CRCs.
+//! [`FrameReader`] decodes ordinary events and header-only AWS errors for both production stream
+//! consumers, each frame borrowed from the buffer it lies in; `drain_frames_signaled` collects them
+//! owned. A trailing partial frame stays buffered. Both CRCs are checked: the prelude's before its
+//! lengths are used, the message's before the frame is handed out.
 //! Tests also use event/payload projections of the same decoder.
 //!
 //! The `event_type` is normally the `:event-type` header. A mid-stream modeled exception instead
@@ -39,8 +41,9 @@ use crate::codec::diagnostics::{
     EVENTSTREAM_EVENTTYPE_HEADER_OVERSIZE, EVENTSTREAM_EXCEPTIONTYPE_HEADER_OVERSIZE,
     EVENTSTREAM_FRAME_OVERSIZE,
 };
+use std::borrow::Cow;
 
-/// Why a [`drain_frames_signaled`] pass stopped. The egress reassembler (`StreamTranslate::feed`)
+/// Why a [`FrameReader`] pass stopped. The egress reassembler (`StreamTranslate::feed`)
 /// keys off this explicit abandonment signal; inferring an abort from an emptied buffer is fragile,
 /// since a clean full drain also leaves it empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +51,9 @@ pub enum DrainStatus {
     /// Every complete frame was consumed and the decoder stopped cleanly (buffer empty or holding a
     /// trailing partial frame). The stream is healthy; feed more bytes and call again.
     Ok,
-    /// A malformed prelude (out-of-range `total_len`, or `headers_len` too large for the frame). The
-    /// stream is unrecoverable: the buffer is cleared and the caller must abandon it.
+    /// A malformed prelude (out-of-range `total_len`, or `headers_len` too large for the frame), or a
+    /// prelude or message whose CRC32 does not match. The stream is unrecoverable: the buffer is
+    /// cleared and the caller must abandon it.
     MalformedPrelude,
 }
 
@@ -77,7 +81,8 @@ pub(crate) struct FrameError {
     pub message: Option<String>,
 }
 
-/// The production decoder, retaining the header-only error signal for both stream consumers.
+/// Every whole frame of `buf`, owned, for a consumer that keeps them past the buffer: read by
+/// [`FrameReader`], then taken off the front of `buf` in one edit.
 pub(crate) fn drain_frames_signaled(
     buf: &mut Vec<u8>,
     consumed_sink: Option<&mut Vec<u8>>,
@@ -135,55 +140,127 @@ pub(crate) fn drain_frames_counted(
 
 fn drain_frames_signaled_counted(
     buf: &mut Vec<u8>,
-    mut consumed_sink: Option<&mut Vec<u8>>,
+    consumed_sink: Option<&mut Vec<u8>>,
     work: &mut DrainWork,
 ) -> (Vec<DecodedFrame>, DrainStatus, usize) {
-    let mut out = Vec::new();
-    let mut status = DrainStatus::Ok;
-
-    let mut pos = 0usize;
-    loop {
-        let rem = &buf[pos..];
-        if rem.len() < PRELUDE_LEN {
-            break;
-        }
-        let total_len = u32::from_be_bytes([rem[0], rem[1], rem[2], rem[3]]) as usize;
-        let headers_len = u32::from_be_bytes([rem[4], rem[5], rem[6], rem[7]]) as usize;
-
-        if !(MIN_FRAME_BYTES..=MAX_FRAME_BYTES).contains(&total_len)
-            || headers_len > total_len - MIN_FRAME_BYTES
-        {
-            status = DrainStatus::MalformedPrelude;
-            break;
-        }
-        if rem.len() < total_len {
-            break;
-        }
-
-        let headers = &rem[PRELUDE_LEN..PRELUDE_LEN + headers_len];
-        let parsed = parse_frame_headers(headers);
-        let event_type = event_type_from_headers(&parsed);
-        let error = (parsed.message_type == Some(MSG_TYPE_ERROR)).then(|| frame_error(&parsed));
-        let payload = rem[PRELUDE_LEN + headers_len..total_len - CRC_BYTES].to_vec();
-        out.push(DecodedFrame {
-            event_type,
-            payload,
-            error,
-        });
-
-        if let Some(sink) = consumed_sink.as_deref_mut() {
-            sink.extend_from_slice(&rem[..total_len]);
-        }
-        pos += total_len;
-        work.frames += 1;
-        work.scanned += total_len;
+    let mut reader = FrameReader::new(buf);
+    let out: Vec<DecodedFrame> = reader
+        .by_ref()
+        .map(|frame| DecodedFrame {
+            event_type: frame.event_type.into_owned(),
+            payload: frame.payload.to_vec(),
+            error: frame.error,
+        })
+        .collect();
+    let (status, consumed) = (reader.status(), reader.consumed());
+    if let Some(sink) = consumed_sink {
+        sink.extend_from_slice(&buf[..consumed]);
     }
+    work.frames += out.len();
+    work.scanned += consumed;
 
     match status {
-        DrainStatus::Ok => consume_front(buf, pos, work),
+        DrainStatus::Ok => consume_front(buf, consumed, work),
         DrainStatus::MalformedPrelude => clear_all(buf, work),
     }
-    (out, status, pos)
+    (out, status, consumed)
+}
+
+/// One whole frame where it lies in the buffer it was read from. Only an exception's or an error's
+/// name is copied (its first letter is lowered), and an error's code and message.
+pub(crate) struct FrameView<'a> {
+    pub event_type: Cow<'a, str>,
+    pub payload: &'a [u8],
+    pub error: Option<FrameError>,
+}
+
+/// The whole frames of a buffer, in order, up to a trailing partial frame or the first malformed
+/// one. The buffer is not edited: once the walk ends, [`Self::consumed`] says how much of its front
+/// the frames took and [`Self::status`] whether the rest can still be read.
+pub(crate) struct FrameReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    status: DrainStatus,
+}
+
+impl<'a> FrameReader<'a> {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            status: DrainStatus::Ok,
+        }
+    }
+
+    /// Why the walk stopped (or that it has not).
+    pub(crate) fn status(&self) -> DrainStatus {
+        self.status
+    }
+
+    /// How many leading bytes of the buffer the frames read so far take.
+    pub(crate) fn consumed(&self) -> usize {
+        self.pos
+    }
+}
+
+impl<'a> Iterator for FrameReader<'a> {
+    type Item = FrameView<'a>;
+
+    fn next(&mut self) -> Option<FrameView<'a>> {
+        if self.status != DrainStatus::Ok {
+            return None;
+        }
+        let buf = self.buf;
+        let (frame, headers_len) = match first_frame(buf.get(self.pos..)?) {
+            Ok(found) => found?,
+            Err(status) => {
+                self.status = status;
+                return None;
+            }
+        };
+        self.pos += frame.len();
+        let (headers, payload) = frame[PRELUDE_LEN..frame.len() - CRC_BYTES].split_at(headers_len);
+        let parsed = parse_frame_headers(headers);
+        Some(FrameView {
+            event_type: event_type_of(&parsed),
+            payload,
+            error: (parsed.message_type == Some(MSG_TYPE_ERROR)).then(|| frame_error(&parsed)),
+        })
+    }
+}
+
+/// The frame `rem` opens with, whole, and the length of its headers; `None` while it is partial.
+///
+/// # Errors
+/// [`DrainStatus::MalformedPrelude`]: a length out of range, or a CRC32 that does not match. The
+/// prelude's is checked before its lengths are used, so a corrupt length is never waited on.
+fn first_frame(rem: &[u8]) -> Result<Option<(&[u8], usize)>, DrainStatus> {
+    let Some(prelude) = rem.first_chunk::<PRELUDE_LEN>() else {
+        return Ok(None);
+    };
+    let word = |at: usize| {
+        u32::from_be_bytes([
+            prelude[at],
+            prelude[at + 1],
+            prelude[at + 2],
+            prelude[at + 3],
+        ])
+    };
+    let (total_len, headers_len) = (word(0) as usize, word(4) as usize);
+    if crc32fast::hash(&prelude[..8]) != word(8)
+        || !(MIN_FRAME_BYTES..=MAX_FRAME_BYTES).contains(&total_len)
+        || headers_len > total_len - MIN_FRAME_BYTES
+    {
+        return Err(DrainStatus::MalformedPrelude);
+    }
+    let Some(frame) = rem.get(..total_len) else {
+        return Ok(None);
+    };
+    let (message, crc) = frame.split_at(total_len - CRC_BYTES);
+    if crc != crc32fast::hash(message).to_be_bytes() {
+        return Err(DrainStatus::MalformedPrelude);
+    }
+    Ok(Some((frame, headers_len)))
 }
 
 #[cfg(test)]
@@ -213,17 +290,30 @@ fn frame_error(parsed: &FrameHeaders<'_>) -> FrameError {
 #[cfg(test)]
 include!("../tests/eventstream_event_type_for_frame_helper.rs");
 
+/// [`event_type_of`], owned.
+#[cfg(test)]
 fn event_type_from_headers(parsed: &FrameHeaders<'_>) -> String {
+    event_type_of(parsed).into_owned()
+}
+
+/// The event name a frame is read by: its `:event-type`, or for an exception or an error frame the
+/// failure's union-member token.
+fn event_type_of<'a>(parsed: &FrameHeaders<'a>) -> Cow<'a, str> {
     let token = match parsed.message_type {
         Some(MSG_TYPE_ERROR) => parsed.error_code.map(bare_error_token),
         Some(MSG_TYPE_EXCEPTION) => parsed.exception_type.map(bare_error_token),
         _ => None,
     };
-    let mut event_type = String::from(token.or(parsed.event_type).unwrap_or_default());
-    if token.is_some() {
-        lowercase_first(&mut event_type);
+    match token {
+        Some(token) if token.starts_with(|first: char| first.is_ascii_uppercase()) => {
+            // TODO(cold): a failure's name is lowered into the reader's token.
+            let mut name = String::from(token);
+            lowercase_first(&mut name);
+            Cow::Owned(name)
+        }
+        Some(token) => Cow::Borrowed(token),
+        None => Cow::Borrowed(parsed.event_type.unwrap_or_default()),
     }
-    event_type
 }
 
 /// An AWS failure-name header (`:exception-type` or `:error-code`) without its namespace /

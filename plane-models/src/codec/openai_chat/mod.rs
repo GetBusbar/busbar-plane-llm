@@ -449,6 +449,9 @@ fn read_openai_usage_tokens_fast(
             .flatten()
     };
 
+    // The exact counts are summed, as `reconcile_stated_total` sums them: fractional counts that add
+    // up to the stated total (0.5 + 0.5 = 1) leave nothing unitemized. Any other total takes the
+    // full table reconciler.
     if let Some(reported_total) = total {
         let summed = [ordinary, completion, cached]
             .into_iter()
@@ -456,20 +459,6 @@ fn read_openai_usage_tokens_fast(
             .try_fold(Count::ZERO, Count::checked_add);
         if summed.ok() != Some(reported_total) {
             return read_openai_usage_fallback(usage);
-        }
-        // When fractional itemized counts sum to a whole `total_tokens` (e.g. 0.5 + 0.5 = 1),
-        // `reconcile_stated_total` still produces a `UsageIdentityNote` -> `open_units["unitemized_tokens"]`
-        // because the whole-unit `billable_tokens()` sum excludes fractional slots. Defer to the
-        // full table reconciler so `open_units` and diagnostics stay byte-for-byte identical.
-        if let Some(reported_whole) = whole(reported_total) {
-            let summed_whole = ordinary
-                .and_then(whole)
-                .unwrap_or(0)
-                .saturating_add(cached.and_then(whole).unwrap_or(0))
-                .saturating_add(completion.and_then(whole).unwrap_or(0));
-            if summed_whole != reported_whole {
-                return read_openai_usage_fallback(usage);
-            }
         }
     }
 

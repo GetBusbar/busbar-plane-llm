@@ -951,11 +951,17 @@ impl CohereWriter {
         }
 
         let tools: Vec<&crate::codec::ir::IrTool> = match &req.allowed_tools {
-            Some(allowed) => req
-                .tools
-                .iter()
-                .filter(|t| allowed.contains(&t.name))
-                .collect(),
+            Some(names) => {
+                // The allow-list as a set: every tool is looked up in it.
+                let mut allowed: foldhash::HashSet<&str> = foldhash::HashSet::default();
+                for name in names {
+                    allowed.insert(name.as_str());
+                }
+                req.tools
+                    .iter()
+                    .filter(|t| allowed.contains(t.name.as_str()))
+                    .collect()
+            }
             None => req.tools.iter().collect(),
         };
         let strict_tools = {

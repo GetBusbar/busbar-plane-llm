@@ -11,7 +11,10 @@
 pub(crate) const SCRATCH_KEEP_BYTES: usize = 64 * 1024;
 
 /// Zero `bytes` using the fleet block-store wipe (`fill(0)` + `zeroize::optimization_barrier`) so
-/// prompt and answer bytes never outlive a scratch borrow or survive into a freed allocation.
+/// prompt and answer bytes never outlive a scratch borrow. Only the allocation held at the wipe is
+/// covered: the stage is reserved to [`SCRATCH_KEEP_BYTES`] before a write, so a body within that
+/// cap leaves no other copy, while one past it can still leave copies in allocations its growth
+/// freed.
 pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
     bytes.fill(0);
     zeroize::optimization_barrier(&*bytes);
@@ -76,6 +79,10 @@ impl Drop for StageGuard {
 pub fn with_stage<R>(write: impl FnOnce(&mut Vec<u8>) -> R) -> R {
     let mut stage = StageGuard(STAGE.take());
     stage.0.clear();
+    if stage.0.capacity() < SCRATCH_KEEP_BYTES {
+        // Reserved up front: a body within the cap never regrows, so no unwiped copy is freed.
+        stage.0.reserve_exact(SCRATCH_KEEP_BYTES);
+    }
     write(&mut stage.0)
 }
 

@@ -153,6 +153,19 @@ pub fn validate_openai_response(b: &[u8]) -> Option<OpenAiResponseScan> {
     Some(scan)
 }
 
+/// Whether every object of the one JSON document `b` names each member once, at any depth, read in
+/// one pass; `None` when `b` is not a document the DOM read accepts (the caller's slower check then
+/// says why).
+#[must_use]
+pub(crate) fn unique_keys(b: &[u8]) -> Option<bool> {
+    if std::str::from_utf8(b).is_err() {
+        return None;
+    }
+    let mut unique = UniqueKeys(true);
+    let _ = grammar_with::<false, false, true, true>(b, &mut unique).ok()?;
+    Some(unique.0)
+}
+
 /// `i` moved past the JSON whitespace at it.
 #[inline]
 fn ws(b: &[u8], mut i: usize) -> usize {
@@ -321,6 +334,22 @@ impl TopSink for NoTop {
     fn set_may_cache(&mut self, _: bool) {}
     #[inline]
     fn set_unique_keys(&mut self, _: bool) {}
+}
+
+/// Only whether every object's member names are unique.
+struct UniqueKeys(bool);
+
+impl TopSink for UniqueKeys {
+    #[inline]
+    fn set_object(&mut self) {}
+    #[inline]
+    fn record_member(&mut self, _: &[u8], _: usize, _: usize, _: usize, _: usize) {}
+    #[inline]
+    fn set_may_cache(&mut self, _: bool) {}
+    #[inline]
+    fn set_unique_keys(&mut self, unique: bool) {
+        self.0 = unique;
+    }
 }
 
 impl TopSink for ScanIndex {
@@ -815,4 +844,53 @@ pub fn model_span_from_index<'a>(b: &'a [u8], index: &ScanIndex) -> Option<Optio
 #[cfg(test)]
 pub(crate) fn swar_has_string_special(w: u64) -> bool {
     has_string_special(w)
+}
+
+#[cfg(test)]
+mod unique_keys_tests {
+    use super::unique_keys;
+    use crate::codec::json::validate_unique_json;
+
+    /// One pass judges a document's names as the serde visitor does.
+    #[test]
+    fn the_scan_agrees_with_the_visitor() {
+        let wide = |last: &str| {
+            let names = (0..40)
+                .map(|n| format!(r#""k{n}":{n}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(r#"{{{names},"{last}":0}}"#)
+        };
+        let nested = |depth: usize| {
+            format!(
+                r#"{}{{"a":1,"a":2}}{}"#,
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        for (doc, unique) in [
+            (String::from("{}"), true),
+            (String::from(" [1,\"a\",null] "), true),
+            (String::from(r#"{"a":1,"b":{"a":2},"c":[{"a":3}]}"#), true),
+            (String::from(r#"{"a":1,"a":2}"#), false),
+            (String::from(r#"{"a":1,"\u0061":2}"#), false),
+            (String::from(r#"{"\ud83d\ude00":1,"😀":2}"#), false),
+            (String::from(r#"{"x":[{"a":1,"b":{"c":1,"c":2}}]}"#), false),
+            (wide("k40"), true),
+            (wide("k7"), false),
+            (nested(100), false),
+            (nested(127), false),
+        ] {
+            assert_eq!(unique_keys(doc.as_bytes()), Some(unique), "{doc}");
+            assert_eq!(
+                validate_unique_json(doc.as_bytes()).is_ok(),
+                unique,
+                "{doc}"
+            );
+        }
+        for malformed in ["", "{", r#"{"a":1,}"#, r#"{"a":1} x"#, r#"{"a":01}"#] {
+            assert_eq!(unique_keys(malformed.as_bytes()), None, "{malformed}");
+            assert!(validate_unique_json(malformed.as_bytes()).is_err());
+        }
+    }
 }

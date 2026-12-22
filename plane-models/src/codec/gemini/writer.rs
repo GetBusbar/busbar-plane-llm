@@ -414,11 +414,13 @@ fn write_response_citations(
                     .byte_offset(v)
                     + byte_prefix
             };
+            let mut spans = crate::codec::url_citation_wire::QuoteSpans::new(text);
             for c in citations {
                 let span = if text.is_empty() || native_citation_source(c).is_some() {
                     None
                 } else {
-                    crate::codec::url_citation_wire::citation_span(text, 0, c)
+                    spans
+                        .span(0, c)
                         .map(|(start, end)| (convert(start), convert(end)))
                 };
                 write_gemini_citation(c, span, sources);
@@ -953,6 +955,28 @@ fn request_encoding_error() -> crate::codec::protocol::IrError {
     }
 }
 
+/// The Gemini role a message is sent under; none for a system message, which is no turn.
+fn gemini_turn_role(role: crate::codec::ir::IrRole) -> Option<&'static str> {
+    match role {
+        crate::codec::ir::IrRole::User | crate::codec::ir::IrRole::Tool => Some(keys::USER),
+        crate::codec::ir::IrRole::Assistant => Some(keys::MODEL),
+        crate::codec::ir::IrRole::System => None,
+    }
+}
+
+/// Whether a message continues the turn of the one before it. Gemini wants every `functionResponse`
+/// that answers one model turn in the next turn, where other dialects send a message per result, so
+/// neighbours under one Gemini role share a turn. Two user messages stay the two turns the caller
+/// wrote.
+fn same_gemini_turn(previous: crate::codec::ir::IrRole, next: crate::codec::ir::IrRole) -> bool {
+    gemini_turn_role(previous) == gemini_turn_role(next)
+        && (previous, next)
+            != (
+                crate::codec::ir::IrRole::User,
+                crate::codec::ir::IrRole::User,
+            )
+}
+
 /// The production write: the lane model is known, so a reasoning-OFF ask is written only where
 /// that model accepts it (IR-09, [`gemini_model_accepts_thinking_off`]). The top-level record,
 /// `generationConfig` and `toolConfig` are written once in key order, each over the caller's
@@ -1031,32 +1055,36 @@ fn write_gemini_request(
     // joined text first).
     let mut scratch = crate::codec::wire::Scratch::default();
 
-    // contents: one `{parts, role}` per non-system message, nothing when there is none.
+    // contents: one `{parts, role}` per turn, nothing when there is none. The messages of one turn
+    // (see [`same_gemini_turn`]) share its parts; a turn none of them wrote a part for carries an
+    // empty text one.
     let mut any_content = false;
     let contents = RawJson::written(|out| {
         let mut contents = Arr::open(out);
-        for (message_index, msg) in req.messages.iter().enumerate() {
-            let _message_origins = req
-                .block_origins
-                .messages
-                .get(message_index)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-
-            let role_str = match msg.role {
-                crate::codec::ir::IrRole::User => keys::USER,
-                crate::codec::ir::IrRole::Assistant => keys::MODEL,
-
-                crate::codec::ir::IrRole::Tool => keys::USER,
-                crate::codec::ir::IrRole::System => continue,
-            };
-
+        let mut messages = req
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, msg)| Some((index, msg, gemini_turn_role(msg.role)?)))
+            .peekable();
+        while let Some(first) = messages.next() {
+            let (_, _, role_str) = first;
             let mut content = contents.obj();
             if let Some(mut parts) = content.arr(FIELD_PARTS) {
-                for (block_index, block) in msg.content.iter().enumerate() {
-                    let _block_origin =
-                        crate::codec::drops::block_scope(_message_origins.get(block_index));
-                    write_content_part(&mut parts, block, &tool_name_by_id, &mut scratch);
+                let mut turn = Some(first);
+                while let Some((message_index, msg, _)) = turn {
+                    let _message_origins = req
+                        .block_origins
+                        .messages
+                        .get(message_index)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    for (block_index, block) in msg.content.iter().enumerate() {
+                        let _block_origin =
+                            crate::codec::drops::block_scope(_message_origins.get(block_index));
+                        write_content_part(&mut parts, block, &tool_name_by_id, &mut scratch);
+                    }
+                    turn = messages.next_if(|(_, next, _)| same_gemini_turn(msg.role, next.role));
                 }
                 if parts.is_empty() {
                     let mut part = parts.obj();
@@ -1073,19 +1101,26 @@ fn write_gemini_request(
     });
     let contents = any_content.then_some(contents);
 
-    let omit_to_subset = match (&req.allowed_tools, &req.tool_choice) {
-        (Some(names), None | Some(crate::codec::ir::IrToolChoice::Auto)) => Some(names),
-        _ => None,
+    // The allow-list as a set: every tool is looked up in it.
+    let allowed = req.allowed_tools.as_ref().map(|names| {
+        let mut listed: foldhash::HashSet<&str> = foldhash::HashSet::default();
+        for name in names {
+            listed.insert(name.as_str());
+        }
+        listed
+    });
+    let is_allowed = |tool: &crate::codec::ir::IrTool| {
+        allowed
+            .as_ref()
+            .is_none_or(|names| names.contains(tool.name.as_str()))
     };
-    let offered = |tool: &crate::codec::ir::IrTool| {
-        omit_to_subset.is_none_or(|names| names.contains(&tool.name))
-    };
+    let omit_to_subset = matches!(
+        req.tool_choice,
+        None | Some(crate::codec::ir::IrToolChoice::Auto)
+    );
+    let offered = |tool: &crate::codec::ir::IrTool| !omit_to_subset || is_allowed(tool);
     super::super::ir_encode::warn_dropped_tool_strict(
-        req.tools.iter().filter(|tool| {
-            req.allowed_tools
-                .as_ref()
-                .is_none_or(|names| names.contains(&tool.name))
-        }),
+        req.tools.iter().filter(|tool| is_allowed(tool)),
         COUNT_LABEL,
     );
     let has_func_tools = req.tools.iter().any(offered);
@@ -1106,8 +1141,10 @@ fn write_gemini_request(
                             decl.str(keys::DESCRIPTION, desc);
                         }
                         decl.str(keys::NAME, &tool.name);
+                        let schema = tool.input_schema.canon().raw();
                         let field = project_gemini_schema(
-                            tool.input_schema.canon().raw(),
+                            schema,
+                            schema.bytes().len(),
                             keys::PARAMETERS,
                             "parametersJsonSchema",
                             &mut schema_work,
@@ -1544,6 +1581,7 @@ impl GeminiWriter {
                                 start,
                                 end: st.emitted_bytes,
                                 contiguous: true,
+                                searched: 0,
                             });
                             extend_char_marks(&mut st.marks, &mut st.chars, start, text);
                             st.text.push_str(text);
@@ -1648,40 +1686,44 @@ impl GeminiWriter {
                         // stream lock that anchors it, into the stream's reused source buffer.
                         let mut stream = self.stream.lock();
                         let stream = &mut *stream;
-                        let st = &stream.stream_text;
-                        let anchor = st
+                        let st = &mut stream.stream_text;
+                        let (answer, marks) = (st.text.as_str(), st.marks.as_slice());
+                        let truncated = st.truncated;
+                        let mut anchor = st
                             .block_starts
-                            .get(index)
+                            .get_mut(index)
                             .filter(|block| block.contiguous)
                             .map(|block| {
                                 let start = block.start;
-                                let end = block.end.min(st.text.len());
-                                let text = if st.truncated {
-                                    ""
-                                } else {
-                                    &st.text[start..end]
-                                };
-                                let idx = GeminiCharIndex::from_marks(&st.text, &st.marks);
+                                let end = block.end.min(answer.len());
+                                let text = if truncated { "" } else { &answer[start..end] };
+                                let spans = crate::codec::url_citation_wire::QuoteSpans::resume(
+                                    text,
+                                    block.searched,
+                                );
+                                let idx = GeminiCharIndex::from_marks(answer, marks);
                                 let base = idx.char_offset(start as i64);
-                                (text, idx, base)
+                                (block, spans, idx, base)
                             });
                         let sources = &mut stream.citation_sources;
                         sources.clear();
                         let mut list = crate::codec::wire::Arr::open(sources);
                         for citation in citations {
-                            let span = anchor.as_ref().and_then(|(text, idx, base)| {
+                            let span = anchor.as_mut().and_then(|(_, spans, idx, base)| {
                                 if native_citation_source(citation).is_some() {
                                     return None;
                                 }
-                                crate::codec::url_citation_wire::citation_span(text, 0, citation)
-                                    .map(|(s, e)| {
-                                        (
-                                            idx.byte_offset(s.saturating_add(*base)),
-                                            idx.byte_offset(e.saturating_add(*base)),
-                                        )
-                                    })
+                                spans.span(0, citation).map(|(s, e)| {
+                                    (
+                                        idx.byte_offset(s.saturating_add(*base)),
+                                        idx.byte_offset(e.saturating_add(*base)),
+                                    )
+                                })
                             });
                             write_gemini_citation(citation, span, &mut list);
+                        }
+                        if let Some((block, spans, ..)) = anchor {
+                            block.searched = spans.spent();
                         }
                         let any = !list.is_empty();
                         list.close();

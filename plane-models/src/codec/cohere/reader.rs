@@ -791,11 +791,16 @@ fn read_cohere_answer<'a, J: crate::codec::proto_codec::AnswerValue<'a>>(
                     .member(keys::ARGUMENTS)
                     .and_then(Json::text)
                     .unwrap_or(Cow::Borrowed("{}"));
-                let input = crate::codec::json::RawJson::capture_text(
-                    arguments.as_bytes(),
-                    &mut crate::codec::wire::Scratch::default(),
-                )
-                .unwrap_or_else(|| crate::codec::json::RawJson::string(&arguments));
+                // Blank arguments name none: the empty object.
+                let input = if arguments.trim_ascii().is_empty() {
+                    crate::codec::json::RawJson::empty_object()
+                } else {
+                    crate::codec::json::RawJson::capture_text(
+                        arguments.as_bytes(),
+                        &mut crate::codec::wire::Scratch::default(),
+                    )
+                    .unwrap_or_else(|| crate::codec::json::RawJson::string(&arguments))
+                };
                 {
                     block_origins
                         .response
@@ -862,6 +867,22 @@ fn read_cohere_answer<'a, J: crate::codec::proto_codec::AnswerValue<'a>>(
         stop_detail: None,
         ..Default::default()
     })
+}
+
+/// The usage of a whole answer read without decoding its content. `None` for every answer
+/// [`read_cohere_answer`] refuses, or may refuse (one with citations, which that read holds to a
+/// budget): the caller then takes that read, which alone decides a refusal.
+pub(crate) fn response_usage_only(doc: Raw<'_>) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+    let [message, usage] = doc.pick([keys::MESSAGE, keys::USAGE]);
+    let message = message.filter(|message| message.is_object())?;
+    if message
+        .member(keys::CITATIONS)
+        .is_some_and(|citations| citations.elems().next().is_some())
+    {
+        return None;
+    }
+    let usage = usage.map(crate::codec::proto_codec::AnswerValue::tree);
+    Some(read_cohere_usage(usage.as_deref()).ok()?.to_token_usage())
 }
 
 /// Cohere's usage counts, as data. `billed_units` is what Cohere invoices
@@ -1211,11 +1232,16 @@ impl CohereReader {
                             None => crate::codec::json::RawJson::empty_object(),
                             Some(value) => {
                                 let arguments = value.text().ok_or_else(ir_parse_error)?;
-                                crate::codec::json::RawJson::capture_text(
-                                    arguments.as_bytes(),
-                                    &mut scratch,
-                                )
-                                .ok_or_else(ir_parse_error)?
+                                // Blank arguments name none: the empty object.
+                                if arguments.trim_ascii().is_empty() {
+                                    crate::codec::json::RawJson::empty_object()
+                                } else {
+                                    crate::codec::json::RawJson::capture_text(
+                                        arguments.as_bytes(),
+                                        &mut scratch,
+                                    )
+                                    .ok_or_else(ir_parse_error)?
+                                }
                             }
                         };
                         msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
@@ -1241,7 +1267,7 @@ impl CohereReader {
                 let mut result_content = Vec::new();
                 let mut result_origins = Vec::new();
                 let mut content_text = String::new();
-                if let Some(content_val) = content_val {
+                if let Some(content_val) = content_val.filter(|value| !value.is_null()) {
                     if content_val.is_array() {
                         for b in content_val.elems() {
                             if let Some(s) = b.str() {
@@ -1428,6 +1454,13 @@ impl CohereReader {
                             content: blocks,
                         },
                     );
+                    // The added turn comes first, so a fold recorded after an earlier turn moves
+                    // with it; one recorded before every turn stays the lead.
+                    for fold in &mut system_folds {
+                        if fold.before > 0 {
+                            fold.before += 1;
+                        }
+                    }
                 }
                 None => {}
             }

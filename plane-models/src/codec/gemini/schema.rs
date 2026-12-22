@@ -53,6 +53,63 @@ struct RefWork {
     active: Vec<(usize, usize)>,
     /// One decoded JSON Pointer token.
     token: String,
+    /// The bytes the request's pointer lookups may have scanned so far, every schema's together
+    /// (see [`GEMINI_SCHEMA_REF_MAX_SCAN`]).
+    scanned: usize,
+}
+
+/// The document one schema's references are resolved against, and what they resolved to: a pointer
+/// met again is not looked up again. Lives for one projection.
+struct SchemaRoot<J> {
+    node: J,
+    /// The document's length in bytes, which each token of a lookup may scan; 0 for a tree, whose
+    /// members are found by name.
+    span: usize,
+    /// Decoded pointer bytes stored contiguously across all cached lookups for this projection.
+    key_pool: Vec<u8>,
+    /// The value each decoded pointer names, keyed by pointer hash with `(start, end)` in `key_pool`.
+    targets: foldhash::HashMap<u64, (usize, usize, J)>,
+}
+
+impl<J> SchemaRoot<J> {
+    fn new(node: J, span: usize) -> Self {
+        Self {
+            node,
+            span,
+            key_pool: Vec::new(),
+            targets: foldhash::HashMap::default(),
+        }
+    }
+}
+
+/// The value `pointer` names in `root`, from the lookups already made or by a new one, whose scan
+/// is charged to `scanned` first; none when it names nothing or the request has scanned its fill.
+fn resolved_target<'a, J: Json<'a>>(
+    root: &mut SchemaRoot<J>,
+    pointer: &[u8],
+    token: &mut String,
+    scanned: &mut usize,
+) -> Option<J> {
+    use std::hash::BuildHasher as _;
+    let hash = foldhash::fast::FixedState::default().hash_one(pointer);
+    if let Some(&(_, _, target)) = root
+        .targets
+        .get(&hash)
+        .filter(|entry| root.key_pool.get(entry.0..entry.1) == Some(pointer))
+    {
+        return Some(target);
+    }
+    let tokens = pointer.iter().filter(|&&byte| byte == b'/').count();
+    *scanned = scanned.saturating_add(tokens.saturating_mul(root.span));
+    if *scanned > GEMINI_SCHEMA_REF_MAX_SCAN {
+        return None;
+    }
+    let target = pointer_target(root.node, pointer, token)?;
+    let start = root.key_pool.len();
+    root.key_pool.extend_from_slice(pointer);
+    root.targets
+        .insert(hash, (start, root.key_pool.len(), target));
+    Some(target)
 }
 
 /// Whether the pointer decoded at `pointers[start..]` is one already being inlined: a read of the
@@ -84,21 +141,23 @@ pub(super) fn read_gemini_response_format(
     gen_config: Option<Raw<'_>>,
     scratch: &mut Scratch,
 ) -> Option<crate::codec::ir::IrResponseFormat> {
-    let gc = gen_config?;
-    let mime = gc.member(FIELD_RESPONSE_MIME_TYPE).and_then(Raw::str);
+    let [mime, typed_schema, json_schema] = gen_config?.pick([
+        FIELD_RESPONSE_MIME_TYPE,
+        FIELD_RESPONSE_SCHEMA,
+        FIELD_RESPONSE_JSON_SCHEMA,
+    ]);
+    let mime = mime.and_then(Raw::str);
     use crate::codec::json::RawJson;
     let captured = |raw: Raw<'_>, scratch: &mut Scratch| {
         RawJson::capture(raw, scratch).unwrap_or_else(RawJson::null)
     };
-    let schema = match gc.member(FIELD_RESPONSE_SCHEMA) {
+    let schema = match typed_schema {
         Some(schema) => Some(with_written(
             scratch,
             |out, scratch| write_openapi_schema(schema, 0, out, scratch),
             captured,
         )),
-        None => gc
-            .member(FIELD_RESPONSE_JSON_SCHEMA)
-            .map(|schema| captured(schema, scratch)),
+        None => json_schema.map(|schema| captured(schema, scratch)),
     };
     if mime.is_none() && schema.is_none() {
         return None;
@@ -253,12 +312,14 @@ pub(super) fn write_gemini_response_format(
         let field = match schema.canon() {
             Some(text) => project_gemini_schema(
                 text.raw(),
+                text.bytes().len(),
                 FIELD_RESPONSE_SCHEMA,
                 FIELD_RESPONSE_JSON_SCHEMA,
                 work,
             ),
             None => project_gemini_schema(
                 schema.tree(),
+                0,
                 FIELD_RESPONSE_SCHEMA,
                 FIELD_RESPONSE_JSON_SCHEMA,
                 work,
@@ -341,14 +402,16 @@ fn word(key: Str<'_>) -> &str {
 /// Writes the projection into `work` ([`SchemaWork::projected`]) and returns the member it belongs
 /// in: `typed_field`, or `json_field` when the schema holds a boolean `additionalProperties`. The
 /// expansion is charged to `work`'s allowance, which every projection through `work` shares.
+/// `span` is `schema`'s length in bytes when it is text, 0 when it is a tree ([`SchemaRoot`]).
 pub(super) fn project_gemini_schema<'a, J: Json<'a>>(
     schema: J,
+    span: usize,
     typed_field: &'static str,
     json_field: &'static str,
     work: &mut SchemaWork,
 ) -> &'static str {
     let budget = &mut work.budget;
-    resolve_into(schema, &mut work.resolved, &mut work.refs, budget);
+    resolve_into(schema, span, &mut work.resolved, &mut work.refs, budget);
     let resolved = Canon::from_canonical(&work.resolved);
     let needs_json = needs_json_schema(resolved);
     work.projected.clear();
@@ -594,6 +657,11 @@ pub(super) const GEMINI_SCHEMA_INLINE_MAX_NODES: usize = 100_000;
 /// writing, including the pointer decoding scratch.
 pub(super) const GEMINI_SCHEMA_INLINE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
+/// Ceiling on the bytes one request's `$ref` lookups may scan. A schema held as text has no index:
+/// each token of a pointer reads up to the whole document, so many distinct references into a large
+/// schema cost their product while writing next to nothing the byte allowance would see.
+const GEMINI_SCHEMA_REF_MAX_SCAN: usize = 256 * 1024 * 1024;
+
 /// What an object or an array writes around its contents: its two brackets.
 const BRACKETS: usize = 2;
 
@@ -732,6 +800,7 @@ fn put_scalar<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>, budget: &mut GeminiI
 /// silently weakened schema. `budget` may already be part spent by the request's earlier schemas.
 fn resolve_into<'a, J: Json<'a>>(
     schema: J,
+    span: usize,
     out: &mut Vec<u8>,
     refs: &mut RefWork,
     budget: &mut GeminiInlineBudget,
@@ -741,7 +810,8 @@ fn resolve_into<'a, J: Json<'a>>(
     refs.merged.clear();
     refs.pointers.clear();
     refs.active.clear();
-    inline(schema, schema, out, refs, budget);
+    let mut root = SchemaRoot::new(schema, span);
+    inline(schema, &mut root, out, refs, budget);
     if budget.failed {
         out.clear();
         out.extend_from_slice(GEMINI_SCHEMA_UNSATISFIABLE);
@@ -752,7 +822,7 @@ fn resolve_into<'a, J: Json<'a>>(
 /// and escaped property names. The active stack holds decoded pointers, not bare definition names.
 fn inline<'a, J: Json<'a>>(
     schema: J,
-    root: J,
+    root: &mut SchemaRoot<J>,
     out: &mut Vec<u8>,
     refs: &mut RefWork,
     budget: &mut GeminiInlineBudget,
@@ -807,7 +877,7 @@ fn inline_literal<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>, budget: &mut Gem
 fn inline_child<'a, J: Json<'a>>(
     key: &str,
     value: J,
-    root: J,
+    root: &mut SchemaRoot<J>,
     out: &mut Vec<u8>,
     refs: &mut RefWork,
     budget: &mut GeminiInlineBudget,
@@ -856,7 +926,7 @@ fn inline_child<'a, J: Json<'a>>(
 /// for this node first.
 fn inline_within_budget<'a, J: Json<'a>>(
     schema: J,
-    root: J,
+    root: &mut SchemaRoot<J>,
     out: &mut Vec<u8>,
     refs: &mut RefWork,
     budget: &mut GeminiInlineBudget,
@@ -885,16 +955,18 @@ fn inline_within_budget<'a, J: Json<'a>>(
         .text()
         .is_some_and(|reference| local_schema_pointer(&reference, budget, &mut refs.pointers));
     let target = if decoded {
-        pointer_target(
+        resolved_target(
             root,
             refs.pointers.get(start..).unwrap_or_default(),
             &mut refs.token,
+            &mut refs.scanned,
         )
     } else {
         None
     };
     // An unresolved reference must not become an unconstrained schema when the sanitizer removes
-    // $ref, and a recursive one cannot be inlined: refuse the whole projection instead.
+    // $ref, a recursive one cannot be inlined, and one past the scan ceiling is not looked up:
+    // refuse the whole projection instead.
     let target = match target {
         Some(target) if !pointer_active(&refs.pointers, &refs.active, start) => target,
         _ => {
@@ -1348,7 +1420,7 @@ pub(super) fn resolve_gemini_schema_refs_with_budget(
     budget: &mut GeminiInlineBudget,
 ) -> serde_json::Value {
     let mut out = Vec::new();
-    resolve_into(schema, &mut out, &mut RefWork::default(), budget);
+    resolve_into(schema, 0, &mut out, &mut RefWork::default(), budget);
     legacy::tree(Raw::new(&out))
 }
 
@@ -1359,7 +1431,8 @@ pub(super) fn inline_gemini_schema_refs(
     budget: &mut GeminiInlineBudget,
 ) -> serde_json::Value {
     let mut out = Vec::new();
-    inline(schema, schema, &mut out, &mut RefWork::default(), budget);
+    let mut root = SchemaRoot::new(schema, 0);
+    inline(schema, &mut root, &mut out, &mut RefWork::default(), budget);
     legacy::tree(Raw::new(&out))
 }
 
@@ -1397,7 +1470,8 @@ mod inline_budget_tests {
     /// Inline `schema` on `budget`: the text written, before any refusal replaces it.
     fn walked(schema: &serde_json::Value, budget: &mut GeminiInlineBudget) -> Vec<u8> {
         let mut out = Vec::new();
-        inline(schema, schema, &mut out, &mut RefWork::default(), budget);
+        let mut root = SchemaRoot::new(schema, 0);
+        inline(schema, &mut root, &mut out, &mut RefWork::default(), budget);
         out
     }
 
@@ -1461,12 +1535,12 @@ mod inline_budget_tests {
     fn a_schema_starts_on_what_the_last_one_left_without_its_refusal() {
         let mut work = SchemaWork::default();
         let refused = json!({"$ref": "#/$defs/Missing"});
-        project_gemini_schema(&refused, "typed", "json", &mut work);
+        project_gemini_schema(&refused, 0, "typed", "json", &mut work);
         assert_eq!(work.projected(), GEMINI_SCHEMA_UNSATISFIABLE);
         let spent = work.budget.remaining_bytes;
         assert!(spent < GEMINI_SCHEMA_INLINE_MAX_BYTES);
         let plain = json!({"type": "string"});
-        project_gemini_schema(&plain, "typed", "json", &mut work);
+        project_gemini_schema(&plain, 0, "typed", "json", &mut work);
         assert_eq!(work.projected(), br#"{"type":"STRING"}"#);
         assert!(work.budget.remaining_bytes < spent);
     }

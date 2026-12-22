@@ -30,13 +30,24 @@ use busbar_plugin_sdk::secure::SecureVec;
 /// duplicate keys kept, numbers verbatim, the JSON writer's escapes (the text `serde_json` wrote for
 /// the same document, so screening, counting and egress see the bytes they saw before). Nested no
 /// deeper than `json::MAX_JSON_DEPTH`. Wiped on drop; `Clone` copies into new custody of exact size;
-/// equality is constant-time; `Debug` prints the length only.
-#[derive(Clone, PartialEq, Eq)]
+/// equality is of the canonical text and constant-time; `Debug` prints the length only.
+#[derive(Clone)]
 pub struct SecretJson {
     text: SecureString,
     /// How deeply the document nests (a scalar is 0): it sizes the stack a read of it wipes.
+    #[cfg(test)]
     depth: usize,
 }
+
+/// The canonical text alone: `depth` is of the text as it was read, overridden members included, and
+/// says nothing of the document held.
+impl PartialEq for SecretJson {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for SecretJson {}
 
 /// Why a text was not taken into custody. Its text is fixed words and a position, never input.
 #[derive(Debug, Clone, Copy)]
@@ -110,11 +121,12 @@ impl SecretJson {
 
     /// The writer's bytes, adopted: they are UTF-8 by construction (strings it was handed as `&str`
     /// and ASCII punctuation).
-    fn adopt(out: SecureVec, depth: usize) -> Self {
+    fn adopt(out: SecureVec, _depth: usize) -> Self {
         let text = String::from_utf8(out.into_vec()).expect("the JSON writer writes UTF-8");
         Self {
             text: SecureString::from(text),
-            depth,
+            #[cfg(test)]
+            depth: _depth,
         }
     }
 
@@ -205,6 +217,7 @@ impl Default for SecretJson {
     fn default() -> Self {
         Self {
             text: SecureString::from("null"),
+            #[cfg(test)]
             depth: 0,
         }
     }

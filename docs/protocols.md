@@ -275,7 +275,7 @@ POST /v1beta/models/{model}:streamGenerateContent
 
 Both the stable `/v1/` and the beta `/v1beta/` path prefixes are accepted, served through the same fallback dispatch as every other body-model/path-model protocol (see the note on ingress identification above). Anything under `/v1/models/` or `/v1beta/models/` other than a bare `GET` (which lists models) resolves to Gemini. The Google `google-generativeai` and `google-genai` SDKs use either surface depending on the version and the method called; Busbar accepts both so you do not need to know which one your SDK version issues.
 
-**Auth carrier (ingress):** `x-goog-api-key: <token>` (the header the Gemini SDK sends). Busbar also accepts `Authorization: Bearer` on this route (any of Busbar's carriers validate the same token). With a non-empty `auth.chain`, the value is verified as a Busbar key: not forwarded to Google.
+**Auth carrier (ingress):** `x-goog-api-key: <token>` (the header the Gemini SDK sends). Busbar also accepts `Authorization: Bearer` on this route. Do not send `x-api-key` here: it selects the Anthropic protocol before the path is read (see [how ingress protocol identification works](#what-point-any-sdk-at-one-url-means)). With a non-empty `auth.chain`, the value is verified as a Busbar key: not forwarded to Google.
 
 **Auth header (egress to Gemini backend):** `x-goog-api-key: <key>`.
 
@@ -293,7 +293,7 @@ Both the stable `/v1/` and the beta `/v1beta/` path prefixes are accepted, serve
 import google.generativeai as genai
 
 genai.configure(
-    api_key="your-busbar-token",
+    api_key="your-busbar-token", transport="rest",   # the SDK defaults to gRPC; these routes are HTTP
     client_options={"api_endpoint": "http://busbar:8080"},
 )
 
@@ -314,7 +314,7 @@ POST /model/{model_id}/converse-stream
 
 **Auth carrier (ingress):** AWS SDKs sign requests with SigV4 (`Authorization: AWS4-HMAC-SHA256 ...`). Busbar supports two tracks for Bedrock ingress depending on the auth chain.
 
-**Track A: Open/passthrough (`auth.chain: []`, with `pools.upstream_credentials: passthrough` or without):** Busbar does not verify the inbound SigV4 signature. Bearer-style carriers (`Authorization: Bearer`, `x-api-key`, `x-goog-api-key`) are the only tokens Busbar's auth middleware reads in these modes. The SigV4 header is forwarded upstream to the Bedrock backend (`pools.upstream_credentials: passthrough`) or ignored entirely (plain `chain: []`). Use this when you want AWS SDK clients to target Busbar as a transparent Bedrock proxy with pooling and failover but without per-key governance controls.
+**Track A: Open/passthrough (`auth.chain: []`, with `pools.upstream_credentials: passthrough` or without):** Busbar does not verify an inbound SigV4 signature and never forwards one: it signs every upstream request itself. A caller that does not sign uses `Authorization: Bearer` only on this route, because `x-api-key` and `x-goog-api-key` select their own protocols before the path is read (see [how ingress protocol identification works](#what-point-any-sdk-at-one-url-means)). With `pools.upstream_credentials: passthrough`, the caller sends its own AWS credential as `Authorization: Bearer ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]` and Busbar signs the upstream request with it; AWS SDK clients that sign their requests should use Track B instead. Without passthrough, an inbound signature is ignored and Busbar signs with the lane's own credential, giving pooling and failover but no per-key governance. **Warning:** with `auth.chain: []` and no passthrough, every caller that can reach the listener uses the operator's AWS credential. Bind the listener to a trusted network, or use Track B.
 
 **Track B: With keys (`auth.chain: [keys]`):** inbound `AWS4-HMAC-SHA256` verification is not done by the engine core or by this plane: it is the `kind: auth` plugin `busbar-auth-sigv4`, listed in `auth.chain` alongside `keys`. An operator mints a virtual key with `"issue_aws_credential": true` via `POST /api/v1/admin/keys` (still honoured in 1.6.0); the response returns an `aws_access_key_id` + `aws_secret_access_key` alongside the signed token (both shown once, never again). The Bedrock SDK authenticates with that credential pair, the plugin verifies the signature and body integrity (`x-amz-content-sha256`), and the request is then admitted with the same identity a bearer request would carry, so the key's group limits and pool ACL all apply. No passthrough is required.
 
@@ -908,6 +908,6 @@ A heterogeneous pool (members spanning more than one egress protocol) emits a wa
 | `responses` | `POST /v1/responses` | `http://busbar:8080/v1` | `Authorization: Bearer` |
 | `cohere` | `POST /v2/chat` | `http://busbar:8080` | `Authorization: Bearer` |
 | `gemini` | `POST /v1[beta]/models/{model}:generateContent`, `POST /v1[beta]/models/{model}:streamGenerateContent` | `http://busbar:8080` (via `api_endpoint`) | `x-goog-api-key` |
-| `bedrock` | `POST /model/{model_id}/converse[-stream]` | `http://busbar:8080` (via `endpoint_url`) | SigV4, with keys: minted `aws_access_key_id`/`aws_secret_access_key` (verified by Busbar); open mode: `auth.chain: []` (+ `pools.upstream_credentials: passthrough` to forward creds) |
+| `bedrock` | `POST /model/{model_id}/converse[-stream]` | `http://busbar:8080` (via `endpoint_url`) | SigV4, with keys: minted `aws_access_key_id`/`aws_secret_access_key` (verified by Busbar); open mode (`auth.chain: []`): an inbound signature is neither verified nor forwarded; with `pools.upstream_credentials: passthrough`, send `Authorization: Bearer ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]` and Busbar signs with it |
 | `ag-ui` | `POST /v1/ag-ui/{pool}` | AG-UI run endpoint | Bearer caller key |
 | `ui-message-stream` | `POST /v1/ui-message-stream/{pool}` | useChat transport `api` | Bearer caller key |

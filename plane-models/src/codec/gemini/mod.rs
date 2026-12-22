@@ -49,6 +49,7 @@ pub(super) mod routes;
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;
+mod names;
 mod reader;
 mod schema;
 mod slots;
@@ -58,6 +59,7 @@ mod writer;
 use citations::*;
 pub use framer::GeminiJsonArrayFramer;
 pub(crate) use reader::observe_native_stream_usage;
+pub(super) use reader::response_usage_only;
 use schema::*;
 pub(crate) use slots::prepare_validated_tool_choice;
 use slots::*;
@@ -246,16 +248,25 @@ fn vendor_response_metadata(body: crate::codec::wire::Raw<'_>, found: &mut Vec<&
 
 const FIELD_RESPONSE_JSON_SCHEMA: &str = "responseJsonSchema";
 
-/// The part kinds the request reader models; a `thought` part is a text part.
+/// The part kinds the request reader models, in both spellings (the drop walk reads the caller's
+/// own bytes, see [`names`]); a `thought` part is a text part.
 const REQUEST_PART_KINDS: &[&str] = &[
     keys::TEXT,
     FIELD_FUNCTION_CALL,
+    "function_call",
     FIELD_FUNCTION_RESPONSE,
+    "function_response",
     FIELD_INLINE_DATA,
+    FIELD_INLINE_DATA_SNAKE,
     FIELD_FILE_DATA,
+    FIELD_FILE_DATA_SNAKE,
 ];
 
-/// The members a part carries beside its kind.
+/// The members a request part carries beside its kind, in both spellings.
+const REQUEST_PART_COMPANIONS: &[&str] =
+    &[FIELD_THOUGHT, FIELD_THOUGHT_SIGNATURE, "thought_signature"];
+
+/// The members an answer part carries beside its kind.
 const PART_COMPANIONS: &[&str] = &[FIELD_THOUGHT, FIELD_THOUGHT_SIGNATURE];
 
 /// The Gemini request content grammar (`codec::drops`): a union keyed by its kind member. A part of
@@ -265,13 +276,19 @@ const REQUEST_BLOCKS: &[crate::codec::drops::Blocks] = &[
         at: &["contents[]", "parts[]"],
         tag: None,
         modelled: REQUEST_PART_KINDS,
-        companions: PART_COMPANIONS,
+        companions: REQUEST_PART_COMPANIONS,
     },
     crate::codec::drops::Blocks {
         at: &[FIELD_SYSTEM_INSTRUCTION, "parts[]"],
         tag: None,
         modelled: &[keys::TEXT],
-        companions: PART_COMPANIONS,
+        companions: REQUEST_PART_COMPANIONS,
+    },
+    crate::codec::drops::Blocks {
+        at: &["system_instruction", "parts[]"],
+        tag: None,
+        modelled: &[keys::TEXT],
+        companions: REQUEST_PART_COMPANIONS,
     },
 ];
 
@@ -506,7 +523,9 @@ const FIELD_CITATION_SOURCES: &str = "citationSources";
 const FIELD_CONTENTS: &str = "contents";
 const FIELD_DETAILS: &str = "details";
 const FIELD_END_INDEX: &str = "endIndex";
+const FIELD_FILE_DATA_SNAKE: &str = "file_data";
 const FIELD_FILE_DATA: &str = "fileData";
+const FIELD_FILE_URI_SNAKE: &str = "file_uri";
 const FIELD_FILE_URI: &str = "fileUri";
 const FIELD_FUNCTION_CALLING_CONFIG: &str = "functionCallingConfig";
 const FIELD_FUNCTION_DECLARATIONS: &str = "functionDeclarations";
@@ -672,16 +691,6 @@ fn synth_tool_call_id(call_index: usize, function_name: &str, turn_salt: &str) -
     crate::codec::tool_call_id::gemini(call_index, function_name, turn_salt)
 }
 
-/// The native call id on a `functionCall` / `functionResponse` object (IR audit GEM-08). Both `id`s
-/// are optional; when populated, the response is paired with its call by it.
-fn gemini_call_id<'a, J: crate::codec::wire::Json<'a>>(
-    obj: J,
-) -> Option<std::borrow::Cow<'a, str>> {
-    obj.member(keys::ID)
-        .and_then(J::text)
-        .filter(|s| !s.is_empty())
-}
-
 /// Pairs each `functionResponse` in a request history with the `functionCall` it answers (IR audit
 /// GEM-01). Anthropic and OpenAI reject a history whose result names no earlier call. Gemini keys
 /// the pair by the call's native `id` when both carry one, else by position: a user turn's
@@ -701,6 +710,9 @@ struct GeminiCallLedger<'a> {
     calls: Vec<(LedgerText<'a>, LedgerText<'a>, usize)>,
     by_id: std::collections::BTreeMap<LedgerText<'a>, std::collections::BTreeSet<usize>>,
     by_name: std::collections::BTreeMap<LedgerText<'a>, GeminiNamedCalls>,
+    /// An orphan result was already warned about: one request writes one such line, however many
+    /// orphans it holds.
+    warned_orphan: bool,
 }
 
 /// A call's id or name as the ledger keys it.
@@ -771,24 +783,42 @@ impl<'a> GeminiCallLedger<'a> {
             tool_use_id.push_str(&self.calls[index].0);
             return;
         }
-        crate::codec::plane_warn!(
-            tool_name = %name,
-            "gemini functionResponse answers no unanswered functionCall of that name in the \
-             history; it is carried with the function name as its tool_use_id and a foreign \
-             backend sees an orphan tool result"
-        );
+        if !self.warned_orphan {
+            self.warned_orphan = true;
+            crate::codec::plane_warn!(
+                tool_name = %name,
+                "gemini functionResponse answers no unanswered functionCall of that name in the \
+                 history; it is carried with the function name as its tool_use_id and a foreign \
+                 backend sees an orphan tool result (further ones in this request are not logged)"
+            );
+        }
         tool_use_id.push_str(name);
     }
 }
 
 /// Read one Gemini attachment part (`inlineData{mimeType,data}` or `fileData{fileUri,mimeType}`)
-/// into its IR block.
+/// into its IR block, in either spelling of its names.
 fn read_gemini_media_part<'a, J: crate::codec::wire::Json<'a>>(
     part: J,
 ) -> Option<crate::codec::ir::IrBlock> {
+    let aliased = |camel: &str, snake: &str| part.member(camel).or_else(|| part.member(snake));
+    read_gemini_media(
+        aliased(FIELD_INLINE_DATA, FIELD_INLINE_DATA_SNAKE),
+        aliased(FIELD_FILE_DATA, FIELD_FILE_DATA_SNAKE),
+    )
+}
+
+/// [`read_gemini_media_part`] over the part's `inlineData` and `fileData`, already picked.
+fn read_gemini_media<'a, J: crate::codec::wire::Json<'a>>(
+    inline_data: Option<J>,
+    file_data: Option<J>,
+) -> Option<crate::codec::ir::IrBlock> {
     let owned_text = |value: Option<J>| value.and_then(J::string).unwrap_or_default();
-    if let Some(inline_data) = part.member(FIELD_INLINE_DATA) {
-        let mime_type = owned_text(inline_data.member(FIELD_MIME_TYPE));
+    let aliased = |object: J, camel: &str, snake: &str| {
+        owned_text(object.member(camel).or_else(|| object.member(snake)))
+    };
+    if let Some(inline_data) = inline_data {
+        let mime_type = aliased(inline_data, FIELD_MIME_TYPE, FIELD_MIME_TYPE_SNAKE);
         let data = owned_text(inline_data.member(keys::DATA));
         return Some(if starts_with_ascii_ci(&mime_type, keys::IMAGE_) {
             crate::codec::ir::IrBlock::Image {
@@ -813,9 +843,9 @@ fn read_gemini_media_part<'a, J: crate::codec::wire::Json<'a>>(
             }
         });
     }
-    if let Some(file_data) = part.member(FIELD_FILE_DATA) {
-        let uri = owned_text(file_data.member(FIELD_FILE_URI));
-        let mime = owned_text(file_data.member(FIELD_MIME_TYPE));
+    if let Some(file_data) = file_data {
+        let uri = aliased(file_data, FIELD_FILE_URI, FIELD_FILE_URI_SNAKE);
+        let mime = aliased(file_data, FIELD_MIME_TYPE, FIELD_MIME_TYPE_SNAKE);
         let kind = (!mime.is_empty() && !starts_with_ascii_ci(&mime, keys::IMAGE_))
             .then(|| crate::codec::ir::IrMediaKind::from_media_type(&mime));
         let source = if mime.is_empty() {
@@ -1558,6 +1588,8 @@ struct GeminiStreamBlock {
     start: usize,
     end: usize,
     contiguous: bool,
+    /// The bytes searched so far for the quotes of this block's citations, over all its deltas.
+    searched: usize,
 }
 
 /// Test-only value-namespace constructor for [`GeminiWriter`]: a `const` and a struct may

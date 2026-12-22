@@ -149,7 +149,13 @@ impl Stream {
                 signature,
             }) => {
                 self.retained -= args.len();
-                let mut chunk = match serde_json::from_str::<Value>(&args) {
+                // A call without arguments may stream none at all: that is the empty object.
+                let text = if args.trim().is_empty() {
+                    "{}"
+                } else {
+                    args.as_str()
+                };
+                let mut chunk = match serde_json::from_str::<Value>(text) {
                     Ok(input) => {
                         json!({"type":"tool-input-available","toolCallId":id,"toolName":name,"input":input})
                     }

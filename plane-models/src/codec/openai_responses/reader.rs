@@ -155,6 +155,34 @@ fn close_open_blocks(
     }
 }
 
+/// Add a block the assistant produced (a tool call or a thought) to the replayed conversation. The
+/// Responses input lists each as an item of its own, though one turn produced them: it joins the
+/// assistant turn it follows, unless a system item stood between the two.
+fn push_assistant_block(
+    messages: &mut Vec<crate::codec::ir::IrMessage>,
+    origins: &mut Vec<Vec<crate::codec::ir::IrBlockOrigin>>,
+    system_folds: &[crate::codec::ir::IrSystemFold],
+    block: crate::codec::ir::IrBlock,
+    origin: crate::codec::ir::IrBlockOrigin,
+) {
+    let after_system = system_folds
+        .last()
+        .is_some_and(|fold| fold.before == messages.len());
+    let turn = messages
+        .last_mut()
+        .filter(|turn| !after_system && turn.role == crate::codec::ir::IrRole::Assistant);
+    if let (Some(turn), Some(turn_origins)) = (turn, origins.last_mut()) {
+        turn.content.push(block);
+        turn_origins.push(origin);
+        return;
+    }
+    messages.push(crate::codec::ir::IrMessage {
+        role: crate::codec::ir::IrRole::Assistant,
+        content: vec![block],
+    });
+    origins.push(vec![origin]);
+}
+
 /// What a translate attempt cannot carry from this dialect (`codec::drops`).
 static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
     request_map: super::map::REQUEST,
@@ -311,6 +339,25 @@ impl ProtocolReader for ResponsesReader {
         }
     }
 
+    /// A terminal frame refused for its content (an invalid part index) still reports the
+    /// generation the far end bills.
+    fn recover_frame_usage(
+        &self,
+        frame: crate::codec::proto_codec::StreamFrame<'_>,
+    ) -> Option<crate::codec::proto_codec::ReportedStreamUsage> {
+        if !matches!(
+            frame.event(),
+            EVT_RESPONSE_COMPLETED | EVT_RESPONSE_FAILED | EVT_RESPONSE_INCOMPLETE
+        ) {
+            return None;
+        }
+        let response = frame.tree().get(keys::RESPONSE)?;
+        let usage = response.get(keys::USAGE).filter(|u| u.is_object())?;
+        read_responses_usage(Some(usage), Some(response))
+            .ok()
+            .map(crate::codec::proto_codec::ReportedStreamUsage::Trailing)
+    }
+
     fn read_response_doc(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -461,6 +508,8 @@ impl ResponsesReader {
                         &origin::INPUT_STRING,
                     )]);
             } else if input_val.is_array() {
+                // One warning per request, however many late system items it holds.
+                let mut warned_late_system = false;
                 for item in input_val.elems() {
                     let [ty_val, text_val_item, ann_val, call_id_val, name_val, args_val, output_val, content_val, role_val, id_val, enc_val] =
                         if item.is_object() {
@@ -547,21 +596,19 @@ impl ResponsesReader {
                                 args_val,
                                 &mut scratch,
                             );
-                            messages.push(crate::codec::ir::IrMessage {
-                                role: crate::codec::ir::IrRole::Assistant,
-                                content: vec![crate::codec::ir::IrBlock::ToolUse {
+                            push_assistant_block(
+                                &mut messages,
+                                &mut block_origins.messages,
+                                &system_folds,
+                                crate::codec::ir::IrBlock::ToolUse {
                                     id: call_id,
                                     name,
                                     input,
                                     cache_control: None,
                                     thought_signature: None,
-                                }],
-                            });
-                            block_origins
-                                .messages
-                                .push(vec![crate::codec::ir::IrBlockOrigin::at(
-                                    &origin::FUNCTION_CALL_INPUT,
-                                )]);
+                                },
+                                crate::codec::ir::IrBlockOrigin::at(&origin::FUNCTION_CALL_INPUT),
+                            );
                         }
                         Some(FUNCTION_CALL_OUTPUT) => {
                             let call_id = call_id_val
@@ -609,7 +656,8 @@ impl ResponsesReader {
                             let role_cow = role_val.and_then(Json::text);
                             let role_str = role_cow.as_deref().unwrap_or("");
                             if role_str == keys::SYSTEM || role_str == keys::DEVELOPER {
-                                if !messages.is_empty() {
+                                if !messages.is_empty() && !warned_late_system {
+                                    warned_late_system = true;
                                     crate::codec::plane_warn!(
                                         role = role_str,
                                         "a Responses `{role_str}` item appeared AFTER an earlier \
@@ -682,26 +730,26 @@ impl ResponsesReader {
                                         signature,
                                         Some(crate::codec::ir::IrSignatureOrigin::OpenAi),
                                     );
-                                messages.push(crate::codec::ir::IrMessage {
-                                    role: crate::codec::ir::IrRole::Assistant,
-                                    content: vec![crate::codec::ir::IrBlock::Thinking {
+                                push_assistant_block(
+                                    &mut messages,
+                                    &mut block_origins.messages,
+                                    &system_folds,
+                                    crate::codec::ir::IrBlock::Thinking {
                                         text: text.into_owned(),
                                         signature,
                                         redacted: false,
                                         cache_control: None,
                                         kind: super::slots::reasoning_kind(item),
                                         signature_origin,
-                                    }],
-                                });
-                                block_origins.messages.push(vec![
+                                    },
                                     crate::codec::ir::IrBlockOrigin::at(&origin::REASONING_INPUT),
-                                ]);
+                                );
                             }
                         }
                         Some(_) | None => {}
                     }
 
-                    if ty_val.is_none() && role_val.is_some() {
+                    if ty_val.is_none_or(Raw::is_null) && role_val.is_some() {
                         let role_cow = role_val.and_then(Json::text);
                         let role_str = role_cow.as_deref().unwrap_or("");
                         if let Some(cv) = content_val {
@@ -710,7 +758,8 @@ impl ResponsesReader {
                             }
                         }
                         if role_str == keys::SYSTEM || role_str == keys::DEVELOPER {
-                            if !messages.is_empty() {
+                            if !messages.is_empty() && !warned_late_system {
+                                warned_late_system = true;
                                 crate::codec::plane_warn!(
                                     role = role_str,
                                     "a Responses `{role_str}` item appeared AFTER an earlier \
@@ -1303,10 +1352,15 @@ impl ResponsesReader {
 
             EVT_RESPONSE_COMPLETED | EVT_RESPONSE_FAILED | EVT_RESPONSE_INCOMPLETE => {
                 if let Some(response_obj) = data.get(keys::RESPONSE) {
+                    // A response that states no status has the one its event names.
                     let status = response_obj
                         .get(keys::STATUS)
                         .and_then(|s| s.as_str())
-                        .unwrap_or("");
+                        .unwrap_or(match event_type {
+                            EVT_RESPONSE_FAILED => STATUS_FAILED,
+                            EVT_RESPONSE_INCOMPLETE => STATUS_INCOMPLETE,
+                            _ => "",
+                        });
 
                     if status == STATUS_FAILED {
                         let signal = response_obj
@@ -1538,13 +1592,7 @@ impl ResponsesReader {
         doc: Raw<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
         let masked = super::tool_usage::ambiguous_members(body);
-        let top = |key: &str| match super::tool_usage::RESPONSE_KEYS
-            .iter()
-            .position(|masks| *masks == key)
-        {
-            Some(slot) if masked[slot] => Some(Raw::new(b"false")),
-            _ => doc.member(key),
-        };
+        let top = |key: &str| masked_member(doc, masked, key);
         let mut ir = Self::answer_parts(doc, top)?;
         ir.usage = Self::usage_in_place(top)?;
         Ok(ir)
@@ -1890,4 +1938,36 @@ impl ResponsesReader {
             ..Default::default()
         })
     }
+}
+
+/// A top-level member of an answer as its masked tree holds it: `false` where `masked` (what
+/// [`super::tool_usage::ambiguous_members`] found) says the answer names it ambiguously.
+fn masked_member<'a>(doc: Raw<'a>, masked: [bool; 3], key: &str) -> Option<Raw<'a>> {
+    match super::tool_usage::RESPONSE_KEYS
+        .iter()
+        .position(|masks| *masks == key)
+    {
+        Some(slot) if masked[slot] => Some(Raw::new(b"false")),
+        _ => doc.member(key),
+    }
+}
+
+/// The usage of a whole answer (`doc`, its bytes `body`) read without decoding its output. `None`
+/// for every answer [`ResponsesReader::answer_in_place`] refuses, a failed one included: the caller
+/// then takes that read, which alone decides a refusal and what a failure reports.
+pub(crate) fn response_usage_only(
+    body: &[u8],
+    doc: Raw<'_>,
+) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+    let failed = doc
+        .member(keys::STATUS)
+        .and_then(Raw::str)
+        .is_some_and(|status| status.is(STATUS_FAILED));
+    if failed {
+        return None;
+    }
+    let masked = super::tool_usage::ambiguous_members(body);
+    let top = |key: &str| masked_member(doc, masked, key);
+    top(keys::OUTPUT).filter(|output| output.is_array())?;
+    Some(ResponsesReader::usage_in_place(top).ok()?.to_token_usage())
 }

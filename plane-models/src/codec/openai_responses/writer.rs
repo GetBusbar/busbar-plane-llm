@@ -21,13 +21,10 @@ impl ProtocolWriter for ResponsesWriter {
         crate::codec::proto_codec::probe_body_of(self, host, &probe, model)
     }
 
-    /// Latch the original ingress request body so the stream write can answer the spec's
-    /// request-echo members with the client's values (see `ResponsesWriter::store_request_echo`).
-    // Stage B: native (the document's shared tree).
+    /// Latch the request-echo members of the original ingress request body so the stream write can
+    /// answer them with the client's values (see `ResponsesWriter::store_request_echo`).
     fn set_request_echo_doc(&self, ingress_request_body: crate::codec::proto_codec::Doc<'_>) {
-        if let Some(body) = ingress_request_body.tree() {
-            self.store_request_echo(body);
-        }
+        self.store_request_echo(ingress_request_body.raw());
     }
 
     /// Seed the stream's `model` latch with the name the caller sent, so a lifecycle frame written
@@ -1038,7 +1035,7 @@ impl ResponsesWriter {
                                 incomplete_reason: None,
                                 served_tier: None,
                                 usage: Some(usage),
-                                echo: echo.as_ref(),
+                                echo: echo.as_deref(),
                                 unstated_sampling: None,
                                 full_resource: true,
                             },
@@ -1641,7 +1638,7 @@ impl ResponsesWriter {
                                 incomplete_reason,
                                 served_tier,
                                 usage: Some(usage),
-                                echo: echo.as_ref(),
+                                echo: echo.as_deref(),
                                 unstated_sampling: None,
                                 full_resource: true,
                             },
@@ -1686,7 +1683,7 @@ impl ResponsesWriter {
                                 incomplete_reason: None,
                                 served_tier: None,
                                 usage: None,
-                                echo: echo.as_ref(),
+                                echo: echo.as_deref(),
                                 unstated_sampling: None,
                                 full_resource,
                             },

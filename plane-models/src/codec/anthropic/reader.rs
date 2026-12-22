@@ -588,6 +588,53 @@ impl AnthropicReader {
     }
 }
 
+/// The usage of a whole answer (its member names checked unique) read without decoding its content.
+/// `None` for every answer [`AnthropicReader::read_answer`] refuses, or may refuse: the caller then
+/// takes that read, which alone decides a refusal.
+pub(crate) fn response_usage_only(doc: Raw<'_>) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+    let [role, content, usage] = doc.pick([keys::ROLE, keys::CONTENT, keys::USAGE]);
+    if !role
+        .and_then(Raw::str)
+        .is_some_and(|role| role.is(keys::ASSISTANT))
+    {
+        return None;
+    }
+    let content = content.filter(|content| content.is_array())?;
+    let refusable = |block: Raw<'_>| {
+        super::RESPONSE_BLOCKS.iter().all(|g| g.models(block)) && !reads_as_answer_block(block)
+    };
+    if content.elems().any(refusable) {
+        return None;
+    }
+    let usage = usage.map(crate::codec::proto_codec::AnswerValue::tree);
+    Some(
+        read_anthropic_usage(usage.as_deref())
+            .ok()?
+            .to_token_usage(),
+    )
+}
+
+/// Whether [`read_block_with_origin_in`] is sure to read `block`: a kind an answer holds, with the
+/// members that read requires. A kind only a request holds says no, whether or not it reads.
+fn reads_as_answer_block(block: Raw<'_>) -> bool {
+    let [kind, text, id, cache_control] =
+        block.pick([keys::TYPE, keys::TEXT, keys::ID, super::CACHE_CONTROL]);
+    let Some(kind) = kind.and_then(Raw::str) else {
+        return false;
+    };
+    if kind.is(WEB_SEARCH_TOOL_RESULT) {
+        return true;
+    }
+    let carried = if kind.is(keys::TEXT) {
+        text.is_none_or(Raw::is_string)
+    } else if kind.is(STOP_TOOL_USE) {
+        id.and_then(Raw::str).is_some_and(|id| !id.is_empty())
+    } else {
+        kind.is(keys::THINKING) || kind.is(BLOCK_TYPE_REDACTED_THINKING)
+    };
+    carried && read_cache_control(cache_control).is_ok()
+}
+
 /// Whether the ASCII-lowercase `needle` occurs in `hay` lowercased, read through per-char
 /// lowering instead of a lowered copy of the whole body. Same answer as
 /// `hay.to_lowercase().contains(needle)`: the only multi-char lowering (U+0130) starts with its

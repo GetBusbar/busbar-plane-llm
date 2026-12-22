@@ -38,6 +38,7 @@ pub(super) mod routes;
 #[path = "map.gen.rs"]
 mod map;
 mod reader;
+pub(super) use reader::response_usage_only;
 pub(crate) mod redacted_stream;
 mod writer;
 
@@ -1366,12 +1367,13 @@ fn read_bedrock_cache_point<'a, J: wire::Json<'a>>(point: J) -> crate::codec::ir
     }
 }
 
-/// Read `outputConfig.textFormat` (`{type: "json_schema", structure: {jsonSchema: {schema, name,
-/// description}}}`) into [`crate::codec::ir::IrResponseFormat`] (BED-08).
+/// Read `textFormat` of the request's `outputConfig` (`{type: "json_schema", structure:
+/// {jsonSchema: {schema, name, description}}}`) into [`crate::codec::ir::IrResponseFormat`]
+/// (BED-08).
 fn read_bedrock_response_format<'a, J: wire::Json<'a>>(
-    body: J,
+    output_config: Option<J>,
 ) -> Option<crate::codec::ir::IrResponseFormat> {
-    let tf = body.member(OUTPUT_CONFIG_CAMEL)?.member(TEXT_FORMAT)?;
+    let tf = output_config?.member(TEXT_FORMAT)?;
     if !tf
         .member(keys::TYPE)
         .is_some_and(|t| t.text_is(keys::JSON_SCHEMA))
@@ -1678,27 +1680,25 @@ fn bedrock_signature_origin(model: Option<&str>) -> Option<crate::codec::ir::IrS
 /// Converse `requestMetadata` (string to string) to the typed [`crate::codec::ir::IrRequest::metadata`]
 /// (IR-03).
 fn read_bedrock_request_metadata<'a, J: wire::Json<'a>>(
-    body: J,
+    metadata: Option<J>,
     slot: &mut Option<Vec<(String, String)>>,
 ) {
-    let Some(metadata) = body.member(FIELD_REQUEST_METADATA) else {
+    let Some(metadata) = metadata.filter(|m| m.kind() == crate::codec::wire::Kind::Object) else {
         return;
     };
-    if metadata.kind() != crate::codec::wire::Kind::Object {
-        return;
-    }
-    // Fill the final pairs in tree order, replacing the last duplicate even when it is not text.
-    let mut staged: Vec<(String, Option<String>)> = Vec::new();
+    // Fill the final pairs in name order, replacing the last duplicate even when it is not text. The
+    // map keeps the work per entry bounded whatever order the caller wrote the names in.
+    let mut staged: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
     metadata.members(|key, value| {
-        let position = staged.binary_search_by(|(name, _)| name.as_str().cmp(key.as_ref()));
-        match (position, value.string()) {
-            (Ok(index), value) => staged[index].1 = value,
-            (Err(index), Some(value)) => {
-                // The key is copied once, straight into its staged pair.
-                staged.insert(index, (String::new(), Some(value)));
-                staged[index].0.push_str(&key);
-            }
-            (Err(_), None) => {}
+        let value = value.string();
+        if let Some(held) = staged.get_mut::<str>(key.as_ref()) {
+            *held = value;
+        } else if let Some(value) = value {
+            // The key is copied once, straight into its staged pair.
+            let mut name = String::with_capacity(key.len());
+            name.push_str(&key);
+            staged.insert(name, Some(value));
         }
     });
     slot.insert(Vec::new()).extend(

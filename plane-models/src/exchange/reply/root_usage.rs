@@ -150,6 +150,8 @@ pub(super) struct RootUsage {
     // A root `usage` member was seen (an OpenAI image answer's token report), even when the
     // projection could not keep it.
     usage_seen: bool,
+    // A root `usage` member was named again: only the last can count (OpenAI), or none.
+    usage_replaced: bool,
     // A root `usageMetadata` member was seen, even oversized or `null`: never a billing basis on an
     // Imagen answer, only noted.
     usage_metadata_seen: bool,
@@ -192,6 +194,7 @@ impl RootUsage {
             array_key: None,
             arrays: [None; 3],
             usage_seen: false,
+            usage_replaced: false,
             usage_metadata_seen: false,
             item_object: false,
             item_string: false,
@@ -524,6 +527,7 @@ impl RootUsage {
                             }
                             let repeated_usage =
                                 name.as_deref() == Some("usage") && self.usage_seen;
+                            self.usage_replaced |= repeated_usage;
                             match name.as_deref() {
                                 Some("usage") => self.usage_seen = true,
                                 Some("usageMetadata") => self.usage_metadata_seen = true,
@@ -544,9 +548,9 @@ impl RootUsage {
                                 .filter(|name| self.projection.keeps(name))
                                 .map(std::borrow::Cow::into_owned);
                             if let Some(name) = &self.name {
-                                // `Projection::OpenAi` tracks repeated `usage` via `usage_seen`
-                                // and removes overwritten `error`/`status` entries directly, so it
-                                // never needs heap-allocated `BTreeSet<String>` tracking.
+                                // `Projection::OpenAi` reads a repeated member as its last value,
+                                // as the whole-answer reader does: the earlier value is dropped
+                                // here, so it needs no heap-allocated `BTreeSet<String>` tracking.
                                 if self.projection != Projection::OpenAi
                                     && !self.seen.insert(name.clone())
                                 {
@@ -554,7 +558,7 @@ impl RootUsage {
                                 }
                                 self.values.remove(name);
                             }
-                            if repeated_usage {
+                            if repeated_usage && self.projection != Projection::OpenAi {
                                 self.name = None;
                             }
                         }
@@ -724,7 +728,12 @@ impl RootUsage {
                         || !unique);
                 match crate::codec::json::legacy::parse::<Value>(&self.capture) {
                     Ok(value) => {
-                        if let Some(name) = self.name.take() {
+                        // A `null` that replaces an earlier `usage` withdraws it: no report is
+                        // left, which is not a report of zero.
+                        let withdrawn = self.usage_replaced
+                            && value.is_null()
+                            && self.name.as_deref() == Some("usage");
+                        if let Some(name) = self.name.take().filter(|_| !withdrawn) {
                             self.values
                                 .insert(name, if ambiguous { Value::Bool(false) } else { value });
                         }

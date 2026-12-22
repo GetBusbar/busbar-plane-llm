@@ -217,13 +217,17 @@ pub(super) fn read_hosted_tool(
                 return None;
             }
             members_within(filters, &[keys::ALLOWED_DOMAINS], sc)?;
-            for domain in filters
+            // A list this cannot read whole is not modeled: read in part, it would open a search the
+            // caller restricted.
+            if let Some(domains) = filters
                 .member(keys::ALLOWED_DOMAINS)
-                .into_iter()
-                .flat_map(Raw::elems)
+                .filter(|domains| !domains.is_null())
             {
-                if let Some(domain) = domain.str() {
-                    search.allowed_domains.push(domain.decode());
+                if !domains.is_array() {
+                    return None;
+                }
+                for domain in domains.elems() {
+                    search.allowed_domains.push(domain.str()?.decode());
                 }
             }
         }

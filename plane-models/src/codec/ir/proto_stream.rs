@@ -19,6 +19,19 @@ use std::borrow::Cow;
 /// The terminal error a mid-stream upstream failure records when its reader carried no signal.
 const UPSTREAM_STREAM_ERROR: &str = "upstream stream error";
 
+/// The byte order mark an SSE stream may open with (WHATWG HTML 9.2.5: one is ignored).
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// Whether an object of the JSON document `data` names a member twice, at any depth: one scan for a
+/// document the plane reads. Text the scan refuses (not JSON, or past its bounds) is judged by the
+/// slower check, which tells a repeated name from a syntax error.
+fn repeats_a_member(data: &[u8]) -> bool {
+    match crate::codec::wire::scan::unique_keys(data) {
+        Some(unique) => !unique,
+        None => crate::codec::json::validate_unique_json(data).is_err_and(|e| e.is_data()),
+    }
+}
+
 /// One frame's bytes onto `out`: a binary event-stream frame for an event-stream ingress, else SSE.
 fn frame_bytes(out: &mut Vec<u8>, eventstream: bool, event_type: &str, data: &[u8]) {
     if eventstream {
@@ -42,6 +55,10 @@ pub struct StreamTranslate {
     /// A same-protocol stream relayed as it arrives: how many leading bytes of `buf` (an unfinished
     /// frame, kept to be read) the caller already has.
     forwarded_ahead: usize,
+    /// The stream was abandoned after the caller was sent part of a frame that will never end.
+    caller_mid_frame: bool,
+    /// The SSE stream's first frame has been read: only that one may open with a byte order mark.
+    past_first_frame: bool,
     /// Set once the reassembly buffer exceeds `MAX_BUF` with no complete frame: the stream is
     /// abandoned so an upstream that never emits a terminator cannot exhaust memory.
     pub aborted: bool,
@@ -118,6 +135,8 @@ pub struct StreamTranslate {
     pending_stop: bool,
     /// IR block indices whose BlockStart was translated and BlockStop has not.
     open_blocks: std::collections::BTreeMap<usize, bool>,
+    /// The open tool blocks whose call has named no arguments yet.
+    tools_without_input: std::collections::BTreeSet<usize>,
     /// The model a cross-protocol stream reports when the far end names none: the name the caller
     /// sent ([`StreamTranslate::set_reported_model`]). Never set on a same-protocol stream.
     reported_model: Option<String>,
@@ -174,6 +193,8 @@ impl StreamTranslate {
             buf: Vec::new(),
             scanned: 0,
             forwarded_ahead: 0,
+            caller_mid_frame: false,
+            past_first_frame: false,
             aborted: false,
             chat_upstream_done: false,
             responses_upstream_done: false,
@@ -204,6 +225,7 @@ impl StreamTranslate {
             pending_terminal: None,
             pending_stop: false,
             open_blocks: std::collections::BTreeMap::new(),
+            tools_without_input: std::collections::BTreeSet::new(),
             reported_model: None,
             #[cfg(test)]
             decode_calls: std::cell::Cell::new(0),
@@ -995,12 +1017,35 @@ impl StreamTranslate {
 
         match ev {
             crate::codec::ir::IrStreamEvent::BlockStart { index, block, .. } => {
-                self.open_blocks.insert(
-                    *index,
-                    matches!(block, crate::codec::ir::IrBlockMeta::ToolUse { .. }),
-                );
+                let tool = matches!(block, crate::codec::ir::IrBlockMeta::ToolUse { .. });
+                self.open_blocks.insert(*index, tool);
+                if tool {
+                    self.tools_without_input.insert(*index);
+                }
+            }
+            crate::codec::ir::IrStreamEvent::BlockDelta {
+                index,
+                delta: crate::codec::ir::IrDelta::InputJsonDelta(text),
+            } if text.bytes().any(|byte| !byte.is_ascii_whitespace()) => {
+                self.tools_without_input.remove(index);
             }
             crate::codec::ir::IrStreamEvent::BlockStop { index } => {
+                // A call that named no arguments takes none: its input is the empty object, never
+                // text a client cannot parse. An event-stream client reads a call with no input
+                // delta as that object itself.
+                if self.tools_without_input.remove(index) && !self.ingress_eventstream {
+                    self.emit_ir_event(
+                        host,
+                        &crate::codec::ir::IrStreamEvent::BlockDelta {
+                            index: *index,
+                            delta: crate::codec::ir::IrDelta::InputJsonDelta(String::from("{}")),
+                        },
+                        out,
+                    );
+                    if self.encoding_failed {
+                        return;
+                    }
+                }
                 self.open_blocks.remove(index);
             }
             _ => {}
@@ -1152,6 +1197,7 @@ impl StreamTranslate {
         host: &dyn crate::codec::cells::CodecHost,
         out: &mut Vec<u8>,
     ) {
+        self.tools_without_input.clear();
         for (index, tool) in std::mem::take(&mut self.open_blocks) {
             if !tool {
                 self.emit_ir_event(
@@ -1161,6 +1207,40 @@ impl StreamTranslate {
                 );
             }
         }
+    }
+
+    /// Write the blocks held back for a Bedrock caller of a Gemini stream, and return the stop
+    /// reason held with them. A stream cut short (`cut`) keeps its calls back: only its text and
+    /// reasoning reach the caller, never a call that could be run.
+    fn flush_staged_blocks(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        cut: bool,
+        out: &mut Vec<u8>,
+    ) -> Option<crate::codec::ir::IrStopReason> {
+        let (first_index, blocks, stop_reason) = self.bedrock_gemini.take()?.finish();
+        for (slot, block) in blocks.into_iter().enumerate() {
+            let index = first_index + slot;
+            if let Some((block, refusal)) = block.start {
+                if cut && matches!(block, crate::codec::ir::IrBlockMeta::ToolUse { .. }) {
+                    continue;
+                }
+                self.emit_ir_event(
+                    host,
+                    &IrStreamEvent::BlockStart {
+                        index,
+                        block,
+                        refusal,
+                    },
+                    out,
+                );
+            }
+            for delta in block.deltas {
+                self.emit_ir_event(host, &IrStreamEvent::BlockDelta { index, delta }, out);
+            }
+            self.emit_ir_event(host, &IrStreamEvent::BlockStop { index }, out);
+        }
+        stop_reason
     }
 
     /// Hard cap on the reassembly buffer, so an upstream that never emits a frame terminator cannot
@@ -1207,6 +1287,7 @@ impl StreamTranslate {
             if self.aborted {
                 // A malformed frame: only the valid frames this piece completed reach the caller, less
                 // the part of them it already has; never the malformed remainder.
+                self.caller_mid_frame = ahead > valid;
                 let end = valid.saturating_sub(retained);
                 let start = ahead.saturating_sub(retained).min(end);
                 return Cow::Borrowed(chunk.get(start..end).unwrap_or_default());
@@ -1249,11 +1330,19 @@ impl StreamTranslate {
         self.buf = buf;
         if self.buf.len() > Self::MAX_BUF {
             self.abort();
+            // The piece is relayed all the same: the caller holds the start of the oversized frame.
+            self.caller_mid_frame = relays_pieces;
         }
         if relays_pieces {
             self.forwarded_ahead = self.buf.len();
         }
         out
+    }
+
+    /// Whether the caller was last sent part of a frame: what is written to it next must first end
+    /// that frame, and cannot in a binary framing.
+    pub(crate) fn caller_mid_frame(&self) -> bool {
+        self.caller_mid_frame || self.forwarded_ahead > 0
     }
 
     /// Egress is binary AWS event-stream framing (Bedrock ConverseStream). The event name is in the
@@ -1269,16 +1358,11 @@ impl StreamTranslate {
         self.buf.extend_from_slice(chunk);
         let mut out: Vec<u8> = Vec::new();
 
-        let (frames, status, valid_consumed) = crate::codec::eventstream::drain_frames_signaled(
-            &mut self.buf,
-            if self.same_proto && copy_frames {
-                Some(&mut out)
-            } else {
-                None
-            },
-        );
-        for frame in frames {
-            let crate::codec::eventstream::DecodedFrame {
+        // Taken out while its frames are read where they lie: put back, less those frames, below.
+        let mut buf = std::mem::take(&mut self.buf);
+        let mut frames = crate::codec::eventstream::FrameReader::new(&buf);
+        for frame in frames.by_ref() {
+            let crate::codec::eventstream::FrameView {
                 event_type,
                 payload,
                 error,
@@ -1322,7 +1406,7 @@ impl StreamTranslate {
                     // The header alone names this loss; future payloads need not be JSON.
                     crate::codec::ir::drops::scope_more(seam, &mut self.decode.dropped, || {
                         crate::codec::ir::drops::note(crate::codec::ir::drops::Dropped::new(
-                            event_type,
+                            event_type.into_owned(),
                             &crate::codec::ir::diagnostics::IR_DROP_UNMODELED_KEYS,
                             crate::codec::ir::drops::UNMAPPED_ANSWER_MEMBER,
                         ));
@@ -1330,20 +1414,20 @@ impl StreamTranslate {
                 }
                 continue;
             }
-            if self.same_proto && !self.egress.reader().same_proto_reads(&event_type, &payload) {
+            if self.same_proto && !self.egress.reader().same_proto_reads(&event_type, payload) {
                 continue;
             }
             // The payload's view: refused exactly where its tree parse refused; the tree (the
             // `:event-type` header folded in as `type`) is built only for a consumer that bridges.
             let tree = super::proto_codec::TreeCell::new();
             let Some(frame) =
-                super::proto_codec::StreamFrame::eventstream(&event_type, &payload, &tree)
+                super::proto_codec::StreamFrame::eventstream(&event_type, payload, &tree)
             else {
                 if !self.same_proto {
                     self.abort();
                     break;
                 }
-                if let Ok(data) = std::str::from_utf8(&payload) {
+                if let Ok(data) = std::str::from_utf8(payload) {
                     self.recover_deep_frame_usage(host, &event_type, data);
                 }
                 continue;
@@ -1355,12 +1439,23 @@ impl StreamTranslate {
             }
         }
 
-        if status == crate::codec::eventstream::DrainStatus::MalformedPrelude
-            || self.buf.len() > Self::MAX_BUF
-        {
+        let (status, consumed) = (frames.status(), frames.consumed());
+        if self.same_proto && copy_frames {
+            out.extend_from_slice(&buf[..consumed]);
+        }
+        if status == crate::codec::eventstream::DrainStatus::MalformedPrelude {
             self.abort();
         }
-        (out, valid_consumed)
+        if self.aborted {
+            crate::codec::wire::stage::wipe_vec(&mut buf);
+            return (out, consumed);
+        }
+        buf.drain(..consumed);
+        self.buf = buf;
+        if self.buf.len() > Self::MAX_BUF {
+            self.abort();
+        }
+        (out, consumed)
     }
 
     /// Drain every complete blank-line-delimited SSE frame of `src` (the buffer, or a piece on a
@@ -1406,7 +1501,14 @@ impl StreamTranslate {
             let frame = &src[frame_start..end];
             consumed = end;
             self.scanned = end;
-            let (event_type, data) = match parse_sse_frame_checked(frame) {
+            // The stream may open with one byte order mark, which belongs to no field.
+            let first = !std::mem::replace(&mut self.past_first_frame, true);
+            let fields = if first {
+                frame.strip_prefix(UTF8_BOM).unwrap_or(frame)
+            } else {
+                frame
+            };
+            let (event_type, data) = match parse_sse_frame_checked(fields) {
                 Ok(Some(frame)) => frame,
                 Err(_) if is_chat && !self.same_proto => {
                     self.fail_chat_stream(host, STREAM_ABORT_DETAIL, &mut out);
@@ -1440,8 +1542,7 @@ impl StreamTranslate {
             };
             let event_type = event_type.as_deref().unwrap_or_default();
             if registry::requires_unique_json(self.egress.name_static())
-                && crate::codec::json::validate_unique_json(data.as_bytes())
-                    .is_err_and(|e| e.is_data())
+                && repeats_a_member(data.as_bytes())
             {
                 // Never let a later duplicate value turn ambiguous usage into a measured count. Only a
                 // duplicate key (a data error) is ambiguous: a frame that is not JSON at all is relayed
@@ -1510,7 +1611,8 @@ impl StreamTranslate {
             edited = true;
             out.extend_from_slice(&src[emit_from..frame_start]);
             if edit == SameProtoEdit::StripUsage {
-                rewrite_frame_strip_usage(&mut out, frame, &data);
+                out.extend_from_slice(&frame[..frame.len() - fields.len()]);
+                rewrite_frame_strip_usage(&mut out, fields, &data);
             }
             emit_from = end;
         }
@@ -1665,6 +1767,29 @@ impl StreamTranslate {
             self.scanned = 0;
         }
 
+        // The sentinel ends the answer whether or not its blank line came before the close.
+        if !self.aborted
+            && !self.chat_upstream_done
+            && self.egress.name_static() == super::proto_codec::PROTO_OPENAI
+            && matches!(
+                parse_sse_frame_checked(&self.buf),
+                Ok(Some((_, data))) if data.trim() == SSE_DONE_SENTINEL
+            )
+        {
+            if self.same_proto {
+                // Relayed as it came, less what the caller already has.
+                out.extend_from_slice(self.buf.get(self.forwarded_ahead..).unwrap_or_default());
+            }
+            crate::codec::wire::stage::wipe_vec(&mut self.buf);
+            self.scanned = 0;
+            self.forwarded_ahead = 0;
+            self.chat_upstream_done = true;
+            self.source_ended = true;
+            if !self.same_proto {
+                self.finish_chat_done(host, &mut out);
+            }
+        }
+
         if !self.same_proto && self.egress.name_static() == super::proto_codec::PROTO_OPENAI {
             if self.decode.chat_stream_tools.has_pending() || !self.decode.open_tools.is_empty() {
                 self.fail_chat_stream(
@@ -1701,10 +1826,10 @@ impl StreamTranslate {
             self.abort();
         }
 
+        // A translated stream whose far end never reached its own terminal was cut short, whatever
+        // dialect it spoke: it is never closed as a completed answer.
         if (self.ingress.writer().requires_terminal_event()
-            || (!self.same_proto
-                && self.egress.name_static() == super::proto_codec::PROTO_ANTHROPIC
-                && !self.source_ended))
+            || (!self.same_proto && !self.source_ended))
             && !self.message_stopped
             && !self.pending_stop
         {
@@ -1712,12 +1837,24 @@ impl StreamTranslate {
         }
         if self.aborted {
             const ABORT_DETAIL: &str = STREAM_ABORT_DETAIL;
+            if !self.same_proto {
+                self.flush_staged_blocks(host, true, &mut out);
+                self.close_failed_blocks(host, &mut out);
+            }
             if let Some(exc_type) = self.framing.abort_exception_type() {
+                if self.caller_mid_frame() {
+                    // Nothing written inside a binary frame can be read as a frame.
+                    return out;
+                }
                 out.extend_from_slice(&crate::codec::eventstream::encode_exception_frame(
                     exc_type,
                     ABORT_DETAIL,
                 ));
                 return out;
+            }
+            if self.caller_mid_frame() {
+                // End the frame the caller holds the start of, so the error opens a fresh one.
+                out.extend_from_slice(b"\n\n");
             }
 
             // TODO(cold): an aborted stream closes on its abort detail.
@@ -1755,30 +1892,7 @@ impl StreamTranslate {
             });
         }
 
-        let bedrock_stop = if let Some(staging) = self.bedrock_gemini.take() {
-            let (first_index, blocks, stop_reason) = staging.finish();
-            for (slot, block) in blocks.into_iter().enumerate() {
-                let index = first_index + slot;
-                if let Some((block, refusal)) = block.start {
-                    self.emit_ir_event(
-                        host,
-                        &IrStreamEvent::BlockStart {
-                            index,
-                            block,
-                            refusal,
-                        },
-                        &mut out,
-                    );
-                }
-                for delta in block.deltas {
-                    self.emit_ir_event(host, &IrStreamEvent::BlockDelta { index, delta }, &mut out);
-                }
-                self.emit_ir_event(host, &IrStreamEvent::BlockStop { index }, &mut out);
-            }
-            stop_reason
-        } else {
-            None
-        };
+        let bedrock_stop = self.flush_staged_blocks(host, false, &mut out);
 
         self.close_open_blocks(host, &mut out);
         if let Some(stop_reason) = bedrock_stop {

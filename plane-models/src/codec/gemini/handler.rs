@@ -6,11 +6,12 @@
 use super::{
     COUNT_LABEL, FIELD_ASPECT_RATIO, FIELD_BYTES_BASE64_ENCODED, FIELD_CACHED_CONTENT_TOKEN_COUNT,
     FIELD_CANDIDATES, FIELD_CANDIDATES_TOKEN_COUNT, FIELD_CONTENTS, FIELD_FINISH_REASON,
-    FIELD_GENERATE_CONTENT, FIELD_GENERATION_CONFIG, FIELD_GUIDANCE_SCALE, FIELD_INLINE_DATA,
-    FIELD_INLINE_DATA_SNAKE, FIELD_MIME_TYPE, FIELD_MIME_TYPE_SNAKE, FIELD_NEGATIVE_PROMPT,
-    FIELD_OUTPUT_DIMENSIONALITY, FIELD_PARTS, FIELD_PERSON_GENERATION, FIELD_PREDICTIONS,
-    FIELD_PROMPT_TOKEN_COUNT, FIELD_RESPONSE_MODALITIES, FIELD_SAMPLE_COUNT,
-    FIELD_SAMPLE_IMAGE_SIZE, FIELD_STREAM_GENERATE_CONTENT, FIELD_TOTAL_TOKEN_COUNT,
+    FIELD_FUNCTION_CALL, FIELD_FUNCTION_RESPONSE, FIELD_GENERATE_CONTENT, FIELD_GENERATION_CONFIG,
+    FIELD_GUIDANCE_SCALE, FIELD_INLINE_DATA, FIELD_INLINE_DATA_SNAKE, FIELD_MIME_TYPE,
+    FIELD_MIME_TYPE_SNAKE, FIELD_NEGATIVE_PROMPT, FIELD_OUTPUT_DIMENSIONALITY, FIELD_PARTS,
+    FIELD_PERSON_GENERATION, FIELD_PREDICTIONS, FIELD_PROMPT_TOKEN_COUNT,
+    FIELD_RESPONSE_MODALITIES, FIELD_SAMPLE_COUNT, FIELD_SAMPLE_IMAGE_SIZE,
+    FIELD_STREAM_GENERATE_CONTENT, FIELD_SYSTEM_INSTRUCTION, FIELD_TOTAL_TOKEN_COUNT,
     FIELD_USAGE_METADATA, FIELD_VALUES, GEMINI_AUDIO, GEMINI_FINISH_STOP,
 };
 use super::{FIELD_EMBEDDINGS, FIELD_REQUESTS, FIELD_THOUGHT};
@@ -123,6 +124,7 @@ impl RequestHandler for GeminiRequestHandler {
             if content_parts(request)
                 .filter_map(inline_data)
                 .any(|data| audio_mime(data).is_some())
+                && !is_conversation(request)
             {
                 return Some(OpVerb::TRANSCRIPTION);
             }
@@ -158,6 +160,49 @@ fn content_parts(request: Raw<'_>) -> impl Iterator<Item = Raw<'_>> {
         .flat_map(Raw::elems)
         .filter_map(|content| content.member(FIELD_PARTS))
         .flat_map(Raw::elems)
+}
+
+/// Whether the request asks for more than a transcript of its audio: it carries a system
+/// instruction, tools or a tool config, an earlier model or tool turn, or a call or its result.
+/// A transcription request can hold none of these, so reading one as a transcription would lose them.
+fn is_conversation(request: Raw<'_>) -> bool {
+    let instructed = request
+        .pick([
+            FIELD_SYSTEM_INSTRUCTION,
+            "system_instruction",
+            keys::TOOLS,
+            keys::TOOL_CONFIG,
+            "tool_config",
+        ])
+        .into_iter()
+        .flatten()
+        .any(|member| !member.is_null());
+    let answered = |content: Raw<'_>| {
+        content
+            .member(keys::ROLE)
+            .and_then(Raw::str)
+            .is_some_and(|role| {
+                role.is(keys::MODEL) || role.is(keys::FUNCTION) || role.is(keys::TOOL)
+            })
+    };
+    let calls = |part: Raw<'_>| {
+        part.pick([
+            FIELD_FUNCTION_CALL,
+            "function_call",
+            FIELD_FUNCTION_RESPONSE,
+            "function_response",
+        ])
+        .into_iter()
+        .flatten()
+        .any(|member| !member.is_null())
+    };
+    instructed
+        || request
+            .member(FIELD_CONTENTS)
+            .into_iter()
+            .flat_map(Raw::elems)
+            .any(answered)
+        || content_parts(request).any(calls)
 }
 
 fn inline_data(part: Raw<'_>) -> Option<Raw<'_>> {
@@ -342,6 +387,22 @@ leaf_op! {
     GeminiSpeech: COUNT_LABEL,
     SpeechReqHandle = read_speech_request,
     SpeechRespHandle = read_speech_response;
+    // Metered like a transcription: Gemini prices speech by the tokens its answer's `usageMetadata`
+    // reports, so a same-dialect relay buffers the body and reads them.
+    fn taps_usage(&self) -> bool {
+        true
+    }
+    fn recover_response_billing(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        body: &[u8],
+    ) -> Option<busbar_plugin_sdk::billing::Billing> {
+        let value = wire::document(body).ok()?;
+        transcription_usage(value)
+            .ok()
+            .flatten()
+            .map(|u| busbar_plugin_sdk::billing::Billing::Tokens(u.to_token_usage()))
+    }
 }
 
 /// One named prebuilt speaker's `voiceConfig: {prebuiltVoiceConfig: {voiceName}}` member of
@@ -894,8 +955,8 @@ pub fn read_transcription_request(
             "transcription requires an inline_data audio part".into(),
         ));
     };
-    let temperature = request
-        .at(&[FIELD_GENERATION_CONFIG, "temperature"])
+    let temperature = aliased_at(request, &[[FIELD_GENERATION_CONFIG, "generation_config"]])
+        .and_then(|config| config.member("temperature"))
         .map(|value| {
             value
                 .as_f64()
@@ -924,7 +985,8 @@ pub fn read_transcription_request(
 /// cached, and a stated total above the itemized counts is billed as unitemized tokens. An unreadable
 /// count is refused per slot (warned, recorded in `refused_counts`) and the transcript is still
 /// served (LLM3#6). No `usageMetadata` is no usage. Shared by the cross-dialect reader and the
-/// same-dialect relay tap, so both seams bill the same.
+/// same-dialect relay tap, so both seams bill the same, and by speech, whose answers report their
+/// tokens in the same member.
 fn transcription_usage(v: Raw<'_>) -> Result<Option<crate::codec::ir::IrUsage>, CodecError> {
     v.member(FIELD_USAGE_METADATA)
         .map(|_| super::usage::read_gemini_usage(v))
@@ -1207,6 +1269,11 @@ pub fn read_speech_response(
         MediaPayload::B64(data_str.map(Str::decode).unwrap_or_default())
     };
     let pcm = format.map(|(_, params)| params);
+    // The tokens the answer reports are the charge; an answer that reports none is billed flat.
+    let billed = match transcription_usage(v)? {
+        Some(usage) => busbar_plugin_sdk::billing::Billing::Tokens(usage.to_token_usage()),
+        None => busbar_plugin_sdk::billing::Billing::Flat,
+    };
     // The MIME type is written straight into the blob the IR keeps.
     let mut answer = SpeechResp {
         audio: Some(MediaBlob {
@@ -1215,7 +1282,7 @@ pub fn read_speech_response(
             pcm,
         }),
 
-        usage: Some(busbar_plugin_sdk::billing::Billing::Flat),
+        usage: Some(billed),
         ..Default::default()
     };
     if let Some(blob) = &mut answer.audio {
@@ -1320,12 +1387,14 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
 
 fn embedding_task_type(request: Raw<'_>) -> Option<Str<'_>> {
     // Gemini's current configuration field takes precedence over the deprecated top-level field.
-    request
-        .member("embedContentConfig")
-        .and_then(|config| config.member(keys::TASK_TYPE))
-        .and_then(Raw::str)
-        .or_else(|| request.member(keys::TASK_TYPE).and_then(Raw::str))
-        .filter(|role| !role.is("TASK_TYPE_UNSPECIFIED"))
+    let names = [keys::TASK_TYPE, "task_type"];
+    aliased_at(
+        request,
+        &[["embedContentConfig", "embed_content_config"], names],
+    )
+    .and_then(Raw::str)
+    .or_else(|| aliased_at(request, &[names]).and_then(Raw::str))
+    .filter(|role| !role.is("TASK_TYPE_UNSPECIFIED"))
 }
 
 fn embedding_dimensions(request: Raw<'_>) -> Result<Option<u32>, IngressReject> {

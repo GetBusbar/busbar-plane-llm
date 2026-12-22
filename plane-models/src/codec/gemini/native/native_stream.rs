@@ -527,7 +527,15 @@ impl NativeStream {
                         return Err(StreamIssue::InvalidSequence);
                     }
                     self.diagnostics.saw_completed = true;
-                    self.final_has_steps = interaction.get("steps").is_some();
+                    // An empty list proves no history: only a failed run is known to have none.
+                    self.final_has_steps = interaction.get("steps").is_some_and(|steps| {
+                        steps
+                            .elements()
+                            .is_none_or(|mut items| items.next().is_some())
+                            || interaction
+                                .get("status")
+                                .is_some_and(|status| status.str_is("failed"))
+                    });
                     // The one retained copy: the frame bytes are gone after this call, so the
                     // resource is written once into the slot it is handed out of.
                     self.terminal

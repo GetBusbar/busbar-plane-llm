@@ -278,16 +278,7 @@ pub fn read_response_tree<R: ProtocolReader + ?Sized>(
         .map_err(BodyRefused::Ir)
 }
 
-/// The operation bridge (`OperationHandler::read_request_doc`'s default; Stage B: native): the
-/// document's shared tree written as `serde_json` writes it, the bytes the operation's reader was
-/// handed before. `None`: the tree reader refuses the document.
-#[cold]
-#[inline(never)]
-#[must_use]
-pub fn bridge_doc_bytes(doc: Doc<'_>) -> Option<Vec<u8>> {
-    doc.tree().and_then(|tree| serde_json::to_vec(tree).ok())
-}
-
+#[cfg(test)]
 thread_local! {
     /// Answer bridge staging buffer, taken out for one read and wiped/capped on drop.
     static BRIDGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
@@ -295,8 +286,10 @@ thread_local! {
 
 /// RAII borrow of [`BRIDGE`]: wipes used bytes, drops oversized buffers (`> SCRATCH_KEEP_BYTES`),
 /// and returns the buffer to TLS on normal completion, error, or unwind.
+#[cfg(test)]
 struct BridgeGuard(Vec<u8>);
 
+#[cfg(test)]
 impl Drop for BridgeGuard {
     fn drop(&mut self) {
         crate::codec::wire::stage::release_scratch_vec(&mut self.0);
@@ -305,6 +298,7 @@ impl Drop for BridgeGuard {
     }
 }
 
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 fn with_bridge_answer_bytes(
@@ -329,14 +323,15 @@ pub(crate) fn bridge_capacity() -> usize {
     })
 }
 
-/// The operation bridge (`OperationHandler::read_response_doc`'s default; Stage B: native): `read`
-/// is handed the answer's bridge tree written as `serde_json` writes it, the bytes the operation's
-/// reader was handed before. The bytes are written into this thread's bridge buffer, reused across
-/// answers and cleared per use, so the bridge grows no fresh buffer per answer.
+/// Test-only: `read` is handed the answer's bridge tree written as `serde_json` writes it. The bytes
+/// are written into this thread's bridge buffer, reused across answers and cleared per use. No
+/// operation reads through it: `OperationHandler::read_response_doc` hands over the answer's own
+/// bytes.
 ///
 /// # Errors
 /// The serializer's refusal text.
-pub fn read_bridge_answer<R>(
+#[cfg(test)]
+pub(crate) fn read_bridge_answer<R>(
     answer: AnswerDoc<'_>,
     read: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, String> {
