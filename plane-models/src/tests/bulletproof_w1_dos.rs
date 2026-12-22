@@ -100,6 +100,19 @@ fn a_number_repeated_through_references_is_charged_to_the_inline_allowance() {
 }
 
 #[test]
+fn a_number_within_the_inline_allowance_still_crosses_verbatim() {
+    let digits = "7".repeat(40);
+    let leaf = format!(r#"{{"minimum":{digits}}}"#);
+    let schema = repeated(&leaf, 2);
+    let wire = gemini_wire(&[&schema], None);
+    let sent = parameters(&wire, 0).expect("the schema is sent");
+    for name in ["p0", "p1"] {
+        let minimum = &sent["properties"][name]["minimum"];
+        assert_eq!(minimum.to_string(), digits, "{name}");
+    }
+}
+
+#[test]
 fn the_tools_of_one_request_share_one_inline_allowance() {
     let schema = three_and_a_half_mib();
     let wire = gemini_wire(&[&schema, &schema, &schema], None);
@@ -125,6 +138,16 @@ fn the_response_schema_draws_on_the_same_inline_allowance_as_the_tools() {
         refused(wire.pointer("/generationConfig/responseSchema")),
         "the response schema was given an allowance of its own"
     );
+}
+
+#[test]
+fn one_tools_refused_schema_does_not_refuse_the_next_tools() {
+    let missing = r##"{"$ref":"#/$defs/Missing"}"##;
+    let sound = repeated(r#"{"type":"string"}"#, 1);
+    let wire = gemini_wire(&[missing, &sound], None);
+    assert!(refused(parameters(&wire, 0)));
+    let expected = json!({"properties": {"p0": {"type": "STRING"}}});
+    assert_eq!(parameters(&wire, 1), Some(&expected));
 }
 
 /// An OpenAI Chat request whose `tool_choice` names the function `f` beside `extra` unknown names.
@@ -187,4 +210,39 @@ fn two_wide_objects_are_compared_in_bounded_time() {
     assert!(!doc(&plain).same(doc(&changed)), "a value differs");
     assert!(!doc(&plain).same(doc(&longer)), "one name more");
     assert!(!doc(&longer).same(doc(&plain)), "one name fewer");
+}
+
+#[test]
+fn objects_compare_alike_whatever_their_width() {
+    let cases = [
+        (r#""a":1,"a":2"#, r#""a":2"#, true),
+        (r#""a":1,"a":2"#, r#""a":1"#, false),
+        (r#""\u0061":1"#, r#""a":1"#, true),
+        (r#""a":1,"\u0061":2"#, r#""a":2"#, true),
+        (r#""a":1,"b":2"#, r#""b":2,"a":1"#, true),
+        (r#""a":1"#, r#""a":1,"b":1"#, false),
+        (r#""a":1,"b":1"#, r#""a":1,"c":1"#, false),
+        (r#""a":1,"b":2"#, r#""a":2,"b":1"#, false),
+        (r#""a":1.0"#, r#""a":1"#, false),
+        (r#""a":1e2"#, r#""a":1e+2"#, true),
+        (r#""a":"\u00e9\/""#, r#""a":"é/""#, true),
+        (r#""a":{"x":1,"y":[2]}"#, r#""a":{"y":[2],"x":1}"#, true),
+        (r#""a":[{"z":2}]"#, r#""a":[{"z":0,"z":2}]"#, true),
+        (r#""a":{"x":[]}"#, r#""a":{"x":{}}"#, false),
+    ];
+    // Filler both sides hold takes the same case from a few members through to many.
+    for filler in 0..24 {
+        let mut shared = String::new();
+        for at in 0..filler {
+            write!(shared, r#","f{at}":{at}"#).expect("written");
+        }
+        for (left, right, same) in cases {
+            let left = format!("{{{left}{shared}}}");
+            let right = format!("{{{right}{shared}}}");
+            assert_eq!(doc(&left).same(doc(&right)), same, "{left} {right}");
+            assert_eq!(doc(&right).same(doc(&left)), same, "{right} {left}");
+        }
+    }
+    assert!(doc("{}").same(doc("{ }")));
+    assert!(!doc("{}").same(doc(r#"{"a":1}"#)));
 }

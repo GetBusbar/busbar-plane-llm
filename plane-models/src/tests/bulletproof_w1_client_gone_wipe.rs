@@ -392,3 +392,21 @@ fn a_client_gone_after_the_whole_body_bills_it_without_a_mark() {
     assert_no_client_bytes(&gone);
     exchange.assert_settled();
 }
+
+/// An answer that ends with its far end closes the session in the same call (`FINISH_CLOSED`): core has
+/// no session left to send the notice or `end` to, so that answer states the whole unit itself.
+#[test]
+fn a_client_gone_after_the_answer_ended_states_nothing_more() {
+    let mut exchange = Exchange::open(id::CHAT, "/v1/chat/completions", "openai", CHAT_WHOLE);
+    exchange.head(JSON);
+    let answered = exchange.piece(FROM_UPSTREAM, P_BODY | P_END, WHOLE_CHAT.as_bytes());
+    assert_eq!(total(&answered, "input"), Some(11_000_000));
+    assert_eq!(total(&answered, "output"), Some(7_000_000));
+    assert!(marks(&answered).is_empty(), "the final usage was read");
+    assert_eq!(count(&answered, ptag::END), 1);
+    assert_eq!(count(&answered, ptag::FINISH_CLOSED), 1);
+    assert!(
+        exchange.session.is_retired(),
+        "nothing more can be sent to a finished session"
+    );
+}

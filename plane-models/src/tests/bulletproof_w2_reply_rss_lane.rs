@@ -147,6 +147,23 @@ fn a_synthesized_chat_stream_reads_its_usage_opt_in_without_a_request_tree() {
     }
 }
 
+/// A Responses answer mirrors the settings of the request it answers, never its prompt.
+#[test]
+fn a_buffered_responses_answer_still_echoes_the_settings_it_was_asked_with() {
+    let read = cross(
+        "/v1/responses",
+        r#"{"model":"m1","instructions":"be brief","input":"the whole prompt"}"#,
+        "anthropic",
+        MESSAGES_ANSWER,
+    );
+    assert!(
+        read.text.contains(r#""instructions":"be brief""#),
+        "{}",
+        read.text
+    );
+    assert!(!read.text.contains("the whole prompt"), "{}", read.text);
+}
+
 fn cached(cache: &LaneCache, member: &str) -> Arc<Lane> {
     let view = TargetView {
         protocol: "openai",
@@ -623,6 +640,39 @@ mod door {
             assert_eq!(exchange.stated(ptag::END), 1, "{far}: the stream ends");
             assert_eq!(exchange.tokens(), (whole(11), whole(7)), "{far}");
         }
+    }
+
+    /// Until the caller's answer begins core may walk on, and the next member is written from the body.
+    #[test]
+    fn a_retryable_failure_keeps_the_request_body_for_the_next_attempt() {
+        let owner = Arc::new(Lent(CHAT_WHOLE.as_bytes().to_vec()));
+        let offer = Offer::set(Arc::clone(&owner) as Owner);
+        let mut exchange = Exchange::open(
+            DEFAULTS,
+            id::CHAT,
+            "/v1/chat/completions",
+            owner.lent(),
+            RQ_BODY_HELD,
+        );
+        drop(offer);
+        exchange.dial("anthropic");
+        exchange.answer(
+            503,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#,
+        );
+        assert_eq!(exchange.stated(ptag::ATTEMPT), 1, "the walk goes on");
+        assert_eq!(exchange.stated(ptag::RESPOND), 0, "nothing was answered");
+        assert_eq!(Arc::strong_count(&owner), 2, "the body is still needed");
+
+        exchange.dial("openai");
+        exchange.answer(200, CHAT_ANSWER);
+        assert_eq!(exchange.stated(ptag::END), 1);
+        assert_eq!(exchange.tokens(), (whole(11), whole(7)));
+        assert_eq!(
+            Arc::strong_count(&owner),
+            1,
+            "an ended answer still pins the request body"
+        );
     }
 
     /// An answer past the translation cap is refused, and the tokens it reports at its end are billed.

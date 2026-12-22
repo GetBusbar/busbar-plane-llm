@@ -93,6 +93,26 @@ fn usage_behind_a_deep_sibling_is_isolated_from_the_tail() {
 }
 
 #[test]
+fn a_deep_sibling_neither_impersonates_usage_nor_hides_a_malformed_body() {
+    let decoy = nested(DEEP, r#"{"usage":{"input_tokens":9}}"#);
+    for body in [
+        format!(r#"{{"content":{decoy}}}"#),
+        format!(r#"{{"content":{decoy},"usage":null}}"#),
+        format!(
+            r#"{{"content":{},"usage":{{"input_tokens":9}}}}"#,
+            nested(DEEP, "{]")
+        ),
+        format!(
+            r#"{{"usage":{{"input_tokens":9,"x":{}}}}}"#,
+            nested(DEEP, "")
+        ),
+    ] {
+        let found = isolate_tail_usage_object(body.as_bytes(), b"\"usage\"");
+        assert!(found.is_none(), "{body}");
+    }
+}
+
+#[test]
 fn a_whole_answer_with_deep_content_bills_its_exact_usage_on_either_side_of_the_cap() {
     for (protocol, content, usage) in WHOLE {
         let body = format!(r#"{{"{content}":{},{usage}}}"#, nested(DEEP, ""));
@@ -103,6 +123,22 @@ fn a_whole_answer_with_deep_content_bills_its_exact_usage_on_either_side_of_the_
                 let read = end.usage.map(|usage| (usage.input, usage.output));
                 assert_eq!(read, Some((123, 456)), "{protocol} cap={cap} step={step}");
             }
+        }
+    }
+}
+
+#[test]
+fn usage_inside_deep_content_is_never_billed() {
+    for (protocol, content, usage) in WHOLE {
+        let decoy = nested(DEEP, &format!("{{{usage}}}"));
+        let body = format!(r#"{{"{content}":{decoy},"id":"x"}}"#);
+        for cap in [256, 1 << 20] {
+            let (relayed, end) = relay_whole(protocol, &body, 7, cap);
+            assert_eq!(relayed, body.as_bytes(), "{protocol}: verbatim");
+            let billed = end
+                .usage
+                .map_or((0, 0), |usage| (usage.input, usage.output));
+            assert_eq!(billed, (0, 0), "{protocol} cap={cap}");
         }
     }
 }
@@ -201,9 +237,45 @@ fn a_relayed_stream_frame_with_deep_content_still_reports_its_usage() {
 }
 
 #[test]
+fn released_scratch_is_empty_and_never_held_past_the_cap() {
+    use crate::codec::wire::stage::{
+        release_scratch_string, release_scratch_vec, wipe_string, SCRATCH_KEEP_BYTES,
+    };
+
+    let mut small = b"a prompt".to_vec();
+    let kept = small.capacity();
+    release_scratch_vec(&mut small);
+    assert_eq!((small.len(), small.capacity()), (0, kept));
+
+    let mut large = vec![1u8; SCRATCH_KEEP_BYTES + 1];
+    release_scratch_vec(&mut large);
+    assert_eq!((large.len(), large.capacity()), (0, 0));
+
+    let mut text = String::from("an answer");
+    let kept = text.capacity();
+    release_scratch_string(&mut text);
+    assert_eq!((text.len(), text.capacity()), (0, kept));
+
+    wipe_string(&mut text);
+    assert_eq!(text.capacity(), 0);
+}
+
+#[test]
 fn a_staged_request_body_is_held_by_an_owner_that_wipes_it() {
     let body = crate::codec::wire::stage::request_bytes(|out| out.extend_from_slice(b"a prompt"));
     assert_eq!(&body[..], b"a prompt");
     // A plain copy of the stage is a unique, reclaimable buffer; one held by an owner never is.
     assert!(!body.is_unique(), "held by its wiping owner");
+}
+
+#[test]
+fn kept_json_is_whole_until_it_is_wiped_or_moved_out() {
+    use crate::codec::json::RawJson;
+
+    let mut kept = RawJson::string("tool arguments");
+    let copy = kept.clone();
+    kept.wipe();
+    assert_eq!(copy.into_text(), r#""tool arguments""#);
+    assert_eq!(kept.into_text(), "");
+    assert_eq!(RawJson::null().into_text(), "null");
 }

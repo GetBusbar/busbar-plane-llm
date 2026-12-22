@@ -93,6 +93,33 @@ fn openai_to_anthropic_stream_frames_build_no_dom() {
     assert_eq!((usage.input_tokens, usage.output_tokens), (10, 20));
 }
 
+/// A count no reader can bill is refused in the words the tree read refuses it in.
+#[test]
+fn a_refused_stream_count_keeps_the_tree_reads_spelling() {
+    let usage = r#"{"prompt_tokens":[1e2],"completion_tokens":20}"#;
+    let frame = format!(r#"{{"id":"c","choices":[],"usage":{usage}}}"#);
+    let mut stream = StreamTranslate::new(PROTO_ANTHROPIC, PROTO_OPENAI).expect("a crossing");
+    let _ = stream.feed(HOST, format!("data: {frame}\n\n").as_bytes());
+    let streamed = stream.usage().expect("the readable count is kept");
+    assert_eq!(streamed.output_tokens, 20);
+
+    let whole = format!(
+        r#"{{"id":"c","choices":[{{"index":0,"message":{{"role":"assistant","content":"a"}},"finish_reason":"stop"}}],"usage":{usage}}}"#
+    );
+    let cell = TreeCell::new();
+    let answer = AnswerDoc::read(whole.as_bytes(), &cell).expect("one JSON document");
+    let buffered = protocol_for(PROTO_OPENAI)
+        .expect("a chat dialect")
+        .reader()
+        .read_response_doc(HOST, answer)
+        .expect("the answer reads");
+    assert!(!buffered.usage.detail.refused_counts.is_empty());
+    assert_eq!(
+        streamed.detail.refused_counts,
+        buffered.usage.detail.refused_counts
+    );
+}
+
 /// Each buffered answer CRIT-03 names; every one reports 3 in and 1 out.
 const ANSWERS: [(&str, &str); 3] = [
     (
@@ -134,11 +161,99 @@ fn buffered_answers_are_read_over_their_bytes() {
     }
 }
 
+/// A Responses answer naming its usage twice is ambiguous: neither report is billed, with or
+/// without a bridge tree.
+#[test]
+fn an_ambiguous_responses_usage_is_still_masked() {
+    let body = r#"{"id":"resp_w2","object":"response","status":"completed","model":"m","output":[],"usage":{"input_tokens":3,"output_tokens":1},"usage":{"input_tokens":9,"output_tokens":9}}"#;
+    let cell = TreeCell::new();
+    let answer = AnswerDoc::read(body.as_bytes(), &cell)
+        .expect("one JSON document")
+        .masked(PROTO_RESPONSES);
+    let usage = protocol_for(PROTO_RESPONSES)
+        .expect("a chat dialect")
+        .reader()
+        .read_response_doc(HOST, answer)
+        .expect("the answer reads")
+        .usage;
+    assert_eq!((usage.input_tokens, usage.output_tokens), (0, 0));
+    assert!(!usage.detail.refused_counts.is_empty());
+}
+
+/// An answer of the wrong shape is refused, never read as an empty one.
+#[test]
+fn a_misshapen_buffered_answer_is_refused() {
+    for (dialect, _) in ANSWERS {
+        for body in ["null", "[]", "{}", r#"{"error":{"message":"boom"}}"#] {
+            let cell = TreeCell::new();
+            let answer = AnswerDoc::read(body.as_bytes(), &cell)
+                .expect("one JSON document")
+                .masked(dialect);
+            let read = protocol_for(dialect)
+                .expect("a chat dialect")
+                .reader()
+                .read_response_doc(HOST, answer);
+            assert!(read.is_err(), "{dialect} {body}");
+        }
+    }
+}
+
 /// A same-dialect chat stream whose caller did not ask for usage.
 fn opted_out() -> StreamTranslate {
     let mut stream = StreamTranslate::new_same_proto(PROTO_OPENAI).expect("a dialect");
     stream.set_client_include_usage(false);
     stream
+}
+
+/// HIGH-02: a chunk naming no usage is relayed as the piece that arrived, with no copy.
+#[test]
+fn a_chat_chunk_without_usage_is_relayed_borrowed() {
+    let piece = concat!(
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"alpha\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"beta\"},\"finish_reason\":null}]}\n\n",
+    );
+    let mut stream = opted_out();
+    let relayed = stream.feed_borrowed(HOST, piece.as_bytes());
+    let uncopied = matches!(relayed, Cow::Borrowed(bytes) if bytes == piece.as_bytes());
+    assert!(uncopied);
+    assert_eq!(stream.decode_calls.get(), 0);
+}
+
+/// HIGH-02: the `"usage":null` the plane's own opt-in put on a chunk is cut out, every other byte
+/// kept, and the chunk is never read into a tree.
+#[test]
+fn a_null_usage_is_cut_from_a_chat_chunk_byte_for_byte() {
+    for (chunk, stripped) in [
+        (
+            r#"{"id":"c","choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null}],"usage":null}"#,
+            r#"{"id":"c","choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null}]}"#,
+        ),
+        (
+            r#"{"usage" : null, "id" : "c", "choices":[{"index":0,"delta":{"content":"a"}}]}"#,
+            r#"{ "id" : "c", "choices":[{"index":0,"delta":{"content":"a"}}]}"#,
+        ),
+        // A lone surrogate escape is text a provider can cut a token at; the chunk is still edited.
+        (
+            r#"{"id":"c","choices":[{"index":0,"delta":{"content":"\ud83d"}}],"usage":null}"#,
+            r#"{"id":"c","choices":[{"index":0,"delta":{"content":"\ud83d"}}]}"#,
+        ),
+    ] {
+        let mut stream = opted_out();
+        let out = stream.feed(HOST, format!("data: {chunk}\n\n").as_bytes());
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            format!("data: {stripped}\n\n")
+        );
+        assert_eq!(stream.decode_calls.get(), 0, "{chunk}");
+    }
+}
+
+/// HIGH-02: a chunk that is not one JSON document is relayed as it came, never edited.
+#[test]
+fn a_malformed_chat_chunk_is_never_edited() {
+    let frame = "data: {\"id\":\"c\",\"x\":[1,],\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\n";
+    let out = opted_out().feed(HOST, frame.as_bytes());
+    assert_eq!(String::from_utf8_lossy(&out), frame);
 }
 
 /// HIGH-02: no counter sees a serde validity read, so the stream's own source is held to having

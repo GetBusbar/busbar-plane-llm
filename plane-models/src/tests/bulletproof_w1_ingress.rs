@@ -81,6 +81,17 @@ fn a_boundary_longer_than_rfc_2046_admits_is_refused() {
 }
 
 #[test]
+fn every_boundary_length_rfc_2046_admits_is_read() {
+    for len in [1, 2, 69, 70] {
+        let boundary = "b".repeat(len);
+        let body = form(&boundary, &[MODEL_PART, FILE_PART]);
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let arrived = arrive_as(TRANSCRIPTIONS, &content_type, &body).expect("a legal boundary");
+        assert_eq!(arrived.model, "cheap", "{len}");
+    }
+}
+
+#[test]
 fn a_boundary_a_far_end_could_trim_or_decode_otherwise_is_refused() {
     for boundary in ["B ", "\u{e9}"] {
         let body = form(boundary, &[MODEL_PART, FILE_PART]);
@@ -163,6 +174,32 @@ fn a_path_named_pool_refuses_a_body_its_content_type_does_not_call_json() {
         br#"{"inputText":"hello"}"#,
         Decline::BodyParse,
     );
+}
+
+#[test]
+fn a_body_named_model_still_refuses_a_body_that_is_not_called_json() {
+    refused(
+        "/v1/chat/completions",
+        "text/plain",
+        br#"{"model":"gpt","messages":[]}"#,
+        Decline::MissingModel,
+    );
+}
+
+#[test]
+fn a_path_named_pool_sends_its_own_model_whatever_the_body_names() {
+    let shaping = cheap_lane("anthropic", "claude-haiku");
+    for content_type in ["application/json", "Application/JSON; charset=utf-8", ""] {
+        let arrived =
+            arrive_as("/cheap/v1/messages", content_type, EXPENSIVE_CHAT).expect("a JSON body");
+        assert_eq!(arrived.model, "cheap", "{content_type:?}");
+        assert!(arrived.is_json(), "{content_type:?}");
+        let fields = [(b"content-type".as_slice(), content_type.as_bytes())];
+        let host = crate::codec::test_host::HOST;
+        let sent = build(host, &arrived, &fields, &shaping, "p", "cheap").expect("built");
+        let sent: Value = tree::read(&sent.body);
+        assert_eq!(sent["model"], "claude-haiku", "{content_type:?}");
+    }
 }
 
 #[test]
