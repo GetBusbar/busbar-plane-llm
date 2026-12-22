@@ -260,6 +260,11 @@ impl Block {
         self.raw.iter().filter(|(name, _)| is_pool_key(name))
     }
 
+    /// Whether `name` is a configured pool in this block.
+    pub(crate) fn has_pool(&self, name: &str) -> bool {
+        is_pool_key(name) && self.raw.contains_key(name)
+    }
+
     /// One MEMBER_SET_HEALTH per pool of the block (ROUTE_ADMIN `GET /pools`), `check` = the pool's position in
     /// view order, so core's MEMBER_SET_HEALTH_ANS (P_SET, in intent order) reads back in step with the view. A
     /// name the record cannot carry is not asked. Returns how many were stated.

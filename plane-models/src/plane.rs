@@ -313,6 +313,8 @@ struct Relay {
     /// An attempt this plane declined because the member's dialect cannot carry the request: written
     /// (and audited) if core's walk ends without a member that can.
     refused: Option<(Rendered, Cow<'static, str>)>,
+    /// Whether `Plane::rewrite` replaced the request body (never emit `UP_BODY_UNCHANGED` when true).
+    rewrote: bool,
     /// OUTPUT-GATE: core set RQ_OUTPUT (an output gate screens this unit): each attempt's answer keeps its
     /// OUTPUT document from the IR, stated with the to-client END. `false` = today's path, nothing kept.
     screens_output: bool,
@@ -370,6 +372,7 @@ fn take_relay(
         reported_classes: ReportedClassesTracker::new(),
         failure: None,
         refused: None,
+        rewrote: false,
         screens_output,
     })
 }
@@ -402,6 +405,7 @@ fn recycle_relay(mut relay: Box<Relay>) {
     relay.reported_classes = ReportedClassesTracker::new();
     relay.failure = None;
     relay.refused = None;
+    relay.rewrote = false;
     relay.screens_output = false;
     let _ = RELAY_POOL.try_with(|slot| slot.set(Some(relay)));
 }
@@ -520,17 +524,23 @@ impl Plane for Llm {
         if matches!(s.kind, Kind::Pools) && from == plane::FROM_CORE && flags & plane::P_SET != 0 {
             s.kind = Kind::Local;
             let view = self.settings.pools.pools_view_answered(bytes);
-            return admin_json(&view, out);
+            admin_json(&view, out)?;
+            out.finish_closed()?;
+            return Ok(());
         }
         match &mut s.kind {
-            Kind::Relay(relay) if exchange == 0 => {
-                self.relay_piece(cx, relay, from, flags, bytes, out)
-            }
+            Kind::Relay(relay) if exchange == 0 => self.relay_piece(cx, relay, piece, out),
             Kind::Native(native) => {
                 native.piece(cx, &self.settings, from, exchange, flags, bytes, out)
             }
             Kind::Probe(probe) if from == plane::FROM_UPSTREAM && flags & plane::P_HEAD != 0 => {
-                probe.status = head_status_of(bytes)?;
+                let (head_bytes, _) = piece.head_and_body().ok_or_else(|| {
+                    Fail::failed_because(
+                        busbar_plugin_sdk::fail::failed::F_PROTOCOL,
+                        "malformed coalesced upstream head",
+                    )
+                })?;
+                probe.status = head_status_of(head_bytes)?;
                 Ok(())
             }
             _ => Ok(()),
@@ -580,7 +590,10 @@ impl Plane for Llm {
             ));
         };
         match project::apply_rewrite_keeping(&mut relay.arrived, conversation) {
-            Some(_) => Ok(()),
+            Some(_) => {
+                relay.rewrote = true;
+                Ok(())
+            }
             None => Err(Fail::refused_because(
                 refused::R_INVALID,
                 "the rewrite does not fit this request's body",
@@ -722,6 +735,18 @@ fn target_view<'a>(target: &Target<'a>) -> TargetView<'a> {
     }
 }
 
+/// A host-provided `CandidateTarget` as the lane reader takes it.
+fn candidate_target_view<'a>(cand: &plane::CandidateTarget<'a>) -> TargetView<'a> {
+    TargetView {
+        protocol: cand.protocol,
+        member: cand.member,
+        base_path: cand.base_path,
+        upstream: cand.upstream,
+        provider: cand.provider,
+        params: Params::read(cand.params()),
+    }
+}
+
 impl Llm {
     /// Admission refusals arrive without a session. Core lends the original request as a BODY record.
     fn openai_model_refusal(
@@ -777,14 +802,27 @@ impl Llm {
             _ => {
                 // SR5c: core lent the body past the call: keep that memory, not a copy.
                 let kept = lent.hold().map(bytes::Bytes::from_owner);
-                self.arrival(&host, req, body, kept, out)
+                self.arrival(cx, &host, req, body, kept, out)
             }
         }
     }
 
-    /// A dialect arrival: FORWARD with its wants, or the plane's own refusal in the caller's envelope.
+    /// Whether a host-provided single-ask candidate target plausibly matches `arrived` for
+    /// speculative inline upstream formatting inside `Plane::request`.
+    fn candidate_matches(&self, arrived: &Arrived, cand: &plane::CandidateTarget<'_>) -> bool {
+        cand.attempt == 1
+            && (arrived.model.is_empty()
+                || arrived.model == cand.member
+                || arrived.model == cand.upstream
+                || self.settings.pools.has_pool(&arrived.model))
+    }
+
+    /// A dialect arrival: FORWARD with its wants (plus speculative inline upstream records when a
+    /// matching single-ask candidate target is present), or the plane's own refusal in the caller's
+    /// envelope.
     fn arrival(
         &self,
+        cx: Ctx<'_>,
         host: &PlaneHost<'_>,
         req: &Req<'_>,
         body: &[u8],
@@ -805,6 +843,7 @@ impl Llm {
             Ok(arrived) => arrived,
             Err(declined) => {
                 put_rendered(out, &refuse::declined(host, &declined))?;
+                out.finish_closed()?;
                 return Ok(Session { kind: Kind::Local });
             }
         };
@@ -854,14 +893,25 @@ impl Llm {
             let view = project::project(&arrived);
             put_projection(out, &arrived.model, &view)?;
         }
+        let mut relay = take_relay(
+            arrived,
+            caller,
+            intent,
+            route_bills(req.route()),
+            req.flags() & plane::RQ_OUTPUT != 0,
+        );
+        if req.flags() & plane::RQ_PROJECT == 0 {
+            if let Some(cand) = req.candidate_target() {
+                if self.candidate_matches(&relay.arrived, &cand) {
+                    let view = candidate_target_view(&cand);
+                    self.write_upstream_for_view(
+                        cx, host, &mut relay, &view, cand.flags, true, out,
+                    )?;
+                }
+            }
+        }
         Ok(Session {
-            kind: Kind::Relay(take_relay(
-                arrived,
-                caller,
-                intent,
-                route_bills(req.route()),
-                req.flags() & plane::RQ_OUTPUT != 0,
-            )),
+            kind: Kind::Relay(relay),
         })
     }
 
@@ -878,6 +928,7 @@ impl Llm {
             self.settings.pools.models_view()
         };
         admin_json(&view, out)?;
+        out.finish_closed()?;
         Ok(Session { kind: Kind::Local })
     }
 
@@ -942,6 +993,7 @@ impl Llm {
             }
         };
         put_rendered(out, &rendered)?;
+        out.finish_closed()?;
         Ok(Session { kind: Kind::Local })
     }
 
@@ -959,21 +1011,39 @@ impl Llm {
             _ => return decline(out, plane::FC_PROTOCOL, "the request has no upstream"),
         };
         let view = target_view(target);
+        self.write_upstream_for_view(cx, &host, relay, &view, target.flags(), false, out)
+    }
+
+    /// Build and emit exchange 0 upstream records for `view`.
+    /// When `inline` is true (speculative formatting inside `Plane::request`), any unservable lane
+    /// or refusal omits all upstream records without mutating `relay` attempt state or emitting
+    /// `ATTEMPT(ATT_DECLINE)`, so core falls back cleanly to `Plane::upstream`.
+    #[allow(clippy::too_many_arguments)]
+    fn write_upstream_for_view(
+        &self,
+        cx: Ctx<'_>,
+        host: &PlaneHost<'_>,
+        relay: &mut Relay,
+        view: &TargetView<'_>,
+        target_flags: u32,
+        inline: bool,
+        out: &mut Out<'_, '_>,
+    ) -> Result<(), Fail> {
         let lane = match self
             .lanes
-            .get_or_build(&view, relay.arrived.dialect, &relay.arrived.model)
+            .get_or_build(view, relay.arrived.dialect, &relay.arrived.model)
         {
             Ok(lane) => lane,
-            Err(why) => return decline(out, plane::FC_PROTOCOL, &why.0),
+            Err(why) => {
+                if inline {
+                    return Ok(());
+                }
+                return decline(out, plane::FC_PROTOCOL, &why.0);
+            }
         };
         // An ad-hoc route's provider word is not judged here: `lane.provider` is core's
         // `Target.upstream`, the walked member's name (the model's own member), never its provider
         // entry, so no comparison with the path's word can be made by this plane.
-        relay.caller_owned = target_caller_owned(target.flags());
-        relay.reply = None;
-        relay.far_status = 0;
-        relay.retry_after_s = 0;
-        relay.started = Some(cx.services().mono_ns()).filter(|n| *n != 0);
         let translate_cap = self
             .settings
             .request_body_max_bytes
@@ -981,9 +1051,10 @@ impl Llm {
         let requires_unique_json = crate::codec::registry::requires_unique_json(lane.dialect);
         let arrived_ptr = relay.arrived.body.as_ptr();
         let arrived_len = relay.arrived.body.len();
+        let arrived_has_path_model = relay.arrived.path_model.is_some();
         let arrived_unique = requires_unique_json && relay.arrived.unique_json();
-        let built = attempt::build_for_lane(
-            &host,
+        let built = match attempt::build_for_lane(
+            host,
             &mut relay.arrived,
             relay.intent,
             &lane,
@@ -991,12 +1062,21 @@ impl Llm {
             self.settings.default_max_tokens,
             self.settings.reasoning_budgets,
             translate_cap,
-        );
-        relay.lane = Some(Arc::clone(&lane));
-        relay.translate_cap = translate_cap;
-        let built = match built {
+        ) {
             Ok(built) => built,
-            Err(refusal) => return self.declined_attempt(&host, relay, &refusal, out),
+            Err(refusal) => {
+                if inline {
+                    return Ok(());
+                }
+                relay.caller_owned = target_caller_owned(target_flags);
+                relay.reply = None;
+                relay.far_status = 0;
+                relay.retry_after_s = 0;
+                relay.started = Some(cx.services().mono_ns()).filter(|n| *n != 0);
+                relay.lane = Some(Arc::clone(&lane));
+                relay.translate_cap = translate_cap;
+                return self.declined_attempt(host, relay, &refusal, out);
+            }
         };
         if lane.invoke {
             let request = match relay
@@ -1004,11 +1084,33 @@ impl Llm {
                 .with_fields(|fields| built.into_far_request(&lane, fields))
             {
                 Ok(request) => request,
-                Err(refusal) => return self.declined_attempt(&host, relay, &refusal, out),
+                Err(refusal) => {
+                    if inline {
+                        return Ok(());
+                    }
+                    relay.caller_owned = target_caller_owned(target_flags);
+                    relay.reply = None;
+                    relay.far_status = 0;
+                    relay.retry_after_s = 0;
+                    relay.started = Some(cx.services().mono_ns()).filter(|n| *n != 0);
+                    relay.lane = Some(Arc::clone(&lane));
+                    relay.translate_cap = translate_cap;
+                    return self.declined_attempt(host, relay, &refusal, out);
+                }
             };
             if requires_unique_json
                 && crate::codec::json::validate_unique_json(&request.body).is_err()
             {
+                if inline {
+                    return Ok(());
+                }
+                relay.caller_owned = target_caller_owned(target_flags);
+                relay.reply = None;
+                relay.far_status = 0;
+                relay.retry_after_s = 0;
+                relay.started = Some(cx.services().mono_ns()).filter(|n| *n != 0);
+                relay.lane = Some(Arc::clone(&lane));
+                relay.translate_cap = translate_cap;
                 let refusal = attempt::Answer {
                     status: 400,
                     envelope: relay.arrived.dialect,
@@ -1016,8 +1118,15 @@ impl Llm {
                     message: "ambiguous or malformed request JSON".into(),
                     audit: Some("ambiguous or malformed request JSON".into()),
                 };
-                return self.declined_attempt(&host, relay, &refusal, out);
+                return self.declined_attempt(host, relay, &refusal, out);
             }
+            relay.caller_owned = target_caller_owned(target_flags);
+            relay.reply = None;
+            relay.far_status = 0;
+            relay.retry_after_s = 0;
+            relay.started = Some(cx.services().mono_ns()).filter(|n| *n != 0);
+            relay.lane = Some(Arc::clone(&lane));
+            relay.translate_cap = translate_cap;
             out.method(request.verb)?;
             out.path(&request.target)?;
             for (name, value) in &request.fields {
@@ -1027,15 +1136,27 @@ impl Llm {
             relay.dropped_controls = request.dropped_controls;
             return Ok(());
         }
+        let body_matches_arrived =
+            built.body.as_ptr() == arrived_ptr && built.body.len() == arrived_len;
         if requires_unique_json {
             let body_unique = built.unique_verified
-                || if built.body.as_ptr() == arrived_ptr && built.body.len() == arrived_len {
+                || if body_matches_arrived {
                     arrived_unique
                 } else {
                     crate::codec::json::validate_unique_json(&built.body).is_ok()
                 };
             if !body_unique {
                 drop(built);
+                if inline {
+                    return Ok(());
+                }
+                relay.caller_owned = target_caller_owned(target_flags);
+                relay.reply = None;
+                relay.far_status = 0;
+                relay.retry_after_s = 0;
+                relay.started = Some(cx.services().mono_ns()).filter(|n| *n != 0);
+                relay.lane = Some(Arc::clone(&lane));
+                relay.translate_cap = translate_cap;
                 let refusal = attempt::Answer {
                     status: 400,
                     envelope: relay.arrived.dialect,
@@ -1043,15 +1164,31 @@ impl Llm {
                     message: "ambiguous or malformed request JSON".into(),
                     audit: Some("ambiguous or malformed request JSON".into()),
                 };
-                return self.declined_attempt(&host, relay, &refusal, out);
+                return self.declined_attempt(host, relay, &refusal, out);
             }
         }
+        relay.caller_owned = target_caller_owned(target_flags);
+        relay.reply = None;
+        relay.far_status = 0;
+        relay.retry_after_s = 0;
+        relay.started = Some(cx.services().mono_ns()).filter(|n| *n != 0);
+        relay.lane = Some(Arc::clone(&lane));
+        relay.translate_cap = translate_cap;
         out.method(built.verb)?;
         out.path(&built.target)?;
         relay.caller.with_fields(|fields| {
             built.emit_fields(&lane, fields, |name, value| out.pair(name, value))
         })?;
-        out.up_body(&built.body)?;
+        // Emit UP_BODY_UNCHANGED only when the upstream body is byte-identical to the client's
+        // original request body (never after Plane::rewrite or path-model splicing, and only
+        // after unique-JSON validation above has passed).
+        let body_unchanged_from_client =
+            built.pristine && body_matches_arrived && !relay.rewrote && !arrived_has_path_model;
+        if body_unchanged_from_client {
+            out.up_body_unchanged()?;
+        } else {
+            out.up_body(&built.body)?;
+        }
         relay.dropped_controls = built.dropped_controls;
         Ok(())
     }
@@ -1080,95 +1217,125 @@ impl Llm {
         &self,
         cx: Ctx<'_>,
         relay: &mut Relay,
-        from: u32,
-        flags: u32,
-        bytes: &[u8],
+        piece: busbar_plugin_sdk::typed::plane::Piece<'_>,
         out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
         let host = PlaneHost::new(cx);
-        match from {
+        match piece.from {
             plane::FROM_UPSTREAM => {
-                let mut remaining = bytes;
-                if flags & plane::P_BODY != 0 && flags & (plane::P_HEAD | plane::P_ERROR) == 0 {
-                    while let Some(split) = relay
-                        .reply
-                        .as_ref()
-                        .filter(|_| relay.lane.is_some())
-                        .and_then(|reply| {
-                            reply.gemini_padding_split(
-                                remaining,
-                                relay.translate_cap,
-                                flags & plane::P_END != 0,
-                            )
-                        })
-                    {
-                        let (prefix, suffix) = remaining.split_at(split);
-                        self.far_piece(cx, &host, relay, flags & !plane::P_END, prefix, out)?;
-                        remaining = suffix;
+                if relay.ended {
+                    return Ok(());
+                }
+                let flags = piece.flags;
+                let (head_bytes, body_bytes) = if flags & plane::P_HEAD != 0 {
+                    let (head, body) = piece.head_and_body().ok_or_else(|| {
+                        Fail::failed_because(
+                            busbar_plugin_sdk::fail::failed::F_PROTOCOL,
+                            "malformed coalesced upstream head",
+                        )
+                    })?;
+                    (Some(head), body)
+                } else if flags & plane::P_BODY != 0 && flags & plane::P_ERROR == 0 {
+                    (None, piece.bytes)
+                } else {
+                    (None, &[][..])
+                };
+                // The attempt's dropped controls are audited once, with its first piece.
+                if !relay.dropped_controls.is_empty() {
+                    let dialect = relay.lane().map_or("", |l| l.dialect);
+                    for control in std::mem::take(&mut relay.dropped_controls) {
+                        put_audit(
+                            out,
+                            plane::AUDIT_DEGRADED,
+                            DROPPED_CONTROL,
+                            &[&control, " on ", dialect],
+                        )?;
                     }
                 }
-                self.far_piece(cx, &host, relay, flags, remaining, out)
+                // The cap and the lane come from the generation the attempt was written from, not the live settings.
+                let Some(lane) = relay.lane.as_deref() else {
+                    return decline(out, plane::FC_PROTOCOL, "the far end answered no attempt");
+                };
+                let translate_cap = relay.translate_cap;
+                if let Some(head_bytes) = head_bytes {
+                    let (meta, mut reply) = {
+                        let ctx = ReplyCtx {
+                            arrived: &relay.arrived,
+                            lane,
+                            intent: relay.intent,
+                            caller_owned: relay.caller_owned,
+                            translate_cap,
+                        };
+                        with_far_head(head_bytes, |meta, fields| {
+                            Ok((meta, Reply::new(&host, &ctx, meta.status, fields)))
+                        })?
+                    };
+                    // `Reply::new` may materialize the bridge tree once to latch request-echo fields
+                    // (OpenAI Responses / caller streams); release and wipe it before streaming body
+                    // chunks so the parsed request DOM never lives across the reply stream.
+                    relay.arrived.release_tree();
+                    relay.far_status = meta.status;
+                    relay.retry_after_s = meta.retry_after(|| cx.services().now_s());
+                    if relay.screens_output {
+                        reply.keep_output();
+                    }
+                    relay.reply = Some(reply);
+                }
+                let body_flags = flags & !plane::P_HEAD;
+                if body_flags & plane::P_BODY != 0 && body_flags & plane::P_ERROR == 0 {
+                    let mut remaining = body_bytes;
+                    let mut split_any = false;
+                    while let Some(split) = relay.reply.as_ref().and_then(|reply| {
+                        reply.gemini_padding_split(
+                            remaining,
+                            translate_cap,
+                            body_flags & plane::P_END != 0,
+                        )
+                    }) {
+                        split_any = true;
+                        let (prefix, suffix) = remaining.split_at(split);
+                        self.far_body_piece(
+                            cx,
+                            &host,
+                            relay,
+                            body_flags & !plane::P_END,
+                            prefix,
+                            &[],
+                            out,
+                        )?;
+                        remaining = suffix;
+                    }
+                    let raw_body = if split_any { &[][..] } else { body_bytes };
+                    return self
+                        .far_body_piece(cx, &host, relay, body_flags, remaining, raw_body, out);
+                }
+                self.far_body_piece(cx, &host, relay, body_flags, &[], &[], out)
             }
-            plane::FROM_CORE if flags & plane::P_EXHAUSTED != 0 => {
-                exhausted(&host, relay, bytes, out)
+            plane::FROM_CORE if piece.flags & plane::P_EXHAUSTED != 0 => {
+                exhausted(&host, relay, piece.bytes, out)
             }
             _ => Ok(()),
         }
     }
 
-    fn far_piece(
+    #[allow(clippy::too_many_arguments)]
+    fn far_body_piece(
         &self,
         cx: Ctx<'_>,
         host: &PlaneHost<'_>,
         relay: &mut Relay,
         flags: u32,
-        bytes: &[u8],
+        body: &[u8],
+        raw_body: &[u8],
         out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
         if relay.ended {
             return Ok(());
         }
-        // The attempt's dropped controls are audited once, with its first piece.
-        if !relay.dropped_controls.is_empty() {
-            let dialect = relay.lane().map_or("", |l| l.dialect);
-            for control in std::mem::take(&mut relay.dropped_controls) {
-                put_audit(
-                    out,
-                    plane::AUDIT_DEGRADED,
-                    DROPPED_CONTROL,
-                    &[&control, " on ", dialect],
-                )?;
-            }
-        }
-        // The cap and the lane come from the generation the attempt was written from, not the live settings.
         let Some(lane) = relay.lane.as_deref() else {
             return decline(out, plane::FC_PROTOCOL, "the far end answered no attempt");
         };
         let translate_cap = relay.translate_cap;
-        if flags & plane::P_HEAD != 0 {
-            let (meta, mut reply) = {
-                let ctx = ReplyCtx {
-                    arrived: &relay.arrived,
-                    lane,
-                    intent: relay.intent,
-                    caller_owned: relay.caller_owned,
-                    translate_cap,
-                };
-                with_far_head(bytes, |meta, fields| {
-                    Ok((meta, Reply::new(host, &ctx, meta.status, fields)))
-                })?
-            };
-            // `Reply::new` may materialize the bridge tree once to latch request-echo fields
-            // (OpenAI Responses / caller streams); release and wipe it before streaming body
-            // chunks so the parsed request DOM never lives across the reply stream.
-            relay.arrived.release_tree();
-            relay.far_status = meta.status;
-            relay.retry_after_s = meta.retry_after(|| cx.services().now_s());
-            if relay.screens_output {
-                reply.keep_output();
-            }
-            relay.reply = Some(reply);
-        }
         let ctx = ReplyCtx {
             arrived: &relay.arrived,
             lane,
@@ -1181,8 +1348,9 @@ impl Llm {
         };
         let last = flags & plane::P_END != 0;
         let whole_end = reply.takes_time(last);
-        // The one piece this call answers with. Its bytes are lent from core's own (`bytes`) whenever the reply
-        // relays them unchanged, and are written to `out` from there: no copy of a relayed chunk is kept.
+        // The one piece this call answers with. Its bytes are lent from core's own (`body`) whenever the reply
+        // relays them unchanged, and are written to `out` from there (or skipped via CL_BODY_UNCHANGED): no copy
+        // of a relayed chunk is kept.
         let (plane_head, piece) = if flags & plane::P_ERROR != 0 {
             // The far end failed after its head (the bytes are core's REFUSAL): the answer is cut.
             let mut cut = reply.cut(host, &ctx, true);
@@ -1203,11 +1371,6 @@ impl Llm {
                 .map(crate::exchange::reply::PlaneHead::Owned);
             (head, cut)
         } else if flags & plane::P_BODY != 0 || last {
-            let body = if flags & plane::P_BODY != 0 && flags & plane::P_HEAD == 0 {
-                bytes
-            } else {
-                &[][..]
-            };
             let time = if whole_end {
                 At {
                     now_s: cx.services().now_s(),
@@ -1224,7 +1387,9 @@ impl Llm {
         };
         let dialect = lane.dialect;
         let window = lane.context_max;
-        let res = write_piece(relay, plane_head, piece, dialect, window, whole_end, out);
+        let res = write_piece(
+            relay, plane_head, piece, raw_body, last, dialect, window, whole_end, out,
+        );
         if last {
             relay.arrived.release_tree();
         }
@@ -1343,10 +1508,13 @@ fn fault_reason(fault: Option<&Fault>, status: u16) -> String {
 /// Write one reply piece: a failure before the client's response is classified for core's walk (and kept
 /// for the caller should the walk end on it), a size refusal raising a larger `window` for the later members
 /// ([`size_need`]); everything else reaches the client.
+#[allow(clippy::too_many_arguments)]
 fn write_piece(
     relay: &mut Relay,
     plane_head: Option<crate::exchange::reply::PlaneHead>,
     piece: Piece<'_>,
+    raw_body: &[u8],
+    last: bool,
     dialect: &'static str,
     window: Option<usize>,
     whole_end: bool,
@@ -1380,6 +1548,9 @@ fn write_piece(
                 put_rendered(out, &rendered)?;
                 relay.responded = true;
                 relay.ended = true;
+                if last {
+                    out.finish_closed()?;
+                }
             } else {
                 let gemini_array = relay.intent.wants_stream
                     && dialect == crate::codec::proto_codec::PROTO_GEMINI
@@ -1487,7 +1658,14 @@ fn write_piece(
         );
     }
     if !piece.bytes.is_empty() && relay.responded {
-        out.body(&piece.bytes)?;
+        if !raw_body.is_empty()
+            && piece.bytes.as_ptr() == raw_body.as_ptr()
+            && piece.bytes.len() == raw_body.len()
+        {
+            out.body_unchanged()?;
+        } else {
+            out.body(&piece.bytes)?;
+        }
     }
     if let Some(rows) = after_body {
         put_usage_rows(out, rows.as_slice(), relay.fee)?;
@@ -1520,6 +1698,9 @@ fn write_piece(
         }
         out.end()?;
         relay.ended = true;
+        if last {
+            out.finish_closed()?;
+        }
     }
     Ok(())
 }

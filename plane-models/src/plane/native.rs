@@ -1433,15 +1433,24 @@ impl Native {
         bytes: &[u8],
         out: &mut dyn NativeSink,
     ) -> Result<(), Fail> {
-        if flags & plane::P_HEAD != 0 {
-            let head = super::head_of(bytes)?;
+        let body = if flags & plane::P_HEAD != 0 {
+            let (head_bytes, body_bytes) =
+                plane::split_head_body(flags, bytes).ok_or_else(|| {
+                    Fail::failed_because(failed::F_PROTOCOL, "malformed coalesced upstream head")
+                })?;
+            let head = super::head_of(head_bytes)?;
             self.status = head.status;
             self.fields = filter_native_response_headers(&head.fields);
             if !(200..300).contains(&self.status) {
                 // A provider error is the provider's own answer, read whole.
                 self.stream = None;
             }
-        }
+            body_bytes
+        } else if flags & plane::P_BODY != 0 && flags & plane::P_ERROR == 0 {
+            bytes
+        } else {
+            &[][..]
+        };
         if flags & plane::P_ERROR != 0 {
             return self.interrupted(
                 h,
@@ -1449,11 +1458,6 @@ impl Native {
                 "native upstream response interrupted; accounting remains unresolved",
             );
         }
-        let body = if flags & plane::P_BODY != 0 && flags & plane::P_HEAD == 0 {
-            bytes
-        } else {
-            &[][..]
-        };
         let last = flags & plane::P_END != 0;
         if self.stream.is_some() {
             return self.stream_piece(h, body, last, out);
