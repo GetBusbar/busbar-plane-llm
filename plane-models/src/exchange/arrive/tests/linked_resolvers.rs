@@ -187,6 +187,28 @@ fn arrival_scan_fuses_l17_04_uniqueness_for_escaped_nested_and_wide_objects() {
 }
 
 #[test]
+fn arrival_interns_common_paths_and_content_types_without_allocation() {
+    use std::borrow::Cow;
+
+    let headers: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let body = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
+    let arrived = super::arrive("POST", "/v1/chat/completions", headers, body, &())
+        .expect("chat arrival succeeds");
+    assert!(matches!(
+        arrived.path,
+        Cow::Borrowed("/v1/chat/completions")
+    ));
+    assert!(matches!(
+        arrived.content_type,
+        Cow::Borrowed("application/json")
+    ));
+
+    let empty = super::Arrived::empty();
+    assert!(matches!(empty.path, Cow::Borrowed("")));
+    assert!(matches!(empty.content_type, Cow::Borrowed("")));
+}
+
+#[test]
 fn detect_higher_priority_headers_outrank_chat_completions_path() {
     let path = "/v1/chat/completions";
     assert_eq!(detect_protocol(path, &[]), Some("openai"));
