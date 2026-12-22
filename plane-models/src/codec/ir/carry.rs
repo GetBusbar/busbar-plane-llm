@@ -1019,20 +1019,6 @@ pub fn keep_unmodelled_doc(
     });
 }
 
-/// Keep in `extra` every top-level member of `obj` that `table` does not model (same-dialect
-/// fidelity for what the dialect has no row or structural code for).
-pub fn keep_unmodelled(
-    table: Table,
-    obj: &Map<String, Value>,
-    extra: &mut crate::codec::ir::IrMembers,
-) {
-    for (key, value) in obj {
-        if !models(table, key) {
-            extra.insert(key.clone(), value.clone());
-        }
-    }
-}
-
 /// Whether `table` carries the wire path `path` ACROSS dialects: a row that names a slot. A `prim`
 pub fn crosses(table: Table, path: &[&str]) -> bool {
     rows(table).any(|f| f.path == path && !matches!(f.codec, ValueCodec::Prim(_)))

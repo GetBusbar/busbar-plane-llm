@@ -204,20 +204,6 @@ pub enum BodyRefused {
 /// does, though the plane's own bound (`MAX_JSON_DEPTH`) reads one more.
 const SERDE_DEFAULT_DEPTH: usize = 127;
 
-/// A request body read with every number keeping the caller's lexeme (`1e2` stays `1e2`, `-0` stays
-/// `-0`). `None` for a body the default tree read takes: one the serde reader refuses, or nests
-/// past its recursion limit ([`SERDE_DEFAULT_DEPTH`]); the caller then reads it as
-/// [`read_request_tree`], so every refusal keeps the parser's text.
-#[must_use]
-pub fn request_tree(body: &[u8]) -> Option<crate::codec::json::Value> {
-    if busbar_plugin_sdk::json::exceeds_max_depth(body, SERDE_DEFAULT_DEPTH)
-        || !crate::codec::wire::scan::valid(body)
-    {
-        return None;
-    }
-    crate::codec::json::parse::<crate::codec::json::Value>(body).ok()
-}
-
 /// [`ProtocolReader::read_request_body`]'s default (and a reader's fallback for a body it does not
 /// read in place): the body read by the shared tree's parser, whose refusal it keeps, and its
 /// document handed to [`ProtocolReader::read_request_doc`] with that tree kept as the bridge tree.

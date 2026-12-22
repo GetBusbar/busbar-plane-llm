@@ -259,23 +259,22 @@ impl ProtocolReader for ResponsesReader {
         &self,
         doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        let wire = doc.tree().ok_or_else(ir_parse_error)?;
-        let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
-        self.request_from(wire, wire_obj)
+        self.request_from_raw(doc.raw())
     }
 
     fn read_request_body(
         &self,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrRequest, crate::codec::proto_codec::BodyRefused> {
-        use crate::codec::proto_codec::{read_request_tree, request_tree, BodyRefused};
-        let Some(exact) = request_tree(body) else {
+        use crate::codec::proto_codec::{read_request_tree, BodyRefused};
+        if busbar_plugin_sdk::json::exceeds_max_depth(body, 127) {
+            return read_request_tree(self, body);
+        }
+        let Some((start, end)) = crate::codec::wire::scan::valid_span(body) else {
             return read_request_tree(self, body);
         };
-        let wire_obj = exact
-            .as_object()
-            .ok_or_else(|| BodyRefused::Ir(ir_parse_error()))?;
-        self.request_from(&exact, wire_obj).map_err(BodyRefused::Ir)
+        self.request_from_raw(Raw::new(&body[start..end]))
+            .map_err(BodyRefused::Ir)
     }
 
     fn read_response_frame_events(
@@ -382,67 +381,74 @@ impl ProtocolReader for ResponsesReader {
 }
 
 impl ResponsesReader {
-    /// A request read from the plane's tree of the caller's document (the trait's `read_request`).
-    fn request_from(
-        &self,
-        body: &Value,
-        wire_obj: &serde_json::Map<String, serde_json::Value>,
-    ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        if !body.is_object() {
+    /// Zero-DOM OpenAI Responses `/v1/responses` request reader over checked wire bytes (`Raw`).
+    fn request_from_raw(&self, doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
+        use crate::codec::wire::{Json as _, Kind};
+        if !doc.is_object() {
             return Err(ir_parse_error());
         }
-        let obj = body;
-
-        if obj.as_object().is_some_and(|members| members.is_empty()) {
-            return Err(ir_parse_error());
-        }
-
-        if obj
-            .get(PREVIOUS_RESPONSE_ID)
-            .is_some_and(|v| !v.is_null() && !v.is_string())
-        {
-            return Err(ir_parse_error());
-        }
-        if obj
-            .get(FIELD_STORE)
-            .is_some_and(|v| !v.is_null() && !v.is_boolean())
-        {
+        let mut scratch = crate::codec::wire::Scratch::default();
+        let mut any_member = false;
+        doc.members(|_, _| any_member = true);
+        if !any_member {
             return Err(ir_parse_error());
         }
 
-        // The IR's unknown top-level members are a serde map until #13 F4: each is bridged in as it is parked.
+        let [prev_resp_id_val, store_val, instructions_val, input_val, tools_val, max_output_val, stream_val, tool_choice_val, text_val, model_val, reasoning_val, parallel_val, top_logprobs_val, include_val, user_val] =
+            doc.pick([
+                PREVIOUS_RESPONSE_ID,
+                FIELD_STORE,
+                keys::INSTRUCTIONS,
+                keys::INPUT,
+                keys::TOOLS,
+                INCOMPLETE_REASON_MAX_OUTPUT,
+                keys::STREAM,
+                keys::TOOL_CHOICE,
+                keys::TEXT,
+                keys::MODEL,
+                keys::REASONING,
+                keys::PARALLEL_TOOL_CALLS,
+                keys::TOP_LOGPROBS,
+                INCLUDE,
+                keys::USER,
+            ]);
+
+        if prev_resp_id_val.is_some_and(|v| !matches!(v.kind(), Kind::Null | Kind::String)) {
+            return Err(ir_parse_error());
+        }
+        if store_val.is_some_and(|v| !matches!(v.kind(), Kind::Null | Kind::Bool)) {
+            return Err(ir_parse_error());
+        }
+
         let mut extra = crate::codec::ir::IrRequest::default().extra;
         let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
         let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
-
         let mut system_turns_folded: usize = 0;
-
         let mut system_folds: Vec<crate::codec::ir::IrSystemFold> = Vec::new();
-
         let (mut saw_system, mut saw_developer, mut saw_instructions) = (false, false, false);
 
-        if let Some(instructions) = obj.get(keys::INSTRUCTIONS).and_then(|v| v.as_str()) {
-            if !instructions.is_empty() {
-                saw_instructions = true;
-                system_blocks.push(crate::codec::ir::IrBlock::text(instructions.to_string()));
-                block_origins
-                    .system
-                    .push(crate::codec::ir::IrBlockOrigin::at(&origin::INSTRUCTIONS));
-            }
+        if let Some(instructions) = instructions_val
+            .and_then(Raw::str)
+            .filter(|s| !s.is_empty())
+        {
+            saw_instructions = true;
+            system_blocks.push(crate::codec::ir::IrBlock::text(instructions.decode()));
+            block_origins
+                .system
+                .push(crate::codec::ir::IrBlockOrigin::at(&origin::INSTRUCTIONS));
         }
 
         let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
 
-        if let Some(input_val) = obj.get(keys::INPUT) {
-            if !input_val.is_null() && !input_val.is_string() && !input_val.is_array() {
+        if let Some(input_val) = input_val {
+            if !matches!(input_val.kind(), Kind::Null | Kind::String | Kind::Array) {
                 return Err(ir_parse_error());
             }
-            if input_val.is_string() {
-                let text = input_val.as_str().unwrap_or("").to_string();
+            if let Some(text) = input_val.str() {
                 messages.push(crate::codec::ir::IrMessage {
                     role: crate::codec::ir::IrRole::User,
                     content: vec![crate::codec::ir::IrBlock::Text {
-                        text,
+                        text: text.decode(),
                         cache_control: None,
                         citations: Vec::new(),
                         refusal: false,
@@ -453,15 +459,32 @@ impl ResponsesReader {
                     .push(vec![crate::codec::ir::IrBlockOrigin::at(
                         &origin::INPUT_STRING,
                     )]);
-            } else if let Some(arr) = input_val.as_array() {
-                for item in arr {
-                    match item.get(keys::TYPE).and_then(|t| t.as_str()) {
+            } else if input_val.is_array() {
+                for item in input_val.elems() {
+                    let [ty_val, text_val_item, ann_val, call_id_val, name_val, args_val, output_val, content_val, role_val, id_val, enc_val] =
+                        if item.is_object() {
+                            item.pick([
+                                keys::TYPE,
+                                keys::TEXT,
+                                keys::ANNOTATIONS,
+                                CALL_ID,
+                                keys::NAME,
+                                keys::ARGUMENTS,
+                                keys::OUTPUT,
+                                keys::CONTENT,
+                                keys::ROLE,
+                                keys::ID,
+                                ENCRYPTED_CONTENT,
+                            ])
+                        } else {
+                            [None; 11]
+                        };
+                    let item_type = ty_val.and_then(Json::text);
+                    match item_type.as_deref() {
                         Some(CONTENT_TYPE_INPUT_TEXT) => {
-                            let text = item
-                                .get(keys::TEXT)
-                                .and_then(|t| t.as_str())
-                                .unwrap_or("")
-                                .to_string();
+                            let text = text_val_item
+                                .and_then(Raw::str)
+                                .map_or_else(String::new, Str::decode);
                             messages.push(crate::codec::ir::IrMessage {
                                 role: crate::codec::ir::IrRole::User,
                                 content: vec![crate::codec::ir::IrBlock::Text {
@@ -478,7 +501,7 @@ impl ResponsesReader {
                                 )]);
                         }
                         Some(INPUT_IMAGE) => {
-                            if let Some(block) = responses_input_image_block(item) {
+                            if let Some(block) = responses_input_image_block_raw(item) {
                                 messages.push(crate::codec::ir::IrMessage {
                                     role: crate::codec::ir::IrRole::User,
                                     content: vec![block],
@@ -489,15 +512,11 @@ impl ResponsesReader {
                             }
                         }
                         Some(CONTENT_TYPE_OUTPUT_TEXT) => {
-                            let text = item
-                                .get(keys::TEXT)
-                                .and_then(|t| t.as_str())
-                                .unwrap_or("")
-                                .to_string();
-
-                            let citations = item
-                                .get(keys::ANNOTATIONS)
-                                .map(super::url_annotations)
+                            let text = text_val_item
+                                .and_then(Raw::str)
+                                .map_or_else(String::new, Str::decode);
+                            let citations = ann_val
+                                .map(super::super::url_citation_wire::read_url_annotations)
                                 .unwrap_or_default();
                             messages.push(crate::codec::ir::IrMessage {
                                 role: crate::codec::ir::IrRole::Assistant,
@@ -515,20 +534,18 @@ impl ResponsesReader {
                                 )]);
                         }
                         Some(ITEM_TYPE_FUNCTION_CALL) => {
-                            let call_id = item
-                                .get(CALL_ID)
-                                .and_then(|c| c.as_str())
+                            let call_id = call_id_val
+                                .and_then(Raw::str)
                                 .filter(|s| !s.is_empty())
-                                .ok_or_else(ir_parse_error)?
-                                .to_string();
-                            let name = item
-                                .get(keys::NAME)
-                                .and_then(|n| n.as_str())
-                                .unwrap_or("")
-                                .to_string();
-
-                            let input = tool_input_from_arguments(item.get(keys::ARGUMENTS));
-
+                                .map(Str::decode)
+                                .ok_or_else(ir_parse_error)?;
+                            let name = name_val
+                                .and_then(Raw::str)
+                                .map_or_else(String::new, Str::decode);
+                            let input = crate::codec::ir::ir_encode::read_tool_arguments(
+                                args_val,
+                                &mut scratch,
+                            );
                             messages.push(crate::codec::ir::IrMessage {
                                 role: crate::codec::ir::IrRole::Assistant,
                                 content: vec![crate::codec::ir::IrBlock::ToolUse {
@@ -546,31 +563,26 @@ impl ResponsesReader {
                                 )]);
                         }
                         Some(FUNCTION_CALL_OUTPUT) => {
-                            let call_id = item
-                                .get(CALL_ID)
-                                .and_then(|c| c.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let output_val = item.get(keys::OUTPUT);
+                            let call_id = call_id_val
+                                .and_then(Raw::str)
+                                .map_or_else(String::new, Str::decode);
                             let (content_blocks, child_origins) = match output_val {
                                 Some(text) if text.is_string() => (
                                     vec![crate::codec::ir::IrBlock::text(
-                                        text.as_str().unwrap_or("").to_string(),
+                                        text.str().map_or_else(String::new, Str::decode),
                                     )],
                                     vec![crate::codec::ir::IrBlockOrigin::at(
                                         &origin::TOOL_OUTPUT_STRING,
                                     )],
                                 ),
-                                Some(parts) => match parts.as_array() {
-                                    Some(arr) => responses_parts_with_origins(
-                                        arr,
+                                Some(parts) if parts.is_array() => {
+                                    responses_parts_with_origins_raw(
+                                        parts,
                                         origin::PartSite::ToolOutput,
-                                    ),
-                                    None => (Vec::new(), Vec::new()),
-                                },
-                                None => (Vec::new(), Vec::new()),
+                                    )
+                                }
+                                _ => (Vec::new(), Vec::new()),
                             };
-
                             messages.push(crate::codec::ir::IrMessage {
                                 role: crate::codec::ir::IrRole::Tool,
                                 content: vec![crate::codec::ir::IrBlock::ToolResult {
@@ -588,14 +600,13 @@ impl ResponsesReader {
                                 }]);
                         }
                         Some(ITEM_TYPE_MESSAGE) => {
-                            if let Some(cv) = item.get(keys::CONTENT) {
-                                if !cv.is_null() && !cv.is_string() && !cv.is_array() {
+                            if let Some(cv) = content_val {
+                                if !matches!(cv.kind(), Kind::Null | Kind::String | Kind::Array) {
                                     return Err(ir_parse_error());
                                 }
                             }
-                            let role_str =
-                                item.get(keys::ROLE).and_then(|r| r.as_str()).unwrap_or("");
-
+                            let role_cow = role_val.and_then(Json::text);
+                            let role_str = role_cow.as_deref().unwrap_or("");
                             if role_str == keys::SYSTEM || role_str == keys::DEVELOPER {
                                 if !messages.is_empty() {
                                     crate::codec::plane_warn!(
@@ -611,10 +622,10 @@ impl ResponsesReader {
                                 saw_system |= role_str == keys::SYSTEM;
                                 saw_developer |= role_str == keys::DEVELOPER;
                                 let blocks_before = system_blocks.len();
-                                push_system_content(
+                                push_system_content_raw(
                                     &mut system_blocks,
                                     &mut block_origins.system,
-                                    item.get(keys::CONTENT),
+                                    content_val,
                                 );
                                 crate::codec::ir::IrSystemFold::record(
                                     &mut system_folds,
@@ -636,7 +647,7 @@ impl ResponsesReader {
                             };
                             if let Some(role) = role {
                                 if let Some((msg_content, origins)) =
-                                    message_content_blocks(item.get(keys::CONTENT))
+                                    message_content_blocks_raw(content_val)
                                 {
                                     messages.push(crate::codec::ir::IrMessage {
                                         role,
@@ -647,19 +658,18 @@ impl ResponsesReader {
                             }
                         }
                         Some(ITEM_TYPE_REASONING) => {
-                            let text = reasoning_text(item);
-                            let signature = reasoning_encrypted_content(item).map(String::from);
-
-                            if item
-                                .get(keys::ID)
-                                .and_then(|i| i.as_str())
-                                .is_some_and(|i| !i.is_empty())
+                            let text = read_reasoning_text_json(item);
+                            let signature = enc_val
+                                .and_then(Raw::str)
+                                .filter(|s| !s.is_empty())
+                                .map(Str::decode);
+                            if let Some(rid) = id_val.and_then(Json::text).filter(|i| !i.is_empty())
                             {
+                                let reasoning_id = rid.as_ref();
                                 crate::codec::drops::writer_drop!(
                                     crate::codec::drops::wire("input[].id"),
                                     &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                    [reasoning_id =
-                                        item.get(keys::ID).and_then(|i| i.as_str()).unwrap_or(""),],
+                                    [reasoning_id,],
                                     "dropping reasoning input item `id` on Responses ir parse: the \
                                      IR Thinking block models no reasoning-item id; the reasoning \
                                      text/encrypted_content survive, the specific id is re-minted"
@@ -678,7 +688,7 @@ impl ResponsesReader {
                                         signature,
                                         redacted: false,
                                         cache_control: None,
-                                        kind: super::reasoning_kind_tree(item),
+                                        kind: super::slots::reasoning_kind(item),
                                         signature_origin,
                                     }],
                                 });
@@ -690,16 +700,14 @@ impl ResponsesReader {
                         Some(_) | None => {}
                     }
 
-                    if item.get(keys::TYPE).is_none() && item.get(keys::ROLE).is_some() {
-                        let role_str = item.get(keys::ROLE).and_then(|r| r.as_str()).unwrap_or("");
-                        let content_val = item.get(keys::CONTENT);
-
+                    if ty_val.is_none() && role_val.is_some() {
+                        let role_cow = role_val.and_then(Json::text);
+                        let role_str = role_cow.as_deref().unwrap_or("");
                         if let Some(cv) = content_val {
-                            if !cv.is_null() && !cv.is_string() && !cv.is_array() {
+                            if !matches!(cv.kind(), Kind::Null | Kind::String | Kind::Array) {
                                 return Err(ir_parse_error());
                             }
                         }
-
                         if role_str == keys::SYSTEM || role_str == keys::DEVELOPER {
                             if !messages.is_empty() {
                                 crate::codec::plane_warn!(
@@ -715,7 +723,7 @@ impl ResponsesReader {
                             saw_system |= role_str == keys::SYSTEM;
                             saw_developer |= role_str == keys::DEVELOPER;
                             let blocks_before = system_blocks.len();
-                            push_system_content(
+                            push_system_content_raw(
                                 &mut system_blocks,
                                 &mut block_origins.system,
                                 content_val,
@@ -733,14 +741,14 @@ impl ResponsesReader {
                             );
                             continue;
                         }
-
                         let role = match role_str {
                             keys::USER => crate::codec::ir::IrRole::User,
                             keys::ASSISTANT => crate::codec::ir::IrRole::Assistant,
                             _ => continue,
                         };
-
-                        if let Some((msg_content, origins)) = message_content_blocks(content_val) {
+                        if let Some((msg_content, origins)) =
+                            message_content_blocks_raw(content_val)
+                        {
                             messages.push(crate::codec::ir::IrMessage {
                                 role,
                                 content: msg_content,
@@ -750,52 +758,62 @@ impl ResponsesReader {
                     }
                 }
             }
-        } else if obj.get(keys::INSTRUCTIONS).is_none() {
+        } else if instructions_val.is_none() {
             return Err(ir_parse_error());
         }
 
         let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
         let mut hosted_tools: Vec<crate::codec::ir::IrHostedTool> = Vec::new();
-        if let Some(tools_val) = obj.get(keys::TOOLS) {
-            let tools_arr = tools_val.as_array().ok_or_else(ir_parse_error)?;
-            for tool_val in tools_arr {
-                let type_str = tool_val.get(keys::TYPE).and_then(|t| t.as_str());
-                let is_function = match type_str {
+        if let Some(tools_val) = tools_val {
+            if !tools_val.is_array() {
+                return Err(ir_parse_error());
+            }
+            for tool_val in tools_val.elems() {
+                let [ty_val, name_val, desc_val, params_val, input_schema_val, strict_val] =
+                    if tool_val.is_object() {
+                        tool_val.pick([
+                            keys::TYPE,
+                            keys::NAME,
+                            keys::DESCRIPTION,
+                            keys::PARAMETERS,
+                            "input_schema",
+                            keys::STRICT,
+                        ])
+                    } else {
+                        [None; 6]
+                    };
+                let is_function = match ty_val.and_then(Json::text).as_deref() {
                     Some(keys::FUNCTION) => true,
                     Some(_) => false,
-                    None => tool_val.get(keys::NAME).is_some(),
+                    None => name_val.is_some(),
                 };
                 if !is_function {
-                    if let Some(hosted) = super::read_hosted_tool_tree(tool_val) {
+                    if let Some(hosted) = super::slots::read_hosted_tool(tool_val, &mut scratch) {
                         hosted_tools.push(hosted);
                         continue;
                     }
+                    let captured = crate::codec::json::RawJson::capture(tool_val, &mut scratch)
+                        .map(crate::codec::ir::IrJson::from)
+                        .unwrap_or_else(|| crate::codec::json::RawJson::null().into());
                     tools.push(crate::codec::ir::IrTool {
                         name: String::new(),
                         description: None,
                         input_schema: crate::codec::json::RawJson::null(),
                         cache_control: None,
-                        hosted: Some(crate::codec::ir::IrJson::from_tree(tool_val.clone())),
+                        hosted: Some(captured),
                         strict: None,
                     });
                     continue;
                 }
 
-                let name = tool_val
-                    .get(keys::NAME)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let description = tool_val
-                    .get(keys::DESCRIPTION)
-                    .and_then(|v| v.as_str().map(String::from));
-                let input_schema = tool_val
-                    .get(keys::PARAMETERS)
-                    .or_else(|| tool_val.get("input_schema"))
-                    .map_or_else(
-                        crate::codec::json::RawJson::null,
-                        crate::codec::json::RawJson::from_tree,
-                    );
+                let name = name_val
+                    .and_then(Raw::str)
+                    .map_or_else(String::new, Str::decode);
+                let description = desc_val.and_then(Raw::str).map(Str::decode);
+                let input_schema = params_val
+                    .or(input_schema_val)
+                    .and_then(|s| crate::codec::json::RawJson::capture(s, &mut scratch))
+                    .unwrap_or_else(crate::codec::json::RawJson::null);
 
                 tools.push(crate::codec::ir::IrTool {
                     name,
@@ -803,81 +821,84 @@ impl ResponsesReader {
                     input_schema,
                     cache_control: None,
                     hosted: None,
-
-                    strict: tool_val.get(keys::STRICT).and_then(|v| v.as_bool()),
+                    strict: strict_val.and_then(Raw::as_bool),
                 });
             }
         }
 
-        let max_tokens = obj
-            .get(INCOMPLETE_REASON_MAX_OUTPUT)
-            .and_then(|v| v.as_u64())
+        let max_tokens = max_output_val
+            .and_then(Raw::as_u64)
             .filter(|&v| v > 0)
             .and_then(|v| u32::try_from(v).ok());
 
-        let stream = obj
-            .get(keys::STREAM)
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let stream = stream_val.and_then(Raw::as_bool).unwrap_or(false);
 
-        let (tool_choice, allowed_tools) = read_responses_tool_choice(obj.get(keys::TOOL_CHOICE));
+        let (tool_choice, allowed_tools) = read_responses_tool_choice_raw(tool_choice_val);
 
-        let response_format = read_text_format(obj.get(keys::TEXT));
+        let response_format = read_text_format_raw(text_val, &mut scratch);
 
-        for (key, value) in obj
-            .as_object()
-            .into_iter()
-            .flat_map(|members| members.iter())
-        {
-            if key == keys::TEXT {
-                if let Some(text_obj) = value.as_object() {
+        doc.each_member(&mut scratch, |key, value, _| {
+            let key_cow: std::borrow::Cow<'_, str> = match key.plain() {
+                Some(plain) => std::borrow::Cow::Borrowed(plain),
+                None => std::borrow::Cow::Owned(key.decode()),
+            };
+            if key_cow == keys::TEXT {
+                if value.is_object() {
                     let mut remainder = serde_json::Map::new();
-                    for (k, v) in text_obj.iter().filter(|(k, _)| k.as_str() != keys::FORMAT) {
-                        remainder.insert(k.clone(), v.clone());
-                    }
+                    let mut inner_scratch = crate::codec::wire::Scratch::default();
+                    value.each_member(&mut inner_scratch, |k, v, _| {
+                        if !k.is(keys::FORMAT) {
+                            remainder.insert(k.decode(), crate::codec::json::legacy::tree(v));
+                        }
+                        true
+                    });
                     if !remainder.is_empty() {
                         extra.insert(keys::TEXT.to_string(), serde_json::Value::Object(remainder));
                     }
                 }
-                continue;
+                return true;
             }
-            if crate::codec::carry::models(super::map::REQUEST, key) {
-                continue;
+            if crate::codec::carry::models(super::map::REQUEST, &key_cow) {
+                return true;
             }
-            extra.insert(key.clone(), value.clone());
+            extra.insert(
+                key_cow.into_owned(),
+                crate::codec::json::legacy::tree(value),
+            );
+            true
+        });
+
+        if let Some(model_val) = model_val {
+            extra.insert(
+                keys::MODEL.to_string(),
+                crate::codec::json::legacy::tree(model_val),
+            );
         }
 
-        if let Some(model_val) = obj.get(keys::MODEL) {
-            extra.insert(keys::MODEL.to_string(), model_val.clone());
-        }
-
-        let reasoning = obj
-            .get(keys::REASONING)
-            .and_then(|r| r.get(keys::EFFORT))
-            .and_then(|v| v.as_str())
+        let reasoning = reasoning_val
+            .and_then(|r| r.member(keys::EFFORT))
+            .and_then(Json::text)
+            .as_deref()
             .and_then(read_responses_reasoning_effort);
 
-        let parallel_tool_calls = obj.get(keys::PARALLEL_TOOL_CALLS).and_then(|v| v.as_bool());
+        let parallel_tool_calls = parallel_val.and_then(Raw::as_bool);
 
-        let top_logprobs = obj
-            .get(keys::TOP_LOGPROBS)
-            .and_then(|v| v.as_u64())
+        let top_logprobs = top_logprobs_val
+            .and_then(Raw::as_u64)
             .and_then(|v| u32::try_from(v).ok());
 
-        let logprobs = obj
-            .get(INCLUDE)
-            .and_then(|i| i.as_array())
+        let logprobs = include_val
+            .filter(|i| i.is_array())
             .is_some_and(|arr| {
-                arr.iter()
-                    .any(|v| v.as_str() == Some(INCLUDE_OUTPUT_TEXT_LOGPROBS))
+                arr.elems()
+                    .any(|v| v.str().is_some_and(|s| s.is(INCLUDE_OUTPUT_TEXT_LOGPROBS)))
             })
             .then_some(true);
 
-        let user = obj
-            .get(keys::USER)
-            .and_then(|u| u.as_str())
+        let user = user_val
+            .and_then(Raw::str)
             .filter(|u| !u.is_empty())
-            .map(String::from);
+            .map(Str::decode);
 
         let mut ir = crate::codec::ir::IrRequest {
             reasoning,
@@ -901,7 +922,7 @@ impl ResponsesReader {
             extra,
             ..Default::default()
         };
-        crate::codec::carry::read_fields(super::map::REQUEST, wire_obj, &mut ir);
+        crate::codec::carry::read_fields_doc(super::map::REQUEST, doc, &mut ir);
         Ok(ir)
     }
 
@@ -1257,7 +1278,7 @@ impl ResponsesReader {
                         .filter(|it| {
                             it.get(keys::TYPE).and_then(|t| t.as_str()) == Some(ITEM_TYPE_REASONING)
                         })
-                        .and_then(reasoning_encrypted_content)
+                        .and_then(read_reasoning_encrypted_content)
                     {
                         out.push(IrStreamEvent::BlockDelta {
                             index: output,
@@ -1734,8 +1755,8 @@ impl ResponsesReader {
 
                 ITEM_TYPE_REASONING => {
                     let item = item.tree();
-                    let text = reasoning_text(&item);
-                    let signature = reasoning_encrypted_content(&item).map(String::from);
+                    let text = read_reasoning_text(&item);
+                    let signature = read_reasoning_encrypted_content(&item).map(String::from);
 
                     if !text.is_empty() || signature.is_some() {
                         let (signature, signature_origin) =

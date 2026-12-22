@@ -975,28 +975,7 @@ impl IrResponseFormat {
         }
     }
 
-    /// A `json_schema` directive read from the object holding `name`/`schema`/`strict`/`description`:
-    pub fn from_json_schema_members(js: Option<&Value>) -> Self {
-        let text = |k: &str| {
-            js.and_then(|j| j.get(k))
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        };
-        Self {
-            json: true,
-            schema: js
-                .and_then(|j| j.get(crate::codec::keys::SCHEMA))
-                .cloned()
-                .map(crate::codec::ir::IrJson::from_tree),
-            name: text(crate::codec::keys::NAME),
-            strict: js
-                .and_then(|j| j.get(crate::codec::keys::STRICT))
-                .and_then(|s| s.as_bool()),
-            description: text(crate::codec::keys::DESCRIPTION),
-        }
-    }
-
-    /// Inverse of [`Self::from_json_schema_members`]. OpenAI requires `name`, so one is synthesized
+    /// Inverse of [`Self::from_json_schema_raw`]. OpenAI requires `name`, so one is synthesized
     /// when the source had none.
     /// [`Self::write_json_schema_members_into`] as bytes, in key order, onto `out` (the schema as the IR
     /// holds it, lexemes kept).
