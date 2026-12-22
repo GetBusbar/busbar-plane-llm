@@ -1357,6 +1357,15 @@ fn bedrock_redacted_block_can_wait_for_an_earlier_text_block_to_close() {
             assert_eq!(payloads[1]["content_block"]["data"], "YWJj");
             assert_eq!(payloads[2]["type"], "content_block_stop");
             assert_eq!(payloads[2]["index"], 1);
+            let mut end_frames = crate::codec::eventstream::encode_frame(
+                "messageStop",
+                br#"{"stopReason":"end_turn"}"#,
+            );
+            end_frames.extend(crate::codec::eventstream::encode_frame(
+                "metadata",
+                br#"{"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}"#,
+            ));
+            let _ = relay.feed(HOST, &end_frames);
             assert!(!relay.end(HOST).failed);
         }
     }
@@ -5100,44 +5109,52 @@ mod rehomed_metering {
                 let text = String::from_utf8_lossy(frame);
                 match caller {
                     "bedrock" => {
-                        assert_eq!(
-                            frame,
-                            wire::mid_stream_error_bytes(
-                                HOST,
-                                "bedrock",
-                                true,
-                                wire::MID_STREAM_GENERIC_DETAIL,
-                                None
-                            )
-                            .as_slice(),
-                            "{what}"
-                        );
-                        let mut buf = frame.to_vec();
-                        let frames =
-                            crate::codec::eventstream::drain_frames_checked(&mut buf, None).0;
-                        assert_eq!((frames.len(), buf.len()), (1, 0), "{what}");
-                        assert!(text.contains("internalServerException"), "{what}");
+                        if far == "bedrock" {
+                            // A same-proto binary event-stream cut mid-frame writes no exception inside a partial frame.
+                            assert!(frame.is_empty(), "{what}: {frame:?}");
+                        } else {
+                            assert_eq!(
+                                frame,
+                                wire::mid_stream_error_bytes(
+                                    HOST,
+                                    "bedrock",
+                                    true,
+                                    wire::MID_STREAM_GENERIC_DETAIL,
+                                    None
+                                )
+                                .as_slice(),
+                                "{what}"
+                            );
+                            let mut buf = frame.to_vec();
+                            let frames =
+                                crate::codec::eventstream::drain_frames_checked(&mut buf, None).0;
+                            assert_eq!((frames.len(), buf.len()), (1, 0), "{what}");
+                            assert!(text.contains("internalServerException"), "{what}");
+                        }
                     }
                     "anthropic" => {
-                        assert!(text.starts_with("event: error\n"), "{what}: {text}");
-                        assert_eq!(text.matches("\n\n").count(), 1, "{what}: {text}");
+                        let body = text.strip_prefix("\n\n").unwrap_or(&text);
+                        assert!(body.starts_with("event: error\n"), "{what}: {text}");
+                        assert_eq!(body.matches("\n\n").count(), 1, "{what}: {text}");
                     }
                     "responses" => {
+                        let body = text.strip_prefix("\n\n").unwrap_or(&text);
                         assert!(
-                            text.starts_with("event: response.failed\n"),
+                            body.starts_with("event: response.failed\n"),
                             "{what}: {text}"
                         );
-                        assert_eq!(text.matches("\n\n").count(), 1, "{what}: {text}");
+                        assert_eq!(body.matches("\n\n").count(), 1, "{what}: {text}");
                     }
                     _ => {
+                        let body = text.strip_prefix("\n\n").unwrap_or(&text);
                         assert!(
-                            text.starts_with("data: ") && text.ends_with("\n\n"),
+                            body.starts_with("data: ") && body.ends_with("\n\n"),
                             "{what}: {text}"
                         );
-                        assert!(!text.contains("event:"), "{what}: {text}");
-                        assert_eq!(text.matches("\n\n").count(), 1, "{what}: {text}");
+                        assert!(!body.contains("event:"), "{what}: {text}");
+                        assert_eq!(body.matches("\n\n").count(), 1, "{what}: {text}");
                         let data: Value = tree::read_str(
-                            text.trim_start_matches("data: ").trim_end_matches("\n\n"),
+                            body.trim_start_matches("data: ").trim_end_matches("\n\n"),
                         );
                         if caller == "cohere" {
                             assert_eq!(data["type"], "message-end", "{what}: {data}");

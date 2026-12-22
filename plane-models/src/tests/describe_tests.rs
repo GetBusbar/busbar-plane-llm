@@ -1167,3 +1167,108 @@ fn single_ask_tag_is_declared_with_rev4_wire_value() {
     assert_eq!(tag::FINISH_CLOSED, 0x0209);
     assert_eq!(plane::RQ_INLINE_TARGET, 0x20);
 }
+
+/// The same contract read from what the linked image answers to `describe`, not from the tables it is
+/// written from. Core's calling side is the sdk's `host` feature, which this crate enables as `golden`.
+#[cfg(feature = "golden")]
+mod door {
+    use super::{dialect_words, rec, tag, CALLER_CARRIERS};
+    use busbar_plugin_sdk::auth::{tag as auth_tag, CarrierRec, CF_HEADER};
+    use busbar_plugin_sdk::ffi::host::OutLease;
+    use busbar_plugin_sdk::ffi::image::Admitted;
+    use busbar_plugin_sdk::host::Host;
+    use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
+    use busbar_plugin_sdk::records::Records;
+    use busbar_plugin_sdk::types::Status;
+
+    /// As much as the golden recorder lends the same call.
+    const MAX_OUT: usize = 16 << 20;
+
+    struct FixedCrypto;
+
+    struct FixedStream;
+
+    impl StreamDigest for FixedStream {
+        fn update(&mut self, _data: &[u8]) {}
+        fn finish(self: Box<Self>) -> CryptoOut {
+            CryptoOut::written(32, |dst| {
+                dst.fill(0x5a);
+                Ok(())
+            })
+        }
+    }
+
+    impl HostCrypto for FixedCrypto {
+        fn crypto(_r: &Req<'_>) -> CryptoOut {
+            CryptoOut::written(32, |dst| {
+                dst.fill(0x5a);
+                Ok(())
+            })
+        }
+        fn random(out: &mut [u8]) -> Result<(), u32> {
+            out.fill(0x33);
+            Ok(())
+        }
+        fn hmac_sha256_parts(_key: &[u8], _parts: &[&[u8]]) -> Result<[u8; 32], u32> {
+            Ok([0x5a; 32])
+        }
+        fn digest_stream(_alg: u32) -> Result<Box<dyn StreamDigest>, u32> {
+            Ok(Box::new(FixedStream))
+        }
+    }
+
+    static HOST: Host = host::<FixedCrypto>();
+
+    #[test]
+    fn describe_states_every_caller_carrier_for_every_protocol_word_and_no_other() {
+        let image = Admitted::linked(&crate::PLUGIN).expect("linked image");
+        let mut lease = OutLease::new(vec![0; MAX_OUT], MAX_OUT).expect("out lease");
+        assert_eq!(image.describe(&HOST, &mut lease), Status::OK);
+        let answer = lease.with_answer(<[u8]>::to_vec);
+
+        let mut stated: Vec<(&str, &str, Option<&str>)> = Vec::new();
+        for record in Records::new(&answer) {
+            let record = record.expect("a whole describe record");
+            if record.tag != tag::D_PROTOCOL_CALLER_CARRIER {
+                continue;
+            }
+            let (carrier, nested) = record.pod_tail::<CarrierRec>().expect("carrier head");
+            assert_eq!((carrier.place, carrier.flags), (CF_HEADER, 0));
+            let (mut word, mut field, mut scheme) = (None, None, None);
+            for part in Records::new(nested) {
+                let part = part.expect("a whole nested record");
+                let text = part.text().expect("nested text");
+                let slot = match part.tag {
+                    rec::TEXT => &mut word,
+                    auth_tag::DC_FIELD => &mut field,
+                    auth_tag::DC_SCHEME => &mut scheme,
+                    other => panic!("unexpected nested record {other:#06x}"),
+                };
+                assert_eq!(slot.replace(text), None, "one of each nested record");
+            }
+            stated.push((
+                word.expect("the protocol word"),
+                field.expect("the head field"),
+                scheme,
+            ));
+        }
+
+        let want: Vec<(&str, &str, Option<&str>)> = dialect_words()
+            .flat_map(|word| {
+                CALLER_CARRIERS
+                    .iter()
+                    .map(move |&(field, scheme)| (word, field, scheme))
+            })
+            .collect();
+        assert_eq!(stated, want, "every word, each carrier in preference order");
+        for decl in crate::codec::registry::arrivals() {
+            if !dialect_words().any(|word| word == decl.name) {
+                assert!(
+                    stated.iter().all(|(word, _, _)| *word != decl.name),
+                    "ingress-only {} states a carrier",
+                    decl.name
+                );
+            }
+        }
+    }
+}

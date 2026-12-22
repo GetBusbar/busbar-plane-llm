@@ -29,12 +29,14 @@ fn object_filled(value: Raw<'_>) -> bool {
 /// sub-config with no neutral member (e.g. `googleSearch.timeRangeFilter`) is dropped with a warn and
 /// the tool kept. Any other key (`googleSearchRetrieval`, `fileSearch`, ...) stays a raw hosted
 /// [`IrTool`], dropped by name on a cross-protocol hop. Members in name order (the last of a repeated
-/// name), as the shared tree held them; pushed onto `typed` and `raw_tools`.
+/// name), as the shared tree held them; pushed onto `typed` and `raw_tools`. `warned`: whether this
+/// request already logged a raw hosted tool (a caller's thousandth writes no thousandth line).
 pub(super) fn read_gemini_hosted_tools(
     tool_val: Raw<'_>,
     scratch: &mut Scratch,
     typed: &mut Vec<IrHostedTool>,
     raw_tools: &mut Vec<IrTool>,
+    warned: &mut bool,
 ) {
     tool_val.each_member(scratch, |k, v, scratch| {
         let kind = if k.is(FIELD_FUNCTION_DECLARATIONS) {
@@ -68,11 +70,15 @@ pub(super) fn read_gemini_hosted_tools(
                 typed.push(hosted);
             }
             None => {
-                crate::codec::plane_warn!(
-                    hosted_tool = %name,
-                    "gemini hosted tool read as a raw hosted IR tool: no neutral hosted-tool kind \
-                     exists for it, so a cross-protocol hop drops it"
-                );
+                if !*warned {
+                    *warned = true;
+                    crate::codec::plane_warn!(
+                        hosted_tool = %name,
+                        "gemini hosted tool read as a raw hosted IR tool: no neutral hosted-tool \
+                         kind exists for it, so a cross-protocol hop drops it (further ones in \
+                         this request are not logged)"
+                    );
+                }
                 // `{key: value}`, the one-member object the raw hosted slot keeps.
                 let mut text = core::mem::take(&mut scratch.text);
                 text.clear();
@@ -328,12 +334,18 @@ pub(crate) fn prepare_validated_tool_choice(
         return Ok(());
     };
     // The VALIDATED subset is read straight into the IR's slot: each entry must name a declared
-    // function, else the list is refused; a refused or empty list leaves the slot unset.
+    // function, else the list is refused; a refused or empty list leaves the slot unset. A repeated
+    // name is kept once, so the list is never longer than the declared tools.
     let invalid_subset = || {
         crate::codec::cells::CodecError::Malformed(
             "toolConfig.functionCallingConfig.allowedFunctionNames must be an array of declared function names".into(),
         )
     };
+    let mut declared: foldhash::HashSet<&str> = foldhash::HashSet::default();
+    for tool in req.tools.iter().filter(|tool| tool.hosted.is_none()) {
+        declared.insert(tool.name.as_str());
+    }
+    let mut listed: foldhash::HashSet<&str> = foldhash::HashSet::default();
     let subset = req.allowed_tools.insert(Vec::new());
     let filled = 'subset: {
         let Some(names) = config.get(FIELD_ALLOWED_FUNCTION_NAMES) else {
@@ -343,15 +355,15 @@ pub(crate) fn prepare_validated_tool_choice(
             break 'subset Err(invalid_subset());
         };
         for name in names {
-            let Some(name) = name.as_str().filter(|name| {
-                !name.is_empty()
-                    && req
-                        .tools
-                        .iter()
-                        .any(|tool| tool.hosted.is_none() && tool.name == *name)
-            }) else {
+            let Some(name) = name
+                .as_str()
+                .filter(|name| !name.is_empty() && declared.contains(name))
+            else {
                 break 'subset Err(invalid_subset());
             };
+            if !listed.insert(name) {
+                continue;
+            }
             // The name is written into the slot's own new entry.
             subset.push(String::with_capacity(name.len()));
             if let Some(entry) = subset.last_mut() {

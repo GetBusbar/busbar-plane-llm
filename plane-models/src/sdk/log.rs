@@ -68,6 +68,32 @@ pub(crate) fn bounded(text: &str) -> &str {
     &text[..end]
 }
 
+/// Whether `c` could end a log line or drive the terminal it is read on: a control character, or one
+/// of Unicode's own line and paragraph separators.
+fn breaks_line(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// Text on its way into a log line: a caller's or a far end's words may be in it, so every character
+/// that [`breaks_line`] is written as its escape and the event stays the one line it is.
+struct OneLine<'a>(&'a mut String);
+
+impl fmt::Write for OneLine<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let mut rest = text;
+        while let Some(at) = rest.find(breaks_line) {
+            self.0.push_str(&rest[..at]);
+            let mut after = rest[at..].chars();
+            if let Some(c) = after.next() {
+                self.0.extend(c.escape_default());
+            }
+            rest = after.as_str();
+        }
+        self.0.push_str(rest);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 /// A structured log event captured during unit tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,12 +191,13 @@ pub fn emit(
 ) {
     if let Some(active) = ACTIVE.get() {
         let mut line = String::new();
-        let _ = write!(line, "{msg}");
+        let _ = OneLine(&mut line).write_fmt(msg);
         for (name, value) in fields {
             if line.len() >= MAX_LINE {
                 break;
             }
-            let _ = write!(line, " {name}={value}");
+            let _ = write!(line, " {name}=");
+            let _ = OneLine(&mut line).write_fmt(*value);
         }
         let declared = diag.filter(|n| active.errors.binary_search(n).is_ok());
         match declared {
@@ -193,7 +220,7 @@ pub fn emit(
         });
         if let Some(hook) = hook {
             let mut message = String::new();
-            let _ = write!(message, "{msg}");
+            let _ = OneLine(&mut message).write_fmt(msg);
             let mut captured_fields =
                 Vec::with_capacity(fields.len() + usize::from(diag.is_some()));
             if let Some(code) = diag {
@@ -201,7 +228,7 @@ pub fn emit(
             }
             for (name, value) in fields {
                 let mut rendered = String::new();
-                let _ = write!(rendered, "{value}");
+                let _ = OneLine(&mut rendered).write_fmt(*value);
                 captured_fields.push(((*name).to_owned(), rendered));
             }
             let event = CapturedEvent {

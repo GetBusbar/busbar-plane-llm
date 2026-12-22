@@ -174,8 +174,9 @@ pub(crate) fn synth_response_tool_call_id(ordinal: usize, name: &str) -> String 
 
 /// Read a tool-call `arguments` member into the IR tool input. OpenAI's shape is a JSON string
 /// holding one document, captured once ([`crate::codec::json::RawJson::capture_embedded`]); a
-/// string that is not one document is kept as that JSON string so nothing is lost; any other value
-/// is captured as it is; an absent member is the empty object.
+/// string that is not one document is kept as that JSON string so nothing is lost, except a blank
+/// one, which names no arguments and is the empty object; any other value is captured as it is; an
+/// absent member is the empty object.
 pub(crate) fn read_tool_arguments(
     v: Option<crate::codec::wire::Raw<'_>>,
     scratch: &mut crate::codec::wire::Scratch,
@@ -184,11 +185,15 @@ pub(crate) fn read_tool_arguments(
     let Some(value) = v else {
         return RawJson::empty_object();
     };
-    value
-        .str()
-        .and_then(|text| RawJson::capture_embedded(text, scratch))
-        .or_else(|| RawJson::capture(value, scratch))
-        .unwrap_or_else(RawJson::null)
+    if let Some(text) = value.str() {
+        if let Some(arguments) = RawJson::capture_embedded(text, scratch) {
+            return arguments;
+        }
+        if text.decoded().all(|byte| byte.is_ascii_whitespace()) {
+            return RawJson::empty_object();
+        }
+    }
+    RawJson::capture(value, scratch).unwrap_or_else(RawJson::null)
 }
 
 /// [`read_tool_arguments`] for the readers that still hold a shared tree: the member is written in

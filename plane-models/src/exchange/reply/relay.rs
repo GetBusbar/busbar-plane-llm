@@ -846,22 +846,39 @@ impl Relay {
                     open_units: BTreeMap::new(),
                 };
             }
+            let mid_frame = self
+                .translate
+                .as_deref()
+                .is_some_and(StreamTranslate::caller_mid_frame);
             let bytes = match self.json_array.as_mut() {
                 Some(framer) => {
                     let mut closing = Vec::new();
                     framer.finish_with_server_error(wire::MID_STREAM_GENERIC_DETAIL, &mut closing);
-                    closing
+                    Some(closing)
                 }
-                None => wire::mid_stream_error_bytes(
-                    host,
-                    self.ingress,
-                    self.ingress_eventstream,
-                    wire::MID_STREAM_GENERIC_DETAIL,
-                    self.translate.as_deref_mut(),
-                ),
+                // Nothing written inside a binary frame can be read as a frame.
+                None if mid_frame && self.ingress_eventstream => None,
+                None => {
+                    let error = wire::mid_stream_error_bytes(
+                        host,
+                        self.ingress,
+                        self.ingress_eventstream,
+                        wire::MID_STREAM_GENERIC_DETAIL,
+                        self.translate.as_deref_mut(),
+                    );
+                    if mid_frame {
+                        // End the caller's partial frame, so the error opens a fresh one.
+                        let mut fresh = Vec::with_capacity(error.len() + 2);
+                        fresh.extend_from_slice(b"\n\n");
+                        fresh.extend_from_slice(&error);
+                        Some(fresh)
+                    } else {
+                        Some(error)
+                    }
+                }
             };
             return Cut {
-                bytes: Some(bytes),
+                bytes,
                 reason: super::MID_STREAM,
                 unread: self.cut_unread(),
                 usage,

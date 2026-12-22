@@ -32,6 +32,9 @@ fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// boundary, so its length bounds the work a body can ask for.
 const MAX_BOUNDARY_LEN: usize = 70;
 
+/// The most named fields a form may hold; one past it is refused.
+const MAX_MULTIPART_PARTS: usize = 64;
+
 /// The boundary, off the `Content-Type`: the one thing that says where a part begins. Every
 /// delimiter in the body is spelled from it, so a reader without it reads bytes that resemble parts.
 /// `None` for one that is absent, malformed or not a boundary ([`ParamValue::is_boundary`]).
@@ -344,8 +347,9 @@ pub(crate) fn multipart_field<'a>(
 
 /// Visit the bounded named fields without collecting their names, content types or values.
 /// Header text is borrowed for each visit; values borrow the request. On a false return the
-/// caller must discard every visited value: the body did not reach its closing delimiter, or a part
-/// repeats its Content-Disposition.
+/// caller must discard every visited value: the body did not reach its closing delimiter, a part
+/// repeats its Content-Disposition, or the form holds more than [`MAX_MULTIPART_PARTS`] named
+/// fields.
 pub(crate) fn visit_transcription_fields<'a>(
     content_type: &str,
     body: &'a [u8],
@@ -355,7 +359,6 @@ pub(crate) fn visit_transcription_fields<'a>(
         return false;
     };
 
-    const MAX_MULTIPART_PARTS: usize = 64;
     let mut fields = 0;
     for segment in parts.by_ref() {
         let segment = segment.strip_prefix(b"\r\n").unwrap_or(segment);
@@ -377,15 +380,15 @@ pub(crate) fn visit_transcription_fields<'a>(
                 .eq_ignore_ascii_case("content-type")
                 .then(|| value.trim())
         });
+        // A form read in part would drop fields the far end reads: refuse it whole.
+        if fields == MAX_MULTIPART_PARTS {
+            return false;
+        }
         each(name, content_type, value);
         fields += 1;
-        if fields >= MAX_MULTIPART_PARTS {
-            break;
-        }
     }
-    // Drain remaining parts to advance to the closing delimiter. Reject a body truncated
-    // before it, consistent with multipart_field_value and rewrite_model.
-    for _ in parts.by_ref() {}
+    // Reject a body truncated before its closing delimiter, consistent with
+    // multipart_field_value and rewrite_model.
     parts.closed
 }
 
@@ -457,6 +460,10 @@ pub(crate) fn rewrite_model(
     if let Some(range) = value_range {
         out.extend_from_slice(&body[..range.start]);
         out.extend_from_slice(model.as_bytes());
+        // An empty field may spend its header break on the delimiter: the value needs its own.
+        if !body[range.end..].starts_with(b"\r\n") {
+            out.extend_from_slice(b"\r\n");
+        }
         out.extend_from_slice(&body[range.end..]);
     } else {
         out.extend_from_slice(&body[..insertion]);

@@ -374,7 +374,11 @@ fn turn(m: &Value, dialect: &Projection) -> (String, String) {
     let text = if dialect.turns == Turns::Contents {
         parts_text(m)
     } else if dialect.turns == Turns::Input
-        && (is_reasoning_item(m) || m.get(keys::CONTENT).is_none())
+        && (is_reasoning_item(m)
+            || !matches!(
+                m.get(keys::CONTENT),
+                Some(Value::String(_) | Value::Array(_))
+            ))
     {
         (dialect.block)(BlockNode(m))
             .text()

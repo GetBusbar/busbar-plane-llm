@@ -10,7 +10,7 @@ owns is the generic part (the group settings `breaker`, `failover`, `on_exhauste
 
 Host-owned rate cards are the cost source.
 Every billable class a plane declares is the ledger (the four reserved LLM
-token tiers, plus any OPEN class a plane counts — a rerank's `search_units`, an A2A hop's `bytes`).
+token tiers, plus any OPEN class a plane counts: a rerank's `search_units`, an A2A hop's `bytes`).
 Every count a provider reports is a ledger line under its class (owner ruling LEDGER-100): beside
 its tokens the models plane ledgers `search_units` (rerank search units, Anthropic web searches),
 `classifications` (Cohere `billed_units.classifications`), `web_fetch_requests` (Anthropic),
@@ -19,12 +19,13 @@ its tokens the models plane ledgers `search_units` (rerank search units, Anthrop
 duration, in whole milliseconds), one class per Bedrock guardrail policy-unit count
 (`guardrail_*`) and `tool_use_prompt_tokens` (Gemini `usageMetadata.toolUsePromptTokenCount`, the
 server-side tool-use prompt tokens Google reports beside the prompt). None of these counts toward a
-`tokens:` cap. `tool_use_prompt_tokens` and `classifications` are the plane's two PRICE-OPTIONAL
-classes: each is always recorded and can be limited and budgeted by count, but a present rate card
-may leave it unpriced, and then it costs nothing; write `units: { tool_use_prompt_tokens: <rate> }`
-or `units: { classifications: <rate> }` on a lane to charge it. Every other class is
-price-required;
-every spend figure is DERIVED at read time from exact class counts and the applicable dated rates,
+`tokens:` cap. Every class is always recorded and can be limited and budgeted by count, but a class
+that a lane of a present rate card leaves out bills NOTHING and does not refuse the configuration:
+price every class you mean to charge. `tool_use_prompt_tokens` and `classifications` are new counts that
+1.5.5 never billed, so they are the two you would normally leave out; write
+`units: { tool_use_prompt_tokens: <rate> }` or `units: { classifications: <rate> }` on a lane to
+charge them.
+Every spend figure is DERIVED at read time from exact class counts and the applicable dated rates,
 including fee units. A new card prices subsequent arrivals without repricing earlier usage.
 An attributed backdated amendment corrects only its declared window; `as_of` selects a reproducible
 history point. No derived money or rewritten booked row is stored. Card history and activation
@@ -37,25 +38,82 @@ legacy root field `per_request_fee` to `pools.fees.per_request`.
 ```yaml
 pools:
   rate_card:
-    sonnet-anthropic: { input_utok: 3.0, output_utok: 15.0, cache_read_utok: 0.3, cache_write_utok: 3.75,
-                         units: { search_units: 0, classifications: 0, web_fetch_requests: 0,
-                                 unitemized_tokens: 0, images: 0, audio_ms: 0,
-                                 guardrail_automated_reasoning_policies: 0,
-                                 guardrail_automated_reasoning_policy_units: 0,
-                                 guardrail_content_policy_image_units: 0, guardrail_content_policy_units: 0,
-                                 guardrail_contextual_grounding_policy_units: 0,
-                                 guardrail_sensitive_information_policy_free_units: 0,
-                                 guardrail_sensitive_information_policy_units: 0,
-                                 guardrail_topic_policy_units: 0, guardrail_word_policy_units: 0 } }   # open classes: free, but explicitly configured
-    sonnet-bedrock:   { input_utok: 2.8, output_utok: 14.0, cache_write_utok: 3.5 }
+    sonnet-anthropic:
+      units: {
+        # the four token classes; a fraction is a quoted string
+        input: 3, output: 15, cache_read: "0.3", cache_write: "3.75",
+        # every other class: 0 says it is free on purpose
+        cache_write_30m: 0, cache_write_12h: 0,
+        search_units: 0, web_fetch_requests: 0, code_execution_requests: 0,
+        unitemized_tokens: 0, images: 0, audio_ms: 0, characters: 0,
+        guardrail_automated_reasoning_policies: 0,
+        guardrail_automated_reasoning_policy_units: 0,
+        guardrail_content_policy_image_units: 0,
+        guardrail_content_policy_units: 0,
+        guardrail_contextual_grounding_policy_units: 0,
+        guardrail_sensitive_information_policy_free_units: 0,
+        guardrail_sensitive_information_policy_units: 0,
+        guardrail_topic_policy_units: 0,
+        guardrail_word_policy_units: 0,
+        image_tool_uncached_text_input_tokens: 0,
+        image_tool_cached_text_input_tokens: 0,
+        image_tool_text_input_cache_unknown_tokens: 0,
+        image_tool_uncached_image_input_tokens: 0,
+        image_tool_cached_image_input_tokens: 0,
+        image_tool_image_input_cache_unknown_tokens: 0,
+        image_tool_uncached_input_tokens: 0,
+        image_tool_cached_input_tokens: 0,
+        image_tool_input_cache_unknown_tokens: 0,
+        image_tool_text_output_tokens: 0,
+        image_tool_image_output_tokens: 0,
+        image_tool_output_tokens: 0,
+        image_generation_completed_calls: 0,
+        code_interpreter_completed_calls: 0,
+        hosted_shell_completed_calls: 0
+      }
+    sonnet-bedrock:
+      units: {
+        input: "2.8", output: 14, cache_read: "0.28", cache_write: "3.5",
+        cache_write_30m: 0, cache_write_12h: 0,
+        search_units: 0, web_fetch_requests: 0, code_execution_requests: 0,
+        unitemized_tokens: 0, images: 0, audio_ms: 0, characters: 0,
+        guardrail_automated_reasoning_policies: 0,
+        guardrail_automated_reasoning_policy_units: 0,
+        guardrail_content_policy_image_units: 0,
+        guardrail_content_policy_units: 0,
+        guardrail_contextual_grounding_policy_units: 0,
+        guardrail_sensitive_information_policy_free_units: 0,
+        guardrail_sensitive_information_policy_units: 0,
+        guardrail_topic_policy_units: 0,
+        guardrail_word_policy_units: 0,
+        image_tool_uncached_text_input_tokens: 0,
+        image_tool_cached_text_input_tokens: 0,
+        image_tool_text_input_cache_unknown_tokens: 0,
+        image_tool_uncached_image_input_tokens: 0,
+        image_tool_cached_image_input_tokens: 0,
+        image_tool_image_input_cache_unknown_tokens: 0,
+        image_tool_uncached_input_tokens: 0,
+        image_tool_cached_input_tokens: 0,
+        image_tool_input_cache_unknown_tokens: 0,
+        image_tool_text_output_tokens: 0,
+        image_tool_image_output_tokens: 0,
+        image_tool_output_tokens: 0,
+        image_generation_completed_calls: 0,
+        code_interpreter_completed_calls: 0,
+        hosted_shell_completed_calls: 0
+      }
   fees:
     per_request: 0
 ```
 
+The example leaves out `tool_use_prompt_tokens`, `classifications` and the six `interactions_flex_*`
+and `interactions_priority_*` classes, which only a native Gemini Interactions model on those tiers
+reports. Price those six before you enable the tiers.
+
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `rate_card` | map | absent (usage-based pricing off) | Rates keyed by configured model and plugin-declared unit. A present card must name every configured model: otherwise startup, `--validate` and `PUT /config/settings` refuse with a paste-ready zeroed stub of exactly the missing models (the card is AUTHORITATIVE and COMPLETE). A named model missing an open-unit rate only warns; quantities are still recorded and that unit is unpriced, not free. Configure an explicit `0` for a free unit. An omitted `input_utok`, `output_utok` or `cache_read_utok` prices at 0; an omitted `cache_write_utok` prices at `input_utok` (no separate write tariff, never 0). Invalid rates, unknown model names and undeclared unit names remain errors. Rates use MICRO-units (1e-6 abstract cost unit); `*_utok` values must be exactly representable in whole nano-units, with at most three decimal places. |
-| `units` | map, per entry | `{}` | Rates for OPEN (non-reserved) billable classes, alongside a model's four `*_utok` tiers: `{ <class>: <rate> }`, same MICRO-units-per-unit scale. The wire form is a non-negative integer, or an exact decimal STRING (`"0.5"`); a bare YAML/JSON float is refused — it has already lost precision through a binary double by the time serde sees it. A rate finer than 0.001 micro-units per unit, negative, or past ~1.8e16 is refused at parse ("finer than one nano-unit, the finest rate the card holds; round it to three decimal places"). A reserved class name (`input`, `output`, `cache_read`, `cache_write`) under `units:` is refused — it already has its own `*_utok` field. An unpriced class under a card that IS configured for the model REFUSES at the point it is hit, rather than silently billing `0` (see [Virtual keys and enforcement](#virtual-keys-and-enforcement)). |
+| `rate_card` | map | absent (usage-based pricing off) | One entry per configured model, each holding only `units`. A present card must name every configured model: otherwise startup, `--validate`, reload and `PUT /config/settings` refuse it with BUSBAR-3118 and a paste-ready zeroed stub of exactly the missing models. BUSBAR-3118 also refuses an unknown model name and a unit the plane does not declare. With no card, usage is still recorded, usage-based pricing is off, and BUSBAR-3026 warns once per model. The 1.5.5 `*_utok` fields are not read: any entry key other than `units` is refused as an unknown field. |
+| `units` | map, per entry | `{}` | Every rate of the model, `{ <class>: <rate> }`: the four token classes (`input`, `output`, `cache_read`, `cache_write`) and every open class, in MICRO-units (1e-6 abstract cost unit) per unit. A rate is a non-negative integer or an exact decimal STRING (`"0.5"`); a bare YAML/JSON float is refused, because it is not exact. A negative rate, one finer than 0.001 or one past about 1.8e16 is refused at parse. A class the entry leaves out is recorded and bills nothing, exactly as an explicit `0` does, and the card is still accepted, so a forgotten class is unbilled usage. Write every class, with `0` for the ones that are free on purpose. |
 | `fees.per_request` | integer | `0` | Flat charge per request in MINOR units (hundredths of the abstract cost unit, the same unit as a `budget` limit), charged at admission into every chain bucket's request count (refunded on a non-2xx outcome). |
 
 Plugins report measurements, not prices. The host records each report under the current work's
@@ -66,20 +124,15 @@ A missing measurement is unknown; it must not be replaced with zero or a differe
 The rate numbers are **abstract cost units**: Busbar does pure integer math and never knows what
 currency they represent. Currency, symbols, and FX are display concerns owned by your dashboard.
 Routing's `cheapest` strategy derives its per-member scalar from the card as
-`(input_utok + output_utok) / 2`; pool members carry no cost fields.
+`(input + output) / 2`; pool members carry no cost fields.
 
-A configured rate the card cannot hold is a BOOT refusal, not a silent unpriced cell: a `*_utok`
-tier below half a nano-unit (e.g. `0.0004`) or past ~1.8e16 fails validation naming the model, the
-tier and the rate —
+A rate the card cannot hold is refused when the configuration is parsed, and is never rounded. A
+rate is `0`, or from `0.001` to about 1.8e16 micro-units per unit, in steps of one nano-unit: more
+than three decimal places is too fine. For example `"0.0005"` is refused with:
 
 ```text
-rate_card['<model>'].<tier> = <rate> micro-units per token is a rate the card cannot hold
-(non-zero rates run from 0.0005 to about 1.8e16), so the class would bill as unpriced;
-configure 0 to make it free, or a rate in range
+`0.0005` micro-units per unit is finer than one nano-unit, the finest rate the rate_card holds; round it to three decimal places
 ```
-
-— rather than booting and refusing on the first hit. Configure an explicit `0`, or a rate inside
-the representable range.
 
 ### Counts that differ from 1.5.5 (upgrade notes)
 

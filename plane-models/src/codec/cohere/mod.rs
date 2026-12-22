@@ -25,6 +25,7 @@ pub(super) mod routes;
 #[path = "map.gen.rs"]
 mod map;
 mod reader;
+pub(super) use reader::response_usage_only;
 mod writer;
 
 /// Build this dialect's wire codec. A fresh instance per resolution (the writer carries per-stream
@@ -752,11 +753,9 @@ fn write_cohere_citations(blocks: &[crate::codec::ir::IrBlock]) -> Vec<Value> {
             text, citations, ..
         } = block
         {
+            let mut spans = crate::codec::url_citation_wire::QuoteSpans::new(text);
             out.extend(citations.iter().filter_map(|citation| {
-                write_cohere_citation(
-                    citation,
-                    crate::codec::url_citation_wire::citation_span(text, base, citation),
-                )
+                write_cohere_citation(citation, spans.span(base, citation))
             }));
             base = base.saturating_add(text.chars().count());
         }
@@ -1612,6 +1611,8 @@ struct CohereCitationBlock {
     end: usize,
     text: String,
     contiguous: bool,
+    /// The bytes searched so far for the quotes of this block's citations, which arrive one a delta.
+    searched: usize,
 }
 
 /// Test-only value-namespace constructor for [`CohereWriter`]: a `const` and a struct may
@@ -1750,6 +1751,7 @@ impl CohereWriter {
                     end,
                     text: text.to_string(),
                     contiguous: true,
+                    searched: 0,
                 },
             );
         }
@@ -1760,17 +1762,17 @@ impl CohereWriter {
         index: usize,
         citation: &crate::codec::ir::IrCitation,
     ) -> Option<(i64, i64)> {
-        let stream = self.stream.lock();
-        let block = stream.citation_blocks.get(&index)?;
+        let mut stream = self.stream.lock();
+        let truncated = stream.citation_truncated;
+        let block = stream.citation_blocks.get_mut(&index)?;
         if !block.contiguous {
             return None;
         }
-        let text = if stream.citation_truncated {
-            ""
-        } else {
-            block.text.as_str()
-        };
-        crate::codec::url_citation_wire::citation_span(text, block.base, citation)
+        let text = if truncated { "" } else { block.text.as_str() };
+        let mut spans = crate::codec::url_citation_wire::QuoteSpans::resume(text, block.searched);
+        let span = spans.span(block.base, citation);
+        block.searched = spans.spent();
+        span
     }
 
     fn stream_citation_representable(

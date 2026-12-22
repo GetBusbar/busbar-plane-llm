@@ -33,6 +33,7 @@ use citations::*;
 pub use ids::request_id_from_entropy;
 pub use ids::synth_anthropic_request_id;
 use ids::*;
+pub(super) use reader::response_usage_only;
 use slots::*;
 use usage::*;
 

@@ -391,15 +391,14 @@ fn hostile_stream_events_are_total_no_panic_no_bad_index() {
             );
 
             for ev in &events {
-                if let crate::codec::ir::IrStreamEvent::BlockDelta {
-                    index,
-                    delta: crate::codec::ir::IrDelta::TextDelta(_),
-                } = ev
+                if let crate::codec::ir::IrStreamEvent::BlockStart { index, .. }
+                | crate::codec::ir::IrStreamEvent::BlockDelta { index, .. }
+                | crate::codec::ir::IrStreamEvent::BlockStop { index } = ev
                 {
                     assert!(
                         *index <= MAX_BLOCK_INDEX,
-                        "{name}: a hostile frame produced a text delta at index {index}, past the \
-                         {MAX_BLOCK_INDEX} cap every reader clamps to"
+                        "{name}: a hostile frame produced a block event at index {index}, past the \
+                         {MAX_BLOCK_INDEX} cap every reader clamps to: {ev:?}"
                     );
                 }
             }

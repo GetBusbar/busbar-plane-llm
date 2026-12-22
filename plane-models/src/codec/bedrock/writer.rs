@@ -1180,10 +1180,18 @@ impl BedrockWriter {
             false
         };
 
+        // The allow-list as a set: every tool is looked up in it.
+        let allowed = req.allowed_tools.as_ref().map(|names| {
+            let mut listed: foldhash::HashSet<&str> = foldhash::HashSet::default();
+            for name in names {
+                listed.insert(name.as_str());
+            }
+            listed
+        });
         let is_sent = |t: &&crate::codec::ir::IrTool| {
-            req.allowed_tools
+            allowed
                 .as_ref()
-                .is_none_or(|allowed| allowed.contains(&t.name))
+                .is_none_or(|names| names.contains(t.name.as_str()))
         };
         let replace_extra_tools = req.allowed_tools.is_some() || !req.tools.is_empty();
         let sent_tools: Vec<&crate::codec::ir::IrTool> = req.tools.iter().filter(is_sent).collect();

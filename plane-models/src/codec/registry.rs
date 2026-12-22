@@ -92,21 +92,40 @@ pub(crate) fn reads_response_in_place(name: &str) -> bool {
         || name == bedrock::DECL.name
 }
 
-/// Single-pass zero-DOM usage extraction for dialects that support it when no output gate needs
-/// the decoded IR. Returns `None` for dialects that fall back to the full in-place reader.
+/// Usage extraction that decodes no answer, for when no output gate needs the decoded IR: every
+/// chat dialect has one. OpenAI Chat's judges every body itself; any other dialect's answers only
+/// for a body its whole-answer reader is sure to accept, and `None` sends every other body to that
+/// reader, so what is refused, reported failed or billed is that reader's decision either way.
 pub(crate) fn inspect_response_usage_fast(
     name: &str,
     body: &[u8],
     validated_span: Option<(usize, usize)>,
 ) -> Option<super::chat_handle::Inspection> {
     if name == openai_chat::DECL.name {
-        Some(openai_chat::inspect_response_usage_only(
+        return Some(openai_chat::inspect_response_usage_only(
             body,
             validated_span,
-        ))
+        ));
+    }
+    let (start, end) = validated_span.or_else(|| crate::codec::wire::scan::valid_span(body))?;
+    if requires_unique_json(name) && crate::codec::json::validate_unique_json(body).is_err() {
+        return None;
+    }
+    let doc = crate::codec::wire::Raw::new(&body[start..end]);
+    let usage = if name == anthropic::DECL.name {
+        anthropic::response_usage_only(doc)
+    } else if name == gemini::DECL.name {
+        gemini::response_usage_only(doc)
+    } else if name == bedrock::DECL.name {
+        bedrock::response_usage_only(doc)
+    } else if name == openai_responses::DECL.name {
+        openai_responses::response_usage_only(body, doc)
+    } else if name == cohere::DECL.name {
+        cohere::response_usage_only(doc)
     } else {
         None
-    }
+    };
+    Some((false, Ok(Some(usage?)), false))
 }
 
 pub(crate) fn has_terminal_usage_snapshot(name: &str) -> bool {

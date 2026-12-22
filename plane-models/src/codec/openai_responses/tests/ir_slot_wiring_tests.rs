@@ -598,7 +598,7 @@ fn ir17_reasoning_summary_stays_a_summary() {
         }
     ));
     assert!(matches!(
-        &ir.messages[1].content[0],
+        &ir.messages[0].content[1],
         crate::codec::ir::IrBlock::Thinking {
             kind: Some(crate::codec::ir::IrThinkingKind::Full),
             ..

@@ -142,13 +142,10 @@ pub trait OperationHandler: Send + Sync {
         }
     }
     /// Read the caller's checked document into this operation's IR. The default hands
-    /// [`Self::read_request`] the document as its shared tree writes it (Stage B: native); an
-    /// operation that reads the document where it lies overrides it.
+    /// [`Self::read_request`] the document's own bytes, as the caller spelled them: no shared tree
+    /// is built and nothing is written back.
     fn read_request_doc(&self, doc: Doc<'_>) -> Result<Box<dyn IrHandle>, IngressReject> {
-        match crate::codec::proto_codec::bridge_doc_bytes(doc) {
-            Some(bytes) => self.read_request(&bytes, crate::codec::protocol::APPLICATION_JSON),
-            None => Err(IngressReject::BadRequest(String::new())),
-        }
+        self.read_request(doc.raw().bytes(), crate::codec::protocol::APPLICATION_JSON)
     }
     /// Test-only tree view of [`Self::read_response_doc`]: the test's tree as the answer.
     #[cfg(test)]
@@ -164,19 +161,14 @@ pub trait OperationHandler: Send + Sync {
         }
     }
     /// Read a JSON answer's view into this operation's IR. The default hands
-    /// [`Self::read_response`] the answer as its bridge tree writes it (Stage B: native); an
-    /// operation whose reader reads the view overrides this.
+    /// [`Self::read_response`] the answer's own bytes, as the far end spelled them: no bridge tree
+    /// is built and nothing is written back.
     fn read_response_doc(
         &self,
         host: &dyn CodecHost,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<Box<dyn IrHandle>, CodecError> {
-        match crate::codec::proto_codec::read_bridge_answer(answer, |bytes| {
-            self.read_response(host, bytes)
-        }) {
-            Ok(read) => read,
-            Err(refusal) => Err(CodecError::Malformed(refusal)),
-        }
+        self.read_response(host, answer.bytes())
     }
 
     /// Wire → IR HANDLE (request). The OperationHandler owns the ENTIRE wire format: it receives RAW

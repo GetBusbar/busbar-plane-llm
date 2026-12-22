@@ -15,5 +15,10 @@ pub(super) const PROVIDER: Dialect = Dialect {
     fixed_target: false,
     governed_headers: &["authorization"],
     governed_query: &[],
-    governed_response_headers: &[],
+    // The quota of the deployment's own key: no caller's business.
+    governed_response_headers: &[
+        "x-endpoint-monthly-call-limit",
+        "x-trial-endpoint-call-limit",
+        "x-trial-endpoint-call-remaining",
+    ],
 };

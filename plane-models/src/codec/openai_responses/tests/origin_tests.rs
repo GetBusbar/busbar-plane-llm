@@ -264,7 +264,8 @@ fn refusal_delta_and_done_keep_the_first_native_source_across_close_and_repeat()
 #[test]
 fn terminal_refusal_snapshot_origins_follow_the_actual_event_without_reopening() {
     let host = crate::codec::test_host::HOST;
-    let frame = json!({"response": {"output": [{"type": "message", "content": [{"type": "refusal", "refusal": "refused"}]}]}});
+    // The status is stated: without it a `response.failed` is a failure, read below.
+    let frame = json!({"response": {"status": "completed", "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "refused"}]}]}});
     for (event_type, path) in [
         (
             EVT_RESPONSE_COMPLETED,

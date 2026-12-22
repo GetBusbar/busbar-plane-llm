@@ -849,14 +849,21 @@ fn write_request(
         req.hosted_tools.iter().map(|h| h.kind_str()),
         &super::map::DROP_WARN,
     );
+    // The allow-list as a set: every tool is looked up in it.
+    let allowed = req.allowed_tools.as_ref().map(|names| {
+        let mut listed: foldhash::HashSet<&str> = foldhash::HashSet::default();
+        for name in names {
+            listed.insert(name.as_str());
+        }
+        listed
+    });
     let mut tools = Vec::new();
     let mut list = Arr::open(&mut tools);
     for tool in req.tools.iter().filter(|t| {
         t.hosted.is_some()
-            || req
-                .allowed_tools
+            || allowed
                 .as_ref()
-                .is_none_or(|allowed| allowed.contains(&t.name))
+                .is_none_or(|names| names.contains(t.name.as_str()))
     }) {
         put_tool(&mut list, tool);
     }

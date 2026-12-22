@@ -314,12 +314,17 @@ pub(crate) fn parse_sse_frame_checked(
     let mut data: Option<std::borrow::Cow<'_, str>> = None;
     for (start, end) in line_spans(frame) {
         let line = &text[start..end];
+        // A field line with no colon is that field with an empty value.
+        let value = if line == "data" {
+            Some("")
+        } else {
+            sse_data_start(line.as_bytes()).map(|start| &line[start..])
+        };
         if let Some(rest) = line.strip_prefix("event:") {
             event_type = Some(rest.trim());
         } else if line == "event" {
             event_type = Some("");
-        } else if let Some(start) = sse_data_start(line.as_bytes()) {
-            let rest = &line[start..];
+        } else if let Some(rest) = value {
             data = Some(match data {
                 None => std::borrow::Cow::Borrowed(rest),
                 Some(mut joined) => {

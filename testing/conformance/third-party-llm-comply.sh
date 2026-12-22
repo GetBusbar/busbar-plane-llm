@@ -29,6 +29,8 @@ tp_setup "${CONFORMANCE_SUITE:-llm-comply}"
 
 LC_VERSION=0.5.0
 LC_SHA256=a9e2442915d233087b30abcb38bd4333d5878ae0e7c80b0d93e8b9f006843e9b
+# its dependency closure is fenced at this day, so nothing published later runs here (a hashed lock needs a resolver run: open)
+LC_FENCE=2026-11-30T00:00:00Z
 LC_URL=https://files.pythonhosted.org/packages/98/81/195f3fc977d02f627e012ea19d8f9efa86ea6aecbf3c3b307c0678d3f0a3/llm_comply-$LC_VERSION-py3-none-any.whl
 FORMATS=(open-responses openai-chat anthropic google-genai google-interactions)
 MODEL=gpt-4o-mini
@@ -36,9 +38,8 @@ MODEL=gpt-4o-mini
 tp_uv llm-comply
 L="$TP_HOME/llm-comply"; mkdir -p "$L"
 w="$L/llm_comply-$LC_VERSION-py3-none-any.whl"
-[ -f "$w" ] || curl -fsSL --max-time 120 -o "$w" "$LC_URL"
-echo "$LC_SHA256  $w" | sha256sum -c - > /dev/null || tp_die "the llm-comply wheel does not match its pinned digest"
-if [ "$(cat "$L/revision" 2> /dev/null)" != "$LC_SHA256" ]; then
+tp_fetch "$w" "$LC_SHA256" 120 "$LC_URL" || tp_die "the llm-comply wheel could not be fetched at its pinned digest"
+if [ "$(cat "$L/revision" 2> /dev/null)" != "$LC_SHA256 $LC_FENCE" ]; then
   find "$L/venv" -mindepth 1 -delete 2> /dev/null || true
   uv python install 3.12 > "$CONFORMANCE_OUT/interpreter-install.log" 2>&1
   uv venv --python 3.12 "$L/venv" >> "$CONFORMANCE_OUT/interpreter-install.log" 2>&1
@@ -49,12 +50,12 @@ if [ "$(cat "$L/revision" 2> /dev/null)" != "$LC_SHA256" ]; then
   N=$(mktemp -d); t=$(ar_token); ok=0
   [ -z "$t" ] || ( umask 077; printf 'machine us-west1-python.pkg.dev login oauth2accesstoken password %s\n' "$t" > "$N/netrc" )
   [ -s "$N/netrc" ] && NETRC="$N/netrc" UV_INDEX_URL="https://us-west1-python.pkg.dev/$AR_PROJECT/pypi/simple/" \
-    uv pip install --python "$L/venv/bin/python" "$w" > "$CONFORMANCE_OUT/install.log" 2>&1 && ok=1 &&
+    uv pip install --exclude-newer "$LC_FENCE" --python "$L/venv/bin/python" "$w" > "$CONFORMANCE_OUT/install.log" 2>&1 && ok=1 &&
     echo "registry: llm-comply's dependencies from us-west1-python.pkg.dev/$AR_PROJECT/pypi"
   rm -f "$N/netrc"; rmdir "$N"; t=
   [ "$ok" = 1 ] || { echo "registry: llm-comply's dependencies from pypi.org"
-    uv pip install --python "$L/venv/bin/python" "$w" >> "$CONFORMANCE_OUT/install.log" 2>&1; } || tp_die "llm-comply did not install (log $CONFORMANCE_OUT/install.log)"
-  echo "$LC_SHA256" > "$L/revision"
+    uv pip install --exclude-newer "$LC_FENCE" --python "$L/venv/bin/python" "$w" >> "$CONFORMANCE_OUT/install.log" 2>&1; } || tp_die "llm-comply did not install (log $CONFORMANCE_OUT/install.log)"
+  echo "$LC_SHA256 $LC_FENCE" > "$L/revision"
 fi
 uv pip freeze --python "$L/venv/bin/python" > "$CONFORMANCE_OUT/installed.txt" 2>&1 || true
 LC="$L/venv/bin/llm-comply"
@@ -117,31 +118,44 @@ if grep -rqF "$KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "the call
 # well-formed body whose only shortfall is that behaviour: then `needs a real model`. The first error names which.
 : > "$CONFORMANCE_OUT/blame.tsv"
 for f in "${FORMATS[@]}"; do
-  grep -P '^failed\t' "$CONFORMANCE_OUT/subject-$f.tests.tsv" | while IFS=$'\t' read -r _ id err; do
+  while IFS=$'\t' read -r result id err; do
+    [ "$result" = failed ] || continue
     tag=wire
     case "$id" in
       *tool-calling | *thinking* | *reasoning-summary) case "$err" in HTTP* | exception*) ;; *) tag="needs a real model" ;; esac ;;
     esac
     printf '%s\t%s\t%s\t%s\n' "$f" "$id" "$tag" "$err"
-  done >> "$CONFORMANCE_OUT/blame.tsv"
+  done < "$CONFORMANCE_OUT/subject-$f.tests.tsv" >> "$CONFORMANCE_OUT/blame.tsv"
 done
-wire=$(grep -c -P '\twire\t' "$CONFORMANCE_OUT/blame.tsv" || true)
-model=$(grep -c 'needs a real model' "$CONFORMANCE_OUT/blame.tsv" || true)
+wire=$(grep -c $'\twire\t' "$CONFORMANCE_OUT/blame.tsv" || true)
+model=$(grep -c $'\tneeds a real model\t' "$CONFORMANCE_OUT/blame.tsv" || true)
 summary=""
 for f in "${FORMATS[@]}"; do
   v=${f//-/_}; p=subject_${v}_P; t=subject_${v}_T; summary="$summary $f ${!p} of ${!t};"
 done
-neg=0; for f in "${FORMATS[@]}"; do p=negative_${f//-/_}_P; neg=$((neg + ${!p})); done
+# each format is judged by itself: in a sum, the other formats' counts would hide the leg of one that ran nothing
+neg_bad=""; empty=""
+for f in "${FORMATS[@]}"; do
+  v=${f//-/_}; p=negative_${v}_P; n=negative_${v}_F; t=negative_${v}_T
+  [ "$(tp_negative_state "${!p}" "${!n}" "${!t}")" = graded-red ] || neg_bad="$neg_bad $f"
+  t=subject_${v}_T
+  [ "${!t}" -gt 0 ] || empty="$empty $f"
+done
+negative_state=graded-red; [ -z "$neg_bad" ] || negative_state=not-red
 # the gate's report: the tool's own counts summed over the five formats; no control leg exists (header), so it is not-run
-sp=0; sf=0; ss=0; st=0; nf=0; nt=0
+sp=0; sf=0; ss=0; st=0
 for f in "${FORMATS[@]}"; do
   v=${f//-/_}
   for k in P F S T; do s=subject_${v}_$k; case $k in P) sp=$((sp + ${!s}));; F) sf=$((sf + ${!s}));; S) ss=$((ss + ${!s}));; T) st=$((st + ${!s}));; esac; done
-  s=negative_${v}_F; nf=$((nf + ${!s})); s=negative_${v}_T; nt=$((nt + ${!s}))
 done
-tp_report Oaklight/llm-comply "$LC_VERSION" "$LC_SHA256" "$sp" "$sf" "$ss" "$st" not-run "$(tp_negative_state "$neg" "$nf" "$nt")"
-if [ "$neg" -ne 0 ]; then
-  tp_verdict fail true "a negative control (a peer answering 404) was not red: $neg tests passed"
+tp_report Oaklight/llm-comply "$LC_VERSION" "$LC_SHA256" "$sp" "$sf" "$ss" "$st" not-run "$negative_state"
+if [ -n "$neg_bad" ]; then
+  tp_verdict fail true "the negative control (a peer answering 404) was not red for:$neg_bad"
+elif [ -n "$empty" ]; then
+  tp_verdict fail false "the tool reported no subject tests for:$empty"
+elif [ "$wire" -ne 0 ] || [ "$sf" -ne "$((wire + model))" ]; then
+  # the second test catches a failure the tool counted and the row reader did not attribute
+  tp_verdict fail false "llm-comply $LC_VERSION (unarmed, independent check): subject passes:$summary $sf failed, $wire failing ids wire, $model needs a real model; see blame.tsv"
 else
   tp_verdict not-run false "llm-comply $LC_VERSION is unarmed (the tool ships no reference endpoint) and an independent check only; subject passes:$summary $wire failing ids wire, $model needs a real model; see blame.tsv"
 fi

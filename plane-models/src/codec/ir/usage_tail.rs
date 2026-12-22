@@ -84,9 +84,29 @@ fn complete_value_end(buf: &[u8], start: usize) -> Option<usize> {
 /// for the `key` member. The member is returned as it lies in
 /// `tail`: an object the shared tree's parser accepts (`scan::valid`, that parser's exact
 /// acceptance), so a caller still reading a tree reads the one it read before (`legacy::tree`).
+/// A repeated `key` is ambiguous: neither report is returned.
 pub fn isolate_tail_usage_object<'t>(
     tail: &'t [u8],
     key: &[u8],
+) -> Option<crate::codec::wire::Raw<'t>> {
+    tail_usage_object(tail, key, false)
+}
+
+/// [`isolate_tail_usage_object`] for a dialect whose whole-answer reader takes a repeated member's
+/// last value (OpenAI): the last `key` in `tail` is the one returned. A last one that is cut,
+/// malformed or no object leaves nothing, never the report it replaced.
+pub fn isolate_last_tail_usage_object<'t>(
+    tail: &'t [u8],
+    key: &[u8],
+) -> Option<crate::codec::wire::Raw<'t>> {
+    tail_usage_object(tail, key, true)
+}
+
+/// The walk both readings share; `last_wins` says what a repeated `key` means.
+fn tail_usage_object<'t>(
+    tail: &'t [u8],
+    key: &[u8],
+    last_wins: bool,
 ) -> Option<crate::codec::wire::Raw<'t>> {
     let expected: String = serde_json::from_slice(key).ok()?;
     let mut at = whitespace(tail, 0);
@@ -124,7 +144,9 @@ pub fn isolate_tail_usage_object<'t>(
             return if name == expected { None } else { found };
         }
         if name == expected {
-            if seen || crate::codec::json::validate_unique_json(&tail[at..end]).is_err() {
+            if (seen && !last_wins)
+                || crate::codec::json::validate_unique_json(&tail[at..end]).is_err()
+            {
                 return None;
             }
             seen = true;
@@ -172,21 +194,30 @@ pub struct StopKey {
 /// Where [`StopKeyScanner`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScanState {
-    /// Walking the document for the first member named `key` at `depth`.
+    /// Walking the document for a member named `key` at `depth`.
     Seeking,
     /// Just past the `:`: whitespace, then the opening `"`.
     BeforeQuote,
     /// Inside the value, collecting the token.
     InToken,
-    /// The token is complete.
-    Found,
-    /// The first such member's value is not a plain token: no answer, and none will come.
-    Gone,
 }
 
-/// The string value of the first member [`StopKey`] names, read incrementally as a body streams
-/// through a relay: it walks the JSON lexically (strings, escapes, nesting) without parsing or
-/// copying the body. State is bounded and inline (no heap): depth, a bit per tracked container, the
+/// What the last such member read so far says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// No such member has been read whole.
+    Unread,
+    /// The token is complete.
+    Token,
+    /// The member's value is not a plain token.
+    NotAToken,
+}
+
+/// The string value of the member [`StopKey`] names in the first object that has one, read
+/// incrementally as a body streams through a relay: it walks the JSON lexically (strings, escapes,
+/// nesting) without parsing or copying the body. A name repeated in that object is read as its last
+/// value, as the whole-answer readers do; the object's end settles the answer, so a sibling object's
+/// member never replaces it. State is bounded and inline (no heap): depth, a bit per tracked container, the
 /// key match position and at most [`MAX_TOKEN_BYTES`] of token. A same-named member at another depth
 /// (a tool's `args` holding `"finishReason":"MALFORMED_FUNCTION_CALL"`) or the name inside a string
 /// value never matches.
@@ -196,6 +227,9 @@ pub struct StopKeyScanner {
     name: &'static [u8],
     depth: u16,
     state: ScanState,
+    answer: Answer,
+    /// The object holding the answer has closed: nothing later can change it.
+    settled: bool,
     /// The current container nesting.
     level: u16,
     /// Bit `n` set: the container at nesting `n + 1` is an object.
@@ -227,6 +261,8 @@ impl StopKeyScanner {
             name: &k[1..k.len() - 1],
             depth: key.depth,
             state: ScanState::Seeking,
+            answer: Answer::Unread,
+            settled: false,
             level: 0,
             objects: 0,
             in_string: false,
@@ -249,15 +285,33 @@ impl StopKeyScanner {
     /// Feed the next chunk of the body.
     pub fn feed(&mut self, chunk: &[u8]) {
         for &c in chunk {
+            if self.settled {
+                return;
+            }
             match self.state {
-                ScanState::Found | ScanState::Gone => return,
                 ScanState::Seeking => self.seek(c),
                 ScanState::BeforeQuote if c.is_ascii_whitespace() => {}
-                ScanState::BeforeQuote if c == b'"' => self.state = ScanState::InToken,
-                ScanState::BeforeQuote => self.state = ScanState::Gone,
-                ScanState::InToken if c == b'"' => self.state = ScanState::Found,
+                ScanState::BeforeQuote if c == b'"' => {
+                    self.token_len = 0;
+                    self.state = ScanState::InToken;
+                }
+                ScanState::BeforeQuote => {
+                    // Not a string: walked past like any other value.
+                    self.answer = Answer::NotAToken;
+                    self.state = ScanState::Seeking;
+                    self.seek(c);
+                }
+                ScanState::InToken if c == b'"' => {
+                    self.answer = Answer::Token;
+                    self.state = ScanState::Seeking;
+                }
                 ScanState::InToken if c == b'\\' || self.token_len == MAX_TOKEN_BYTES => {
-                    self.state = ScanState::Gone;
+                    // Not a plain token: the rest of the string is walked past.
+                    self.answer = Answer::NotAToken;
+                    self.state = ScanState::Seeking;
+                    self.in_string = true;
+                    self.escaped = c == b'\\';
+                    self.candidate = false;
                 }
                 ScanState::InToken => {
                     self.token[self.token_len] = c;
@@ -295,6 +349,7 @@ impl StopKeyScanner {
             }
             self.closed_match = false;
             if c == b':' {
+                self.answer = Answer::Unread;
                 self.state = ScanState::BeforeQuote;
                 return;
             }
@@ -316,14 +371,17 @@ impl StopKeyScanner {
                     }
                 }
             }
-            b'}' | b']' => self.level = self.level.saturating_sub(1),
+            b'}' | b']' => {
+                self.level = self.level.saturating_sub(1);
+                self.settled = self.answer != Answer::Unread && self.level < self.depth;
+            }
             _ => {}
         }
     }
 
     /// The token, once the body has supplied all of it; `None` otherwise.
     pub fn token(&self) -> Option<&str> {
-        (self.state == ScanState::Found)
+        (self.answer == Answer::Token)
             .then(|| std::str::from_utf8(&self.token[..self.token_len]).ok())
             .flatten()
     }

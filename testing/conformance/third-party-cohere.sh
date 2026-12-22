@@ -25,7 +25,14 @@ export PATH="$TP_HOME/tools/bin:$PATH"
 export UV_TOOL_DIR="$TP_HOME/tools/uv" UV_TOOL_BIN_DIR="$TP_HOME/tools/bin"
 export POETRY_CACHE_DIR="$TP_HOME/tools/poetry-cache" POETRY_VIRTUALENVS_PATH="$TP_HOME/tools/poetry-venvs"
 # poetry at an exact version, its dependency closure fenced at the day the pin was made (a hashed lock needs a resolver run: open).
-command -v poetry > /dev/null || uv tool install poetry==2.5.2 --exclude-newer 2026-11-30T00:00:00Z >"$CONFORMANCE_OUT/poetry-install.log" 2>&1
+# A poetry of any other version, on PATH or in the cached tools directory, is replaced and never used.
+poetry_found() { poetry --version 2> /dev/null || true; }
+if [ "$(poetry_found)" != "Poetry (version 2.5.2)" ]; then
+  uv tool install --force poetry==2.5.2 --exclude-newer 2026-11-30T00:00:00Z > "$CONFORMANCE_OUT/poetry-install.log" 2>&1 \
+    || tp_die "poetry 2.5.2 did not install (log $CONFORMANCE_OUT/poetry-install.log)"
+  hash -r
+  [ "$(poetry_found)" = "Poetry (version 2.5.2)" ] || tp_die "the poetry on PATH is not 2.5.2: $(poetry_found)"
+fi
 ( cd "$SDK" && poetry install --no-interaction > "$CONFORMANCE_OUT/poetry-deps.log" 2>&1 )
 
 DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); UP=$((TP_PORT_BASE + 2)); PEER=$((TP_PORT_BASE + 3))

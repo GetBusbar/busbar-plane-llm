@@ -24,28 +24,55 @@ const CACHED_CONTENT: &str = "cachedContent";
 /// Google's documented dummy `thoughtSignature` sentinel.
 pub(crate) const GEMINI_SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 
-/// Warn when an image detail hint has no cross-protocol representation.
+/// Warn when an image detail hint has no cross-protocol representation: once for the request, naming
+/// the first hint dropped, however many images carry one.
 pub(crate) fn warn_dropped_image_details(ir: &IrRequest) {
-    fn walk(blocks: &[crate::codec::ir::IrBlock]) {
-        for block in blocks {
-            match block {
-                crate::codec::ir::IrBlock::Image {
-                    detail: Some(d), ..
-                } if *d != crate::codec::ir::IrImageDetail::Auto => {
-                    let detail = d.as_str();
-                    crate::codec::plane_warn!(
-                        detail,
-                        "dropping image_url.detail because the selected target cannot express this image fidelity hint"
-                    );
-                }
-                crate::codec::ir::IrBlock::ToolResult { content, .. } => walk(content),
-                _ => {}
+    fn first_dropped(
+        blocks: &[crate::codec::ir::IrBlock],
+    ) -> Option<crate::codec::ir::IrImageDetail> {
+        blocks.iter().find_map(|block| match block {
+            crate::codec::ir::IrBlock::Image { detail, .. } => {
+                detail.filter(|d| *d != crate::codec::ir::IrImageDetail::Auto)
             }
-        }
+            crate::codec::ir::IrBlock::ToolResult { content, .. } => first_dropped(content),
+            _ => None,
+        })
     }
-    walk(&ir.system);
-    for m in &ir.messages {
-        walk(&m.content);
+    let dropped = first_dropped(&ir.system)
+        .or_else(|| ir.messages.iter().find_map(|m| first_dropped(&m.content)));
+    if let Some(dropped) = dropped {
+        let detail = dropped.as_str();
+        crate::codec::plane_warn!(
+            detail,
+            "dropping image_url.detail because the selected target cannot express this image fidelity hint"
+        );
+    }
+}
+
+/// Visit the cache marker of every block that has one, in wire order: the blocks inside a tool
+/// result come before the tool result's own marker.
+fn each_cache_control(
+    blocks: &mut [crate::codec::ir::IrBlock],
+    visit: &mut dyn FnMut(&mut Option<crate::codec::ir::CacheControl>),
+) {
+    for block in blocks {
+        match block {
+            crate::codec::ir::IrBlock::ToolResult {
+                content,
+                cache_control,
+                ..
+            } => {
+                each_cache_control(content, visit);
+                visit(cache_control);
+            }
+            crate::codec::ir::IrBlock::Text { cache_control, .. }
+            | crate::codec::ir::IrBlock::Thinking { cache_control, .. }
+            | crate::codec::ir::IrBlock::ToolUse { cache_control, .. }
+            | crate::codec::ir::IrBlock::Image { cache_control, .. }
+            | crate::codec::ir::IrBlock::Media { cache_control, .. } => visit(cache_control),
+            crate::codec::ir::IrBlock::Json(_)
+            | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {}
+        }
     }
 }
 
@@ -94,28 +121,15 @@ pub fn chat_prepare_for_egress(ir: &mut IrRequest, prep: &EgressPrep) {
 
     if !prep.prompt_caching_allowed {
         let mut cleared = false;
-        let mut clear_blocks = |blocks: &mut [crate::codec::ir::IrBlock]| {
-            for b in blocks {
-                let cc = match b {
-                    crate::codec::ir::IrBlock::Text { cache_control, .. }
-                    | crate::codec::ir::IrBlock::Thinking { cache_control, .. }
-                    | crate::codec::ir::IrBlock::ToolUse { cache_control, .. }
-                    | crate::codec::ir::IrBlock::ToolResult { cache_control, .. }
-                    | crate::codec::ir::IrBlock::Image { cache_control, .. }
-                    | crate::codec::ir::IrBlock::Media { cache_control, .. } => cache_control,
-
-                    crate::codec::ir::IrBlock::Json(_)
-                    | crate::codec::ir::IrBlock::HostedToolRecord { .. } => continue,
-                };
-                cleared |= cc.take().is_some();
-            }
+        let mut clear = |marker: &mut Option<crate::codec::ir::CacheControl>| {
+            cleared |= marker.take().is_some();
         };
-        clear_blocks(&mut ir.system);
+        each_cache_control(&mut ir.system, &mut clear);
         for m in &mut ir.messages {
-            clear_blocks(&mut m.content);
+            each_cache_control(&mut m.content, &mut clear);
         }
         for t in &mut ir.tools {
-            cleared |= t.cache_control.take().is_some();
+            clear(&mut t.cache_control);
         }
         if cleared {
             drops::note(Dropped::slot(
@@ -132,41 +146,22 @@ pub fn chat_prepare_for_egress(ir: &mut IrRequest, prep: &EgressPrep) {
     if let Some(cap) = prep.cache_control_cap {
         let mut seen = 0usize;
         let mut dropped = 0usize;
-        let mut walk_take = |blocks: &mut [crate::codec::ir::IrBlock]| {
-            for b in blocks {
-                let cc = match b {
-                    crate::codec::ir::IrBlock::Text { cache_control, .. }
-                    | crate::codec::ir::IrBlock::Thinking { cache_control, .. }
-                    | crate::codec::ir::IrBlock::ToolUse { cache_control, .. }
-                    | crate::codec::ir::IrBlock::ToolResult { cache_control, .. }
-                    | crate::codec::ir::IrBlock::Image { cache_control, .. }
-                    | crate::codec::ir::IrBlock::Media { cache_control, .. } => cache_control,
-                    crate::codec::ir::IrBlock::Json(_)
-                    | crate::codec::ir::IrBlock::HostedToolRecord { .. } => continue,
-                };
-                if cc.is_some() {
-                    if seen < cap {
-                        seen += 1;
-                    } else {
-                        *cc = None;
-                        dropped += 1;
-                    }
-                }
-            }
-        };
-        walk_take(&mut ir.system);
-        for m in &mut ir.messages {
-            walk_take(&mut m.content);
-        }
-        for t in &mut ir.tools {
-            if t.cache_control.is_some() {
+        let mut keep_within_cap = |marker: &mut Option<crate::codec::ir::CacheControl>| {
+            if marker.is_some() {
                 if seen < cap {
                     seen += 1;
                 } else {
-                    t.cache_control = None;
+                    *marker = None;
                     dropped += 1;
                 }
             }
+        };
+        each_cache_control(&mut ir.system, &mut keep_within_cap);
+        for m in &mut ir.messages {
+            each_cache_control(&mut m.content, &mut keep_within_cap);
+        }
+        for t in &mut ir.tools {
+            keep_within_cap(&mut t.cache_control);
         }
         if dropped > 0 {
             drops::note(Dropped::slot(
@@ -453,9 +448,6 @@ impl IrHandle for ChatReqHandle {
             return EgressWire::Bytes(SlabBytes::default());
         };
         let writer = p.writer();
-        if !writer.carries_image_detail() {
-            warn_dropped_image_details(&self.0);
-        }
         let lane = super::proto_codec::EgressLane {
             egress: egress_proto,
             model,
@@ -463,7 +455,13 @@ impl IrHandle for ChatReqHandle {
             shape,
         };
         let mut out = Vec::new();
-        match writer.write_request_into(host, &self.0, &lane, &mut out) {
+        let written = writer.write_request_into(host, &self.0, &lane, &mut out);
+        // An `Internal` refusal is written again below, by a call that warns for itself.
+        let written_again = matches!(written, Err(super::proto_codec::WriteRefusal::Internal));
+        if !written_again && !writer.carries_image_detail() {
+            warn_dropped_image_details(&self.0);
+        }
+        match written {
             Ok(()) => EgressWire::Body(out),
             Err(super::proto_codec::WriteRefusal::Ir(error)) => EgressWire::Unrepresentable {
                 reason: error

@@ -1066,7 +1066,18 @@ fn test_read_request() {
         panic!("system should be Text block");
     }
 
-    assert_eq!(ir.messages.len(), 4);
+    assert_eq!(
+        ir.messages.len(),
+        3,
+        "the call joins the assistant turn it follows"
+    );
+    assert!(matches!(
+        ir.messages[1].content.as_slice(),
+        [
+            crate::codec::ir::IrBlock::Text { .. },
+            crate::codec::ir::IrBlock::ToolUse { .. }
+        ]
+    ));
 
     assert_eq!(ir.messages[0].role, crate::codec::ir::IrRole::User);
     if let crate::codec::ir::IrBlock::Text { text, .. } = &ir.messages[0].content[0] {

@@ -3,7 +3,9 @@
 //
 //! The LLM plane's own JSON seam (#83a O6, busbar-plane-llm#13): the one place this plane names its JSON
 //! library, and that library is the engine's facade (`busbar_plugin_sdk::json`, DEP-3). A document read here
-//! keeps every number's lexeme as the caller wrote it (`1e2` stays `1e2`, `-0` stays `-0`), is bounded by
+//! as a tree keeps every number's exact value, but not always its spelling: the tree is read through
+//! [`legacy`], which respells an exponent (`1e2` is written `1e+2`, `1E5` is written `1e+5`). Only a
+//! [`Raw`] span and a [`RawJson`] keep the exact lexeme. Every document is bounded by
 //! [`MAX_JSON_DEPTH`] before any parser recurses into it, keeps the last of duplicate members (as serde's maps
 //! did), and is written with every object's members in key order (the facade's `sort_keys`), the bytes the
 //! plane wrote before the flip. The plane's tree is the contract's: what crosses to core is the document
@@ -19,7 +21,8 @@ pub use busbar_plugin_sdk::spans::MAX_JSON_DEPTH;
 pub use busbar_plugin_sdk::json::Error;
 /// An object's members (the facade's, key-ordered on write).
 pub use busbar_plugin_sdk::json::Map;
-/// The plane's document tree: the facade's (sonic, lexemes kept).
+/// The plane's document tree: the facade's. Numbers keep their exact value; one read by [`parse`]
+/// has its exponent respelled (see the module doc).
 pub use busbar_plugin_sdk::json::Value;
 
 pub mod legacy;
@@ -50,8 +53,9 @@ impl JsonDocument for serde::de::IgnoredAny {
     }
 }
 
-/// Read one document: numbers keep their lexemes, nesting beyond [`MAX_JSON_DEPTH`] is refused before
-/// a tree is built (callers take their malformed-body path on `Err`), the last of duplicate members kept.
+/// Read one document: numbers keep their exact value (an exponent may be respelled, `1e2` as
+/// `1e+2`), nesting beyond [`MAX_JSON_DEPTH`] is refused before a tree is built (callers take their
+/// malformed-body path on `Err`), the last of duplicate members kept.
 ///
 /// # Errors
 /// As [`JsonDocument::parse_json`].
@@ -67,7 +71,8 @@ pub fn parse_str<T: JsonDocument>(s: &str) -> Result<T, Error> {
     parse(s.as_bytes())
 }
 
-/// Write a document as body bytes: numbers verbatim, every object's members in key order.
+/// Write a document as body bytes: numbers as the document holds them, every object's members in key
+/// order.
 ///
 /// # Errors
 /// A value the facade cannot write (a map key that is not a string).

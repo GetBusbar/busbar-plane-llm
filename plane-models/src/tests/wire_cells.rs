@@ -169,14 +169,100 @@ fn expect(what: &str, text: &str, needle: &str) -> Result<(), String> {
     }
 }
 
-/// The ingress dialect's native error envelope for `status`/`kind`, which must carry `message`.
+/// Where `dialect` names an error's type in its envelope, and its own word there for busbar's `kind`.
+/// `None` for Cohere, whose envelope is a message and nothing else.
+fn native_type(dialect: &str, kind: &str) -> Result<Option<(&'static str, &'static str)>, String> {
+    let (at, column) = match dialect {
+        "anthropic" => ("/error/type", 0),
+        "openai" => ("/error/type", 1),
+        "responses" => ("/error/type", 2),
+        "gemini" => ("/error/status", 3),
+        "bedrock" => ("/__type", 4),
+        "cohere" => return Ok(None),
+        other => return Err(format!("no error envelope for dialect {other}")),
+    };
+    let words: [&'static str; 5] = match kind {
+        KIND_INVALID_REQUEST => [
+            "invalid_request_error",
+            "invalid_request_error",
+            "invalid_request_error",
+            "INVALID_ARGUMENT",
+            "ValidationException",
+        ],
+        KIND_AUTHENTICATION => [
+            "authentication_error",
+            "authentication_error",
+            "authentication_error",
+            "UNAUTHENTICATED",
+            "AccessDeniedException",
+        ],
+        KIND_PERMISSION => [
+            "permission_error",
+            "permission_error",
+            "permission_error",
+            "PERMISSION_DENIED",
+            "AccessDeniedException",
+        ],
+        KIND_RATE_LIMIT => [
+            "rate_limit_error",
+            "rate_limit_error",
+            "rate_limit_error",
+            "RESOURCE_EXHAUSTED",
+            "ThrottlingException",
+        ],
+        KIND_OVERLOADED => [
+            "overloaded_error",
+            "server_error",
+            "server_error",
+            "UNAVAILABLE",
+            "ServiceUnavailableException",
+        ],
+        KIND_API_ERROR => [
+            "api_error",
+            "api_error",
+            "server_error",
+            "INTERNAL",
+            "InternalServerException",
+        ],
+        other => return Err(format!("no native word for error kind {other}")),
+    };
+    Ok(Some((at, words[column])))
+}
+
+/// The ingress dialect's native error envelope for `status`/`kind`, which must carry `message` and
+/// name the dialect's own error type where that dialect's clients read it.
 fn envelope(ingress: &str, status: u16, kind: &str, message: &str) -> Result<(), String> {
-    let out = protocol_for(ingress)
+    let written = protocol_for(ingress)
         .ok_or("ingress dialect not registered")?
         .writer()
-        .write_error(HOST, status, kind, message)
-        .to_string();
-    expect(&format!("{ingress} {status} envelope"), &out, message)
+        .write_error(HOST, status, kind, message);
+    let what = format!("{ingress} {status} envelope");
+    expect(&what, &written.to_string(), message)?;
+    match native_type(ingress, kind)? {
+        Some((at, word)) => {
+            let named = written.pointer(at).and_then(serde_json::Value::as_str);
+            if named != Some(word) {
+                return Err(format!(
+                    "{what} names {named:?} at {at}, not {word}: {written}"
+                ));
+            }
+        }
+        None => {
+            let named = written.get("message").and_then(serde_json::Value::as_str);
+            if named != Some(message) {
+                return Err(format!("{what} has message {named:?}: {written}"));
+            }
+        }
+    }
+    if ingress == "gemini" {
+        let code = written
+            .pointer("/error/code")
+            .and_then(serde_json::Value::as_u64);
+        if code != Some(u64::from(status)) {
+            return Err(format!("{what} has code {code:?}: {written}"));
+        }
+    }
+    Ok(())
 }
 
 fn ok_cell(ingress: &str, egress: &str) -> Result<(), String> {
@@ -191,6 +277,21 @@ fn ok_cell(ingress: &str, egress: &str) -> Result<(), String> {
     if (input, output) != (11, 7) {
         return Err(format!(
             "{egress}->{ingress} billed {input}/{output}, not 11/7"
+        ));
+    }
+    // The counts the caller is told, read back from the written answer with the caller's own reader.
+    let written: serde_json::Value =
+        serde_json::from_str(&answer).map_err(|e| format!("{ingress} answer is not JSON: {e}"))?;
+    let told = protocol_for(ingress)
+        .ok_or("ingress dialect not registered")?
+        .reader()
+        .read_response(HOST, &written)
+        .map_err(|e| format!("{ingress} cannot read its own answer: {e:?}"))?
+        .usage;
+    if (told.input_tokens, told.output_tokens) != (11, 7) {
+        return Err(format!(
+            "{egress}->{ingress} answer states {}/{}, not 11/7: {answer}",
+            told.input_tokens, told.output_tokens
         ));
     }
     Ok(())

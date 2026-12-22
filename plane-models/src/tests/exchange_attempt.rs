@@ -2645,12 +2645,11 @@ fn multipart_relay_adds_a_missing_model_and_refuses_ambiguity() {
         .as_deref(),
         Some("whisper-1")
     );
-    // A duplicate model cannot be rewritten: the original body is preserved unchanged (the
-    // upstream's own error for the duplicate is more helpful than forwarding an empty body).
+    // A duplicate model cannot be rewritten safely and is refused with 400.
     let duplicate = b"--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nx\r\n--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ny\r\n--B--\r\n";
-    let dup_result =
-        relay_request(lane.shape(), "multipart/form-data; boundary=B", duplicate).expect("relayed");
-    assert_eq!(dup_result.bytes.as_ref(), &duplicate[..]);
+    let err = relay_request(lane.shape(), "multipart/form-data; boundary=B", duplicate)
+        .expect_err("duplicate model refused");
+    assert_eq!(err.status, 400);
 }
 
 #[test]

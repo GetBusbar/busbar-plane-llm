@@ -453,7 +453,7 @@ fn writes(
             }
             Err(_) => {
                 let current = public_record(bytes, &run.id)?;
-                if same_bound(&current, run) {
+                if same_public_run(&current, run) {
                     match change {
                         Change::Bind => None,
                         Change::Final => transitioned(current, "final")?,
@@ -757,5 +757,29 @@ mod tests {
         assert!(private.is_none());
         assert_eq!(record(&deleted.unwrap().0).unwrap().state, "deleted");
         assert!(writes(Change::Final, &run, Some(b"invalid"), None).is_err());
+    }
+
+    #[test]
+    fn a_public_row_without_an_intent_follows_its_private_run() {
+        let run = make_run("account", 1);
+        let mut legacy = run.clone();
+        legacy.intent.clear();
+        for (change, state) in [(Change::Final, "final"), (Change::Delete, "deleted")] {
+            let [public, _] =
+                writes(change, &run, Some(&bytes(&legacy)), Some(&bytes(&run))).unwrap();
+            let (public, ttl) = public.expect("the legacy row settles");
+            assert_eq!(record(&public).unwrap().state, state);
+            assert_eq!(ttl, SETTLED_TTL_S);
+        }
+        let mut other = legacy;
+        other.work = "work-2".into();
+        let [public, _] = writes(
+            Change::Final,
+            &run,
+            Some(&bytes(&other)),
+            Some(&bytes(&run)),
+        )
+        .unwrap();
+        assert!(public.is_none(), "another run's row is left alone");
     }
 }

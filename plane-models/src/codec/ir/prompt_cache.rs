@@ -118,8 +118,9 @@ pub fn validate_request_bytes(
         }
         return Ok(());
     }
-    // A maximum retention policy; the spec makes it independent of the minimum lifetime `ttl`.
-    if let Some(retention) = retention {
+    // A maximum retention policy; the spec makes it independent of the minimum lifetime `ttl`, and
+    // nullable: null is the member left out.
+    if let Some(retention) = retention.filter(|value| !value.is_null()) {
         if !text_is(Some(retention), &["in_memory", "24h"]) {
             return Err("prompt_cache_retention must be in_memory or 24h");
         }

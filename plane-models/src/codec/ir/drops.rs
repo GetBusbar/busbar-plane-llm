@@ -1158,12 +1158,14 @@ impl Carried {
         }
         path.clear();
         path.push_str(root);
-        self.walk_dyn(body, root_type, path, &mut out);
+        let mut scratch = crate::codec::wire::Scratch::default();
+        self.walk_dyn(body, root_type, path, &mut out, &mut scratch);
         out.ordered
     }
 
     /// Walk `v`, the member at `path`; `path` is one buffer the walk extends by each step and
-    /// cuts back after it, so naming a member costs no allocation of its own.
+    /// cuts back after it, so naming a member costs no allocation of its own. `scratch` is the one
+    /// index every object of the walk puts its members in name order with.
     #[inline(never)]
     fn walk_dyn(
         &self,
@@ -1171,6 +1173,7 @@ impl Carried {
         root_type: Option<&str>,
         path: &mut String,
         out: &mut Paths,
+        scratch: &mut crate::codec::wire::Scratch,
     ) {
         use crate::codec::wire::Kind;
         if out.full {
@@ -1188,7 +1191,7 @@ impl Carried {
                     if out.full {
                         return false;
                     }
-                    self.walk_dyn(item, None, path, out);
+                    self.walk_dyn(item, None, path, out, scratch);
                     !out.full
                 });
             }
@@ -1231,7 +1234,7 @@ impl Carried {
                 }
                 let base = path.len();
                 let skip_type = arm.is_some() || root_type == Some("");
-                v.for_each_tree_member(&mut |key, child| {
+                v.for_each_tree_member(scratch, &mut |key, child, scratch| {
                     if out.full {
                         return;
                     }
@@ -1251,7 +1254,7 @@ impl Carried {
                         Cover::Unmapped => {
                             out.push(path);
                         }
-                        Cover::Above => self.walk_dyn(child, None, path, out),
+                        Cover::Above => self.walk_dyn(child, None, path, out, scratch),
                     }
                     path.truncate(base);
                 });

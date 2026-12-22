@@ -178,11 +178,12 @@ fn cohere_embeddings_keep_the_provider_id_without_entropy() {
         ..Default::default()
     });
 
-    let TranslatedResponse::Json(body) = response.write_ingress_response(&host, VENDOR_NAME, true)
+    let TranslatedResponse::Body(body) = response.write_ingress_response(&host, VENDOR_NAME, true)
     else {
-        panic!("expected a JSON embedding response");
+        panic!("expected a final JSON embedding body");
     };
-    assert_eq!(body["id"].as_str(), Some("provider-id"));
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["id"].as_str(), Some("provider-id"));
     let TranslatedResponse::Typed(body) =
         response.write_ingress_response_bytes(&host, VENDOR_NAME, true)
     else {

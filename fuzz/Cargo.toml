@@ -62,3 +62,10 @@ bench = false
 # Make this its own workspace so the root workspace does not try to build the fuzz crate (and its
 # sanitizer flags) during ordinary builds.
 [workspace]
+
+# The forks that ship. Cargo applies a patch only from the workspace root, so the root manifest's rows do
+# not reach this workspace: each row here must equal the root Cargo.toml row of the same crate, or the
+# harnesses fuzz a parser that does not ship.
+[patch.crates-io]
+http = { git = "https://github.com/MattJackson/http", rev = "7e71322105371bae475f8e68d86324e73f4a11c9" }
+sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }

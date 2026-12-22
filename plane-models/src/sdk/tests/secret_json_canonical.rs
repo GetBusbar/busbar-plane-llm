@@ -53,7 +53,7 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (r#""\b\f\n\r\t""#, r#""\b\f\n\r\t""#),
     // Non-ASCII: an escape becomes raw UTF-8 (a surrogate pair one character); raw stays raw.
-    (r#""é😀""#, "\"é😀\""),
+    (r#""\u00e9\ud83d\ude00""#, "\"é😀\""),
     ("\"é😀\"", "\"é😀\""),
 ];
 
@@ -72,6 +72,13 @@ fn canonical_text_is_compact_key_ordered_and_keeps_the_last_duplicate() {
     for (input, expected) in CORPUS {
         assert_eq!(canonical(input), *expected, "{input}");
     }
+}
+
+/// Two documents of one canonical text are equal, however deep a member overridden on the way was.
+#[test]
+fn documents_of_one_canonical_text_are_equal() {
+    assert_eq!(arguments(r#"{"a":[[1]],"a":1}"#), arguments(r#"{"a":1}"#));
+    assert_ne!(arguments(r#"{"a":1}"#), arguments(r#"{"a":2}"#));
 }
 
 #[test]

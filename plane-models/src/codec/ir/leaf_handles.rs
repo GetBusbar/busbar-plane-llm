@@ -32,7 +32,7 @@ fn unwritable(egress_proto: &str) -> String {
 
 /// One leaf operation's request and response handles over its `leaf_codec` writers. The request
 /// writes the egress dialect's JSON (else, with the model stamped, opaque bytes); the response writes
-/// the ingress dialect's answer (JSON, else the typed bytes).
+/// the ingress dialect's answer (the writer's own JSON bytes, else the typed bytes).
 macro_rules! leaf_handles {
     ($req:ident($req_ir:ty), $resp:ident($resp_ir:ty), $write_req:ident, $write_resp:ident,
      req_billing: $req_billing:tt, resp_billing: $resp_billing:tt, refuse_empty: $refuse:tt, refuse_empty_response: $resp_refuse:tt) => {
@@ -90,13 +90,14 @@ macro_rules! leaf_handles {
                 let filled = leaf_handles!(@fill $resp, _host, ingress_proto, &self.0);
                 let wb = super::leaf_codec::$write_resp(ingress_proto, filled.as_ref().unwrap_or(&self.0));
                 leaf_handles!(@refuse_response $resp_refuse wb);
-                if wb.content_type.as_bytes() != crate::codec::protocol::APPLICATION_JSON.as_bytes() {
+                if wb.bytes.is_empty()
+                    || wb.content_type.as_bytes()
+                        != crate::codec::protocol::APPLICATION_JSON.as_bytes()
+                {
                     return TranslatedResponse::Typed(wb);
                 }
-                match busbar_plugin_sdk::json::parse_value(&wb.bytes) {
-                    Ok(v) => TranslatedResponse::Json(v),
-                    Err(_) => TranslatedResponse::Typed(wb),
-                }
+                // The writer wrote the final document: it is delivered as it is, never read back.
+                TranslatedResponse::Body(wb.bytes.as_slice().to_vec())
             }
             fn write_ingress_response_bytes(
                 &self,

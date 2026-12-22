@@ -114,29 +114,35 @@ impl CompactHead {
         }
     }
 
+    /// The caller's head of a same-dialect relay: its content type, the request id field `rid`, then
+    /// what of the far end's `head` relays. An incremental body (`streams`) states no length: framing,
+    /// edits such as Chat usage opt-out, and in-band errors on a cut can all change it after its head
+    /// has been sent.
     fn from_same_dialect(
-        host: &dyn crate::codec::cells::CodecHost,
         ingress: &'static str,
         status: u16,
-        far_ct: Option<&[u8]>,
+        content_type: Option<&[u8]>,
+        rid: Option<&(String, Vec<u8>)>,
         head: HeadFields<'_>,
+        streams: bool,
     ) -> Self {
         let mut compact = Self::new(status);
         let mut own_names: [&str; 2] = [""; 2];
         let mut own_count = 0usize;
-        if let Some(ct) = far_ct {
+        if let Some(ct) = content_type {
             compact.push_pair("content-type", ct);
             own_names[own_count] = "content-type";
             own_count += 1;
         }
-        let rid = failure::request_id_field(host, ingress, head);
-        if let Some((ref name, ref val)) = rid {
+        if let Some((name, val)) = rid {
             compact.push_pair(name, val);
             own_names[own_count] = name.as_str();
             own_count += 1;
         }
         wire::for_each_relayed_far_head(ingress, &own_names[..own_count], head, |name, val| {
-            compact.push_pair(name, val);
+            if !(streams && name.eq_ignore_ascii_case("content-length")) {
+                compact.push_pair(name, val);
+            }
         });
         compact
     }
@@ -249,14 +255,25 @@ impl Drop for CompactHead {
     }
 }
 
-/// Response head handed to `plane.rs`: either a compact inline head (zero heap allocations on the
-/// fast same-dialect non-stream path) or an owned [`Head`].
+/// Response head handed to `plane.rs`: either a compact inline head (zero heap allocations for the
+/// common head of a same-dialect relay) or an owned [`Head`].
 pub(crate) enum PlaneHead {
     Owned(Head),
     Compact(CompactHead),
 }
 
 impl PlaneHead {
+    /// The head as a [`Piece`] carries it; a compact one is set aside in `compact` instead.
+    fn onto_piece(self, compact: &mut Option<CompactHead>) -> Option<Head> {
+        match self {
+            Self::Owned(head) => Some(head),
+            Self::Compact(head) => {
+                *compact = Some(head);
+                None
+            }
+        }
+    }
+
     pub(crate) fn status(&self) -> u16 {
         match self {
             Self::Owned(h) => h.status,
@@ -537,7 +554,8 @@ enum State {
     },
     Relay {
         relay: Box<relay::Relay>,
-        head: Option<Head>,
+        /// The caller's head until it is sent: compact on a same-dialect relay.
+        head: Option<PlaneHead>,
         units: Units,
         /// Once the reply has refunded, later usage frames cannot make it payable again.
         refunded: bool,
@@ -555,6 +573,9 @@ pub struct Reply {
     output: Output,
     /// What an answer that delivered nothing still owes, until the door takes it.
     owed: Option<Box<Owed>>,
+    /// The head of the piece just read, when it is a compact one: [`Reply::feed`] and
+    /// [`Reply::feed_for_plane`] take it before they hand the piece on.
+    compact: Option<CompactHead>,
 }
 
 /// The OUTPUT document an answer keeps: nothing unless its unit asked (RQ_OUTPUT), so every other unit
@@ -688,6 +709,7 @@ impl Reply {
                 invoke: None,
                 output: Output::Off,
                 owed: None,
+                compact: None,
             };
         }
         let far_ct = wire::head_value(head, "content-type");
@@ -717,6 +739,7 @@ impl Reply {
                 invoke: None,
                 output: Output::Off,
                 owed: None,
+                compact: None,
             };
         };
 
@@ -737,6 +760,7 @@ impl Reply {
                 invoke: None,
                 output: Output::Off,
                 owed: None,
+                compact: None,
             };
         }
 
@@ -755,6 +779,7 @@ impl Reply {
                 invoke: None,
                 output: Output::Off,
                 owed: None,
+                compact: None,
             };
         }
         if !invoke_stream
@@ -763,41 +788,30 @@ impl Reply {
             && !json_array(ctx)
             && op.taps_usage()
         {
-            let head = CompactHead::from_same_dialect(host, ingress, status, far_ct, head);
+            let rid = failure::request_id_field(host, ingress, head);
+            let head = CompactHead::from_same_dialect(
+                ingress,
+                status,
+                far_ct,
+                rid.as_ref(),
+                head,
+                far_is_stream,
+            );
             return Reply {
                 state: State::FastSameDialect { head, op },
                 invoke: None,
                 output: Output::Off,
                 owed: None,
+                compact: None,
             };
         }
-        let mut fields = Vec::with_capacity(head.len().min(8));
-        match relay::content_type(ingress, egress, far_is_stream, json_array(ctx)) {
-            relay::ContentType::Json => fields.push((
-                "content-type".to_string(),
-                crate::codec::protocol::APPLICATION_JSON.as_bytes().to_vec(),
-            )),
-            relay::ContentType::Ingress(ct) => {
-                fields.push(("content-type".to_string(), ct.as_bytes().to_vec()));
-                fields.extend(wire::stream_headers(ingress));
-            }
-            relay::ContentType::Far => {
-                if let Some(ct) = far_ct {
-                    fields.push(("content-type".to_string(), ct.to_vec()));
-                }
-            }
-        }
+        let framing = relay::content_type(ingress, egress, far_is_stream, json_array(ctx));
+        let content_type = match framing {
+            relay::ContentType::Json => Some(crate::codec::protocol::APPLICATION_JSON.as_bytes()),
+            relay::ContentType::Ingress(ct) => Some(ct.as_bytes()),
+            relay::ContentType::Far => far_ct,
+        };
         let rid = failure::request_id_field(host, ingress, head);
-        let rid_index = rid.is_some().then_some(fields.len());
-        fields.extend(rid);
-        if ingress == egress {
-            wire::relay_far_head(ingress, &mut fields, head);
-        }
-        // Framing, edits such as Chat usage opt-out, and in-band errors on a cut can all
-        // change an incremental body after its head has been sent.
-        if far_is_stream {
-            remove_content_length(&mut fields);
-        }
         let mut relay = relay::Relay::new_for_operation(
             relay::RelayCtx {
                 ingress,
@@ -824,29 +838,47 @@ impl Reply {
             },
             ctx.arrived.operation,
         );
-        if let Some(id) = rid_index
-            .and_then(|i| fields.get(i))
-            .and_then(|(_, v)| std::str::from_utf8(v).ok())
-        {
+        if let Some(id) = rid.as_ref().and_then(|(_, v)| std::str::from_utf8(v).ok()) {
             relay.set_stream_request_id(id);
         }
         relay.defer_nonstream();
+        let caller_head = if ingress == egress {
+            PlaneHead::Compact(CompactHead::from_same_dialect(
+                ingress,
+                status,
+                content_type,
+                rid.as_ref(),
+                head,
+                far_is_stream,
+            ))
+        } else {
+            let mut fields = Vec::with_capacity(4);
+            if let Some(ct) = content_type {
+                fields.push(("content-type".to_string(), ct.to_vec()));
+            }
+            if matches!(framing, relay::ContentType::Ingress(_)) {
+                fields.extend(wire::stream_headers(ingress));
+            }
+            fields.extend(rid);
+            PlaneHead::Owned(Head { status, fields })
+        };
         Reply {
             state: State::Relay {
                 relay: Box::new(relay),
-                head: Some(Head { status, fields }),
+                head: Some(caller_head),
                 units: Units::default(),
                 refunded: false,
             },
             invoke: invoke_stream.then(invoke::Transcoder::new),
             output: Output::Off,
             owed: None,
+            compact: None,
         }
     }
 
-    /// FEED one far-end piece for the plane door, returning a [`PlaneHead`] so single-chunk
-    /// same-dialect non-stream replies emit borrowed headers directly without allocating
-    /// `Vec<(String, Vec<u8>)>` or `Box<relay::Relay>`.
+    /// FEED one far-end piece for the plane door, returning a [`PlaneHead`]: every same-dialect relay
+    /// emits its headers without allocating `Vec<(String, Vec<u8>)>`, and a single-chunk non-stream
+    /// one allocates no `Box<relay::Relay>` either.
     pub(crate) fn feed_for_plane<'a>(
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -870,8 +902,9 @@ impl Reply {
             speech_characters(ctx, &mut piece);
             return (Some(PlaneHead::Compact(head)), piece);
         }
-        let mut piece = self.feed(host, ctx, bytes, last, at);
-        let head = piece.head.take().map(PlaneHead::Owned);
+        let mut piece = self.feed_compact(host, ctx, bytes, last, at);
+        let owned = piece.head.take().map(PlaneHead::Owned);
+        let head = self.compact.take().map(PlaneHead::Compact).or(owned);
         (head, piece)
     }
 
@@ -959,7 +992,7 @@ impl Reply {
         }
         self.state = State::Relay {
             relay: Box::new(relay),
-            head: Some(head.into_head()),
+            head: Some(PlaneHead::Compact(head)),
             units: Units::default(),
             refunded: false,
         };
@@ -967,6 +1000,22 @@ impl Reply {
 
     /// FEED one far-end piece; `last` says no piece follows.
     pub fn feed<'a>(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ctx: &ReplyCtx<'_>,
+        bytes: &'a [u8],
+        last: bool,
+        at: At,
+    ) -> Piece<'a> {
+        let mut piece = self.feed_compact(host, ctx, bytes, last, at);
+        if let Some(head) = self.compact.take() {
+            piece.head = Some(head.into_head());
+        }
+        piece
+    }
+
+    /// [`Self::feed`], a same-dialect head left in [`Self::compact`] instead of on the piece.
+    fn feed_compact<'a>(
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
         ctx: &ReplyCtx<'_>,
@@ -1057,11 +1106,16 @@ impl Reply {
                     };
                     return self.read(host, ctx, bytes, last, at);
                 }
-                body.extend_from_slice(bytes);
+                // An answer that came in one piece is read where it lies; only one in parts is gathered.
+                let in_one_piece = last && body.is_empty();
+                if !in_one_piece {
+                    body.extend_from_slice(bytes);
+                }
                 if !last {
                     return pending();
                 }
-                let (status, body, head) = (*status, std::mem::take(body), std::mem::take(head));
+                let (status, held, head) = (*status, std::mem::take(body), std::mem::take(head));
+                let body: &[u8] = if in_one_piece { bytes } else { &held };
                 self.state = State::Done;
                 let far_head: Vec<(&[u8], &[u8])> = head
                     .iter()
@@ -1069,7 +1123,7 @@ impl Reply {
                     .collect();
                 let keeps_output = matches!(self.output, Output::Wanted);
                 let (piece, output, owed) =
-                    whole_piece(host, ctx, status, &body, &far_head, at, keeps_output);
+                    whole_piece(host, ctx, status, body, &far_head, at, keeps_output);
                 if let Some(document) = output {
                     self.output = Output::Stated(SecureVec::from(document));
                 }
@@ -1152,7 +1206,7 @@ impl Reply {
                         } else {
                             Verdict::None
                         },
-                        head,
+                        head: head.and_then(|head| head.onto_piece(&mut self.compact)),
                         bytes: out,
                         units: reported,
                         usage_update,
@@ -1216,7 +1270,7 @@ impl Reply {
                     && (relay.native_gemini_array() || (failed_generation && bills));
                 self.state = State::Done;
                 Piece {
-                    head,
+                    head: head.and_then(|head| head.onto_piece(&mut self.compact)),
                     bytes: out,
                     units,
                     usage_update,
@@ -1660,7 +1714,7 @@ impl Reply {
                 refunded,
                 ..
             } => {
-                let cut = relay.cut(host, transport);
+                let mut cut = relay.cut(host, transport);
                 let refund = refunded || cut.refund_usage;
                 // A cut that bills and read none of its usage carries LU_TRUNCATED; a refund bills nothing.
                 let unread = if refund { None } else { cut.unread };
@@ -1672,18 +1726,29 @@ impl Reply {
                         UsageUpdate::Retain,
                     )
                 };
+                let fault = Some(Fault::Transient(cut.reason));
+                let ended = if head.is_some() {
+                    // Nothing has reached the caller: it reads the failure, never the far end's success
+                    // head over the part of its body that came.
+                    if let Some(held) = &mut cut.bytes {
+                        wipe_vec(held);
+                    }
+                    let w = whole::cut(host, ctx.arrived.dialect);
+                    answered(w.answer, units, Verdict::Hard, fault)
+                } else {
+                    Piece {
+                        bytes: Cow::Owned(cut.bytes.unwrap_or_default()),
+                        units,
+                        verdict: Verdict::Hard,
+                        fault,
+                        done: true,
+                        ..pending()
+                    }
+                };
                 Piece {
-                    head,
-                    bytes: Cow::Owned(cut.bytes.unwrap_or_default()),
-                    units,
                     usage_update,
-                    verdict: Verdict::Hard,
-                    fault: Some(Fault::Transient(cut.reason)),
-                    done: true,
-                    dropped: Vec::new(),
-                    synthesized: false,
-                    tap_fault: None,
                     unread,
+                    ..ended
                 }
             }
         };

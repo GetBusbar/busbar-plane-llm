@@ -74,6 +74,36 @@ fn duplicate_oversized_members_invalidate_prior_counts_and_memory_stays_bounded(
     assert!(project(deep.as_bytes(), 64, 1).is_none());
 }
 
+/// 182: the OpenAI projection keeps a repeated `usage` as its last value, and nothing when that one
+/// is `null` or past the cap; every other projection keeps neither.
+#[test]
+fn a_repeated_openai_usage_keeps_its_last_value() {
+    let openai = |body: &str, chunk: usize| -> serde_json::Value {
+        let mut scan = RootUsage::openai(64);
+        for piece in body.as_bytes().chunks(chunk) {
+            scan.feed(piece);
+        }
+        serde_json::from_slice(&scan.finish().unwrap()).unwrap()
+    };
+    let repeated = r#"{"usage":{"prompt_tokens":1,"completion_tokens":1},"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":9}}"#;
+    let oversized = format!(
+        r#"{{"usage":{{"prompt_tokens":1}},"usage":{{"padding":"{}"}}}}"#,
+        "x".repeat(100)
+    );
+    let withdrawn = r#"{"usage":{"prompt_tokens":1},"usage":null}"#;
+    for chunk in [1, 7, 4096] {
+        assert_eq!(
+            openai(repeated, chunk),
+            serde_json::json!({"usage": {"prompt_tokens": 9, "completion_tokens": 9}})
+        );
+        for body in [oversized.as_str(), withdrawn] {
+            assert_eq!(openai(body, chunk), serde_json::json!({}), "{body}");
+        }
+        let general = project(repeated.as_bytes(), 64, chunk).unwrap();
+        assert!(general.get("usage").is_none());
+    }
+}
+
 #[test]
 fn failure_discriminators_are_retained_or_fail_closed() {
     let value = project(

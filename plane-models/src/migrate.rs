@@ -60,6 +60,10 @@ const PREVIOUS_MEMBERS: &[&str] = &[FORMAT_KEY, LIMITS, WEBHOOKS, INTERACTIONS, 
 const BUDGETS: &str = "reasoning_effort_budgets";
 /// The efforts the budget table names.
 const EFFORTS: &[&str] = &["minimal", "low", "medium", "high"];
+/// A pool's key of what core does when every member of it failed.
+const ON_EXHAUSTED: &str = "on_exhausted";
+/// The `on_exhausted` key naming the pool core walks next.
+const FALLBACK_POOL: &str = "fallback_pool";
 
 /// What `open` answers for a bag: the settings it serves with, and the canonical bag to write back when
 /// the one it was given was older (`None` = the bag was current, nothing is written).
@@ -163,7 +167,8 @@ fn taken(block: &Map<String, Value>, name: &str) -> bool {
 }
 
 /// Move the pool at `word` to the first free name of `<word>_pool`, `<word>_pool_2`, ..., with its
-/// report line. The pool keeps every word it was written with.
+/// report line. The pool keeps every word it was written with, and every pool of the block that falls back
+/// to it (itself included) names it by its new name.
 fn rename(block: &mut Map<String, Value>, word: &str, report: &mut Vec<String>) {
     let Some(pool) = block.remove(word) else {
         return;
@@ -179,7 +184,16 @@ fn rename(block: &mut Map<String, Value>, word: &str, report: &mut Vec<String>) 
          its `{ROOT_TERM}:` block; a caller, a key grant (`allowed_{ROOT_TERM}`) or a hook naming the \
          pool `{word}` must name `{name}`"
     ));
-    block.insert(name, pool);
+    block.insert(name.clone(), pool);
+    for entry in block.values_mut().filter(|entry| pools::is_pool(entry)) {
+        if let Some(fallback) = entry
+            .get_mut(ON_EXHAUSTED)
+            .and_then(|policy| policy.get_mut(FALLBACK_POOL))
+            .filter(|fallback| fallback.as_str() == Some(word))
+        {
+            *fallback = Value::String(name.clone());
+        }
+    }
 }
 
 /// The block as core hands it, no `format` (see the module doc). An effort word of 1.5.5's

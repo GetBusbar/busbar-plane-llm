@@ -30,7 +30,9 @@ for f in --model --responses-model --completion-model --embedding-model --vision
 leg() { # leg <name> <base url> <key>: the tester, one run of the row's selection
   "$TP_HOME/beranekio/tester" --base-url "$2" --api-key "$3" "${MODEL_FLAGS[@]}" --realtime-model "$RT_MODEL" \
     "${TP_SEL[@]}" > "$CONFORMANCE_OUT/$1.log" 2>&1 || true
-  read -r P F S T <<< "$(tp_tester_count "$CONFORMANCE_OUT/$1.log")"
+  local counts
+  counts=$(tp_tester_count "$CONFORMANCE_OUT/$1.log") || tp_die "invalid tester summary for $1"
+  read -r P F S T <<< "$counts"
   tp_result "$1" "$P" "$F" "$T" "$CONFORMANCE_OUT/$1.log"
   eval "$1_P=$P $1_F=$F $1_S=$S $1_T=$T"
 }

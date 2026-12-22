@@ -429,6 +429,7 @@ trait NativeSink {
     fn sink_respond(&mut self, status: u16, fields: &[(String, Vec<u8>)]) -> Result<(), Full>;
     fn sink_audit(&mut self, verdict: u32, action: &str, parts: &[&str]) -> Result<(), Full>;
     fn sink_fee(&mut self, fee: bool) -> Result<(), Full>;
+    fn sink_store(&mut self, ttl_s: u64, key: &[u8], value: &[u8]) -> Result<(), Full>;
 }
 
 impl<T: Sink> NativeSink for T {
@@ -470,6 +471,10 @@ impl<T: Sink> NativeSink for T {
 
     fn sink_fee(&mut self, fee: bool) -> Result<(), Full> {
         super::put_usage_rows(self, &[], fee)
+    }
+
+    fn sink_store(&mut self, ttl_s: u64, key: &[u8], value: &[u8]) -> Result<(), Full> {
+        Sink::store(self, plane::LK_CALLER, ttl_s, key, value)
     }
 }
 
@@ -522,6 +527,12 @@ impl dyn NativeSink + '_ {
     #[inline(never)]
     fn fee(&mut self, fee: bool) -> Result<(), Full> {
         self.sink_fee(fee)
+    }
+
+    /// STORE(LK_CALLER) of one record, kept `ttl_s` seconds.
+    #[inline(never)]
+    fn store(&mut self, ttl_s: u64, key: &[u8], value: &[u8]) -> Result<(), Full> {
+        self.sink_store(ttl_s, key, value)
     }
 }
 
@@ -1069,6 +1080,18 @@ impl Native {
                 self.answer(&mut held, &rendered)?;
                 return self.publish_or_send(held, false, out);
             }
+            if self.create.is_some() && self.work_ref.is_some() {
+                // Core opened a run for this create and nothing will name it again: settle it now. A walk
+                // that sent nothing used nothing; otherwise what the far end did is not known.
+                let mut held = Staged::new();
+                if walk_unsent(bytes)? {
+                    self.release(h, &mut held, &[])?;
+                } else {
+                    self.abandon(h, &mut held, &[])?;
+                }
+                self.answer(&mut held, &rendered)?;
+                return self.publish_or_send(held, false, out);
+            }
             return self.answer(out, &rendered);
         }
         match (from, self.stage) {
@@ -1364,6 +1387,8 @@ impl Native {
         };
         match prepared {
             Ok(request) => {
+                // The refusal kept from a member declined earlier says nothing of the one now sent to.
+                self.refused = None;
                 out.method(request.verb)?;
                 out.path(&request.target)?;
                 for (name, value) in &request.fields {
@@ -1537,13 +1562,17 @@ impl Native {
             // answer. Only a definite refusal (a 4xx other than 408: a timed-out request may have
             // started the run) proves the provider started nothing: an empty final. Anything else is
             // ambiguous: the run stays open if its provider named it, else it settles at zero with the
-            // unread mark ([`Self::abandon`]). A stored operation's failure states nothing.
+            // unread mark ([`Self::abandon`]). A stored operation's failure states no usage; a DELETE
+            // the provider definitely refused deleted nothing, so its reservation is released.
+            let refused = (400..500).contains(&self.status) && self.status != 408;
             if self.create.is_some() {
-                if (400..500).contains(&self.status) && self.status != 408 {
+                if refused {
                     self.release(h, out, &rendered.body)?;
                 } else {
                     self.abandon(h, out, &rendered.body)?;
                 }
+            } else if refused && matches!(self.op, Operation::Delete { .. }) {
+                self.change = Some(Change::UndoDelete);
             }
             return self.answer(out, &rendered);
         }
@@ -1719,7 +1748,22 @@ impl Native {
     ) -> Result<(), Fail> {
         if let Some(reference) = self.work_ref.take() {
             self.statement = Some(put_run_usage(h, out, &reference, &[], evidence)?);
+            self.expire_unnamed(out)?;
         }
+        Ok(())
+    }
+
+    /// The private row of a create whose run was settled before its provider named it: written again as
+    /// settled, so that it expires. It was stored live, without an expiry, when core opened the run, and
+    /// no later answer names it.
+    fn expire_unnamed(&self, out: &mut dyn NativeSink) -> Result<(), Fail> {
+        let Some(record) = self.record.as_ref().filter(|r| r.id.is_empty()) else {
+            return Ok(());
+        };
+        let mut row = record.clone();
+        "final".clone_into(&mut row.state);
+        let value = serde_json::to_vec(&row).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+        out.store(SETTLED_TTL_S, &key(KEY_INTENT, &row.intent), &value)?;
         Ok(())
     }
 
@@ -1745,7 +1789,7 @@ impl Native {
         put_unread(&mut staged)?;
         put_statement(out, &staged)?;
         self.statement = Some(staged);
-        Ok(())
+        self.expire_unnamed(out)
     }
 
     /// The far end failed mid-answer: accounting stays unresolved (a named run stays open for a later

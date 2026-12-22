@@ -418,12 +418,24 @@ pub trait Json<'a>: Copy {
     /// time it is written, a tree once): `each` meets the name and the value. False unless an object.
     fn members(self, each: impl FnMut(Cow<'a, str>, Self)) -> bool;
     /// Each member a tree holds (the last of a repeated name), in name order: the tree read's view
-    /// of an object, whichever reading the value is. The default is [`Self::members`] (a tree
-    /// already holds one value per name, in name order).
-    fn tree_members(self, each: impl FnMut(Cow<'a, str>, Self)) -> bool {
-        self.members(each)
+    /// of an object, whichever reading the value is.
+    fn tree_members(self, mut each: impl FnMut(Cow<'a, str>, Self)) -> bool {
+        self.tree_members_in(&mut Scratch::default(), |key, value, _| each(key, value))
+    }
+    /// [`Self::tree_members`] over the index the caller holds, handed on to `each`, so a walk of
+    /// nested objects makes one index and not one per object. The default is [`Self::members`] (a
+    /// tree already holds one value per name, in name order).
+    fn tree_members_in(
+        self,
+        scratch: &mut Scratch,
+        mut each: impl FnMut(Cow<'a, str>, Self, &mut Scratch),
+    ) -> bool {
+        self.members(|key, value| each(key, value, scratch))
     }
 }
+
+/// What meets a member and the index a walk holds ([`DynJson::for_each_tree_member`]).
+pub type EachTreeMember<'f, 'a> = &'f mut dyn FnMut(Cow<'a, str>, &dyn DynJson<'a>, &mut Scratch);
 
 /// The text of `text`, borrowed unless it spells an escape.
 #[inline(never)]
@@ -461,8 +473,9 @@ pub trait DynJson<'a> {
     fn for_each_elem_while(&self, f: &mut dyn FnMut(&dyn DynJson<'a>) -> bool);
     /// Visit object members in wire order; returns whether this node was an object.
     fn for_each_member(&self, f: &mut dyn FnMut(Cow<'a, str>, &dyn DynJson<'a>)) -> bool;
-    /// Visit object members in tree order; returns whether this node was an object.
-    fn for_each_tree_member(&self, f: &mut dyn FnMut(Cow<'a, str>, &dyn DynJson<'a>)) -> bool;
+    /// Visit object members in tree order over the index the walk holds; returns whether this node
+    /// was an object.
+    fn for_each_tree_member(&self, scratch: &mut Scratch, f: EachTreeMember<'_, 'a>) -> bool;
 }
 
 impl<'a, J: Json<'a>> DynJson<'a> for J {
@@ -520,8 +533,10 @@ impl<'a, J: Json<'a>> DynJson<'a> for J {
         Json::members(*self, |key, value| f(key, &value))
     }
 
-    fn for_each_tree_member(&self, f: &mut dyn FnMut(Cow<'a, str>, &dyn DynJson<'a>)) -> bool {
-        Json::tree_members(*self, |key, value| f(key, &value))
+    fn for_each_tree_member(&self, scratch: &mut Scratch, f: EachTreeMember<'_, 'a>) -> bool {
+        Json::tree_members_in(*self, scratch, |key, value, scratch| {
+            f(key, &value, scratch);
+        })
     }
 }
 
@@ -590,14 +605,15 @@ impl<'a> Json<'a> for Raw<'a> {
         self.str().map(Str::decode)
     }
 
-    fn tree_members(self, mut each: impl FnMut(Cow<'a, str>, Self)) -> bool {
-        self.each_member(
-            &mut crate::codec::wire::Scratch::default(),
-            |key, value, _| {
-                each(text_of(key), value);
-                true
-            },
-        )
+    fn tree_members_in(
+        self,
+        scratch: &mut Scratch,
+        mut each: impl FnMut(Cow<'a, str>, Self, &mut Scratch),
+    ) -> bool {
+        self.each_member(scratch, |key, value, scratch| {
+            each(text_of(key), value, scratch);
+            true
+        })
     }
 
     fn members(self, mut each: impl FnMut(Cow<'a, str>, Self)) -> bool {

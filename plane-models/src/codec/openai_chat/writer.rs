@@ -341,13 +341,14 @@ impl ProtocolWriter for OpenAiWriter {
             } => {
                 let finish_reason = stop_reason.map(write_openai_stop_reason);
                 let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+                let cache_write = usage.cache_creation_input_tokens;
 
                 // A far end's tool-use prompt term rides inside the caller's prompt (Chat has no
                 // field for it; OPENAI_PROMPT_TOKEN_CLASSES).
                 let prompt_tokens = usage
                     .input_tokens
                     .saturating_add(cache_read)
-                    .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0))
+                    .saturating_add(cache_write.unwrap_or(0))
                     .saturating_add(usage.detail.tool_use_prompt_tokens.unwrap_or(0));
                 let completion_tokens = usage.output_tokens;
                 let with_usage = prompt_tokens != 0
@@ -401,12 +402,20 @@ impl ProtocolWriter for OpenAiWriter {
                                     prompt_tokens,
                                 ),
                             );
-                            if with_cached {
+                            if with_cached || cache_write.is_some() {
                                 if let Some(mut details) = wire.obj(PROMPT_TOKENS_DETAILS) {
-                                    details.num(
-                                        keys::CACHED_TOKENS,
-                                        usage.wire_count_out("cache_read", cache_read),
-                                    );
+                                    if let Some(tokens) = cache_write {
+                                        details.num(
+                                            keys::CACHE_WRITE_TOKENS,
+                                            usage.wire_count_out("cache_write", tokens),
+                                        );
+                                    }
+                                    if with_cached {
+                                        details.num(
+                                            keys::CACHED_TOKENS,
+                                            usage.wire_count_out("cache_read", cache_read),
+                                        );
+                                    }
                                     details.close();
                                 }
                             }
@@ -837,12 +846,13 @@ impl OpenAiWriter {
 
         let usage = &resp.usage;
         let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+        let cache_write = usage.cache_creation_input_tokens;
         // A far end's tool-use prompt term rides inside the caller's prompt (Chat has no field
         // for it; OPENAI_PROMPT_TOKEN_CLASSES).
         let prompt_tokens = usage
             .input_tokens
             .saturating_add(cache_read)
-            .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0))
+            .saturating_add(cache_write.unwrap_or(0))
             .saturating_add(usage.detail.tool_use_prompt_tokens.unwrap_or(0));
         let modality = usage.detail.by_modality.as_ref();
         let input_audio = usage
@@ -862,8 +872,11 @@ impl OpenAiWriter {
             .output_audio_tokens
             .or_else(|| modality.and_then(|m| m.output.audio));
         let output_text = modality.and_then(|m| m.output.text);
-        let prompt_details =
-            with_cached || input_audio.is_some() || input_text.is_some() || input_image.is_some();
+        let prompt_details = with_cached
+            || cache_write.is_some()
+            || input_audio.is_some()
+            || input_text.is_some()
+            || input_image.is_some();
         let completion_details = usage.detail.reasoning_tokens.is_some()
             || output_audio.is_some()
             || output_text.is_some()
@@ -999,6 +1012,12 @@ impl OpenAiWriter {
                 if let Some(mut details) = wire.obj(PROMPT_TOKENS_DETAILS) {
                     if let Some(tokens) = input_audio {
                         details.u64(AUDIO_TOKENS, tokens);
+                    }
+                    if let Some(tokens) = cache_write {
+                        details.num(
+                            keys::CACHE_WRITE_TOKENS,
+                            usage.wire_count_out("cache_write", tokens),
+                        );
                     }
                     if with_cached {
                         details.num(

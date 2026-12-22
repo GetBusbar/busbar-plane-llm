@@ -18,6 +18,7 @@
     )
 )]
 
+use crate::codec::drops::{self, Direction, Seam};
 use crate::codec::proto_codec::RewriteOutcome;
 use crate::codec::registry::{
     MAX_COMPLETION_TOKENS_SENTINEL, PROTO_BEDROCK, PROTO_OPENAI, PROTO_RESPONSES,
@@ -84,11 +85,23 @@ impl Drop for Shown {
 /// The operation's reader refused the body.
 struct Unreadable;
 
-/// The facts the operation's reader reads off `arrived`; `Ok(None)` when there is no reader or no
-/// body to read.
+/// The facts one read shows, and whether every prompt item was normalized ordinary text.
 type ProjectionFacts = (Box<dyn IrFacts + Send + Sync>, bool);
 
+/// [`read_facts`] as one attempt in the arrival's own dialect: a member the reader drops from many
+/// items of one body warns once for its path, not once for each item.
 fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
+    let seam = Seam {
+        direction: Direction::Request,
+        ingress: arrived.dialect,
+        egress: arrived.dialect,
+    };
+    drops::scope(seam, || read_facts(arrived)).0
+}
+
+/// The facts the operation's reader reads off `arrived`; `Ok(None)` when there is no reader or no
+/// body to read.
+fn read_facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
     let Some(handler) = handler_of(arrived) else {
         return Ok(None);
     };
