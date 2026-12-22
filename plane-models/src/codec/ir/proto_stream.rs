@@ -511,9 +511,11 @@ impl StreamTranslate {
                 }
             }
             if let Some(u) = usage {
-                self.start_usage = Some(u.clone());
+                if !self.usage_sealed() {
+                    self.start_usage = Some(u.clone());
 
-                self.fold_reported_usage(u);
+                    self.fold_reported_usage(u);
+                }
             }
             if !self.keep_identity {
                 *id = None;
@@ -522,30 +524,31 @@ impl StreamTranslate {
         }
 
         if let crate::codec::ir::IrStreamEvent::MessageDelta { usage, .. } = &mut ev {
-            if let Some(start) = &self.start_usage {
-                backfill_from_start_usage(usage, start, self.last_usage.as_ref());
-            }
-
-            self.fold_reported_usage(usage);
-            if usage.detail.openai_prompt == crate::codec::ir::OpenAiPromptReport::Sparse {
-                if let Some(settled) = &self.last_usage {
-                    crate::codec::ir::cache_writes::copy_prompt_counts(usage, settled);
+            if !self.usage_sealed() {
+                if let Some(start) = &self.start_usage {
+                    backfill_from_start_usage(usage, start, self.last_usage.as_ref());
                 }
-            }
-            use crate::codec::ir::StatedTokenTotal;
-            if usage.detail.stated_token_total == StatedTokenTotal::Absent {
-                if let Some(prior) = self
-                    .usage()
-                    .filter(|prior| prior.detail.stated_token_total == StatedTokenTotal::Refused)
-                {
-                    usage.detail.stated_token_total = StatedTokenTotal::Refused;
-                    if let Some(reason) = &prior.detail.openai_total_refusal {
-                        if usage.detail.refused_counts.len() < 64
-                            && !usage.detail.refused_counts.contains(reason)
-                        {
-                            usage.detail.refused_counts.push(reason.clone());
+
+                self.fold_reported_usage(usage);
+                if usage.detail.openai_prompt == crate::codec::ir::OpenAiPromptReport::Sparse {
+                    if let Some(settled) = &self.last_usage {
+                        crate::codec::ir::cache_writes::copy_prompt_counts(usage, settled);
+                    }
+                }
+                use crate::codec::ir::StatedTokenTotal;
+                if usage.detail.stated_token_total == StatedTokenTotal::Absent {
+                    if let Some(prior) = self.usage().filter(|prior| {
+                        prior.detail.stated_token_total == StatedTokenTotal::Refused
+                    }) {
+                        usage.detail.stated_token_total = StatedTokenTotal::Refused;
+                        if let Some(reason) = &prior.detail.openai_total_refusal {
+                            if usage.detail.refused_counts.len() < 64
+                                && !usage.detail.refused_counts.contains(reason)
+                            {
+                                usage.detail.refused_counts.push(reason.clone());
+                            }
+                            usage.detail.openai_total_refusal = Some(reason.clone());
                         }
-                        usage.detail.openai_total_refusal = Some(reason.clone());
                     }
                 }
             }
@@ -645,15 +648,17 @@ impl StreamTranslate {
                     stop_sequence,
                     stop_detail,
                 } => {
-                    match self.pending_terminal.as_mut() {
-                        Some((_, _, acc, _)) => merge_trailing_usage(acc, usage),
-                        None => {
-                            self.pending_terminal = Some((
-                                *reason,
-                                stop_sequence.clone(),
-                                usage.clone(),
-                                stop_detail.clone(),
-                            ))
+                    if !self.usage_sealed() {
+                        match self.pending_terminal.as_mut() {
+                            Some((_, _, acc, _)) => merge_trailing_usage(acc, usage),
+                            None => {
+                                self.pending_terminal = Some((
+                                    *reason,
+                                    stop_sequence.clone(),
+                                    usage.clone(),
+                                    stop_detail.clone(),
+                                ))
+                            }
                         }
                     }
                     return;
@@ -667,8 +672,10 @@ impl StreamTranslate {
                     usage,
                     ..
                 } if self.pending_terminal.is_some() => {
-                    if let Some((_, _, acc, _)) = self.pending_terminal.as_mut() {
-                        merge_trailing_usage(acc, usage);
+                    if !self.usage_sealed() {
+                        if let Some((_, _, acc, _)) = self.pending_terminal.as_mut() {
+                            merge_trailing_usage(acc, usage);
+                        }
                     }
                     return;
                 }
@@ -787,11 +794,22 @@ impl StreamTranslate {
         Some(out)
     }
 
+    /// True once the egress dialect has emitted its own final wire terminal and no later frame
+    /// may alter settled billing usage. Gemini may send trailing usage after `finishReason`,
+    /// and OpenAI Chat settles on `[DONE]` (`chat_upstream_done`).
+    fn usage_sealed(&self) -> bool {
+        self.source_ended
+            && !matches!(
+                self.egress.name_static(),
+                super::proto_codec::PROTO_GEMINI | super::proto_codec::PROTO_OPENAI
+            )
+    }
+
     /// Fold a far-end-reported usage into `last_usage`, the billing source: the one per-field
     /// non-zero/`Some`-wins merge (shared with the terminal-usage fold), so the cross- and
     /// same-protocol A-taps cannot drift and the detail buckets ride along.
     fn fold_reported_usage(&mut self, reported: &crate::codec::ir::IrUsage) {
-        if self.decode.gemini_usage.latest().is_some() {
+        if self.decode.gemini_usage.latest().is_some() || self.usage_sealed() {
             return;
         }
         let acc = self
@@ -807,13 +825,15 @@ impl StreamTranslate {
         frame: super::proto_codec::StreamFrame<'_>,
         events: &[crate::codec::ir::IrStreamEvent],
     ) {
-        if events.iter().any(|event| {
-            matches!(
-                event,
-                crate::codec::ir::IrStreamEvent::MessageStart { usage: Some(_), .. }
-                    | crate::codec::ir::IrStreamEvent::MessageDelta { .. }
-            )
-        }) {
+        if self.usage_sealed()
+            || events.iter().any(|event| {
+                matches!(
+                    event,
+                    crate::codec::ir::IrStreamEvent::MessageStart { usage: Some(_), .. }
+                        | crate::codec::ir::IrStreamEvent::MessageDelta { .. }
+                )
+            })
+        {
             return;
         }
         match self.egress.reader().recover_frame_usage(frame) {
@@ -887,19 +907,23 @@ impl StreamTranslate {
         for ev in events.drain(..) {
             saw_stop |= matches!(ev, IrStreamEvent::MessageStop);
             if let crate::codec::ir::IrStreamEvent::MessageStart { usage: Some(u), .. } = &ev {
-                self.start_usage = Some(u.clone());
-                self.fold_reported_usage(u);
+                if !self.usage_sealed() {
+                    self.start_usage = Some(u.clone());
+                    self.fold_reported_usage(u);
+                }
             }
 
             if let crate::codec::ir::IrStreamEvent::Error(err) = &ev {
                 self.record_upstream_error(err.provider_signal.clone());
             }
             if let crate::codec::ir::IrStreamEvent::MessageDelta { usage, .. } = &ev {
-                let mut trailing = usage.clone();
-                if let Some(start) = &self.start_usage {
-                    backfill_from_start_usage(&mut trailing, start, self.last_usage.as_ref());
+                if !self.usage_sealed() {
+                    let mut trailing = usage.clone();
+                    if let Some(start) = &self.start_usage {
+                        backfill_from_start_usage(&mut trailing, start, self.last_usage.as_ref());
+                    }
+                    self.fold_reported_usage(&trailing);
                 }
-                self.fold_reported_usage(&trailing);
             }
         }
         self.frame_events = events;
@@ -1347,6 +1371,10 @@ impl StreamTranslate {
                 Err(_) if is_chat && !self.same_proto => {
                     self.fail_chat_stream(host, STREAM_ABORT_DETAIL, &mut out);
                     continue;
+                }
+                Err(_) if !self.same_proto => {
+                    self.abort();
+                    break;
                 }
                 Ok(None) | Err(_) => continue,
             };
