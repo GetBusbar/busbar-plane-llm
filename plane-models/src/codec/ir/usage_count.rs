@@ -120,6 +120,7 @@ pub fn token_usage<'a, J: Json<'a>>(
 }
 
 /// Serialize a leaf's authoritative exact class count, preserving legacy whole producers.
+#[cfg(test)]
 pub fn wire_token_count(
     usage: &busbar_plugin_sdk::billing::TokenUsage,
     class: &str,
@@ -129,7 +130,7 @@ pub fn wire_token_count(
 }
 
 /// [`wire_token_count`] as the number a writer writes (no tree).
-fn wire_token_count_out(
+pub fn wire_token_count_out(
     usage: &busbar_plugin_sdk::billing::TokenUsage,
     class: &str,
     whole: u64,
@@ -164,17 +165,9 @@ fn wire_token_sum_out(
     wire_known_token_sum_out(usage, classes, whole)
 }
 
-/// Render an exact sum when the caller knows the requested classes were not refused.
-pub fn wire_known_token_sum(
-    usage: &busbar_plugin_sdk::billing::TokenUsage,
-    classes: &[&str],
-    whole: u64,
-) -> serde_json::Value {
-    crate::codec::ir::num_value(wire_known_token_sum_out(usage, classes, whole))
-}
-
-/// [`wire_known_token_sum`] as the number a writer writes (no tree).
-fn wire_known_token_sum_out(
+/// Render an exact sum when the caller knows the requested classes were not refused, as the
+/// number a writer writes (no tree).
+pub fn wire_known_token_sum_out(
     usage: &busbar_plugin_sdk::billing::TokenUsage,
     classes: &[&str],
     whole: u64,
@@ -188,6 +181,7 @@ fn wire_known_token_sum_out(
 }
 
 /// Serialize the exact token total of a leaf response.
+#[cfg(test)]
 pub fn wire_token_total(usage: &busbar_plugin_sdk::billing::TokenUsage) -> serde_json::Value {
     crate::codec::ir::num_value(wire_token_total_out(usage))
 }

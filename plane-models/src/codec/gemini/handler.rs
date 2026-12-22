@@ -317,17 +317,17 @@ fn transcription_response_into(r: &crate::codec::ir::audio::TranscriptionResp, o
         // tools; the term is not re-emitted here).
         if let Some(mut usage) = body.obj(FIELD_USAGE_METADATA) {
             if let Some(cached) = t.cache_read {
-                legacy::put(
-                    usage.key(FIELD_CACHED_CONTENT_TOKEN_COUNT),
-                    &crate::codec::usage_count::wire_token_count(t, "cache_read", cached),
+                usage.num(
+                    FIELD_CACHED_CONTENT_TOKEN_COUNT,
+                    crate::codec::usage_count::wire_token_count_out(t, "cache_read", cached),
                 );
             }
-            legacy::put(
-                usage.key(FIELD_CANDIDATES_TOKEN_COUNT),
-                &crate::codec::usage_count::wire_token_count(t, "output", t.output),
+            usage.num(
+                FIELD_CANDIDATES_TOKEN_COUNT,
+                crate::codec::usage_count::wire_token_count_out(t, "output", t.output),
             );
-            legacy::put(usage.key(FIELD_PROMPT_TOKEN_COUNT), &r.wire_input_tokens(t));
-            legacy::put(usage.key(FIELD_TOTAL_TOKEN_COUNT), &r.wire_total_tokens(t));
+            usage.num(FIELD_PROMPT_TOKEN_COUNT, r.wire_input_tokens(t));
+            usage.num(FIELD_TOTAL_TOKEN_COUNT, r.wire_total_tokens(t));
             usage.close();
         }
     }

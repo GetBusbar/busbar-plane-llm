@@ -27,9 +27,8 @@ use crate::codec::ir::embeddings::{
 };
 use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
-use crate::codec::wire::{Json, Kind, Raw};
+use crate::codec::wire::{Json, Kind, Obj, Raw};
 use crate::sdk::operation::OpVerb;
-use busbar_plugin_sdk::bounded::SlabBytes;
 use bytes::Bytes;
 
 pub struct BedrockRequestHandler;
@@ -199,34 +198,9 @@ fn invoke_drop(name: &'static str) {
     );
 }
 
-/// `body` serialized (members in key order; a body that does not serialize is empty) on the thread's
-/// stage ([`crate::codec::wire::stage`]), as the request bytes the leaf seam owns.
-fn body_bytes<T: serde::Serialize>(body: &T) -> Bytes {
-    crate::codec::wire::stage::request_bytes(|out| {
-        crate::codec::json::legacy::write_into(out, body);
-    })
-}
-
-/// `body` serialized as [`body_bytes`] does, as the answer slab the leaf seam owns.
-fn body_slab<T: serde::Serialize>(body: &T) -> SlabBytes {
-    crate::codec::wire::stage::answer_slab(|out| {
-        crate::codec::json::legacy::write_into(out, body);
-        true
-    })
-}
-
 /// IR to Titan image request wire ([`BedrockImage::write_request`]): `taskType`, prompt `text` and
 /// `numberOfImages` only.
 pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
-    let body = TitanImageRequest {
-        image_generation_config: TitanImageConfig {
-            number_of_images: r.n.unwrap_or(1),
-        },
-        task_type: "TEXT_IMAGE",
-        text_to_image_params: TitanTextParams {
-            text: r.prompt.as_deref().unwrap_or(""),
-        },
-    };
     for (name, present) in [
         ("negative_prompt", r.negative_prompt.is_some()),
         (keys::SEED, r.seed.is_some()),
@@ -238,7 +212,19 @@ pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
             invoke_drop(name);
         }
     }
-    body_bytes(&body)
+    crate::codec::wire::stage::request_bytes(|out| {
+        let mut body = Obj::open(out);
+        if let Some(mut cfg) = body.obj("imageGenerationConfig") {
+            cfg.u64("numberOfImages", u64::from(r.n.unwrap_or(1)));
+            cfg.close();
+        }
+        body.str("taskType", "TEXT_IMAGE");
+        if let Some(mut params) = body.obj("textToImageParams") {
+            params.str(keys::TEXT, r.prompt.as_deref().unwrap_or(""));
+            params.close();
+        }
+        body.close();
+    })
 }
 
 /// IR to Titan image response wire ([`BedrockImage::write_response`]).
@@ -254,113 +240,19 @@ pub fn write_image_response(r: &crate::codec::ir::image::ImageResp) -> WireBody 
             );
         }
     }
-    let body = TitanImageResponse {
-        images: Base64Images(&r.images),
-    };
-    WireBody::json(body_slab(&body))
-}
-
-// The InvokeModel wire bodies, serialized straight from borrowed IR (no JSON tree, no copies).
-// Members are declared in sorted key order: the bytes are those the sorted-map tree they replace
-// wrote.
-
-/// Titan image request: `{imageGenerationConfig, taskType, textToImageParams}`.
-#[derive(serde::Serialize)]
-struct TitanImageRequest<'a> {
-    #[serde(rename = "imageGenerationConfig")]
-    image_generation_config: TitanImageConfig,
-    #[serde(rename = "taskType")]
-    task_type: &'static str,
-    #[serde(rename = "textToImageParams")]
-    text_to_image_params: TitanTextParams<'a>,
-}
-
-#[derive(serde::Serialize)]
-struct TitanImageConfig {
-    #[serde(rename = "numberOfImages")]
-    number_of_images: u32,
-}
-
-#[derive(serde::Serialize)]
-struct TitanTextParams<'a> {
-    text: &'a str,
-}
-
-/// Titan image response: `{images: [b64, ...]}`.
-#[derive(serde::Serialize)]
-struct TitanImageResponse<'a> {
-    images: Base64Images<'a>,
-}
-
-/// The base64 payloads of `images` in order, skipping the URL-only ones Titan cannot carry.
-struct Base64Images<'a>(&'a [crate::codec::framework::ImageOutput]);
-
-impl serde::Serialize for Base64Images<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq as _;
-        let mut seq = s.serialize_seq(None)?;
-        for image in self.0 {
-            if let Some(b64) = image.b64.as_deref() {
-                seq.serialize_element(b64)?;
+    WireBody::json(crate::codec::wire::stage::answer_slab(|out| {
+        let mut body = Obj::open(out);
+        if let Some(mut images) = body.arr(super::IMAGES) {
+            for image in &r.images {
+                if let Some(b64) = image.b64.as_deref() {
+                    images.str(b64);
+                }
             }
+            images.close();
         }
-        seq.end()
-    }
-}
-
-/// Titan embeddings request: `{dimensions?, inputText}`.
-#[derive(serde::Serialize)]
-struct TitanEmbeddingsRequest<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dimensions: Option<u32>,
-    #[serde(rename = "inputText")]
-    input_text: &'a str,
-}
-
-/// Titan embeddings response: `{embedding, inputTextTokenCount?}`.
-#[derive(serde::Serialize)]
-struct TitanEmbeddingsResponse<'a, C> {
-    embedding: &'a [f32],
-    #[serde(
-        rename = "inputTextTokenCount",
-        skip_serializing_if = "Option::is_none"
-    )]
-    input_text_token_count: Option<C>,
-}
-
-/// Bedrock rerank request: `{api_version, documents, query, top_n?}`.
-#[derive(serde::Serialize)]
-struct RerankRequestWire<'a> {
-    api_version: u32,
-    documents: &'a [String],
-    query: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    top_n: Option<u32>,
-}
-
-/// Bedrock rerank response: `{id?, results: [{index, relevance_score}]}`.
-#[derive(serde::Serialize)]
-struct RerankResponseWire<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<&'a str>,
-    results: RerankResults<'a>,
-}
-
-/// Each result's `{index, relevance_score}`; the echoed document is dropped (Bedrock has no slot).
-struct RerankResults<'a>(&'a [crate::codec::ir::rerank::RerankResult]);
-
-impl serde::Serialize for RerankResults<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        #[derive(serde::Serialize)]
-        struct Row {
-            index: usize,
-            relevance_score: f64,
-        }
-        s.collect_seq(self.0.iter().map(|x| Row {
-            index: x.index,
-            relevance_score: x.relevance_score,
-        }))
-    }
+        body.close();
+        true
+    }))
 }
 
 /// Amazon Titan Embeddings via `/model/{id}/invoke`: `inputText` (+ v2 dims/normalize). The model
@@ -403,15 +295,17 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     let [text] = v.as_slice() else {
         return Bytes::new();
     };
-    let body = TitanEmbeddingsRequest {
-        dimensions: r.dimensions,
-        input_text: text,
-    };
-
     if r.normalize.is_some() {
         invoke_drop(super::NORMALIZE);
     }
-    body_bytes(&body)
+    crate::codec::wire::stage::request_bytes(|out| {
+        let mut body = Obj::open(out);
+        if let Some(d) = r.dimensions {
+            body.u64(keys::DIMENSIONS, u64::from(d));
+        }
+        body.str(super::INPUT_TEXT, text);
+        body.close();
+    })
 }
 
 /// IR to Titan embeddings response wire ([`BedrockEmbeddings::write_response`]).
@@ -424,14 +318,20 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
             _ => None,
         })
         .unwrap_or_default();
-    let body = TitanEmbeddingsResponse {
-        embedding: floats,
-        input_text_token_count: r
-            .usage
-            .as_ref()
-            .map(|u| crate::codec::usage_count::wire_token_count(u, "input", u.input)),
-    };
-    WireBody::json(body_slab(&body))
+    WireBody::json(crate::codec::wire::stage::answer_slab(|out| {
+        let mut body = Obj::open(out);
+        if let Some(slot) = body.key(keys::EMBEDDING) {
+            crate::codec::json::legacy::write_into(slot, floats);
+        }
+        if let Some(u) = &r.usage {
+            body.num(
+                super::INPUT_TEXT_TOKEN_COUNT,
+                crate::codec::usage_count::wire_token_count_out(u, "input", u.input),
+            );
+        }
+        body.close();
+        true
+    }))
 }
 /// Bedrock rerank models (`cohere.rerank-*`, `amazon.rerank-*`) via `/model/{id}/invoke`:
 struct BedrockRerank;
@@ -478,17 +378,24 @@ leaf_op! {
 
 /// IR to rerank request wire ([`BedrockRerank::write_request`]).
 pub fn write_rerank_request(r: &crate::codec::ir::rerank::RerankReq) -> Bytes {
-    let body = RerankRequestWire {
-        api_version: 2,
-        documents: &r.documents,
-        query: &r.query,
-        top_n: r.top_n,
-    };
-
     if r.return_documents.is_some() {
         invoke_drop(keys::RETURN_DOCUMENTS);
     }
-    body_bytes(&body)
+    crate::codec::wire::stage::request_bytes(|out| {
+        let mut body = Obj::open(out);
+        body.u64("api_version", 2);
+        if let Some(mut docs) = body.arr(keys::DOCUMENTS) {
+            for doc in &r.documents {
+                docs.str(doc);
+            }
+            docs.close();
+        }
+        body.str(keys::QUERY, &r.query);
+        if let Some(n) = r.top_n {
+            body.u64(keys::TOP_N, u64::from(n));
+        }
+        body.close();
+    })
 }
 
 /// IR to rerank response wire ([`BedrockRerank::write_response`]).
@@ -496,11 +403,23 @@ pub fn write_rerank_response(r: &crate::codec::ir::rerank::RerankResp) -> WireBo
     if r.results.iter().any(|x| x.document.is_some()) {
         invoke_drop(keys::DOCUMENT);
     }
-    let body = RerankResponseWire {
-        id: r.id.as_deref(),
-        results: RerankResults(&r.results),
-    };
-    WireBody::json(body_slab(&body))
+    WireBody::json(crate::codec::wire::stage::answer_slab(|out| {
+        let mut body = Obj::open(out);
+        if let Some(id) = r.id.as_deref() {
+            body.str(keys::ID, id);
+        }
+        if let Some(mut results) = body.arr(keys::RESULTS) {
+            for x in &r.results {
+                let mut row = results.obj();
+                row.u64(keys::INDEX, u64::try_from(x.index).unwrap_or(u64::MAX));
+                row.f64(keys::RELEVANCE_SCORE, x.relevance_score);
+                row.close();
+            }
+            results.close();
+        }
+        body.close();
+        true
+    }))
 }
 
 #[cfg(test)]
