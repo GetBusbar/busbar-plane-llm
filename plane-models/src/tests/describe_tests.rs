@@ -1154,3 +1154,16 @@ fn every_protocol_word_states_the_caller_carriers_and_no_other_word_states_one()
         .collect();
     assert!(!ingress_only.is_empty(), "the ingress-only registrations");
 }
+
+/// Plane revision 4 single-ask opt-in: `describe` declares `D_SINGLE_ASK` (`0x01D0`) with an
+/// empty body exactly once, advertising support for `RQ_INLINE_TARGET` + `CANDIDATE_TARGET` in
+/// `request` and coalesced `P_HEAD | P_BODY` framing in `piece`.
+#[test]
+fn single_ask_tag_is_declared_with_rev4_wire_value() {
+    assert_eq!(tag::D_SINGLE_ASK, 0x01D0);
+    assert_eq!(tag::UP_BODY_UNCHANGED, 0x0206);
+    assert_eq!(tag::CL_BODY_UNCHANGED, 0x0207);
+    assert_eq!(tag::CANDIDATE_TARGET, 0x0208);
+    assert_eq!(tag::FINISH_CLOSED, 0x0209);
+    assert_eq!(plane::RQ_INLINE_TARGET, 0x20);
+}

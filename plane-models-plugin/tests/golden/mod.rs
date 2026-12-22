@@ -154,15 +154,17 @@ fn put_hex(log: &mut String, bytes: &[u8]) {
 }
 
 /// One crossing, recorded as a line (or, itemized, as a line per record).
-fn cross(log: &mut String, label: &str, f: impl FnOnce(&mut OutLease) -> Status) {
+/// Returns whether the answer carried `FINISH_CLOSED` (session retired inside the call).
+fn cross(log: &mut String, label: &str, f: impl FnOnce(&mut OutLease) -> Status) -> bool {
     let mut lease = OutLease::new(vec![0; MAX_OUT], MAX_OUT).expect("an out lease");
     let status = f(&mut lease);
     let bytes = recorded(label, &lease.with_answer(<[u8]>::to_vec));
+    let finished_closed = answer_has_finish_closed(&bytes);
     let _ = write!(log, "{label} {} {} ", status.0, bytes.len());
     if label != "describe" && bytes.len() <= HEX_MAX {
         put_hex(log, &bytes);
         log.push('\n');
-        return;
+        return finished_closed;
     }
     let (records, rest) = items(&bytes);
     let _ = writeln!(log, "items={}", records.len());
@@ -185,6 +187,21 @@ fn cross(log: &mut String, label: &str, f: impl FnOnce(&mut OutLease) -> Status)
         put_hex(log, rest);
         log.push('\n');
     }
+    finished_closed
+}
+
+fn answer_has_finish_closed(bytes: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some((rec_tag, len)) = record_head(bytes, at) {
+        if at + 8 + len > bytes.len() {
+            break;
+        }
+        if rec_tag == busbar_plugin_sdk::plane::tag::FINISH_CLOSED {
+            return true;
+        }
+        at = (at + 8 + len.next_multiple_of(8)).min(bytes.len());
+    }
+    false
 }
 
 /// The records of an answer, each whole (head, body, padding), and the bytes no record head frames.
@@ -351,9 +368,13 @@ pub fn plane(
     for (name, ops) in scenarios {
         DRAWS.store(0, Relaxed);
         let mut session: Option<Session<Marker>> = None;
+        let mut retired = false;
         for (n, op) in ops.iter().enumerate() {
+            if matches!(op, Op::End) && retired {
+                continue;
+            }
             let label = format!("{name}.{n}");
-            cross(&mut log, &label, |lease| match op {
+            let closed = cross(&mut log, &label, |lease| match op {
                 Op::Request(r) => with_req(r, |req| {
                     pack::request(MONO_NS, req, Bytes::new(&r.body), |call| {
                         let (status, s) = inst.open_session(slot::request, call, lease);
@@ -401,6 +422,12 @@ pub fn plane(
                     })
                 }),
             });
+            if closed {
+                if let Some(mut s) = session.take() {
+                    s.retire();
+                }
+                retired = true;
+            }
         }
     }
     log
