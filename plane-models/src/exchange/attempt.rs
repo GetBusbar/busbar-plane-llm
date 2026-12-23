@@ -13,8 +13,8 @@ use crate::codec::protocol::{
     KIND_NOT_FOUND, KIND_REQUEST_TOO_LARGE,
 };
 use crate::codec::registry::{
-    BATCH_EMBED_CONTENTS_ACTION, EMBED_CONTENT_ACTION, PROTO_BEDROCK, PROTO_GEMINI, PROTO_OPENAI,
-    TRANSCRIPT_PATH, TRANSLATION_PATH,
+    BATCH_EMBED_CONTENTS_ACTION, EMBED_CONTENT_ACTION, PROTO_ANTHROPIC, PROTO_BEDROCK,
+    PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI, PROTO_RESPONSES, TRANSCRIPT_PATH, TRANSLATION_PATH,
 };
 use crate::codec::wire::Raw;
 use crate::sdk::operation::OpVerb;
@@ -27,6 +27,7 @@ use super::shaping::Shaping;
 use super::shaping::{FarShape, Lane};
 use crate::codec::translate::{TranslateCodec as _, TranslateReqInput, TranslateReqReject};
 use crate::codec::DECLS;
+#[cfg(test)]
 use crate::dialect::DIALECTS;
 use crate::options::{Place, Precedence, SetOption};
 use busbar_plugin_sdk::spans::{self, Edit};
@@ -341,23 +342,81 @@ const DECIDED_NESTED: [(&str, &str, &str); 14] = [
     ),
 ];
 
-/// The position in `names` of a raw JSON key's decoded name: the key's bytes compared as written
-/// when it holds no escape (no allocation), else decoded once.
-fn name_index_raw(raw_key: &[u8], names: &[&str]) -> Option<usize> {
+/// Fast O(1) lookup of an unescaped raw key byte slice against [`DECIDED`].
+#[inline]
+fn decided_index_plain(inner: &[u8]) -> Option<usize> {
+    match inner {
+        b"model" => Some(0),
+        b"stream" => Some(1),
+        b"stream_options" => Some(2),
+        b"max_tokens" => Some(3),
+        b"max_completion_tokens" => Some(4),
+        b"max_output_tokens" => Some(5),
+        b"generationConfig" => Some(6),
+        b"generation_config" => Some(7),
+        b"inferenceConfig" => Some(8),
+        b"user" => Some(9),
+        b"metadata" => Some(10),
+        b"system" => Some(11),
+        b"messages" => Some(12),
+        b"input" => Some(13),
+        b"instructions" => Some(14),
+        b"contents" => Some(15),
+        b"systemInstruction" => Some(16),
+        b"system_instruction" => Some(17),
+        b"tools" => Some(18),
+        b"toolConfig" => Some(19),
+        b"functions" => Some(20),
+        b"prompt_cache_options" => Some(21),
+        b"prompt_cache_retention" => Some(22),
+        _ => None,
+    }
+}
+
+/// Whether `DECIDED[i]` can host any nested decided member in [`DECIDED_NESTED`].
+#[inline]
+const fn has_nested_decided(index: usize) -> bool {
+    matches!(index, 2 | 6 | 7 | 8 | 10 | 21)
+}
+
+/// The position in [`DECIDED`] of a raw JSON key's decoded name: direct byte match when it holds
+/// no escape (no allocation), else decoded once.
+fn decided_index_raw(raw_key: &[u8]) -> Option<usize> {
     let inner = raw_key
         .get(1..raw_key.len().saturating_sub(1))
         .unwrap_or_default();
     if inner.contains(&b'\\') {
         let key: String = serde_json::from_slice(raw_key).ok()?;
-        names.iter().position(|n| *n == key)
+        decided_index_plain(key.as_bytes())
     } else {
-        names.iter().position(|n| n.as_bytes() == inner)
+        decided_index_plain(inner)
     }
 }
 
-/// The position in `names` of a scanned member's decoded name.
-fn name_index(m: &spans::RawMember<'_>, names: &[&str]) -> Option<usize> {
-    name_index_raw(m.raw_key, names)
+/// Whether `raw_key` matches any dialect's `array_stream_shim_key` (fast-rejected when unescaped
+/// and not starting with `__busbar_`).
+#[inline]
+fn is_router_shim_key(raw_key: &[u8]) -> bool {
+    let inner = raw_key
+        .get(1..raw_key.len().saturating_sub(1))
+        .unwrap_or_default();
+    if !inner.contains(&b'\\') {
+        if !inner.starts_with(b"__busbar_") {
+            return false;
+        }
+        return DECLS
+            .iter()
+            .filter_map(|d| d.array_stream_shim_key)
+            .any(|k| inner == k.as_bytes());
+    }
+    DECLS
+        .iter()
+        .filter_map(|d| d.array_stream_shim_key)
+        .any(|k| {
+            crate::codec::wire::Raw::new(raw_key)
+                .str()
+                .is_some_and(|s| s.is(k))
+        })
 }
 
 /// The path of the decided member the decided object `object` (its value at `at`) names twice.
@@ -402,14 +461,10 @@ impl RelayScan {
         let mut seen = 0u32;
         let mut shadowed = None;
         let scanned = spans::scan(hop_bytes, 0, |m| {
-            if DECLS
-                .iter()
-                .filter_map(|d| d.array_stream_shim_key)
-                .any(|k| m.is(k))
-            {
+            if is_router_shim_key(m.raw_key) {
                 router_key = true;
             }
-            let Some(i) = name_index(&m, &DECIDED) else {
+            let Some(i) = decided_index_raw(m.raw_key) else {
                 return;
             };
             let bit = 1u32 << i;
@@ -417,7 +472,7 @@ impl RelayScan {
                 shadowed = Some(DECIDED[i]);
             }
             seen |= bit;
-            if DECIDED[i] == "model" {
+            if i == 0 {
                 let v = &hop_bytes[m.value_start..m.value_end];
                 model_is_wire = plain
                     && v.len() == wire.len() + 2
@@ -425,7 +480,7 @@ impl RelayScan {
                     && v.last() == Some(&b'"')
                     && &v[1..v.len() - 1] == wire;
             }
-            if shadowed.is_none() {
+            if shadowed.is_none() && has_nested_decided(i) {
                 shadowed = nested_shadow(hop_bytes, DECIDED[i], m.value_start);
             }
         });
@@ -452,14 +507,11 @@ impl RelayScan {
         let mut shadowed = None;
         if index.object {
             for m in &index.members {
-                if DECLS
-                    .iter()
-                    .filter_map(|d| d.array_stream_shim_key)
-                    .any(|k| m.is(hop_bytes, k))
-                {
+                let raw_key = m.raw_key(hop_bytes);
+                if is_router_shim_key(raw_key) {
                     router_key = true;
                 }
-                let Some(i) = name_index_raw(m.raw_key(hop_bytes), &DECIDED) else {
+                let Some(i) = decided_index_raw(raw_key) else {
                     continue;
                 };
                 let bit = 1u32 << i;
@@ -467,7 +519,7 @@ impl RelayScan {
                     shadowed = Some(DECIDED[i]);
                 }
                 seen |= bit;
-                if DECIDED[i] == "model" {
+                if i == 0 {
                     let v = &hop_bytes[m.value_start..m.value_end];
                     model_is_wire = plain
                         && v.len() == wire.len() + 2
@@ -475,7 +527,7 @@ impl RelayScan {
                         && v.last() == Some(&b'"')
                         && &v[1..v.len() - 1] == wire;
                 }
-                if shadowed.is_none() {
+                if shadowed.is_none() && has_nested_decided(i) {
                     shadowed = nested_shadow(hop_bytes, DECIDED[i], m.value_start);
                 }
             }
@@ -1479,6 +1531,53 @@ pub fn wire_path(url_path: String) -> String {
 /// whatever the dialect, so a name another dialect declares a credential is never handed a far end.
 #[must_use]
 pub fn governed(name: &str) -> bool {
+    match name.len() {
+        2 => name.eq_ignore_ascii_case("te"),
+        6 => name.eq_ignore_ascii_case("cookie"),
+        7 => {
+            name.eq_ignore_ascii_case("trailer")
+                || name.eq_ignore_ascii_case("upgrade")
+                || name.eq_ignore_ascii_case("api-key")
+        }
+        9 => name.eq_ignore_ascii_case("x-api-key"),
+        10 => {
+            name.eq_ignore_ascii_case("connection")
+                || name.eq_ignore_ascii_case("keep-alive")
+                || name.eq_ignore_ascii_case("set-cookie")
+                || name.eq_ignore_ascii_case("x-amz-date")
+        }
+        13 => name.eq_ignore_ascii_case("authorization"),
+        14 => {
+            name.eq_ignore_ascii_case("x-goog-api-key")
+                || name.eq_ignore_ascii_case("openai-project")
+        }
+        16 => {
+            name.eq_ignore_ascii_case("proxy-connection")
+                || name.eq_ignore_ascii_case("x-goog-fieldmask")
+        }
+        17 => {
+            name.eq_ignore_ascii_case("transfer-encoding")
+                || name.eq_ignore_ascii_case("x-goog-quota-user")
+        }
+        18 => name.eq_ignore_ascii_case("proxy-authenticate"),
+        19 => {
+            name.eq_ignore_ascii_case("proxy-authorization")
+                || name.eq_ignore_ascii_case("openai-organization")
+                || name.eq_ignore_ascii_case("x-goog-user-project")
+        }
+        20 => {
+            name.eq_ignore_ascii_case("x-amz-security-token")
+                || name.eq_ignore_ascii_case("x-amz-content-sha256")
+        }
+        21 => name.eq_ignore_ascii_case("x-goog-request-params"),
+        25 => name.eq_ignore_ascii_case("x-goog-api-format-version"),
+        _ => false,
+    }
+}
+
+/// Reference table-driven check kept for differential parity tests against [`governed`].
+#[cfg(test)]
+pub(crate) fn governed_table_ref(name: &str) -> bool {
     DIALECTS
         .iter()
         .flat_map(|d| d.governed_headers.iter())
@@ -1700,10 +1799,10 @@ const SMALL_HEAD_LIMIT: usize = 32;
 /// Emit `(name, value)` with `name` ASCII-lowercased, borrowing `name` directly when it already
 /// holds no uppercase ASCII byte and using a small stack buffer otherwise.
 #[inline]
-fn emit_lower_name<E>(
+pub(crate) fn emit_lower_name<'v, E>(
     name: &str,
-    value: &[u8],
-    emit: &mut impl FnMut(&str, &[u8]) -> Result<(), E>,
+    value: &'v [u8],
+    emit: &mut impl FnMut(&str, &'v [u8]) -> Result<(), E>,
 ) -> Result<(), E> {
     if !name.bytes().any(|b| b.is_ascii_uppercase()) {
         return emit(name, value);
@@ -1996,6 +2095,114 @@ impl<'a> HeadPlan<'a> {
     }
 }
 
+/// Stream upstream head fields for a fast same-dialect OpenAI Chat non-streaming request (empty
+/// `lane.statics` and empty `lane.options`) directly from `caller_headers`, matching
+/// [`HeadPlan::emit`] byte-for-byte without intermediate `Caller` round-tripping.
+pub(crate) fn emit_fast_openai_headers<'a, E>(
+    caller_headers: impl ExactSizeIterator<Item = (&'a str, &'a [u8])>,
+    mut emit: impl FnMut(&str, &'a [u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    let openai_ua = crate::codec::registry::OPENAI_EGRESS_USER_AGENT.as_bytes();
+    let upper_bound = 3 + caller_headers.len();
+    if upper_bound <= SMALL_HEAD_LIMIT {
+        let mut names: [&str; SMALL_HEAD_LIMIT] = [""; SMALL_HEAD_LIMIT];
+        let mut firsts: [&[u8]; SMALL_HEAD_LIMIT] = [b""; SMALL_HEAD_LIMIT];
+        let mut extras: [Option<Vec<&[u8]>>; SMALL_HEAD_LIMIT] = [const { None }; SMALL_HEAD_LIMIT];
+        let mut from_caller: [bool; SMALL_HEAD_LIMIT] = [false; SMALL_HEAD_LIMIT];
+
+        names[0] = CONTENT_TYPE;
+        firsts[0] = APPLICATION_JSON.as_bytes();
+        names[1] = "user-agent";
+        firsts[1] = openai_ua;
+        names[2] = ACCEPT;
+        firsts[2] = APPLICATION_JSON.as_bytes();
+        let mut len = 3usize;
+
+        for (name, value) in caller_headers {
+            if governed(name) || name.eq_ignore_ascii_case(ACCEPT) {
+                continue;
+            }
+            if let Some(pos) = names[..len]
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name))
+            {
+                if !from_caller[pos] {
+                    firsts[pos] = value;
+                    if let Some(rest) = &mut extras[pos] {
+                        rest.clear();
+                    }
+                    from_caller[pos] = true;
+                } else if !name.eq_ignore_ascii_case(CONTENT_TYPE) {
+                    extras[pos].get_or_insert_with(Vec::new).push(value);
+                }
+            } else {
+                names[len] = name;
+                firsts[len] = value;
+                from_caller[len] = true;
+                len += 1;
+            }
+        }
+
+        for i in 0..len {
+            if from_caller[i] {
+                emit_lower_name(names[i], firsts[i], &mut emit)?;
+                if let Some(rest) = &extras[i] {
+                    for &value in rest {
+                        emit_lower_name(names[i], value, &mut emit)?;
+                    }
+                }
+            } else {
+                emit(names[i], firsts[i])?;
+            }
+        }
+        return Ok(());
+    }
+
+    let mut positions: foldhash::HashMap<Cow<'_, str>, (usize, bool)> =
+        foldhash::HashMap::default();
+    type BorrowedHeadSlot<'h> = (Cow<'h, str>, &'h [u8], Vec<&'h [u8]>);
+    let mut named: Vec<BorrowedHeadSlot<'_>> = Vec::with_capacity(upper_bound);
+    for (name, value) in [
+        (CONTENT_TYPE, APPLICATION_JSON.as_bytes()),
+        ("user-agent", openai_ua),
+        (ACCEPT, APPLICATION_JSON.as_bytes()),
+    ] {
+        positions.insert(Cow::Borrowed(name), (named.len(), false));
+        named.push((Cow::Borrowed(name), value, Vec::new()));
+    }
+    for (name, value) in caller_headers {
+        if governed(name) || name.eq_ignore_ascii_case(ACCEPT) {
+            continue;
+        }
+        let key = lower_cow(name);
+        match positions.entry(key) {
+            Entry::Vacant(entry) => {
+                let key_for_slot = entry.key().clone();
+                entry.insert((named.len(), true));
+                named.push((key_for_slot, value, Vec::new()));
+            }
+            Entry::Occupied(mut entry) => {
+                let (position, has_forwarded) = entry.get_mut();
+                let (_, first, rest) = &mut named[*position];
+                if !*has_forwarded {
+                    *first = value;
+                    rest.clear();
+                    *has_forwarded = true;
+                } else if !name.eq_ignore_ascii_case(CONTENT_TYPE) {
+                    rest.push(value);
+                }
+            }
+        }
+    }
+    for (name, first, rest) in named {
+        emit(name.as_ref(), first)?;
+        for value in rest {
+            emit(name.as_ref(), value)?;
+        }
+    }
+    Ok(())
+}
+
 /// The caller's forwarded fields laid over busbar's own as an `http::HeaderMap` lays them (one
 /// position per name, where first inserted): a name busbar already writes keeps its position and takes
 /// the caller's values; a new name is appended in the caller's order; all values of a repeated name
@@ -2100,8 +2307,8 @@ pub(crate) fn native_forward_fields<'a>(
 /// fields directly to an output sink avoid allocating owned `Vec<(String, Vec<u8>)>` headers.
 pub(crate) struct BuiltRequest<'a> {
     pub verb: &'static str,
-    pub target: String,
-    pub body: bytes::Bytes,
+    pub target: Cow<'static, str>,
+    pub body: Cow<'a, [u8]>,
     pub pristine: bool,
     /// True when `body` came from a same-dialect JSON object relay whose unique-key check already
     /// succeeded and every subsequent splice preserved uniqueness.
@@ -2136,16 +2343,46 @@ impl<'a> BuiltRequest<'a> {
             let fields = super::invoke::fields(fields, self.wants_stream);
             (fields, body.into(), false)
         } else {
-            (fields, self.body, self.pristine)
+            let body = match self.body {
+                Cow::Borrowed(slice) => bytes::Bytes::copy_from_slice(slice),
+                Cow::Owned(vec) => bytes::Bytes::from(vec),
+            };
+            (fields, body, self.pristine)
         };
         Ok(FarRequest {
             verb: self.verb,
-            target: self.target,
+            target: self.target.into_owned(),
             fields,
             body,
             pristine,
             dropped_controls: self.dropped_controls,
         })
+    }
+}
+
+/// Zero-allocation static upstream path for fixed-path chat dialects when no custom path,
+/// `path_base`, caller query, or query-placed provider option applies.
+#[inline]
+fn static_chat_upstream_path(lane: &Lane, arrived: &Arrived) -> Option<&'static str> {
+    if arrived.operation != OpVerb::CHAT
+        || lane.path.is_some()
+        || lane.invoke
+        || lane.path_base.is_some()
+        || arrived.query.is_some()
+        || lane.options.iter().any(|o| o.place == Place::Query)
+    {
+        return None;
+    }
+    if lane.dialect == PROTO_OPENAI {
+        Some("/v1/chat/completions")
+    } else if lane.dialect == PROTO_ANTHROPIC {
+        Some("/v1/messages")
+    } else if lane.dialect == PROTO_RESPONSES {
+        Some("/v1/responses")
+    } else if lane.dialect == PROTO_COHERE {
+        Some("/v2/chat")
+    } else {
+        None
     }
 }
 
@@ -2219,12 +2456,12 @@ pub(crate) fn build_for_lane<'a>(
                 )?;
             }
             let pristine = translated.pristine;
-            let body = match translated.bytes {
-                // The relay borrows only the arrival's own body: share it rather than copy it.
-                Cow::Borrowed(_) => arrived.body.clone(),
-                Cow::Owned(bytes) => bytes.into(),
+            let owned_body = match translated.bytes {
+                // Unchanged relay borrows directly from `arrived.body` after the tree is released.
+                Cow::Borrowed(_) => None,
+                Cow::Owned(bytes) => Some(bytes),
             };
-            Ok((body, pristine))
+            Ok((owned_body, pristine))
         });
         (
             translated_body,
@@ -2236,7 +2473,7 @@ pub(crate) fn build_for_lane<'a>(
     };
     let stream_is_ambiguous = stream_is_ambiguous(arrived, lane, handler, body_is_json);
     arrived.release_tree();
-    let (body, pristine) = translated_body?;
+    let (owned_body, pristine) = translated_body?;
     if stream_is_ambiguous {
         return Err(answer(
             ingress,
@@ -2245,6 +2482,10 @@ pub(crate) fn build_for_lane<'a>(
             DETAIL_STREAM_NOT_BOOLEAN,
         ));
     }
+    let body: Cow<'a, [u8]> = match owned_body {
+        None => Cow::Borrowed(arrived.body.as_ref()),
+        Some(bytes) => Cow::Owned(bytes),
+    };
     let (body, edited) = if ask_usage && !relay.usage_asked {
         // The arrival's members are the body's own only while nothing was spliced into it.
         let scan_index = pristine.then(|| arrived.scan_index()).flatten();
@@ -2252,41 +2493,47 @@ pub(crate) fn build_for_lane<'a>(
     } else {
         (body, false)
     };
-    if let Err(detail) = validate_path_model(lane) {
-        return Err(answer(ingress, 400, KIND_INVALID_REQUEST, detail));
-    }
-    let mut target =
-        if let Some(path) = bedrock_wire_path(lane, arrived.operation, intent.wants_stream) {
-            path
-        } else {
-            let path = upstream_path(lane, arrived.operation, intent.wants_stream)
-                .ok_or_else(|| internal(ingress))?;
-            if model_leaves_its_segment(lane, arrived.operation, intent.wants_stream, &path) {
-                return Err(answer(
-                    ingress,
-                    400,
-                    KIND_INVALID_REQUEST,
-                    DETAIL_MODEL_NOT_A_PATH_SEGMENT,
-                ));
-            }
-            wire_path(caller_operation_path(
-                arrived,
-                lane,
-                path,
-                audio_translation,
-                gemini_batch,
-            ))
-        };
-    if ingress == lane.dialect {
-        if let Some(t) = arrived
-            .query
-            .as_deref()
-            .and_then(|q| with_caller_query(ingress, &target, q))
-        {
-            target = t;
+    let target: Cow<'static, str> = if let Some(static_path) =
+        static_chat_upstream_path(lane, arrived)
+    {
+        Cow::Borrowed(static_path)
+    } else {
+        if let Err(detail) = validate_path_model(lane) {
+            return Err(answer(ingress, 400, KIND_INVALID_REQUEST, detail));
         }
-    }
-    let target = with_option_query(lane, target);
+        let mut target =
+            if let Some(path) = bedrock_wire_path(lane, arrived.operation, intent.wants_stream) {
+                path
+            } else {
+                let path = upstream_path(lane, arrived.operation, intent.wants_stream)
+                    .ok_or_else(|| internal(ingress))?;
+                if model_leaves_its_segment(lane, arrived.operation, intent.wants_stream, &path) {
+                    return Err(answer(
+                        ingress,
+                        400,
+                        KIND_INVALID_REQUEST,
+                        DETAIL_MODEL_NOT_A_PATH_SEGMENT,
+                    ));
+                }
+                wire_path(caller_operation_path(
+                    arrived,
+                    lane,
+                    path,
+                    audio_translation,
+                    gemini_batch,
+                ))
+            };
+        if ingress == lane.dialect {
+            if let Some(t) = arrived
+                .query
+                .as_deref()
+                .and_then(|q| with_caller_query(ingress, &target, q))
+            {
+                target = t;
+            }
+        }
+        Cow::Owned(with_option_query(lane, target))
+    };
     let head = HeadPlan::build(lane, handler, arrived, body_is_json, intent.wants_stream)?;
     Ok(BuiltRequest {
         verb: "POST",
@@ -2368,13 +2615,13 @@ fn usage_unasked(ingress: &str, lane: &Lane, intent: &StreamIntent, body_is_json
 
 /// A streamed request asked for its usage: the governed METERING edit
 /// (`stream_options.include_usage`), a byte splice. The body, and whether it was edited.
-fn inject_stream_usage(
+fn inject_stream_usage<'a>(
     ingress: &'static str,
-    payload: bytes::Bytes,
+    payload: Cow<'a, [u8]>,
     scan_index: Option<&crate::codec::wire::scan::ScanIndex>,
-) -> Result<(bytes::Bytes, bool), Answer> {
+) -> Result<(Cow<'a, [u8]>, bool), Answer> {
     match try_inject_stream_include_usage_indexed(&payload, scan_index) {
-        Ok(Some(edited)) => Ok((bytes::Bytes::from(edited), true)),
+        Ok(Some(edited)) => Ok((Cow::Owned(edited), true)),
         Ok(None) => Ok((payload, false)),
         Err(()) => Err(answer(
             ingress,

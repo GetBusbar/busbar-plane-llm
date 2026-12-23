@@ -122,7 +122,7 @@ impl CompactHead {
         ingress: &'static str,
         status: u16,
         content_type: Option<&[u8]>,
-        rid: Option<&(String, Vec<u8>)>,
+        rid: Option<(&'static str, Cow<'_, [u8]>)>,
         head: HeadFields<'_>,
         streams: bool,
     ) -> Self {
@@ -135,8 +135,8 @@ impl CompactHead {
             own_count += 1;
         }
         if let Some((name, val)) = rid {
-            compact.push_pair(name, val);
-            own_names[own_count] = name.as_str();
+            compact.push_pair(name, &val);
+            own_names[own_count] = name;
             own_count += 1;
         }
         wire::for_each_relayed_far_head(ingress, &own_names[..own_count], head, |name, val| {
@@ -347,6 +347,8 @@ pub struct Units {
     /// Shared, so the cumulative units every relayed piece carries are handed on without copying
     /// the map.
     pub exact_counts: Option<std::sync::Arc<BTreeMap<String, busbar_plugin_sdk::count::Count>>>,
+    /// Inline plain whole-integer exact counts for the zero-alloc OpenAI fast path.
+    pub(crate) fast_exact: Option<crate::codec::chat_handle::FastExactTokens>,
     /// Uncached input tokens.
     pub tokens_in: u64,
     /// Output tokens.
@@ -392,6 +394,7 @@ impl Units {
         }
         Units {
             exact_counts: u.exact_counts.map(std::sync::Arc::new),
+            fast_exact: None,
             refused_counts: u.refused_counts,
             tokens_in: u.input,
             tokens_out: u.output,
@@ -400,6 +403,45 @@ impl Units {
             open,
             stated: false,
         }
+    }
+
+    /// Build exact units inline without allocating `Arc<BTreeMap<String, Count>>`.
+    #[must_use]
+    pub(crate) fn of_fast(fast: crate::codec::chat_handle::FastExactTokens) -> Self {
+        Units {
+            refused_counts: Vec::new(),
+            exact_counts: None,
+            fast_exact: Some(fast),
+            tokens_in: fast.input.unwrap_or(0),
+            tokens_out: fast.output.unwrap_or(0),
+            cache_read: fast.cache_read.unwrap_or(0),
+            cache_write: 0,
+            open: BTreeMap::new(),
+            stated: false,
+        }
+    }
+
+    /// Build units from a relay `End`, staying allocation-free when `fast_usage` is present and no
+    /// open units need merging.
+    #[must_use]
+    fn of_end(
+        fast_usage: Option<crate::codec::chat_handle::FastExactTokens>,
+        usage: Option<TokenUsage>,
+        open: BTreeMap<String, u64>,
+    ) -> Self {
+        if let Some(fast) = fast_usage {
+            if open.is_empty() && usage.is_none() {
+                return Self::of_fast(fast);
+            }
+            return Self::of_owned(usage.or_else(|| Some(fast.into_token_usage())), open);
+        }
+        Self::of_owned(usage, open)
+    }
+
+    /// Whether exact billed counts are present (either inline or map-backed).
+    #[must_use]
+    pub(crate) fn has_exact(&self) -> bool {
+        self.fast_exact.is_some() || self.exact_counts.is_some()
     }
 }
 
@@ -788,15 +830,9 @@ impl Reply {
             && !json_array(ctx)
             && op.taps_usage()
         {
-            let rid = failure::request_id_field(host, ingress, head);
-            let head = CompactHead::from_same_dialect(
-                ingress,
-                status,
-                far_ct,
-                rid.as_ref(),
-                head,
-                far_is_stream,
-            );
+            let rid = failure::request_id_pair(host, ingress, head);
+            let head =
+                CompactHead::from_same_dialect(ingress, status, far_ct, rid, head, far_is_stream);
             return Reply {
                 state: State::FastSameDialect { head, op },
                 invoke: None,
@@ -811,7 +847,7 @@ impl Reply {
             relay::ContentType::Ingress(ct) => Some(ct.as_bytes()),
             relay::ContentType::Far => far_ct,
         };
-        let rid = failure::request_id_field(host, ingress, head);
+        let rid = failure::request_id_pair(host, ingress, head);
         let mut relay = relay::Relay::new_for_operation(
             relay::RelayCtx {
                 ingress,
@@ -847,7 +883,7 @@ impl Reply {
                 ingress,
                 status,
                 content_type,
-                rid.as_ref(),
+                rid,
                 head,
                 far_is_stream,
             ))
@@ -859,7 +895,9 @@ impl Reply {
             if matches!(framing, relay::ContentType::Ingress(_)) {
                 fields.extend(wire::stream_headers(ingress));
             }
-            fields.extend(rid);
+            if let Some((name, val)) = rid {
+                fields.push((name.to_owned(), val.into_owned()));
+            }
             PlaneHead::Owned(Head { status, fields })
         };
         Reply {
@@ -936,8 +974,8 @@ impl Reply {
         let fault = end
             .generation_failed
             .then_some(Fault::Transient(FAILED_GENERATION));
-        let units = Units::of_owned(end.usage, end.open_units);
-        let usage_update = if units.exact_counts.is_some() {
+        let units = Units::of_end(end.fast_usage, end.usage, end.open_units);
+        let usage_update = if units.has_exact() {
             UsageUpdate::Snapshot
         } else {
             UsageUpdate::Retain
@@ -1249,13 +1287,13 @@ impl Reply {
                 let bills =
                     !*refunded && (end.stream_fault.is_none() || failed_generation || interrupted);
                 let mut units = if bills {
-                    Units::of_owned(end.usage, end.open_units)
+                    Units::of_end(end.fast_usage, end.usage, end.open_units)
                 } else {
                     Units::default()
                 };
                 let usage_update = if !bills {
                     UsageUpdate::Refund
-                } else if units.exact_counts.is_some() {
+                } else if units.has_exact() {
                     // Incurred work can remain payable on a local translation abort.
                     // Its accepted exact evidence is still the cumulative snapshot.
                     UsageUpdate::Snapshot
@@ -1843,6 +1881,7 @@ fn speech_characters(ctx: &ReplyCtx<'_>, piece: &mut Piece<'_>) {
         || u.cache_read != 0
         || u.cache_write != 0
         || !u.open.is_empty()
+        || u.fast_exact.is_some_and(|f| !f.is_empty())
         || u.exact_counts.as_ref().is_some_and(|e| !e.is_empty());
     if ctx.arrived.operation != OpVerb::SPEECH
         || !piece.done
@@ -1865,6 +1904,7 @@ fn speech_characters(ctx: &ReplyCtx<'_>, piece: &mut Piece<'_>) {
     let open = wire::open_units_of(&request.billing());
     if !open.is_empty() {
         piece.units.exact_counts = None;
+        piece.units.fast_exact = None;
         piece.units.open = open;
     }
 }

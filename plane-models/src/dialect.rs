@@ -30,6 +30,7 @@ pub fn dialect(name: &str) -> Option<&'static Dialect> {
 
 /// The request head fields no far end is handed, whatever the dialect: hop-by-hop fields (the connection's,
 /// not the message's) and every credential carrier. Core strips them too; the plane never writes them.
+#[cfg(test)]
 pub(crate) const NEVER_FORWARDED: &[&str] = &[
     "connection",
     "keep-alive",

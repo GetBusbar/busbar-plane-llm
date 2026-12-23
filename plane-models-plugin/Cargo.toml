@@ -17,19 +17,22 @@ workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
+default = ["answer-slab"]
 # THE DROPPED-IN ENTRY: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
 # export it (a busbar build that links this crate as a row must carry no entry symbol). OFF by default; CI's
 # release step builds the artifact with `--features dropped-in`.
 dropped-in = []
+# Wave B AnswerSlab hot-path encoding (stamps core 2.3 / plane rev 5).
+answer-slab = ["busbar-plane-models/answer-slab", "busbar-plugin-sdk/answer-slab"]
 
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
-busbar-plane-models = { path = "../plane-models" }
+busbar-plane-models = { path = "../plane-models", default-features = false }
 busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
 # The wire golden recorder (tests/golden) drives this image through its real entries over the host side.
-busbar-plane-models = { path = "../plane-models", features = ["golden"] }
+busbar-plane-models = { path = "../plane-models", default-features = false, features = ["golden"] }
 serde_json = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]

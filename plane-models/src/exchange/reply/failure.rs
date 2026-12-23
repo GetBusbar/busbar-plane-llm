@@ -24,6 +24,28 @@ pub struct FarError<'a> {
     pub body: &'a [u8],
 }
 
+/// The request-id head field a caller of `ingress` reads, borrowed directly from `far_head` when
+/// the upstream supplied one and returning `None` in O(1) for dialects that attach no request id.
+pub(crate) fn request_id_pair<'a>(
+    host: &dyn crate::codec::cells::CodecHost,
+    ingress: &str,
+    far_head: HeadFields<'a>,
+) -> Option<(&'static str, std::borrow::Cow<'a, [u8]>)> {
+    use crate::codec::registry::{PROTO_ANTHROPIC, PROTO_BEDROCK};
+    let header_name = if ingress == PROTO_ANTHROPIC {
+        "request-id"
+    } else if ingress == PROTO_BEDROCK {
+        "x-amzn-requestid"
+    } else {
+        return None;
+    };
+    if let Some(val) = head_value(far_head, header_name).filter(|v| head_text(v).is_some()) {
+        return Some((header_name, std::borrow::Cow::Borrowed(val)));
+    }
+    let (name, id) = wire::response_request_id(host, ingress, None)?;
+    wire::is_valid_head_name(name).then(|| (header_name, std::borrow::Cow::Owned(id.into_bytes())))
+}
+
 /// The request-id head field a caller of `ingress` reads, forwarding the far end's own id (the
 /// first head field the caller's dialect relays) when it sent one.
 pub(crate) fn request_id_field(
@@ -31,12 +53,7 @@ pub(crate) fn request_id_field(
     ingress: &str,
     far_head: HeadFields<'_>,
 ) -> Option<(String, Vec<u8>)> {
-    let upstream = wire::ingress_relayed_response_header_names(ingress)
-        .first()
-        .and_then(|name| head_value(far_head, name))
-        .and_then(head_text);
-    let (name, id) = wire::response_request_id(host, ingress, upstream)?;
-    wire::is_valid_head_name(name).then(|| (name.to_ascii_lowercase(), id.into_bytes()))
+    request_id_pair(host, ingress, far_head).map(|(name, val)| (name.to_owned(), val.into_owned()))
 }
 
 /// Read the supported operation's error identity from its response heads and body.

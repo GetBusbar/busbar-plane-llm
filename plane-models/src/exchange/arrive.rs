@@ -63,6 +63,194 @@ pub struct Declined {
     pub entry: Option<String>,
 }
 
+const COMPACT_MODEL_INLINE: usize = 64;
+
+/// A model identifier stored inline up to 64 bytes (zero heap allocation on the hot path),
+/// spilling to a heap `String` only for longer names. Wipes its stored bytes on drop.
+pub struct CompactModel {
+    inline: [u8; COMPACT_MODEL_INLINE],
+    len: u8,
+    heap: Option<String>,
+}
+
+impl CompactModel {
+    /// An empty model identifier without allocating.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            inline: [0u8; COMPACT_MODEL_INLINE],
+            len: 0,
+            heap: None,
+        }
+    }
+
+    /// Store `s` inline when it fits in 64 bytes, otherwise allocate on the heap.
+    #[must_use]
+    pub fn from_str_inline(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= COMPACT_MODEL_INLINE {
+            let mut inline = [0u8; COMPACT_MODEL_INLINE];
+            inline[..bytes.len()].copy_from_slice(bytes);
+            Self {
+                inline,
+                len: bytes.len() as u8,
+                heap: None,
+            }
+        } else {
+            Self {
+                inline: [0u8; COMPACT_MODEL_INLINE],
+                len: 0,
+                heap: Some(s.to_owned()),
+            }
+        }
+    }
+
+    /// Take ownership of `s`, moving it inline (and wiping the heap copy) when it fits in 64 bytes.
+    #[must_use]
+    fn from_string(mut s: String) -> Self {
+        if s.len() <= COMPACT_MODEL_INLINE {
+            let out = Self::from_str_inline(&s);
+            crate::codec::wire::stage::wipe_string(&mut s);
+            out
+        } else {
+            Self {
+                inline: [0u8; COMPACT_MODEL_INLINE],
+                len: 0,
+                heap: Some(s),
+            }
+        }
+    }
+
+    /// Borrow the model identifier as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match &self.heap {
+            Some(s) => s.as_str(),
+            None => std::str::from_utf8(&self.inline[..usize::from(self.len)]).unwrap_or(""),
+        }
+    }
+}
+
+impl Default for CompactModel {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Clone for CompactModel {
+    fn clone(&self) -> Self {
+        match &self.heap {
+            Some(s) => Self {
+                inline: [0u8; COMPACT_MODEL_INLINE],
+                len: 0,
+                heap: Some(s.clone()),
+            },
+            None => Self {
+                inline: self.inline,
+                len: self.len,
+                heap: None,
+            },
+        }
+    }
+}
+
+impl Drop for CompactModel {
+    fn drop(&mut self) {
+        let len = usize::from(self.len);
+        if len > 0 {
+            crate::codec::wire::stage::wipe_bytes(&mut self.inline[..len]);
+            self.len = 0;
+        }
+        if let Some(s) = &mut self.heap {
+            crate::codec::wire::stage::wipe_string(s);
+        }
+    }
+}
+
+impl std::ops::Deref for CompactModel {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for CompactModel {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Debug for CompactModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl std::fmt::Display for CompactModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.as_str(), f)
+    }
+}
+
+impl PartialEq for CompactModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for CompactModel {}
+
+impl PartialEq<str> for CompactModel {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for CompactModel {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for CompactModel {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<CompactModel> for str {
+    fn eq(&self, other: &CompactModel) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialEq<CompactModel> for &str {
+    fn eq(&self, other: &CompactModel) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<CompactModel> for String {
+    fn eq(&self, other: &CompactModel) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl From<String> for CompactModel {
+    fn from(value: String) -> Self {
+        Self::from_string(value)
+    }
+}
+
+impl From<&str> for CompactModel {
+    fn from(value: &str) -> Self {
+        Self::from_str_inline(value)
+    }
+}
+
 /// An arrival the plane will serve.
 #[derive(Clone, Debug)]
 pub struct Arrived {
@@ -75,7 +263,7 @@ pub struct Arrived {
     /// The operation it asks for.
     pub operation: OpVerb,
     /// The model it names.
-    pub model: String,
+    pub model: CompactModel,
     /// Its `Content-Type`, or empty.
     pub content_type: Cow<'static, str>,
     /// The bytes a unit forwards: the caller's, or (for a path-model body) the caller's object with
@@ -125,6 +313,17 @@ impl LazyDom {
         }
     }
 
+    /// A scanned body already proven unique across all nesting depths (used when lazily promoting
+    /// a `FastOpenAi` session into a full `Relay`).
+    fn scanned_unique() -> Self {
+        Self {
+            validated: true,
+            scan: None,
+            tree: std::sync::OnceLock::new(),
+            unique: std::sync::OnceLock::from(true),
+        }
+    }
+
     /// A scanned body's lazy tree together with the index recorded during validation.
     fn scanned_with(index: scan::ScanIndex) -> Self {
         let unique_keys = index.unique_keys;
@@ -168,11 +367,36 @@ impl Arrived {
             adhoc_provider: None,
             dialect: "",
             operation: OpVerb::CHAT,
-            model: String::new(),
+            model: CompactModel::empty(),
             content_type: Cow::Borrowed(""),
             body: bytes::Bytes::new(),
             dom: LazyDom::default(),
             path: Cow::Borrowed(""),
+            query: None,
+            path_model: None,
+        }
+    }
+
+    /// Reconstruct an `Arrived` when lazily promoting a `FastOpenAi` session into a full `Relay`
+    /// on failover, error, streaming, or multi-chunk response handling.
+    pub(crate) fn from_fast_openai(
+        body: bytes::Bytes,
+        model_span: (usize, usize),
+        content_type: Cow<'static, str>,
+    ) -> Self {
+        let model = body
+            .get(model_span.0..model_span.1)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("");
+        Self {
+            adhoc_provider: None,
+            dialect: crate::codec::registry::PROTO_OPENAI,
+            operation: OpVerb::CHAT,
+            model: CompactModel::from_str_inline(model),
+            content_type,
+            body,
+            dom: LazyDom::scanned_unique(),
+            path: Cow::Borrowed("/v1/chat/completions"),
             query: None,
             path_model: None,
         }
@@ -384,7 +608,7 @@ fn method_not_allowed(path: &str) -> Declined {
 }
 
 /// Intern common `Content-Type` header values without heap allocation.
-fn intern_content_type(text: &str) -> Cow<'static, str> {
+pub(crate) fn intern_content_type(text: &str) -> Cow<'static, str> {
     match text {
         "" => Cow::Borrowed(""),
         "application/json" => Cow::Borrowed("application/json"),
@@ -441,7 +665,9 @@ pub(crate) fn request_body_model(
     let model = if takes_form(operation, media_type) {
         super::multipart::multipart_model(&ct, body).map(Cow::into_owned)
     } else if json_or_unspecified(media_type) {
-        scan::validate_and_index(body).and_then(|index| scanned_model(body, &index, default_model))
+        scan::validate_and_index(body)
+            .and_then(|index| scanned_model(body, &index, default_model))
+            .map(|m| m.as_str().to_owned())
     } else {
         None
     };
@@ -466,18 +692,22 @@ fn scanned_model(
     body: &[u8],
     index: &scan::ScanIndex,
     default_model: Option<&str>,
-) -> Option<String> {
+) -> Option<CompactModel> {
     match scan::model_span_from_index(body, index) {
         Some(Some(raw)) => {
             let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default();
             if inner.contains(&b'\\') {
-                serde_json::from_slice::<String>(raw).ok()
+                serde_json::from_slice::<String>(raw)
+                    .ok()
+                    .map(CompactModel::from_string)
             } else {
-                std::str::from_utf8(inner).ok().map(str::to_string)
+                std::str::from_utf8(inner)
+                    .ok()
+                    .map(CompactModel::from_str_inline)
             }
         }
         Some(None) => None,
-        None if index.object => default_model.map(str::to_string),
+        None if index.object => default_model.map(CompactModel::from_str_inline),
         None => None,
     }
 }
@@ -531,8 +761,7 @@ pub fn arrive_kept(
     kept: bytes::Bytes,
     catalogue: &dyn Catalogue,
 ) -> Result<Arrived, Declined> {
-    let body = kept.clone();
-    arrive_in(false, method, target, fields, &body, Some(kept), catalogue)
+    arrive_in(false, method, target, fields, &[], Some(kept), catalogue)
 }
 
 /// [`arrive`], reading a body-model JSON body by the span scan (`dom` false: the production door) or
@@ -548,14 +777,14 @@ pub fn arrive_with(
     arrive_in(dom, method, target, fields, body, None, catalogue)
 }
 
-/// The one arrival: `kept`, when core lent the body past the call, is what the arrival keeps as its body
-/// (`body` is its bytes); None: the door copies `body`.
+/// The one arrival: `kept`, when core lent the body past the call, is what the arrival keeps as its body;
+/// None: the door reads and copies `body_slice`.
 fn arrive_in(
     dom: bool,
     method: &str,
     target: &str,
     fields: HeadFields<'_>,
-    body: &[u8],
+    body_slice: &[u8],
     kept: Option<bytes::Bytes>,
     catalogue: &dyn Catalogue,
 ) -> Result<Arrived, Declined> {
@@ -581,7 +810,7 @@ fn arrive_in(
             path,
             query,
             fields,
-            body,
+            body_slice,
             kept,
             BodyModel::Hint(hint),
         )
@@ -597,14 +826,18 @@ fn arrive_in(
         return Err(method_not_allowed(path));
     }
     let d = decl(proto).ok_or_else(|| no_resource(path))?;
-    match crate::codec::registry::model_source(d, path, query, body) {
+    let source = {
+        let body = kept.as_deref().unwrap_or(body_slice);
+        crate::codec::registry::model_source(d, path, query, body)
+    };
+    match source {
         Ok(ModelSource::Body) => body_arrival(
             dom,
             proto,
             path,
             query,
             fields,
-            body,
+            body_slice,
             kept,
             BodyModel::Default(catalogue.default_model()),
         ),
@@ -618,7 +851,7 @@ fn arrive_in(
             path,
             query,
             fields,
-            body,
+            body_slice,
             kept,
             BodyModel::Parsed {
                 model,
@@ -631,7 +864,7 @@ fn arrive_in(
             operation,
             facts,
         }) => path_model_arrival(
-            proto, path, query, fields, body, kept, model, operation, facts,
+            proto, path, query, fields, body_slice, kept, model, operation, facts,
         ),
         Err(PathError::NotFound(message)) => Err(path_not_found(path, || message.to_string())),
         Err(PathError::Unsupported) => Err(declined(
@@ -683,10 +916,11 @@ fn body_arrival(
     path: &str,
     query: Option<&str>,
     fields: HeadFields<'_>,
-    body: &[u8],
+    body_slice: &[u8],
     kept: Option<bytes::Bytes>,
     source: BodyModel<'_>,
 ) -> Result<Arrived, Declined> {
+    let body = kept.as_deref().unwrap_or(body_slice);
     let rh = decl(proto).and_then(|d| d.handler);
     let resolve = || {
         rh.and_then(|rh| rh.resolve_operation(path, body))
@@ -754,17 +988,19 @@ fn body_arrival(
         return Err(body_parse_declined(proto));
     }
     let model = match model_hint {
-        Some(m) => Some(m),
-        None if takes_form(operation, media_type) => {
-            super::multipart::multipart_model(&ct, body).map(std::borrow::Cow::into_owned)
-        }
+        Some(m) => Some(CompactModel::from_string(m)),
+        None if takes_form(operation, media_type) => super::multipart::multipart_model(&ct, body)
+            .map(|m| match m {
+                Cow::Borrowed(s) => CompactModel::from_str_inline(s),
+                Cow::Owned(s) => CompactModel::from_string(s),
+            }),
         None => match scanned.as_ref() {
             // The scanned body: its last `model` member, read directly from the recorded index.
             Some(index) => scanned_model(body, index, default_model),
             None => match parsed.as_ref().and_then(|v| v.get("model")) {
-                Some(named) => named.as_str().map(str::to_string),
+                Some(named) => named.as_str().map(CompactModel::from_str_inline),
                 None if parsed.as_ref().is_some_and(Value::is_object) => {
-                    default_model.map(str::to_string)
+                    default_model.map(CompactModel::from_str_inline)
                 }
                 None => None,
             },
@@ -782,12 +1018,16 @@ fn body_arrival(
             ));
         }
     };
+    let body_bytes = match kept {
+        Some(kept) => kept,
+        None => copied(body_slice),
+    };
     Ok(Arrived {
         dialect: proto,
         operation,
         model,
         content_type: ct,
-        body: kept.unwrap_or_else(|| copied(body)),
+        body: body_bytes,
         dom: match (parsed, scanned) {
             (Some(tree), _) => LazyDom::held(tree),
             (None, Some(index)) => LazyDom::scanned_with(index),
@@ -837,7 +1077,7 @@ pub(crate) fn copied(body: &[u8]) -> bytes::Bytes {
     bytes::Bytes::from_owner(SecureVec::from(body))
 }
 
-pub(super) fn json_or_unspecified(essence: &str) -> bool {
+pub(crate) fn json_or_unspecified(essence: &str) -> bool {
     essence.is_empty() || essence.eq_ignore_ascii_case(crate::codec::protocol::APPLICATION_JSON)
 }
 
@@ -944,7 +1184,7 @@ fn carry_path_facts(
     let model = serde_json::to_vec(model).ok()?;
     let flag: &[u8] = if stream { b"true" } else { b"false" };
     let mut facts = Vec::new();
-    let mut members = Vec::with_capacity(index.members.len() + 3);
+    let mut members = scan::TopMembers::default();
     for (key, value) in [("model", model.as_slice()), ("stream", flag)]
         .into_iter()
         .chain(shim_key.map(|key| (key, b"true".as_slice())))
@@ -969,12 +1209,14 @@ fn carry_path_facts(
         facts.push(b',');
     }
     let by = facts.len();
-    members.extend(index.members.iter().map(|m| scan::TopMember {
-        key_start: m.key_start + by,
-        key_end: m.key_end + by,
-        value_start: m.value_start + by,
-        value_end: m.value_end + by,
-    }));
+    for m in &index.members {
+        members.push(scan::TopMember {
+            key_start: m.key_start + by,
+            key_end: m.key_end + by,
+            value_start: m.value_start + by,
+            value_end: m.value_end + by,
+        });
+    }
     index.members = members;
     index.span.1 += by;
 
@@ -997,12 +1239,13 @@ fn path_model_arrival(
     path: &str,
     query: Option<&str>,
     fields: HeadFields<'_>,
-    body: &[u8],
+    body_slice: &[u8],
     kept: Option<bytes::Bytes>,
     model: String,
     operation: OpVerb,
     facts: PathModel,
 ) -> Result<Arrived, Declined> {
+    let body = kept.as_deref().unwrap_or(body_slice);
     let handled = decl(proto)
         .and_then(|d| d.handler)
         .and_then(|rh| rh.operation_handler(operation));
@@ -1033,12 +1276,13 @@ fn path_model_arrival(
             "The request body could not be processed.",
         );
     };
+    let final_body = spliced.or(kept).unwrap_or_else(|| copied(body_slice));
     Ok(Arrived {
         dialect: proto,
         operation,
-        model,
+        model: CompactModel::from_string(model),
         content_type: content_type(fields),
-        body: spliced.or(kept).unwrap_or_else(|| copied(body)),
+        body: final_body,
         dom: LazyDom::scanned_with(index),
         path: intern_path(path),
         query: query.map(str::to_string),

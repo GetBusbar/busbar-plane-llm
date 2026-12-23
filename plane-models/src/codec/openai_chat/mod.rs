@@ -288,22 +288,105 @@ fn read_openai_usage<'a, J: crate::codec::wire::Json<'a>>(
     Ok(ir)
 }
 
-/// Zero-DOM single-pass OpenAI Chat usage projection straight to [`busbar_plugin_sdk::billing::TokenUsage`].
+/// Max plain integer whose micro-unit Count (`n * 1_000_000`) fits a signed 64-bit column.
+const MAX_PLAIN_WHOLE: u64 = 9_223_372_036_854;
+
+#[inline]
+fn parse_plain_whole_bytes(bytes: Option<&[u8]>) -> Result<Option<u64>, ()> {
+    match bytes {
+        None | Some(b"null") => Ok(None),
+        Some(bytes) => {
+            if bytes.is_empty() || bytes.len() > 13 {
+                return Err(());
+            }
+            let mut n = 0u64;
+            for &b in bytes {
+                let d = b.wrapping_sub(b'0');
+                if d > 9 {
+                    return Err(());
+                }
+                n = n * 10 + u64::from(d);
+            }
+            (n <= MAX_PLAIN_WHOLE).then_some(Some(n)).ok_or(())
+        }
+    }
+}
+
+/// Zero-alloc fast projection from pre-scanned OpenAI Chat usage field spans into
+/// [`crate::codec::chat_handle::FastUsage`]. Falls back cleanly to [`read_openai_usage_tokens_fast`]
+/// for fractional counts, cache-write partitions, refusals, or stated-total mismatches.
+fn read_openai_usage_fast_from_scan(
+    body: &[u8],
+    scanned: &crate::codec::wire::scan::OpenAiResponseScan,
+) -> crate::codec::chat_handle::FastUsage {
+    use crate::codec::chat_handle::{FastExactTokens, FastUsage};
+    use crate::codec::wire::Raw;
+
+    if !scanned.usage_is_object {
+        return FastUsage::Fast(FastExactTokens::default());
+    }
+    let slice = |span: Option<(usize, usize)>| span.map(|(s, e)| &body[s..e]);
+    if scanned.has_cache_write_details
+        || slice(scanned.cache_write_tokens).is_some_and(|b| b != b"null")
+    {
+        return FastUsage::Full(read_openai_usage_fallback(
+            scanned.usage.map(|(s, e)| Raw::new(&body[s..e])),
+        ));
+    }
+    if let (Ok(prompt), Ok(completion), Ok(cached), Ok(total)) = (
+        parse_plain_whole_bytes(slice(scanned.prompt_tokens)),
+        parse_plain_whole_bytes(slice(scanned.completion_tokens)),
+        parse_plain_whole_bytes(slice(scanned.cached_tokens)),
+        parse_plain_whole_bytes(slice(scanned.total_tokens)),
+    ) {
+        let ordinary = match (prompt, cached) {
+            (Some(p), Some(cr)) => match p.checked_sub(cr) {
+                Some(diff) => Some(diff),
+                None => {
+                    return FastUsage::Full(read_openai_usage_fallback(
+                        scanned.usage.map(|(s, e)| Raw::new(&body[s..e])),
+                    ));
+                }
+            },
+            (Some(p), None) => Some(p),
+            (None, _) => None,
+        };
+        if let Some(reported_total) = total {
+            let summed = ordinary
+                .unwrap_or(0)
+                .checked_add(completion.unwrap_or(0))
+                .and_then(|s| s.checked_add(cached.unwrap_or(0)));
+            if summed != Some(reported_total) {
+                return FastUsage::Full(read_openai_usage_fallback(
+                    scanned.usage.map(|(s, e)| Raw::new(&body[s..e])),
+                ));
+            }
+        }
+        return FastUsage::Fast(FastExactTokens {
+            input: ordinary,
+            output: completion,
+            cache_read: cached,
+        });
+    }
+    FastUsage::Full(read_openai_usage_tokens_fast(
+        scanned.usage.map(|(s, e)| Raw::new(&body[s..e])),
+    ))
+}
+
+/// Zero-DOM single-pass OpenAI Chat usage projection straight to [`crate::codec::chat_handle::FastUsage`].
 /// Falls back to the full [`read_openai_usage`] table reader over `legacy::tree` when cache-write/TTL
 /// normalization, count refusals, or stated-total reconciliation mismatches occur.
-fn read_openai_usage_tokens_fast(
+fn read_openai_usage_inline(
     usage: Option<crate::codec::wire::Raw<'_>>,
-) -> busbar_plugin_sdk::billing::TokenUsage {
+) -> crate::codec::chat_handle::FastUsage {
+    use crate::codec::chat_handle::{FastExactTokens, FastUsage};
     use crate::codec::wire::Raw;
     use busbar_plugin_sdk::billing::TokenUsage;
     use busbar_plugin_sdk::count::Count;
     use std::collections::BTreeMap;
 
     let Some(u) = usage.filter(|v| v.is_object()) else {
-        return TokenUsage {
-            exact_counts: Some(BTreeMap::new()),
-            ..Default::default()
-        };
+        return FastUsage::Fast(FastExactTokens::default());
     };
     let [prompt_val, completion_val, total_val, prompt_details_val] = u.pick([
         PROMPT_TOKENS,
@@ -325,50 +408,21 @@ fn read_openai_usage_tokens_fast(
         };
 
     if cache_write_details_val.is_some() || cache_write_val.is_some_and(|v| !v.is_null()) {
-        return read_openai_usage_fallback(usage);
-    }
-
-    // Max plain integer whose micro-unit Count (`n * 1_000_000`) fits a signed 64-bit column.
-    const MAX_PLAIN_WHOLE: u64 = 9_223_372_036_854;
-
-    #[inline]
-    fn parse_plain_whole_u64(val: Option<Raw<'_>>) -> Result<Option<u64>, ()> {
-        match val {
-            None => Ok(None),
-            Some(v) if v.is_null() => Ok(None),
-            Some(v) => {
-                if !v.is_number() {
-                    return Err(());
-                }
-                let bytes = v.bytes();
-                if bytes.is_empty() || bytes.len() > 13 {
-                    return Err(());
-                }
-                let mut n = 0u64;
-                for &b in bytes {
-                    let d = b.wrapping_sub(b'0');
-                    if d > 9 {
-                        return Err(());
-                    }
-                    n = n * 10 + u64::from(d);
-                }
-                (n <= MAX_PLAIN_WHOLE).then_some(Some(n)).ok_or(())
-            }
-        }
+        return FastUsage::Full(read_openai_usage_fallback(usage));
     }
 
     // Fast path: all present token counts are plain non-negative whole integers fitting in i64
-    // micro-units (avoids Count::parse and i128 division on 99.9%+ of responses).
+    // micro-units (avoids Count::parse, i128 division, and BTreeMap/String allocations).
     if let (Ok(prompt), Ok(completion), Ok(cached), Ok(total)) = (
-        parse_plain_whole_u64(prompt_val),
-        parse_plain_whole_u64(completion_val),
-        parse_plain_whole_u64(cached_val),
-        parse_plain_whole_u64(total_val),
+        parse_plain_whole_bytes(prompt_val.map(Raw::bytes)),
+        parse_plain_whole_bytes(completion_val.map(Raw::bytes)),
+        parse_plain_whole_bytes(cached_val.map(Raw::bytes)),
+        parse_plain_whole_bytes(total_val.map(Raw::bytes)),
     ) {
         let ordinary = match (prompt, cached) {
             (Some(p), Some(cr)) => match p.checked_sub(cr) {
                 Some(diff) => Some(diff),
-                None => return read_openai_usage_fallback(usage),
+                None => return FastUsage::Full(read_openai_usage_fallback(usage)),
             },
             (Some(p), None) => Some(p),
             (None, _) => None,
@@ -379,37 +433,14 @@ fn read_openai_usage_tokens_fast(
                 .checked_add(completion.unwrap_or(0))
                 .and_then(|s| s.checked_add(cached.unwrap_or(0)));
             if summed != Some(reported_total) {
-                return read_openai_usage_fallback(usage);
+                return FastUsage::Full(read_openai_usage_fallback(usage));
             }
         }
-        let mut exact = BTreeMap::new();
-        let mut out = TokenUsage::default();
-        if let Some(inp) = ordinary {
-            if let Ok(c) = Count::from_integer(i128::from(inp)) {
-                exact.insert("input".to_owned(), c);
-                out.input = inp;
-            } else {
-                return read_openai_usage_fallback(usage);
-            }
-        }
-        if let Some(comp) = completion {
-            if let Ok(c) = Count::from_integer(i128::from(comp)) {
-                exact.insert("output".to_owned(), c);
-                out.output = comp;
-            } else {
-                return read_openai_usage_fallback(usage);
-            }
-        }
-        if let Some(cr) = cached {
-            if let Ok(c) = Count::from_integer(i128::from(cr)) {
-                exact.insert("cache_read".to_owned(), c);
-                out.cache_read = Some(cr);
-            } else {
-                return read_openai_usage_fallback(usage);
-            }
-        }
-        out.exact_counts = Some(exact);
-        return out;
+        return FastUsage::Fast(FastExactTokens {
+            input: ordinary,
+            output: completion,
+            cache_read: cached,
+        });
     }
 
     let parse_opt = |val: Option<Raw<'_>>| -> Result<Option<Count>, ()> {
@@ -431,13 +462,13 @@ fn read_openai_usage_tokens_fast(
         parse_opt(cached_val),
         parse_opt(total_val),
     ) else {
-        return read_openai_usage_fallback(usage);
+        return FastUsage::Full(read_openai_usage_fallback(usage));
     };
 
     let ordinary = match (prompt, cached) {
         (Some(p), Some(cr)) => match p.checked_sub(cr) {
             Ok(diff) if diff >= Count::ZERO => Some(diff),
-            _ => return read_openai_usage_fallback(usage),
+            _ => return FastUsage::Full(read_openai_usage_fallback(usage)),
         },
         (Some(p), None) => Some(p),
         (None, _) => None,
@@ -458,7 +489,7 @@ fn read_openai_usage_tokens_fast(
             .flatten()
             .try_fold(Count::ZERO, Count::checked_add);
         if summed.ok() != Some(reported_total) {
-            return read_openai_usage_fallback(usage);
+            return FastUsage::Full(read_openai_usage_fallback(usage));
         }
     }
 
@@ -477,7 +508,14 @@ fn read_openai_usage_tokens_fast(
         out.cache_read = whole(cr);
     }
     out.exact_counts = Some(exact);
-    out
+    FastUsage::Full(out)
+}
+
+/// Zero-DOM single-pass OpenAI Chat usage projection straight to [`busbar_plugin_sdk::billing::TokenUsage`].
+fn read_openai_usage_tokens_fast(
+    usage: Option<crate::codec::wire::Raw<'_>>,
+) -> busbar_plugin_sdk::billing::TokenUsage {
+    read_openai_usage_inline(usage).into_token_usage()
 }
 
 fn read_openai_usage_fallback(
@@ -541,23 +579,31 @@ pub(crate) fn inspect_response_usage_dom_ref(body: &[u8]) -> crate::codec::chat_
     (false, Ok(Some(usage)), false)
 }
 
-/// Single-pass zero-DOM usage extraction for a same-protocol non-streaming OpenAI Chat 2xx
-/// response when no output gate needs the decoded IR.
-pub(crate) fn inspect_response_usage_only(
+/// Single-pass zero-DOM, zero-allocation usage extraction for a same-protocol non-streaming
+/// OpenAI Chat 2xx response when no output gate needs the decoded IR.
+pub(crate) fn inspect_response_usage_only_fast(
     body: &[u8],
     validated_span: Option<(usize, usize)>,
-) -> crate::codec::chat_handle::Inspection {
+) -> crate::codec::chat_handle::FastInspection {
     use crate::codec::cells::UsageTapFault;
     use crate::codec::wire::Raw;
 
-    let (choices_val, usage_val) = match validated_span {
+    match validated_span {
         Some((start, end)) => {
             let doc = Raw::new(&body[start..end]);
             if !doc.is_object() {
                 return (false, Err(UsageTapFault::Decode), true);
             }
-            let [choices, usage] = doc.pick([CHOICES, keys::USAGE]);
-            (choices, usage)
+            let [choices_val, usage_val] = doc.pick([CHOICES, keys::USAGE]);
+            if !reader::valid_response_shape(choices_val) {
+                crate::codec::plane_debug!(
+                    protocol = VENDOR_NAME,
+                    "usage tap: read_response failed to decode a same-protocol 2xx body; \
+                     billing 0 tokens for this request"
+                );
+                return (false, Err(UsageTapFault::Decode), true);
+            }
+            (false, Ok(Some(read_openai_usage_inline(usage_val))), false)
         }
         None => {
             let Some(scanned) = crate::codec::wire::scan::validate_openai_response(body) else {
@@ -569,29 +615,54 @@ pub(crate) fn inspect_response_usage_only(
                 );
                 return (false, Err(UsageTapFault::BadJson), false);
             };
-            if !scanned.object {
+            if !scanned.object || !scanned.choices_has_valid_message {
+                crate::codec::plane_debug!(
+                    protocol = VENDOR_NAME,
+                    "usage tap: read_response failed to decode a same-protocol 2xx body; \
+                     billing 0 tokens for this request"
+                );
                 return (false, Err(UsageTapFault::Decode), true);
             }
+            if let Some((s, e)) = scanned.choice0_content_arr {
+                if !reader::valid_content_array(Raw::new(&body[s..e])) {
+                    crate::codec::plane_debug!(
+                        protocol = VENDOR_NAME,
+                        "usage tap: read_response failed to decode a same-protocol 2xx body; \
+                         billing 0 tokens for this request"
+                    );
+                    return (false, Err(UsageTapFault::Decode), true);
+                }
+            }
+            if let Some((s, e)) = scanned.choice0_tool_calls_arr {
+                if !reader::valid_tool_calls_array(Raw::new(&body[s..e])) {
+                    crate::codec::plane_debug!(
+                        protocol = VENDOR_NAME,
+                        "usage tap: read_response failed to decode a same-protocol 2xx body; \
+                         billing 0 tokens for this request"
+                    );
+                    return (false, Err(UsageTapFault::Decode), true);
+                }
+            }
             (
-                scanned.choices.map(|(s, e)| Raw::new(&body[s..e])),
-                scanned.usage.map(|(s, e)| Raw::new(&body[s..e])),
+                false,
+                Ok(Some(read_openai_usage_fast_from_scan(body, &scanned))),
+                false,
             )
         }
-    };
-
-    if !reader::valid_response_shape(choices_val) {
-        crate::codec::plane_debug!(
-            protocol = VENDOR_NAME,
-            "usage tap: read_response failed to decode a same-protocol 2xx body; \
-             billing 0 tokens for this request"
-        );
-        return (false, Err(UsageTapFault::Decode), true);
     }
+}
 
+/// Single-pass zero-DOM usage extraction for a same-protocol non-streaming OpenAI Chat 2xx
+/// response when no output gate needs the decoded IR.
+pub(crate) fn inspect_response_usage_only(
+    body: &[u8],
+    validated_span: Option<(usize, usize)>,
+) -> crate::codec::chat_handle::Inspection {
+    let (failed, tapped, refused) = inspect_response_usage_only_fast(body, validated_span);
     (
-        false,
-        Ok(Some(read_openai_usage_tokens_fast(usage_val))),
-        false,
+        failed,
+        tapped.map(|opt| opt.map(crate::codec::chat_handle::FastUsage::into_token_usage)),
+        refused,
     )
 }
 
