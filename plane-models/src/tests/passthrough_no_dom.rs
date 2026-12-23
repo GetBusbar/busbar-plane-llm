@@ -1706,14 +1706,494 @@ fn swar_string_special_has_zero_false_negatives() {
             let mut bytes = [b'a'; 8];
             bytes[lane] = byte;
             let w = u64::from_ne_bytes(bytes);
-            let special = byte < 0x20 || byte == b'"' || byte == b'\\';
+            let special = byte < 0x20 || byte == b'"' || byte == b'\\' || byte >= 0x80;
             if special {
                 assert!(
                     crate::codec::wire::scan::swar_has_string_special(w),
                     "missed special byte {byte:#04x} in lane {lane}"
                 );
             }
+            assert_eq!(
+                crate::codec::wire::scan::swar_first_string_special(bytes),
+                special.then_some(lane),
+                "first matching lane mismatch for byte {byte:#04x} in lane {lane}"
+            );
         }
+    }
+    // Verify jump-to-matching-byte across every offset 0..=24 for quotes, escapes, controls, and UTF-8.
+    for offset in 0..=24 {
+        let prefix = "a".repeat(offset);
+        let good_escape = format!("{{\"s\":\"{prefix}\\n{prefix}\"}}");
+        assert!(crate::codec::wire::scan::valid(good_escape.as_bytes()));
+        let good_utf8 = format!("{{\"s\":\"{prefix}\u{00e9}{prefix}\"}}");
+        assert!(crate::codec::wire::scan::valid(good_utf8.as_bytes()));
+        let mut bad_ctrl = format!("{{\"s\":\"{prefix}").into_bytes();
+        bad_ctrl.push(0x07);
+        bad_ctrl.extend_from_slice(format!("{prefix}\"}}").as_bytes());
+        assert!(!crate::codec::wire::scan::valid(&bad_ctrl));
+    }
+}
+
+#[test]
+fn inline_utf8_scan_matches_dom_validity() {
+    use crate::codec::wire::scan;
+
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "pure ascii 16b+",
+            br#"{"text":"0123456789abcdef0123456789abcdef"}"#,
+        ),
+        (
+            "2-byte utf8",
+            "{\"text\":\"caf\u{00e9} 0123456789abcdef\"}".as_bytes(),
+        ),
+        (
+            "3-byte utf8",
+            "{\"text\":\"\u{20ac}\u{4e2d}\u{6587} 0123456789abcdef\"}".as_bytes(),
+        ),
+        (
+            "4-byte utf8",
+            "{\"text\":\"\u{1f600}\u{10ffff} 0123456789abcdef\"}".as_bytes(),
+        ),
+        ("overlong 2-byte c0", b"{\"a\":\"\xC0\xAF\"}"),
+        ("overlong 2-byte c1", b"{\"a\":\"\xC1\x80\"}"),
+        ("overlong 3-byte e0", b"{\"a\":\"\xE0\x80\xAF\"}"),
+        ("raw utf16 surrogate ed a0 80", b"{\"a\":\"\xED\xA0\x80\"}"),
+        ("raw utf16 surrogate ed bf bf", b"{\"a\":\"\xED\xBF\xBF\"}"),
+        ("overlong 4-byte f0", b"{\"a\":\"\xF0\x80\x80\xAF\"}"),
+        ("above u+10ffff f4 90", b"{\"a\":\"\xF4\x90\x80\x80\"}"),
+        ("invalid lead f5", b"{\"a\":\"\xF5\x80\x80\x80\"}"),
+        ("stray continuation", b"{\"a\":\"\x80\"}"),
+        ("truncated 2-byte", b"{\"a\":\"\xC2\"}"),
+        ("truncated 3-byte", b"{\"a\":\"\xE2\x82\"}"),
+        ("truncated 4-byte", b"{\"a\":\"\xF0\x9F\x98\"}"),
+        ("non-ascii outside string", b"{\"a\":1}\xC3\xA9"),
+    ];
+
+    for (name, bytes) in cases {
+        let dom_ok = crate::codec::json::legacy::parse::<serde_json::Value>(bytes).is_ok();
+        assert_eq!(scan::valid(bytes), dom_ok, "valid mismatch: {name}");
+        assert_eq!(
+            scan::validate_and_index(bytes).is_some(),
+            dom_ok,
+            "validate_and_index mismatch: {name}"
+        );
+        assert_eq!(
+            scan::validate_openai_response(bytes).is_some(),
+            dom_ok,
+            "validate_openai_response mismatch: {name}"
+        );
+    }
+}
+
+#[test]
+fn fused_openai_response_scan_matches_dom_edge_cases() {
+    use crate::codec::chat_handle::{FastExactTokens, FastUsage};
+    use crate::codec::openai_chat::{
+        inspect_response_usage_dom_ref, inspect_response_usage_only,
+        inspect_response_usage_only_fast,
+    };
+
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "duplicate choices last empty rejected",
+            br#"{"choices":[{"message":{"content":"ok"}}],"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#,
+        ),
+        (
+            "duplicate choices last valid accepted",
+            br#"{"choices":[],"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#,
+        ),
+        (
+            "duplicate message last non-object rejected",
+            br#"{"choices":[{"message":{"content":"ok"},"message":null}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#,
+        ),
+        (
+            "duplicate message last overrides bad content array",
+            br#"{"choices":[{"message":{"content":[{"type":"image_url"}]},"message":{"content":"ok"}}],"usage":{"prompt_tokens":4,"completion_tokens":5,"total_tokens":9}}"#,
+        ),
+        (
+            "duplicate content string overrides bad array",
+            br#"{"choices":[{"message":{"content":[{"type":"image_url"}],"content":"ok"}}],"usage":{"prompt_tokens":4,"completion_tokens":5,"total_tokens":9}}"#,
+        ),
+        (
+            "empty message object and empty arrays accepted",
+            br#"{"choices":[{"message":{"content":[],"tool_calls":[]}}],"usage":{}}"#,
+        ),
+        (
+            "choices[0] empty object choices[1] valid rejected",
+            br#"{"choices":[{},{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+        ),
+        (
+            "choices[0] nested array rejected",
+            br#"{"choices":[[{"message":{"content":"ok"}}]],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+        ),
+        (
+            "choices[0] valid choices[1] malformed accepted",
+            br#"{"choices":[{"message":{"content":"ok"}},{"message":123}],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}"#,
+        ),
+        (
+            "nested decoy content inside message ignored",
+            br#"{"choices":[{"message":{"extra":{"content":[{"type":"image_url"}]},"content":"ok"}}],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}"#,
+        ),
+        (
+            "escaped choices and message keys",
+            br#"{"\u0063hoices":[{"\u006dessage":{"content":"ok"}}],"usage":{"prompt_tokens":6,"completion_tokens":4,"total_tokens":10}}"#,
+        ),
+        (
+            "duplicate prompt_tokens_details null clears earlier cached",
+            br#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":4},"prompt_tokens_details":null}}"#,
+        ),
+        (
+            "nested decoy cached_tokens inside prompt_tokens_details ignored",
+            br#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"other":{"cached_tokens":999},"cached_tokens":3}}}"#,
+        ),
+        (
+            "cache_write_tokens_details null forces fallback",
+            br#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cache_write_tokens_details":null}}}"#,
+        ),
+        (
+            "trailing garbage returns BadJson",
+            br#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}}"#,
+        ),
+    ];
+
+    for (name, body) in cases {
+        let dom = inspect_response_usage_dom_ref(body);
+        let fast = inspect_response_usage_only(body, None);
+        assert_eq!(fast, dom, "parity mismatch for case: {name}");
+    }
+
+    let plain = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16,"prompt_tokens_details":{"cached_tokens":5}}}"#;
+    let (failed, tapped, refused) = inspect_response_usage_only_fast(plain, None);
+    assert!(!failed && !refused);
+    assert_eq!(
+        tapped,
+        Ok(Some(FastUsage::Fast(FastExactTokens {
+            input: Some(7),
+            output: Some(4),
+            cache_read: Some(5),
+        })))
+    );
+}
+
+#[test]
+fn compact_model_and_top_members_overflow_preserve_values() {
+    use crate::codec::wire::scan;
+    use crate::exchange::arrive::CompactModel;
+
+    let short = CompactModel::from_str_inline("gpt-4o-mini");
+    assert_eq!(short, "gpt-4o-mini");
+    assert_eq!(short.as_str(), "gpt-4o-mini");
+
+    let long_name = "m".repeat(96);
+    let long = CompactModel::from_str_inline(&long_name);
+    assert_eq!(long, long_name);
+    assert_eq!(long.as_str(), long_name.as_str());
+
+    let mut fields = Vec::new();
+    for i in 0..24 {
+        fields.push(format!("\"k{i}\":{i}"));
+    }
+    fields.push("\"model\":\"overflow-model\"".to_owned());
+    let body = format!("{{{}}}", fields.join(","));
+    let index = scan::validate_and_index(body.as_bytes()).expect("valid wide object");
+    assert_eq!(index.members.len(), 25);
+    assert_eq!(
+        scan::model_span_from_index(body.as_bytes(), &index),
+        Some(Some(br#""overflow-model""#.as_slice()))
+    );
+}
+
+#[test]
+fn validate_openai_request_fast_matches_validate_and_index() {
+    use crate::codec::wire::scan::{validate_and_index, validate_openai_request_fast};
+
+    type FastCase<'a> = (&'a str, &'a [u8], Option<&'a str>, bool, bool);
+    let cases: &[FastCase<'_>] = &[
+        (
+            "canonical plain chat",
+            br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+            Some("gpt-4o"),
+            true,
+            false,
+        ),
+        (
+            "explicit stream false",
+            br#"{"model":"gpt-4o","stream":false,"messages":[]}"#,
+            Some("gpt-4o"),
+            true,
+            false,
+        ),
+        (
+            "explicit stream null",
+            br#"{"model":"gpt-4o","stream":null,"messages":[]}"#,
+            Some("gpt-4o"),
+            true,
+            false,
+        ),
+        (
+            "explicit stream true",
+            br#"{"model":"gpt-4o","stream":true,"messages":[]}"#,
+            Some("gpt-4o"),
+            false,
+            false,
+        ),
+        (
+            "non-bool stream forces fallback",
+            br#"{"model":"gpt-4o","stream":"yes","messages":[]}"#,
+            Some("gpt-4o"),
+            false,
+            false,
+        ),
+        (
+            "escaped model forces fallback",
+            br#"{"model":"gpt-\u0034o","messages":[]}"#,
+            None,
+            true,
+            false,
+        ),
+        (
+            "empty model forces fallback",
+            br#"{"model":"","messages":[]}"#,
+            None,
+            true,
+            false,
+        ),
+        (
+            "missing model",
+            br#"{"messages":[{"role":"user","content":"hi"}]}"#,
+            None,
+            true,
+            false,
+        ),
+        (
+            "non-string model",
+            br#"{"model":42,"messages":[]}"#,
+            None,
+            true,
+            false,
+        ),
+        (
+            "router shim key",
+            br#"{"model":"gpt-4o","__busbar_gemini_json_array":true,"messages":[]}"#,
+            Some("gpt-4o"),
+            true,
+            true,
+        ),
+        (
+            "escaped top key flags router shim",
+            br#"{"mod\u0065l":"gpt-4o","messages":[]}"#,
+            None,
+            true,
+            true,
+        ),
+        (
+            "duplicate top-level key",
+            br#"{"model":"gpt-4o","model":"gpt-4o-mini","messages":[]}"#,
+            Some("gpt-4o-mini"),
+            true,
+            false,
+        ),
+        (
+            "duplicate nested key",
+            br#"{"model":"gpt-4o","messages":[{"role":"user","role":"assistant","content":"hi"}]}"#,
+            Some("gpt-4o"),
+            true,
+            false,
+        ),
+        (
+            "nested cache_control",
+            br#"{"model":"gpt-4o","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]}"#,
+            Some("gpt-4o"),
+            true,
+            false,
+        ),
+        (
+            "top-level prompt_cache_key",
+            br#"{"model":"gpt-4o","prompt_cache_key":"k1","messages":[]}"#,
+            Some("gpt-4o"),
+            true,
+            false,
+        ),
+        (
+            "non-object root array",
+            br#"[{"model":"gpt-4o"}]"#,
+            None,
+            true,
+            false,
+        ),
+    ];
+
+    for &(name, doc, want_model, want_non_stream, want_shim) in cases {
+        let idx = validate_and_index(doc).expect("valid JSON in case");
+        let fast = validate_openai_request_fast(doc).expect("fast scan accepts valid JSON");
+        assert_eq!(fast.span, idx.span, "{name}: span mismatch");
+        assert_eq!(fast.object, idx.object, "{name}: object mismatch");
+        assert_eq!(
+            fast.unique_keys, idx.unique_keys,
+            "{name}: unique_keys mismatch"
+        );
+        assert_eq!(
+            fast.may_carry_cache_controls, idx.may_carry_cache_controls,
+            "{name}: may_carry_cache_controls mismatch"
+        );
+        let got_model = fast
+            .plain_model
+            .map(|(s, e)| std::str::from_utf8(&doc[s..e]).expect("utf8 model"));
+        assert_eq!(got_model, want_model, "{name}: plain_model mismatch");
+        assert_eq!(
+            fast.non_streaming, want_non_stream,
+            "{name}: non_streaming mismatch"
+        );
+        assert_eq!(
+            fast.may_have_router_shim, want_shim,
+            "{name}: may_have_router_shim mismatch"
+        );
+    }
+
+    for invalid in EDGES.iter().copied().chain([b"{\"a\":1".as_slice()]) {
+        assert_eq!(
+            validate_openai_request_fast(invalid).is_some(),
+            validate_and_index(invalid).is_some(),
+            "edge parity mismatch on {:?}",
+            String::from_utf8_lossy(invalid)
+        );
+    }
+}
+
+#[test]
+fn governed_length_switch_matches_dialect_table() {
+    use crate::dialect::{DIALECTS, NEVER_FORWARDED};
+    use crate::exchange::attempt::{governed, governed_table_ref};
+
+    for &name in DIALECTS
+        .iter()
+        .flat_map(|d| d.governed_headers.iter())
+        .chain(NEVER_FORWARDED.iter())
+    {
+        assert!(governed(name), "missing governed header: {name}");
+        assert_eq!(governed(name), governed_table_ref(name));
+        let upper = name.to_ascii_uppercase();
+        assert_eq!(governed(&upper), governed_table_ref(&upper));
+    }
+    for len in 0..=30 {
+        let probe = "x".repeat(len);
+        assert_eq!(
+            governed(&probe),
+            governed_table_ref(&probe),
+            "length {len} non-governed probe mismatch"
+        );
+    }
+    for extra in [
+        "content-type",
+        "user-agent",
+        "accept",
+        "x-request-id",
+        "x-trace-id",
+        "x-custom-header-value",
+        "x-goog-unknown",
+        "x-amz-unknown-header",
+        "openai-beta",
+    ] {
+        assert_eq!(
+            governed(extra),
+            governed_table_ref(extra),
+            "non-governed header mismatch: {extra}"
+        );
+    }
+}
+
+#[test]
+fn emit_fast_openai_headers_matches_head_plan_emit() {
+    use crate::codec::egress_prep::LaneCaps;
+    use crate::codec::registry::PROTO_OPENAI;
+    use crate::exchange::arrive::arrive;
+    use crate::exchange::attempt::{build_for_lane, emit_fast_openai_headers, StreamIntent};
+    use crate::exchange::shaping::Lane;
+
+    let lane = Lane {
+        model: "gpt-4o".to_owned(),
+        provider: "openai".to_owned(),
+        dialect: PROTO_OPENAI,
+        path: None,
+        path_base: None,
+        options: Vec::new(),
+        upstream_model: None,
+        default_max_tokens: None,
+        context_max: None,
+        reasoning: false,
+        prompt_caching: false,
+        caps: LaneCaps::default(),
+        error_map: foldhash::HashMap::default(),
+        statics: &[],
+        invoke: false,
+    };
+
+    let mut wide: Vec<(String, Vec<u8>)> = (0..36)
+        .map(|i| (format!("X-Wide-{i}"), format!("v{i}").into_bytes()))
+        .collect();
+    wide.push((
+        "Content-Type".to_owned(),
+        b"application/json; charset=utf-8".to_vec(),
+    ));
+    wide.push(("Content-Type".to_owned(), b"text/plain".to_vec()));
+    wide.push(("Authorization".to_owned(), b"Bearer secret".to_vec()));
+    wide.push(("Accept".to_owned(), b"*/*".to_vec()));
+    let wide_refs: Vec<(&str, &[u8])> = wide
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+
+    let header_sets: &[&[(&str, &[u8])]] = &[
+        &[],
+        &[("content-type", b"application/json")],
+        &[
+            ("Content-Type", b"application/json; charset=utf-8"),
+            ("Content-Type", b"application/json"),
+            ("User-Agent", b"my-sdk/2.0"),
+            ("Accept", b"*/*"),
+            ("Authorization", b"Bearer sk-secret"),
+            ("OpenAI-Organization", b"org-123"),
+            ("X-Trace-Id", b"abc"),
+            ("x-trace-id", b"def"),
+        ],
+        wide_refs.as_slice(),
+    ];
+
+    let body = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
+    for &headers in header_sets {
+        let raw_fields: Vec<(&[u8], &[u8])> =
+            headers.iter().map(|&(k, v)| (k.as_bytes(), v)).collect();
+        let mut arrived =
+            arrive("POST", "/v1/chat/completions", &raw_fields, body, &()).expect("arrives");
+        let built = build_for_lane(
+            HOST,
+            &mut arrived,
+            StreamIntent::default(),
+            &lane,
+            false,
+            4096,
+            [0; 4],
+            4 * 1024 * 1024,
+        )
+        .expect("builds");
+
+        let mut expected = Vec::new();
+        built
+            .emit_fields(&lane, &raw_fields, |k, v| {
+                expected.push((k.to_owned(), v.to_vec()));
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .expect("infallible");
+
+        let mut actual = Vec::new();
+        emit_fast_openai_headers(headers.iter().copied(), |k, v| {
+            actual.push((k.to_owned(), v.to_vec()));
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .expect("infallible");
+
+        assert_eq!(actual, expected, "header emission mismatch for {headers:?}");
     }
 }
 

@@ -1256,8 +1256,41 @@ fn the_wire_is_the_recorded_golden() {
     let mut log = golden::plane(plugin, b"", &scenarios);
     log += &golden::plane(plugin, b"{}", &[]);
     log += &golden::plane(plugin, CONFIG, &configured());
+    let expected = std::hint::black_box(include_str!("wire_golden.txt"));
+    #[cfg(feature = "answer-slab")]
     assert!(
-        log == std::hint::black_box(include_str!("wire_golden.txt")),
+        log == expected,
         "the wire moved; this image answers:\n<<<GOLDEN\n{log}GOLDEN>>>"
     );
+    #[cfg(not(feature = "answer-slab"))]
+    {
+        // Under --no-default-features, describe omits the 8-byte D_ANSWER_SLAB (01d1) item.
+        let mut legacy = String::with_capacity(expected.len());
+        for line in expected.lines() {
+            if line == "describe.item5 01d1 8 d101000000000000" {
+                continue;
+            }
+            if line == "describe 0 36256 items=296" {
+                legacy.push_str("describe 0 36248 items=295\n");
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("describe.item") {
+                if let Some((num, tail)) = rest.split_once(' ') {
+                    if let Ok(idx) = num.parse::<usize>() {
+                        if idx > 5 {
+                            use std::fmt::Write as _;
+                            let _ = writeln!(legacy, "describe.item{} {tail}", idx - 1);
+                            continue;
+                        }
+                    }
+                }
+            }
+            legacy.push_str(line);
+            legacy.push('\n');
+        }
+        assert!(
+            log == legacy,
+            "the wire moved; this image answers:\n<<<GOLDEN\n{log}GOLDEN>>>"
+        );
+    }
 }

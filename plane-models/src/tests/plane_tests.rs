@@ -726,3 +726,206 @@ fn candidate_target_view_and_pool_matching_preserve_target_semantics() {
     assert!(!settings.pools.has_pool("limits"));
     assert!(!settings.pools.has_pool("missing"));
 }
+
+/// Q24 custody canary: sensitive custom caller headers at 511/512/513 total bytes and 16/17
+/// header counts stay inside one `SecureVec` heap allocation across return-by-value, move into
+/// `Box<Relay>`, and drop/recycle (no movable inline byte array that could leave stack copies).
+#[test]
+fn caller_headers_keep_secure_vec_custody_across_moves_and_boundaries() {
+    assert!(
+        std::mem::size_of::<Caller>() < 256,
+        "Caller must not embed a movable inline secret byte buffer"
+    );
+
+    #[inline(never)]
+    fn build_and_return(pairs: &[(&str, &[u8])]) -> (Caller, usize) {
+        let caller = Caller::of_pairs(pairs.iter().copied());
+        let ptr = caller.bytes.as_ptr() as usize;
+        (caller, ptr)
+    }
+
+    // 511, 512, and 513 total header bytes with a sensitive custom header canary.
+    const CANARY: &[u8] = b"sk-canary-custody-9f2a7c1d";
+    for total_bytes in [511usize, 512, 513] {
+        let name = "x-custom-secret";
+        let pad_len = total_bytes - name.len() - CANARY.len();
+        let mut value = Vec::with_capacity(CANARY.len() + pad_len);
+        value.extend_from_slice(CANARY);
+        value.resize(CANARY.len() + pad_len, b'z');
+        let pairs = [(name, value.as_slice())];
+
+        let (caller, ptr_before_return) = build_and_return(&pairs);
+        assert_eq!(
+            caller.bytes.as_ptr() as usize,
+            ptr_before_return,
+            "return-by-value must move SecureVec pointer without copying secret bytes ({total_bytes}B)"
+        );
+        assert!(caller.ends.heap.is_none());
+
+        let relay = take_relay(
+            Arrived::empty(),
+            caller,
+            StreamIntent::default(),
+            false,
+            false,
+        );
+        assert_eq!(
+            relay.caller.bytes.as_ptr() as usize,
+            ptr_before_return,
+            "move into Box<Relay> must keep SecureVec pointer unchanged ({total_bytes}B)"
+        );
+        relay.caller.with_fields(|fields| {
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0], (name.as_bytes(), value.as_slice()));
+        });
+        recycle_relay(relay);
+
+        let recycled = take_relay(
+            Arrived::empty(),
+            Caller::empty(),
+            StreamIntent::default(),
+            false,
+            false,
+        );
+        assert!(recycled.caller.bytes.is_empty());
+        recycled
+            .caller
+            .with_fields(|fields| assert!(fields.is_empty()));
+        recycle_relay(recycled);
+    }
+
+    // 16 (inline ends boundary) and 17 (heap ends spill) headers with sensitive canary.
+    for count in [16usize, 17] {
+        let owned: Vec<(String, Vec<u8>)> = (0..count)
+            .map(|i| {
+                if i == 0 {
+                    ("x-custom-secret".to_owned(), CANARY.to_vec())
+                } else {
+                    (format!("x-hdr-{i}"), format!("val-{i}").into_bytes())
+                }
+            })
+            .collect();
+        let pairs: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_slice()))
+            .collect();
+
+        let (caller, ptr_before_return) = build_and_return(&pairs);
+        assert_eq!(
+            caller.bytes.as_ptr() as usize,
+            ptr_before_return,
+            "SecureVec pointer must not move across return ({count} headers)"
+        );
+        assert_eq!(caller.ends.heap.is_some(), count > CALLER_STACK_HEADERS);
+
+        let relay = take_relay(
+            Arrived::empty(),
+            caller,
+            StreamIntent::default(),
+            false,
+            false,
+        );
+        assert_eq!(relay.caller.bytes.as_ptr() as usize, ptr_before_return);
+        relay.caller.with_fields(|fields| {
+            assert_eq!(fields.len(), count);
+            assert_eq!(fields[0], (&b"x-custom-secret"[..], CANARY));
+            let last_name = format!("x-hdr-{}", count - 1);
+            let last_val = format!("val-{}", count - 1);
+            assert_eq!(
+                fields[count - 1],
+                (last_name.as_bytes(), last_val.as_bytes())
+            );
+        });
+        recycle_relay(relay);
+    }
+}
+
+#[test]
+fn promote_fast_openai_preserves_state_and_secure_vec_custody() {
+    use crate::codec::chat_handle::FastExactTokens;
+    use crate::codec::egress_prep::LaneCaps;
+    use crate::codec::registry::PROTO_OPENAI;
+    use crate::exchange::shaping::Lane;
+
+    const CANARY: &[u8] = b"sk-fast-promote-secret-canary";
+    let caller = Box::new(Caller::of_pairs([("x-custom-secret", CANARY)].into_iter()));
+    let ptr_before = caller.bytes.as_ptr() as usize;
+
+    let raw_body = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
+    let model_start = raw_body
+        .windows(6)
+        .position(|w| w == b"gpt-4o")
+        .expect("model span");
+    let model_span = (model_start, model_start + 6);
+
+    let lane = Arc::new(Lane {
+        model: "gpt-4o".to_owned(),
+        provider: "openai".to_owned(),
+        dialect: PROTO_OPENAI,
+        path: None,
+        path_base: None,
+        options: Vec::new(),
+        upstream_model: None,
+        default_max_tokens: None,
+        context_max: None,
+        reasoning: false,
+        prompt_caching: false,
+        caps: LaneCaps::default(),
+        error_map: foldhash::HashMap::default(),
+        statics: &[],
+        invoke: false,
+    });
+    let tokens = FastExactTokens {
+        input: Some(12),
+        output: Some(7),
+        cache_read: Some(3),
+    };
+
+    let mut session = Session {
+        kind: Kind::FastOpenAi(FastOpenAi {
+            lane: Arc::clone(&lane),
+            body: bytes::Bytes::copy_from_slice(raw_body),
+            model_span,
+            content_type: Cow::Borrowed("application/json"),
+            caller: Some(caller),
+            translate_cap: 1024 * 1024,
+            started: Some(1_234_567_890),
+            caller_owned: true,
+            bills: true,
+            responded: true,
+            ended: true,
+            fee: true,
+            final_usage: Some(tokens),
+        }),
+    };
+
+    let relay = promote_fast_openai(&mut session).expect("promotes to Relay");
+    assert_eq!(relay.arrived.dialect, PROTO_OPENAI);
+    assert_eq!(relay.arrived.operation, crate::sdk::operation::OpVerb::CHAT);
+    assert_eq!(relay.arrived.model, "gpt-4o");
+    assert_eq!(relay.arrived.content_type, "application/json");
+    assert_eq!(relay.arrived.body.as_ref(), raw_body);
+    assert!(relay.arrived.unique_json());
+    assert!(relay.dialed);
+    assert_eq!(relay.started, Some(1_234_567_890));
+    assert!(relay.caller_owned);
+    assert!(relay.bills);
+    assert!(relay.responded);
+    assert!(relay.ended);
+    assert!(relay.fee);
+    assert_eq!(relay.lane.as_deref().map(Lane::wire_model), Some("gpt-4o"));
+    assert_eq!(
+        relay.caller.bytes.as_ptr() as usize,
+        ptr_before,
+        "promotion must preserve pinned SecureVec custody without copying secret bytes"
+    );
+    relay.caller.with_fields(|fields| {
+        assert_eq!(fields, &[(&b"x-custom-secret"[..], CANARY)]);
+    });
+    let units = relay.units.as_ref().expect("final usage preserved");
+    assert_eq!(units.fast_exact, Some(tokens));
+    assert_eq!(
+        (units.tokens_in, units.tokens_out, units.cache_read),
+        (12, 7, 3)
+    );
+}

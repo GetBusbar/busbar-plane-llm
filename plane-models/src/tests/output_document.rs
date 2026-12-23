@@ -22,7 +22,7 @@ fn arrived(dialect: &'static str) -> Arrived {
     Arrived {
         dialect,
         operation: OpVerb::CHAT,
-        model: "m".to_string(),
+        model: "m".into(),
         content_type: "application/json".into(),
         body: tree::bytes(&request).into(),
         dom: crate::exchange::arrive::LazyDom::held(tree::shared(&request)),

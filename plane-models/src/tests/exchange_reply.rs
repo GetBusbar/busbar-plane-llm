@@ -715,7 +715,7 @@ fn arrival(dialect: &'static str, stream: bool) -> Arrived {
     Arrived {
         dialect,
         operation: OpVerb::CHAT,
-        model: "p".to_string(),
+        model: "p".into(),
         content_type: "application/json".into(),
         body: tree::bytes(&body).into(),
         dom: crate::exchange::arrive::LazyDom::held(tree::shared(&body)),
@@ -1617,7 +1617,7 @@ mod rehomed_answers {
         Arrived {
             dialect,
             operation: OpVerb::CHAT,
-            model: "p".to_string(),
+            model: "p".into(),
             content_type: "application/json".into(),
             body: tree::bytes(&request).into(),
             dom: crate::exchange::arrive::LazyDom::held(tree::shared(&request)),
@@ -3960,7 +3960,7 @@ mod rehomed_metering {
         Arrived {
             dialect,
             operation,
-            model: "p".to_string(),
+            model: "p".into(),
             content_type: "application/json".into(),
             body: request.as_ref().map(tree::bytes).unwrap_or_default().into(),
             dom: request.as_ref().map_or_else(Default::default, |request| {

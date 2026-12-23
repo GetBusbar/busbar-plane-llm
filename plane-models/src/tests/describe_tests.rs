@@ -1168,6 +1168,12 @@ fn single_ask_tag_is_declared_with_rev4_wire_value() {
     assert_eq!(plane::RQ_INLINE_TARGET, 0x20);
 }
 
+#[cfg(feature = "answer-slab")]
+#[test]
+fn answer_slab_tag_is_declared_with_rev5_wire_value() {
+    assert_eq!(tag::D_ANSWER_SLAB, 0x01D1);
+}
+
 /// The same contract read from what the linked image answers to `describe`, not from the tables it is
 /// written from. Core's calling side is the sdk's `host` feature, which this crate enables as `golden`.
 #[cfg(feature = "golden")]

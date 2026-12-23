@@ -15,7 +15,7 @@ fn arrived(dialect: &'static str, body: &[u8], parsed: Option<Value>) -> Arrived
     Arrived {
         dialect,
         operation: crate::sdk::operation::OpVerb::EMBEDDINGS,
-        model: "m0".to_string(),
+        model: "m0".into(),
         content_type: "application/json".into(),
         body: body.to_vec().into(),
         dom: parsed.as_ref().map_or_else(Default::default, |parsed| {
