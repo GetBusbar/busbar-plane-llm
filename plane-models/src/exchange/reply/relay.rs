@@ -88,6 +88,8 @@ pub struct End {
     pub failed: bool,
     /// The token usage (only when metering).
     pub usage: Option<TokenUsage>,
+    /// Inline plain whole-integer exact usage for the zero-alloc OpenAI fast path.
+    pub(crate) fast_usage: Option<crate::codec::chat_handle::FastExactTokens>,
     /// Every open class the body counted beside its tokens (only when metering).
     pub open_units: BTreeMap<String, u64>,
     /// The far-end wire paths a translated stream dropped (design F3 "Drops"), each warned once:
@@ -584,6 +586,7 @@ impl Relay {
             self.keeps_output,
             buf,
             validated_span,
+            false,
         )
     }
 
@@ -598,6 +601,7 @@ impl Relay {
                 generation_failed: array.failed_generation(),
                 failed: stream_fault.is_some(),
                 usage: array.usage().map(crate::codec::ir::IrUsage::to_token_usage),
+                fast_usage: None,
                 open_units: BTreeMap::new(),
                 dropped: Vec::new(),
                 tap_fault: None,
@@ -787,6 +791,7 @@ impl Relay {
             generation_failed,
             failed,
             usage,
+            fast_usage: None,
             open_units: wire::open_units_of(&open_billing),
             dropped: self
                 .translate
@@ -1315,6 +1320,7 @@ impl Relay {
 #[derive(Default)]
 struct WholeInspection {
     usage: Option<TokenUsage>,
+    fast_usage: Option<crate::codec::chat_handle::FastExactTokens>,
     open_billing: Option<Billing>,
     tap_fault: Option<UsageTapFault>,
     output: Option<Vec<u8>>,
@@ -1361,7 +1367,7 @@ pub(super) fn inspect_single_whole<'a>(
     } else {
         Fed::Bytes(Cow::Borrowed(chunk))
     };
-    let generation_failed = if !chunk.is_empty() {
+    let generation_failed = if !chunk.is_empty() && ingress != PROTO_OPENAI {
         let stop_key =
             crate::codec::proto_codec::with_reader(ingress, |r| r.stop_reason_key()).flatten();
         if let Some(key) = stop_key {
@@ -1394,6 +1400,7 @@ pub(super) fn inspect_single_whole<'a>(
                     generation_failed,
                     failed: generation_failed,
                     usage: None,
+                    fast_usage: None,
                     open_units: BTreeMap::new(),
                     dropped: Vec::new(),
                     tap_fault: Some(UsageTapFault::BadJson),
@@ -1418,6 +1425,7 @@ pub(super) fn inspect_single_whole<'a>(
             keeps_output,
             chunk,
             None,
+            true,
         )
     };
     (
@@ -1429,6 +1437,7 @@ pub(super) fn inspect_single_whole<'a>(
             generation_failed,
             failed: generation_failed,
             usage: inspected.usage,
+            fast_usage: inspected.fast_usage,
             open_units: wire::open_units_of(&inspected.open_billing),
             dropped: Vec::new(),
             tap_fault: inspected.tap_fault,
@@ -1448,9 +1457,64 @@ fn inspect_whole_buf_with(
     keeps_output: bool,
     buf: &[u8],
     validated_span: Option<(usize, usize)>,
+    allow_fast: bool,
 ) -> WholeInspection {
     let mut out = WholeInspection::default();
     if chat_usage {
+        if allow_fast && !keeps_output {
+            if let Some((failed, tapped, refused)) =
+                crate::codec::chat_handle::inspect_response_usage_validated_fast(
+                    ingress,
+                    buf,
+                    validated_span,
+                )
+            {
+                if !failed {
+                    out.tap_fault = tapped.as_ref().err().copied();
+                    let recovered = refused || out.tap_fault.is_some();
+                    match tapped {
+                        Ok(Some(crate::codec::chat_handle::FastUsage::Fast(fast))) => {
+                            if fast.is_empty()
+                                && (recovered || wire::reported_usage(ingress, buf).is_none())
+                            {
+                                out.unread = Some(if cut_short(buf) {
+                                    super::Unread::Truncated
+                                } else if refused {
+                                    out.tap_fault
+                                        .map_or(super::Unread::Decode, super::Unread::from)
+                                } else {
+                                    out.tap_fault
+                                        .map_or(super::Unread::Absent, super::Unread::from)
+                                });
+                            }
+                            out.fast_usage = Some(fast);
+                        }
+                        other => {
+                            let usage = other
+                                .ok()
+                                .flatten()
+                                .map(crate::codec::chat_handle::FastUsage::into_token_usage)
+                                .or_else(|| wire::reported_usage(ingress, buf));
+                            if usage_unread(usage.as_ref(), recovered, || {
+                                wire::reported_usage(ingress, buf).is_some()
+                            }) {
+                                out.unread = Some(if cut_short(buf) {
+                                    super::Unread::Truncated
+                                } else if refused {
+                                    out.tap_fault
+                                        .map_or(super::Unread::Decode, super::Unread::from)
+                                } else {
+                                    out.tap_fault
+                                        .map_or(super::Unread::Absent, super::Unread::from)
+                                });
+                            }
+                            out.usage = usage;
+                        }
+                    }
+                }
+                return out;
+            }
+        }
         let (failed, tapped, refused) = crate::codec::chat_handle::inspect_response_usage_validated(
             host,
             ingress,

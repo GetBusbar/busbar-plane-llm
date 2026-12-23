@@ -42,6 +42,9 @@ pub fn is_stream_content_type(ct: &str) -> bool {
         .position(|&b| b == b';')
         .map_or(ct, |i| &ct[..i])
         .trim();
+    if media_type.eq_ignore_ascii_case(crate::codec::protocol::APPLICATION_JSON) {
+        return false;
+    }
     DECLS
         .iter()
         .filter_map(|d| stream_ct(d))
@@ -60,12 +63,18 @@ pub fn ingress_stream_content_type(ingress: &str) -> Option<&'static str> {
 /// account state (its cookies, its rate-limit headers), never relayed.
 #[must_use]
 pub fn governed_response(dialect: &str, name: &str) -> bool {
-    crate::dialect::account_scoped_response(name)
-        || crate::dialect::dialect(dialect).is_some_and(|d| {
-            d.governed_response_headers
-                .iter()
-                .any(|g| name.eq_ignore_ascii_case(g))
-        })
+    if crate::dialect::account_scoped_response(name) {
+        return true;
+    }
+    if dialect == crate::codec::registry::PROTO_OPENAI {
+        return name.eq_ignore_ascii_case("openai-organization")
+            || name.eq_ignore_ascii_case("openai-project");
+    }
+    crate::dialect::dialect(dialect).is_some_and(|d| {
+        d.governed_response_headers
+            .iter()
+            .any(|g| name.eq_ignore_ascii_case(g))
+    })
 }
 
 /// Visit every far-end head field that relays onto a same-dialect answer (valid header token name,

@@ -131,7 +131,7 @@ fn outcome(
             ArrivalOutcome::Accepted {
                 dialect: a.dialect,
                 operation: a.operation.name(),
-                model: a.model.clone(),
+                model: a.model.as_str().to_owned(),
                 json: a.is_json(),
                 wants_stream: intent.wants_stream,
                 client_include_usage: intent.client_include_usage,

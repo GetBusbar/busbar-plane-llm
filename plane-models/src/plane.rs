@@ -115,6 +115,7 @@ impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match &self.kind {
             Kind::Local => "local",
+            Kind::FastOpenAi(_) => "fast_openai",
             Kind::Relay(_) => "relay",
             Kind::Native(_) => "native",
             Kind::Probe(_) => "probe",
@@ -127,6 +128,10 @@ impl std::fmt::Debug for Session {
 enum Kind {
     /// Answered by the plane itself (a refusal, a webhook acknowledgement): nothing more follows.
     Local,
+    /// Single-pass zero-relay passthrough for canonical same-dialect OpenAI Chat requests.
+    /// Lazily promotes to `Kind::Relay` on failover, rewrite, non-2xx, streaming, multi-chunk,
+    /// error, or edge-case usage.
+    FastOpenAi(FastOpenAi),
     /// A dialect request forwarded to the members core chooses.
     Relay(Box<Relay>),
     /// A native Interactions request.
@@ -135,6 +140,54 @@ enum Kind {
     Probe(Box<ProbeState>),
     /// The `pools` admin view, waiting for core's answers to its MEMBER_SET_HEALTH intents (P_SET).
     Pools,
+}
+
+/// Lightweight inline session for canonical same-dialect OpenAI Chat passthrough.
+struct FastOpenAi {
+    lane: Arc<Lane>,
+    body: bytes::Bytes,
+    model_span: (usize, usize),
+    content_type: Cow<'static, str>,
+    /// Present only when the caller sent forwardable non-governed headers beyond default
+    /// `content-type: application/json`; preserves pinned `SecureVec` Q24 custody.
+    caller: Option<Box<Caller>>,
+    translate_cap: usize,
+    started: Option<u64>,
+    caller_owned: bool,
+    bills: bool,
+    responded: bool,
+    ended: bool,
+    fee: bool,
+    final_usage: Option<crate::codec::chat_handle::FastExactTokens>,
+}
+
+/// Promote a [`Kind::FastOpenAi`] session into a full [`Kind::Relay`] on any slow event.
+fn promote_fast_openai(s: &mut Session) -> Option<&mut Box<Relay>> {
+    if !matches!(s.kind, Kind::FastOpenAi(_)) {
+        return None;
+    }
+    let Kind::FastOpenAi(fast) = std::mem::replace(&mut s.kind, Kind::Local) else {
+        unreachable!("checked FastOpenAi")
+    };
+    let arrived = Arrived::from_fast_openai(fast.body, fast.model_span, fast.content_type);
+    let caller = fast.caller.map(|c| *c).unwrap_or_else(Caller::empty);
+    let mut relay = take_relay(arrived, caller, StreamIntent::default(), fast.bills, false);
+    relay.lane = Some(fast.lane);
+    relay.translate_cap = fast.translate_cap;
+    relay.started = fast.started;
+    relay.caller_owned = fast.caller_owned;
+    relay.dialed = true;
+    relay.responded = fast.responded;
+    relay.ended = fast.ended;
+    relay.fee = fast.fee;
+    if let Some(tokens) = fast.final_usage {
+        relay.units = Some(Units::of_fast(tokens));
+    }
+    s.kind = Kind::Relay(relay);
+    match &mut s.kind {
+        Kind::Relay(relay) => Some(relay),
+        _ => None,
+    }
 }
 
 /// A probe's far end and what it answered.
@@ -172,7 +225,8 @@ fn with_req_fields<R>(
     f(&fields)
 }
 
-/// The caller's head fields, kept for every attempt in one buffer that wipes on every drop path.
+/// The caller's head fields, kept for every attempt in one `SecureVec` (pinned heap custody so
+/// moves never leave unwiped copies on the stack) with inline offset metadata for up to 16 fields.
 struct Caller {
     bytes: busbar_plugin_sdk::secure::SecureVec,
     ends: CallerEnds,
@@ -191,7 +245,71 @@ impl Caller {
     }
 
     fn of(req: &Req<'_>) -> Caller {
+        Self::of_pairs(req.headers())
+    }
+
+    /// Capture only forwardable (non-governed, non-`accept`) caller headers in `SecureVec`
+    /// custody, never copying credential/hop-by-hop headers that `HeadPlan` always drops.
+    fn of_forwarded(req: &Req<'_>) -> Caller {
         let pairs = req.headers();
+        let mut count = 0usize;
+        let mut size = 0usize;
+        for (name, value) in pairs.clone() {
+            if attempt::governed(name) || name.eq_ignore_ascii_case("accept") {
+                continue;
+            }
+            count += 1;
+            size += name.len() + value.len();
+        }
+        if count == 0 {
+            return Self::empty();
+        }
+        let mut bytes = busbar_plugin_sdk::secure::SecureVec::with_capacity(size)
+            .unwrap_or_else(|_| busbar_plugin_sdk::secure::SecureVec::new());
+        if count <= CALLER_STACK_HEADERS && u32::try_from(size).is_ok() {
+            let mut slots = [(0u32, 0u32); CALLER_STACK_HEADERS];
+            let mut len = 0u8;
+            for (name, value) in pairs {
+                if attempt::governed(name) || name.eq_ignore_ascii_case("accept") {
+                    continue;
+                }
+                bytes.extend_from_slice(name.as_bytes());
+                let name_end = bytes.len() as u32;
+                bytes.extend_from_slice(value);
+                let end = bytes.len() as u32;
+                slots[usize::from(len)] = (name_end, end);
+                len += 1;
+            }
+            return Caller {
+                bytes,
+                ends: CallerEnds {
+                    len,
+                    inline: slots,
+                    heap: None,
+                },
+            };
+        }
+        let mut ends = Vec::with_capacity(count);
+        for (name, value) in pairs {
+            if attempt::governed(name) || name.eq_ignore_ascii_case("accept") {
+                continue;
+            }
+            bytes.extend_from_slice(name.as_bytes());
+            let name_end = bytes.len();
+            bytes.extend_from_slice(value);
+            ends.push((name_end, bytes.len()));
+        }
+        Caller {
+            bytes,
+            ends: CallerEnds {
+                len: 0,
+                inline: [(0, 0); CALLER_STACK_HEADERS],
+                heap: Some(ends),
+            },
+        }
+    }
+
+    fn of_pairs<'a>(pairs: impl ExactSizeIterator<Item = (&'a str, &'a [u8])> + Clone) -> Caller {
         let count = pairs.len();
         let size: usize = pairs
             .clone()
@@ -389,8 +507,14 @@ impl Relay {
     }
 }
 
+const RELAY_POOL_CAP: usize = 32;
+
+/// A pooled relay keeps its box, so taking one from the pool moves a pointer and allocates nothing.
+type PooledRelay = Box<Relay>;
+
 thread_local! {
-    static RELAY_POOL: std::cell::Cell<Option<Box<Relay>>> = const { std::cell::Cell::new(None) };
+    static RELAY_POOL: std::cell::RefCell<Vec<PooledRelay>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn take_relay(
@@ -400,7 +524,7 @@ fn take_relay(
     bills: bool,
     screens_output: bool,
 ) -> Box<Relay> {
-    if let Ok(Some(mut boxed)) = RELAY_POOL.try_with(std::cell::Cell::take) {
+    if let Ok(Some(mut boxed)) = RELAY_POOL.try_with(|pool| pool.borrow_mut().pop()) {
         boxed.arrived = arrived;
         boxed.caller = caller;
         boxed.intent = intent;
@@ -437,10 +561,11 @@ fn take_relay(
 }
 
 /// Reset and wipe all per-request state before returning the outer `Box<Relay>` to this thread's
-/// 1-slot pool. Replacing `arrived` and `caller` runs `LazyDom::drop` (tree wipe) and
-/// `SecureVec::drop` (caller header wipe); dropping `reply` wipes its `CompactHead` (inline and
-/// overflow), its held body, its relay's buffers and its OUTPUT document; dropping `failure` and
-/// `refused` wipes their rendered bodies ([`WipedAnswer`]). No buffer of the request is kept.
+/// bounded pool (`RELAY_POOL_CAP` slots). Replacing `arrived` and `caller` runs `LazyDom::drop`
+/// (tree wipe), `CompactModel::drop` (model wipe), and `SecureVec::drop` (caller header wipe);
+/// dropping `reply` wipes its `CompactHead` (inline and overflow), its held body, its relay's
+/// buffers and its OUTPUT document; dropping `failure` and `refused` wipes their rendered bodies
+/// ([`WipedAnswer`]). No buffer of the request is kept.
 fn recycle_relay(mut relay: Box<Relay>) {
     relay.arrived = Arrived::empty();
     relay.caller = Caller::empty();
@@ -470,7 +595,12 @@ fn recycle_relay(mut relay: Box<Relay>) {
     relay.rewrote = false;
     relay.dialed = false;
     relay.screens_output = false;
-    let _ = RELAY_POOL.try_with(|slot| slot.set(Some(relay)));
+    let _ = RELAY_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < RELAY_POOL_CAP {
+            pool.push(relay);
+        }
+    });
 }
 
 /// The plane checks no catalogue at the door (which models and providers exist is core's, and an
@@ -591,6 +721,9 @@ impl Plane for Llm {
             out.finish_closed()?;
             return Ok(());
         }
+        if matches!(s.kind, Kind::FastOpenAi(_)) && exchange == 0 {
+            return self.fast_openai_piece(cx, s, piece, out);
+        }
         match &mut s.kind {
             Kind::Relay(relay) if exchange == 0 => self.relay_piece(cx, relay, piece, out),
             Kind::Native(native) => {
@@ -613,6 +746,16 @@ impl Plane for Llm {
     fn end(&self, cx: Ctx<'_>, mut s: Session, out: &mut Out<'_, '_>) -> Result<(), Fail> {
         let _bridge = crate::sdk::log::enter(self.cx, crate::describe::ERRORS);
         match &mut s.kind {
+            Kind::FastOpenAi(fast) => {
+                if fast.bills {
+                    if let Some(tokens) = fast.final_usage {
+                        emit_fast_usage_ledger(out, tokens, fast.fee)?;
+                    } else if fast.fee {
+                        out.ledger(FEE_CLASS, ledger::MICROS)?;
+                    }
+                }
+                Ok(())
+            }
             Kind::Relay(relay) => {
                 let rows = final_usage_rows_inline(relay.units.as_ref(), &relay.reported_classes);
                 let rows = with_prior(&relay.prior, rows);
@@ -647,6 +790,9 @@ impl Plane for Llm {
         _out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
         let _bridge = crate::sdk::log::enter(self.cx, crate::describe::ERRORS);
+        if matches!(s.kind, Kind::FastOpenAi(_)) {
+            let _ = promote_fast_openai(s);
+        }
         let Kind::Relay(relay) = &mut s.kind else {
             return Err(Fail::refused_because(
                 refused::R_INVALID,
@@ -864,11 +1010,231 @@ impl Llm {
                 "a model listing is answered by core",
             )),
             _ => {
+                if let Some(res) = self.try_fast_openai_request(cx, req, &lent, body, out) {
+                    return res;
+                }
                 // SR5c: core lent the body past the call: keep that memory, not a copy.
                 let kept = lent.hold().map(bytes::Bytes::from_owner);
                 self.arrival(cx, &host, req, body, kept, out)
             }
         }
+    }
+
+    /// Single-pass zero-relay passthrough for canonical same-dialect OpenAI Chat requests
+    /// (`POST /v1/chat/completions`, no query, no hook/affinity/output flags, matching candidate
+    /// target with no alias/options/statics/cache-partition requirements). Returns `None` to fall
+    /// through to the full `arrival` path with zero records emitted.
+    fn try_fast_openai_request(
+        &self,
+        cx: Ctx<'_>,
+        req: &Req<'_>,
+        lent: &Body<'_>,
+        body: &[u8],
+        out: &mut Out<'_, '_>,
+    ) -> Option<Result<Session, Fail>> {
+        use crate::codec::registry::PROTO_OPENAI;
+        if req.method() != "POST"
+            || req.path() != "/v1/chat/completions"
+            || !req.query().is_empty()
+            || req.flags() & (plane::RQ_PROJECT | plane::RQ_AFFINITY | plane::RQ_OUTPUT) != 0
+        {
+            return None;
+        }
+        let cand = req.candidate_target()?;
+        if cand.attempt != 1 || (!cand.protocol.is_empty() && cand.protocol != PROTO_OPENAI) {
+            return None;
+        }
+
+        // Single pass over caller headers: mirror `arrive::detect` higher-priority checks, extract
+        // first `content-type`, and check whether any non-governed header beyond default JSON
+        // `content-type` must be forwarded and retained in `SecureVec` custody.
+        let mut saw_auth = false;
+        let mut saw_ct = false;
+        let mut ct_cow: Cow<'static, str> = Cow::Borrowed("");
+        let mut has_extra_headers = false;
+        for (name, value) in req.headers() {
+            let valid_text = value
+                .iter()
+                .all(|&b| (b >= 0x20 && b != 0x7f) || b == b'\t');
+            if valid_text {
+                if !saw_auth && name.eq_ignore_ascii_case("authorization") {
+                    saw_auth = true;
+                    if value.is_ascii() && value.starts_with(b"AWS4-HMAC-SHA256") {
+                        return None;
+                    }
+                } else if name.eq_ignore_ascii_case("anthropic-version")
+                    || name.eq_ignore_ascii_case("anthropic-beta")
+                    || name.eq_ignore_ascii_case("x-goog-api-key")
+                    || name.eq_ignore_ascii_case("x-api-key")
+                {
+                    return None;
+                }
+            }
+            if !saw_ct && name.eq_ignore_ascii_case("content-type") {
+                if !valid_text {
+                    return None;
+                }
+                saw_ct = true;
+                let ct_text = std::str::from_utf8(value).ok()?;
+                if !arrive::json_or_unspecified(crate::codec::ir::media_type_essence(ct_text)) {
+                    return None;
+                }
+                ct_cow = arrive::intern_content_type(ct_text);
+            }
+            if !attempt::governed(name)
+                && !name.eq_ignore_ascii_case("accept")
+                && !(name.eq_ignore_ascii_case("content-type") && value == b"application/json")
+            {
+                has_extra_headers = true;
+            }
+        }
+
+        // Single pass over body: validates UTF-8 + RFC 8259 + MAX_JSON_DEPTH + L17-04 unique keys
+        // + prompt-cache keys + router shims + plain model + non-streaming intent.
+        let scanned = crate::codec::wire::scan::validate_openai_request_fast(body)?;
+        if !scanned.object
+            || !scanned.unique_keys
+            || !scanned.non_streaming
+            || scanned.may_have_router_shim
+            || scanned.may_carry_cache_controls
+        {
+            return None;
+        }
+        let (ms, me) = scanned.plain_model?;
+        let model = std::str::from_utf8(body.get(ms..me)?).ok()?;
+        if model != cand.member && model != cand.upstream && !self.settings.pools.has_pool(model) {
+            return None;
+        }
+
+        let view = candidate_target_view(&cand);
+        let lane = self.lanes.get_or_build(&view, PROTO_OPENAI, model).ok()?;
+        if lane.dialect != PROTO_OPENAI
+            || lane.invoke
+            || lane.path.is_some()
+            || lane.path_base.is_some()
+            || lane.caps.requires_cache_partitions()
+            || !lane.options.is_empty()
+            || !lane.statics.is_empty()
+            || lane.wire_model() != model
+        {
+            return None;
+        }
+
+        if let Err(err) = emit_fast_openai_request_out(out, req, model, has_extra_headers) {
+            return Some(Err(err));
+        }
+
+        let caller = if has_extra_headers {
+            Some(Box::new(Caller::of_forwarded(req)))
+        } else {
+            None
+        };
+        let held_body = lent
+            .hold()
+            .map(bytes::Bytes::from_owner)
+            .unwrap_or_else(|| arrive::copied(body));
+        let translate_cap = self
+            .settings
+            .request_body_max_bytes
+            .unwrap_or(crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT);
+        let started = Some(cx.services().mono_ns()).filter(|n| *n != 0);
+        Some(Ok(Session {
+            kind: Kind::FastOpenAi(FastOpenAi {
+                lane,
+                body: held_body,
+                model_span: (ms, me),
+                content_type: ct_cow,
+                caller,
+                translate_cap,
+                started,
+                caller_owned: target_caller_owned(cand.flags),
+                bills: route_bills(req.route()),
+                responded: false,
+                ended: false,
+                fee: false,
+                final_usage: None,
+            }),
+        }))
+    }
+
+    /// Single-pass zero-relay response path for [`Kind::FastOpenAi`]: emits `RESPOND`, filtered
+    /// headers, `CL_BODY_UNCHANGED`, inline ledger rows, `END`, and `FINISH_CLOSED` directly
+    /// without constructing `Reply`, `CompactHead`, `Piece`, or `Units`. Any non-2xx, streaming,
+    /// multi-chunk, error, or edge-case response lazily promotes to `Kind::Relay`.
+    fn fast_openai_piece(
+        &self,
+        cx: Ctx<'_>,
+        s: &mut Session,
+        piece: busbar_plugin_sdk::typed::plane::Piece<'_>,
+        out: &mut Out<'_, '_>,
+    ) -> Result<(), Fail> {
+        const COALESCED_OK: u32 = plane::P_HEAD | plane::P_BODY | plane::P_END;
+
+        if let Kind::FastOpenAi(fast) = &mut s.kind {
+            if fast.ended {
+                return Ok(());
+            }
+            if piece.from == plane::FROM_UPSTREAM && piece.flags == COALESCED_OK {
+                let (head_bytes, body_bytes) = piece.head_and_body().ok_or_else(|| {
+                    Fail::failed_because(
+                        busbar_plugin_sdk::fail::failed::F_PROTOCOL,
+                        "malformed coalesced upstream head",
+                    )
+                })?;
+                if body_bytes.len() <= fast.translate_cap {
+                    let mut status = 0u16;
+                    let mut ct: Option<&[u8]> = None;
+                    for answer in Answers::new(head_bytes) {
+                        match answer? {
+                            Answer::HeadStatus(code) => {
+                                status = u16::try_from(code).unwrap_or(0);
+                            }
+                            Answer::Pair(name, value)
+                                if ct.is_none() && name.eq_ignore_ascii_case("content-type") =>
+                            {
+                                ct = Some(value);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let far_is_stream = ct
+                        .and_then(crate::exchange::reply::wire::head_text)
+                        .is_some_and(crate::exchange::reply::wire::is_stream_content_type);
+                    if (200..300).contains(&status) && !far_is_stream {
+                        let (failed, tapped, refused) =
+                            crate::codec::registry::inspect_openai_response_fast(body_bytes);
+                        if !failed && !refused {
+                            if let Ok(Some(crate::codec::chat_handle::FastUsage::Fast(tokens))) =
+                                tapped
+                            {
+                                let tokens_fit = tokens
+                                    .input
+                                    .is_none_or(|n| ledger::whole(n).is_some())
+                                    && tokens.output.is_none_or(|n| ledger::whole(n).is_some())
+                                    && tokens.cache_read.is_none_or(|n| ledger::whole(n).is_some());
+                                if !tokens.is_empty() && tokens_fit {
+                                    emit_fast_openai_piece_out(
+                                        out, status, ct, head_bytes, body_bytes, tokens, fast.bills,
+                                    )?;
+                                    fast.responded = true;
+                                    fast.ended = true;
+                                    fast.body = bytes::Bytes::new();
+                                    if fast.bills {
+                                        fast.final_usage = Some(tokens);
+                                        fast.fee = true;
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(relay) = promote_fast_openai(s) {
+            return self.relay_piece(cx, relay, piece, out);
+        }
+        Ok(())
     }
 
     /// Whether a host-provided single-ask candidate target plausibly matches `arrived` for
@@ -1069,6 +1435,9 @@ impl Llm {
         out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
         let host = PlaneHost::new(cx);
+        if matches!(s.kind, Kind::FastOpenAi(_)) {
+            let _ = promote_fast_openai(s);
+        }
         let relay = match &mut s.kind {
             Kind::Relay(relay) => relay,
             Kind::Native(native) => return native.upstream(cx, &self.settings, target, out),
@@ -1984,6 +2353,9 @@ fn target_of<'a>(req: &'a Req<'_>) -> Cow<'a, str> {
 /// whose unit is counted but never priced). A route this plane does not declare keeps billing, so no
 /// request escapes its unit by its id.
 fn route_bills(route: u32) -> bool {
+    if route == id::CHAT {
+        return true;
+    }
     describe::ROUTES
         .iter()
         .find(|r| r.id == route)
@@ -1991,6 +2363,339 @@ fn route_bills(route: u32) -> bool {
             r.admission.money == crate::route_record::Money::Unit
                 && r.charges.is_none_or(|names| !names.is_empty())
         })
+}
+
+/// Emit all request-stage records for a fast same-dialect OpenAI Chat passthrough.
+/// Under feature `answer-slab`, encodes into one atomic core 2.3 `AnswerSlab`, falling back
+/// cleanly to the legacy record stream on `Err(Full)` (zero bytes written on failure).
+fn emit_fast_openai_request_out(
+    out: &mut Out<'_, '_>,
+    req: &Req<'_>,
+    model: &str,
+    has_extra_headers: bool,
+) -> Result<(), Fail> {
+    #[cfg(feature = "answer-slab")]
+    if try_emit_fast_openai_request_slab(out, req, model, has_extra_headers).is_ok() {
+        return Ok(());
+    }
+    out.forward(0)?;
+    out.fact_text(plane::W_MEMBER, model)?;
+    out.fact_text(
+        crate::describe::FACT_INGRESS,
+        crate::codec::registry::PROTO_OPENAI,
+    )?;
+    out.fact_text(
+        crate::describe::FACT_OP,
+        crate::sdk::operation::OpVerb::CHAT.name(),
+    )?;
+    out.method("POST")?;
+    out.path("/v1/chat/completions")?;
+    if !has_extra_headers {
+        out.pair("content-type", b"application/json")?;
+        out.pair(
+            "user-agent",
+            crate::codec::registry::OPENAI_EGRESS_USER_AGENT.as_bytes(),
+        )?;
+        out.pair("accept", b"application/json")?;
+    } else {
+        attempt::emit_fast_openai_headers(req.headers(), |name, value| out.pair(name, value))?;
+    }
+    out.up_body_unchanged()?;
+    Ok(())
+}
+
+/// Encode the `FastOpenAi` request crossing into one atomic `AnswerSlab` (`op::PLANE_REQUEST`),
+/// preserving strict Q24 secret custody via `SlabBuilder::pair_known` / `pair`.
+#[cfg(feature = "answer-slab")]
+fn try_emit_fast_openai_request_slab(
+    out: &mut Out<'_, '_>,
+    req: &Req<'_>,
+    model: &str,
+    has_extra_headers: bool,
+) -> Result<(), Full> {
+    use busbar_plugin_sdk::slab::{flags, known_header, method, op, pair_flags, SlabBuilder};
+
+    if !has_extra_headers {
+        let mut slab = SlabBuilder::new(op::PLANE_REQUEST);
+        slab.flag(flags::FORWARD | flags::UP_BODY_UNCHANGED)
+            .method(method::POST)
+            .path("/v1/chat/completions")
+            .fact_text(plane::W_MEMBER, model)
+            .fact_text(
+                crate::describe::FACT_INGRESS,
+                crate::codec::registry::PROTO_OPENAI,
+            )
+            .fact_text(
+                crate::describe::FACT_OP,
+                crate::sdk::operation::OpVerb::CHAT.name(),
+            )
+            .pair_known(
+                known_header::CONTENT_TYPE,
+                b"application/json",
+                pair_flags::UPSTREAM | pair_flags::PUBLIC,
+            )
+            .pair_known(
+                known_header::USER_AGENT,
+                crate::codec::registry::OPENAI_EGRESS_USER_AGENT.as_bytes(),
+                pair_flags::UPSTREAM,
+            )
+            .pair_known(
+                known_header::ACCEPT,
+                b"application/json",
+                pair_flags::UPSTREAM | pair_flags::PUBLIC,
+            );
+        return out.write_slab(&slab);
+    }
+
+    let mut name_stack = [0u8; 256];
+    let mut name_stack_len = 0usize;
+    let mut name_heap: Option<Vec<u8>> = None;
+    let mut pairs_stack: [(u16, usize, usize, &[u8]); 16] = [(0, 0, 0, b""); 16];
+    let mut pairs_len = 0usize;
+    let mut pairs_spill: Vec<(u16, usize, usize, &[u8])> = Vec::new();
+
+    let _ = attempt::emit_fast_openai_headers(req.headers(), |name, value| {
+        let known_id = known_header::from_str(name);
+        let entry = if known_id != known_header::NONE {
+            (known_id, 0, 0, value)
+        } else {
+            let nb = name.as_bytes();
+            let (start, end) = if let Some(heap) = &mut name_heap {
+                let s = heap.len();
+                heap.extend_from_slice(nb);
+                (s, heap.len())
+            } else if name_stack_len + nb.len() <= name_stack.len() {
+                let s = name_stack_len;
+                name_stack[s..s + nb.len()].copy_from_slice(nb);
+                name_stack_len += nb.len();
+                (s, name_stack_len)
+            } else {
+                let mut heap = Vec::with_capacity(name_stack_len + nb.len());
+                heap.extend_from_slice(&name_stack[..name_stack_len]);
+                let s = heap.len();
+                heap.extend_from_slice(nb);
+                let e = heap.len();
+                name_heap = Some(heap);
+                (s, e)
+            };
+            (known_header::NONE, start, end, value)
+        };
+        if pairs_len < pairs_stack.len() {
+            pairs_stack[pairs_len] = entry;
+            pairs_len += 1;
+        } else {
+            pairs_spill.push(entry);
+        }
+        Ok::<(), std::convert::Infallible>(())
+    });
+
+    let names_bytes: &[u8] = match &name_heap {
+        Some(heap) => heap.as_slice(),
+        None => &name_stack[..name_stack_len],
+    };
+    let mut slab = SlabBuilder::new(op::PLANE_REQUEST);
+    slab.flag(flags::FORWARD | flags::UP_BODY_UNCHANGED)
+        .method(method::POST)
+        .path("/v1/chat/completions")
+        .fact_text(plane::W_MEMBER, model)
+        .fact_text(
+            crate::describe::FACT_INGRESS,
+            crate::codec::registry::PROTO_OPENAI,
+        )
+        .fact_text(
+            crate::describe::FACT_OP,
+            crate::sdk::operation::OpVerb::CHAT.name(),
+        );
+    for &(known_id, ns, ne, value) in pairs_stack[..pairs_len].iter().chain(&pairs_spill) {
+        if known_id != known_header::NONE {
+            slab.pair_known(known_id, value, pair_flags::UPSTREAM);
+        } else {
+            let name = std::str::from_utf8(&names_bytes[ns..ne])
+                .expect("ASCII-lowercased UTF-8 header name");
+            slab.pair(name, value, pair_flags::UPSTREAM);
+        }
+    }
+    out.write_slab(&slab)
+}
+
+/// Emit all response-stage records for a fast same-dialect OpenAI Chat coalesced 2xx reply.
+/// Note: `PROTO_OPENAI` carries no plane-synthesized request-id header (`request_id_pair` returns
+/// `None`; core stamps `x-request-id` when absent, while any upstream `x-request-id` relays below).
+/// Under feature `answer-slab`, encodes into one atomic core 2.3 `AnswerSlab`, falling back
+/// cleanly to the legacy record stream on `Err(Full)` (zero bytes written on failure).
+fn emit_fast_openai_piece_out(
+    out: &mut Out<'_, '_>,
+    status: u16,
+    ct: Option<&[u8]>,
+    head_bytes: &[u8],
+    body_bytes: &[u8],
+    tokens: crate::codec::chat_handle::FastExactTokens,
+    bills: bool,
+) -> Result<(), Fail> {
+    #[cfg(feature = "answer-slab")]
+    if try_emit_fast_openai_piece_slab(out, status, ct, head_bytes, body_bytes, tokens, bills)? {
+        return Ok(());
+    }
+    use crate::codec::registry::PROTO_OPENAI;
+    use crate::exchange::reply::wire;
+    out.respond(u32::from(status), 0)?;
+    if let Some(ct) = ct {
+        out.pair("content-type", ct)?;
+    }
+    for answer in Answers::new(head_bytes) {
+        if let Answer::Pair(name, value) = answer? {
+            if name.eq_ignore_ascii_case("content-type")
+                || !wire::is_valid_head_name(name)
+                || wire::governed_response(PROTO_OPENAI, name)
+                || HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h))
+            {
+                continue;
+            }
+            attempt::emit_lower_name(name, value, &mut |lower, val| out.pair(lower, val))?;
+        }
+    }
+    if !body_bytes.is_empty() {
+        out.body_unchanged()?;
+    }
+    if bills {
+        emit_fast_usage_ledger(out, tokens, true)?;
+    }
+    out.end()?;
+    out.finish_closed()?;
+    Ok(())
+}
+
+/// Encode the `FastOpenAi` coalesced 2xx response crossing into one atomic `AnswerSlab`
+/// (`op::PLANE_PIECE_UPSTREAM`), returning `Ok(false)` on `Full` so the caller can fall back
+/// cleanly to legacy records with zero bytes written.
+#[cfg(feature = "answer-slab")]
+fn try_emit_fast_openai_piece_slab(
+    out: &mut Out<'_, '_>,
+    status: u16,
+    ct: Option<&[u8]>,
+    head_bytes: &[u8],
+    body_bytes: &[u8],
+    tokens: crate::codec::chat_handle::FastExactTokens,
+    bills: bool,
+) -> Result<bool, Fail> {
+    use crate::codec::registry::PROTO_OPENAI;
+    use crate::exchange::reply::wire;
+    use busbar_plugin_sdk::slab::{flags, known_header, op, pair_flags, SlabBuilder};
+
+    let mut name_stack = [0u8; 256];
+    let mut name_stack_len = 0usize;
+    let mut name_heap: Option<Vec<u8>> = None;
+    type RespPair<'a> = (u16, Option<&'a str>, usize, usize, &'a [u8]);
+    let mut pairs_stack: [RespPair<'_>; 16] = [(0, None, 0, 0, b""); 16];
+    let mut pairs_len = 0usize;
+    let mut pairs_spill: Vec<RespPair<'_>> = Vec::new();
+
+    for answer in Answers::new(head_bytes) {
+        if let Answer::Pair(name, value) = answer? {
+            if name.eq_ignore_ascii_case("content-type")
+                || !wire::is_valid_head_name(name)
+                || wire::governed_response(PROTO_OPENAI, name)
+                || HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h))
+            {
+                continue;
+            }
+            let known_id = known_header::from_str(name);
+            let entry = if known_id != known_header::NONE {
+                (known_id, None, 0, 0, value)
+            } else if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+                (known_header::NONE, Some(name), 0, 0, value)
+            } else {
+                let nb = name.as_bytes();
+                let (start, end) = if let Some(heap) = &mut name_heap {
+                    let s = heap.len();
+                    heap.extend(nb.iter().map(u8::to_ascii_lowercase));
+                    (s, heap.len())
+                } else if name_stack_len + nb.len() <= name_stack.len() {
+                    let s = name_stack_len;
+                    for (dst, &src) in name_stack[s..s + nb.len()].iter_mut().zip(nb) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    name_stack_len += nb.len();
+                    (s, name_stack_len)
+                } else {
+                    let mut heap = Vec::with_capacity(name_stack_len + nb.len());
+                    heap.extend_from_slice(&name_stack[..name_stack_len]);
+                    let s = heap.len();
+                    heap.extend(nb.iter().map(u8::to_ascii_lowercase));
+                    let e = heap.len();
+                    name_heap = Some(heap);
+                    (s, e)
+                };
+                (known_header::NONE, None, start, end, value)
+            };
+            if pairs_len < pairs_stack.len() {
+                pairs_stack[pairs_len] = entry;
+                pairs_len += 1;
+            } else {
+                pairs_spill.push(entry);
+            }
+        }
+    }
+
+    let names_bytes: &[u8] = match &name_heap {
+        Some(heap) => heap.as_slice(),
+        None => &name_stack[..name_stack_len],
+    };
+    let mut slab = SlabBuilder::new(op::PLANE_PIECE_UPSTREAM);
+    slab.status(status).flag(flags::END | flags::FINISH_CLOSED);
+    if !body_bytes.is_empty() {
+        slab.flag(flags::CL_BODY_UNCHANGED);
+    }
+    if let Some(ct) = ct {
+        slab.pair_known(known_header::CONTENT_TYPE, ct, pair_flags::PUBLIC);
+    }
+    for &(known_id, borrowed_name, ns, ne, value) in
+        pairs_stack[..pairs_len].iter().chain(&pairs_spill)
+    {
+        if known_id != known_header::NONE {
+            slab.pair_known(known_id, value, 0);
+        } else if let Some(name) = borrowed_name {
+            slab.pair(name, value, 0);
+        } else {
+            let name = std::str::from_utf8(&names_bytes[ns..ne])
+                .expect("ASCII-lowercased UTF-8 header name");
+            slab.pair(name, value, 0);
+        }
+    }
+    if bills {
+        if let Some(micros) = tokens.input.and_then(ledger::whole) {
+            slab.usage(TOKEN_CLASSES[0], micros);
+        }
+        if let Some(micros) = tokens.output.and_then(ledger::whole) {
+            slab.usage(TOKEN_CLASSES[1], micros);
+        }
+        if let Some(micros) = tokens.cache_read.and_then(ledger::whole) {
+            slab.usage(TOKEN_CLASSES[2], micros);
+        }
+        slab.usage(FEE_CLASS, ledger::MICROS);
+    }
+    Ok(out.write_slab(&slab).is_ok())
+}
+
+/// Emit inline exact token ledger rows and optional request fee without building `UsageRows`.
+fn emit_fast_usage_ledger(
+    out: &mut impl Sink,
+    tokens: crate::codec::chat_handle::FastExactTokens,
+    fee: bool,
+) -> Result<(), Full> {
+    if let Some(micros) = tokens.input.and_then(ledger::whole) {
+        out.ledger(TOKEN_CLASSES[0], micros)?;
+    }
+    if let Some(micros) = tokens.output.and_then(ledger::whole) {
+        out.ledger(TOKEN_CLASSES[1], micros)?;
+    }
+    if let Some(micros) = tokens.cache_read.and_then(ledger::whole) {
+        out.ledger(TOKEN_CLASSES[2], micros)?;
+    }
+    if fee {
+        out.ledger(FEE_CLASS, ledger::MICROS)?;
+    }
+    Ok(())
 }
 
 /// Whether the request fee is incurred: on a billed route (`bills`, [`route_bills`]), the client's answer
@@ -2002,7 +2707,8 @@ fn fee_incurred(bills: bool, status: u16) -> bool {
 
 /// Whether `units` states nothing.
 pub(crate) fn units_empty(units: &Units) -> bool {
-    units.exact_counts.is_none()
+    units.fast_exact.is_none()
+        && units.exact_counts.is_none()
         && !units.stated
         && units.tokens_in == 0
         && units.tokens_out == 0
@@ -2109,6 +2815,18 @@ fn collect_usage_rows(units: &Units) -> (UsageRows, bool) {
     // INTERFACE-MOVE row 20: every row is one the far end reported; usage the plane could not read is
     // stated with LEDGER_UNREAD, never as an estimate or a floor.
     let mut rows = UsageRows::new();
+    if let Some(fast) = units.fast_exact {
+        if let Some(inp) = fast.input {
+            refused |= !push_whole(&mut rows, TOKEN_CLASSES[0], inp);
+        }
+        if let Some(out_tok) = fast.output {
+            refused |= !push_whole(&mut rows, TOKEN_CLASSES[1], out_tok);
+        }
+        if let Some(cr) = fast.cache_read {
+            refused |= !push_whole(&mut rows, TOKEN_CLASSES[2], cr);
+        }
+        return (rows, refused);
+    }
     if let Some(exact) = &units.exact_counts {
         let mut matched = 0usize;
         for &class in &TOKEN_CLASSES {
@@ -2177,6 +2895,12 @@ fn collect_usage_rows(units: &Units) -> (UsageRows, bool) {
 
 /// Whether `units` yields at least one valid LEDGER row without allocating.
 fn units_have_any_row(units: &Units) -> bool {
+    if let Some(fast) = units.fast_exact {
+        return [fast.input, fast.output, fast.cache_read]
+            .into_iter()
+            .flatten()
+            .any(|count| ledger::whole(count).is_some());
+    }
     if let Some(exact) = &units.exact_counts {
         let mut matched = 0usize;
         for &class in &TOKEN_CLASSES {

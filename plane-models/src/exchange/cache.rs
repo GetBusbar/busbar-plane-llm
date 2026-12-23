@@ -38,15 +38,20 @@ pub fn enforce_usage(ctx: &super::reply::ReplyCtx<'_>, piece: &mut super::reply:
     if complete {
         return;
     }
-    let reported_usage = units
-        .exact_counts
-        .as_ref()
-        .is_some_and(|counts| !counts.is_empty());
+    let reported_usage = units.fast_exact.is_some_and(|fast| !fast.is_empty())
+        || units
+            .exact_counts
+            .as_ref()
+            .is_some_and(|counts| !counts.is_empty());
     // No inferred ordinary-input tariff on this model. Output remains independently measurable.
     units.tokens_in = 0;
     units.cache_read = 0;
     units.cache_write = 0;
     units.open.remove("unitemized_tokens");
+    if let Some(fast) = units.fast_exact.as_mut() {
+        fast.input = None;
+        fast.cache_read = None;
+    }
     if let Some(exact) = units.exact_counts.as_mut().map(std::sync::Arc::make_mut) {
         for class in [
             "input",

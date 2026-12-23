@@ -92,6 +92,35 @@ pub(crate) fn reads_response_in_place(name: &str) -> bool {
         || name == bedrock::DECL.name
 }
 
+/// Allocation-free variant of [`inspect_response_usage_fast`] for the live no-output-gate path.
+pub(crate) fn inspect_response_usage_fast_inline(
+    name: &str,
+    body: &[u8],
+    validated_span: Option<(usize, usize)>,
+) -> Option<super::chat_handle::FastInspection> {
+    if name == openai_chat::DECL.name {
+        return Some(openai_chat::inspect_response_usage_only_fast(
+            body,
+            validated_span,
+        ));
+    }
+    let (failed, tapped, refused) = inspect_response_usage_fast(name, body, validated_span)?;
+    Some((
+        failed,
+        tapped.map(|opt| opt.map(super::chat_handle::FastUsage::Full)),
+        refused,
+    ))
+}
+
+/// Direct single-pass OpenAI Chat response validation and inline usage extraction for the
+/// zero-relay `FastOpenAi` passthrough path.
+pub(crate) fn inspect_openai_response_fast(body: &[u8]) -> super::chat_handle::FastInspection {
+    openai_chat::inspect_response_usage_only_fast(body, None)
+}
+
+/// OpenAI Chat default egress `user-agent` header value.
+pub(crate) const OPENAI_EGRESS_USER_AGENT: &str = openai_chat::DECL.egress_user_agent;
+
 /// Usage extraction that decodes no answer, for when no output gate needs the decoded IR: every
 /// chat dialect has one. OpenAI Chat's judges every body itself; any other dialect's answers only
 /// for a body its whole-answer reader is sure to accept, and `None` sends every other body to that

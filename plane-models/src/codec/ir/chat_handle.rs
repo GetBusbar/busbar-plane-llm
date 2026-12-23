@@ -789,6 +789,71 @@ pub(crate) fn inspect_response_usage_validated(
     )
 }
 
+/// Plain whole-integer exact billed token counts carried inline without allocating
+/// `Arc<BTreeMap<String, Count>>`. Every present count fits a signed 64-bit micro-unit ledger
+/// column (`<= 9_223_372_036_854`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FastExactTokens {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cache_read: Option<u64>,
+}
+
+impl FastExactTokens {
+    #[must_use]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.input.is_none() && self.output.is_none() && self.cache_read.is_none()
+    }
+
+    #[must_use]
+    pub(crate) fn into_token_usage(self) -> busbar_plugin_sdk::billing::TokenUsage {
+        use busbar_plugin_sdk::billing::TokenUsage;
+        use busbar_plugin_sdk::count::Count;
+        use std::collections::BTreeMap;
+
+        let mut exact = BTreeMap::new();
+        let mut out = TokenUsage::default();
+        if let Some(inp) = self.input {
+            if let Ok(c) = Count::from_integer(i128::from(inp)) {
+                exact.insert("input".to_owned(), c);
+                out.input = inp;
+            }
+        }
+        if let Some(comp) = self.output {
+            if let Ok(c) = Count::from_integer(i128::from(comp)) {
+                exact.insert("output".to_owned(), c);
+                out.output = comp;
+            }
+        }
+        if let Some(cr) = self.cache_read {
+            if let Ok(c) = Count::from_integer(i128::from(cr)) {
+                exact.insert("cache_read".to_owned(), c);
+                out.cache_read = Some(cr);
+            }
+        }
+        out.exact_counts = Some(exact);
+        out
+    }
+}
+
+/// Usage returned by the zero-DOM fast inspection path: inline whole counts for the common case,
+/// or a full [`busbar_plugin_sdk::billing::TokenUsage`] for edge cases and non-OpenAI dialects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FastUsage {
+    Fast(FastExactTokens),
+    Full(busbar_plugin_sdk::billing::TokenUsage),
+}
+
+impl FastUsage {
+    #[must_use]
+    pub(crate) fn into_token_usage(self) -> busbar_plugin_sdk::billing::TokenUsage {
+        match self {
+            Self::Fast(fast) => fast.into_token_usage(),
+            Self::Full(full) => full,
+        }
+    }
+}
+
 /// What [`inspect_response_usage_validated`] found: the far end reported a failure, the tap's
 /// usage (or its fault), and the dialect's reader refused the body.
 pub(crate) type Inspection = (
@@ -796,6 +861,28 @@ pub(crate) type Inspection = (
     Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault>,
     bool,
 );
+
+/// Allocation-free variant of [`Inspection`] for the no-output-gate hot path.
+pub(crate) type FastInspection = (
+    bool,
+    Result<Option<FastUsage>, crate::codec::cells::UsageTapFault>,
+    bool,
+);
+
+/// Fast-path chat usage inspection when no output gate needs the decoded IR (`needs_ir == false`).
+/// Returns `Some(FastInspection)` for dialects with a fast zero-DOM usage tap, avoiding
+/// `BTreeMap<String, Count>` and `String` allocations on plain whole-integer OpenAI responses.
+pub(crate) fn inspect_response_usage_validated_fast(
+    ingress_protocol: &str,
+    body: &[u8],
+    validated_span: Option<(usize, usize)>,
+) -> Option<FastInspection> {
+    crate::codec::registry::inspect_response_usage_fast_inline(
+        ingress_protocol,
+        body,
+        validated_span,
+    )
+}
 
 /// [`inspect_response_usage_validated`], or with `dom` the tree read every dialect took before SR5 ASK-1: the
 /// whole answer parsed into the shared tree and handed to the dialect's tree reader (which, for a

@@ -35,6 +35,13 @@ pub struct TopMember {
 }
 
 impl TopMember {
+    const EMPTY: Self = Self {
+        key_start: 0,
+        key_end: 0,
+        value_start: 0,
+        value_end: 0,
+    };
+
     /// The member's raw JSON key including its surrounding quotes.
     #[must_use]
     pub fn raw_key<'a>(&self, b: &'a [u8]) -> &'a [u8] {
@@ -49,6 +56,82 @@ impl TopMember {
     }
 }
 
+const INLINE_TOP_MEMBERS: usize = 16;
+
+/// Stack-backed list of top-level JSON object members (zero heap allocation up to 16 members).
+#[derive(Clone, Debug)]
+pub struct TopMembers {
+    len: u8,
+    inline: [TopMember; INLINE_TOP_MEMBERS],
+    heap: Option<Vec<TopMember>>,
+}
+
+impl Default for TopMembers {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            inline: [TopMember::EMPTY; INLINE_TOP_MEMBERS],
+            heap: None,
+        }
+    }
+}
+
+impl PartialEq for TopMembers {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for TopMembers {}
+
+impl TopMembers {
+    /// Borrow all recorded top-level members in wire order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[TopMember] {
+        match &self.heap {
+            Some(vec) => vec.as_slice(),
+            None => &self.inline[..usize::from(self.len)],
+        }
+    }
+
+    /// Append one top-level member, spilling to the heap only past 16 members.
+    #[inline]
+    pub fn push(&mut self, member: TopMember) {
+        if let Some(vec) = &mut self.heap {
+            vec.push(member);
+            return;
+        }
+        let len = usize::from(self.len);
+        if len < INLINE_TOP_MEMBERS {
+            self.inline[len] = member;
+            self.len += 1;
+        } else {
+            let heap = self.heap.insert(Vec::with_capacity(INLINE_TOP_MEMBERS * 2));
+            heap.extend_from_slice(&self.inline);
+            heap.push(member);
+        }
+    }
+}
+
+impl core::ops::Deref for TopMembers {
+    type Target = [TopMember];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a TopMembers {
+    type Item = &'a TopMember;
+    type IntoIter = core::slice::Iter<'a, TopMember>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
 /// Top-level member spans, cache-control presence, and L17-04 object-key uniqueness recorded in
 /// one pass during validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,7 +141,7 @@ pub struct ScanIndex {
     /// Whether the root JSON value is an object.
     pub object: bool,
     /// Every top-level object member, in wire order.
-    pub members: Vec<TopMember>,
+    pub members: TopMembers,
     /// True when any object key at any depth carries an escape or spells a prompt-cache control.
     pub may_carry_cache_controls: bool,
     /// True when every JSON object at every depth (up to `MAX_JSON_DEPTH`) has unique decoded keys.
@@ -70,22 +153,76 @@ impl Default for ScanIndex {
         Self {
             span: (0, 0),
             object: false,
-            members: Vec::new(),
+            members: TopMembers::default(),
             may_carry_cache_controls: false,
             unique_keys: true,
         }
     }
 }
 
-/// Top-level `choices` and `usage` spans captured in the same single pass as JSON validation.
+/// Single-pass validation and metadata capture for a same-dialect OpenAI Chat JSON request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenAiRequestScan {
+    /// Exact `(start, end)` bounds of the single validated JSON value (whitespace trimmed).
+    pub span: (usize, usize),
+    /// Whether the root JSON value is an object.
+    pub object: bool,
+    /// Unquoted `(start, end)` byte span of the last top-level `"model"` string value when plain
+    /// (no escape sequences) and non-empty. `None` if absent, non-string, escaped, or empty.
+    pub plain_model: Option<(usize, usize)>,
+    /// True when every top-level `"stream"` member is absent, `false`, or `null`.
+    pub non_streaming: bool,
+    /// True when any top-level key starts with `__busbar_` or contains an escape sequence.
+    pub may_have_router_shim: bool,
+    /// True when any object key at any depth carries an escape or spells a prompt-cache control.
+    pub may_carry_cache_controls: bool,
+    /// True when every JSON object at every depth (up to `MAX_JSON_DEPTH`) has unique decoded keys.
+    pub unique_keys: bool,
+}
+
+impl Default for OpenAiRequestScan {
+    fn default() -> Self {
+        Self {
+            span: (0, 0),
+            object: false,
+            plain_model: None,
+            non_streaming: true,
+            may_have_router_shim: false,
+            may_carry_cache_controls: false,
+            unique_keys: true,
+        }
+    }
+}
+
+/// Top-level `choices[0].message` shape and `usage` spans captured in the same single pass as
+/// JSON validation, allocating nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpenAiResponseScan {
     /// Whether the root JSON value is an object.
     pub object: bool,
-    /// Exact `(start, end)` span of the last top-level `"choices"` member value, if present.
-    pub choices: Option<(usize, usize)>,
+    /// Whether the last top-level `"choices"` is an array whose element 0 is an object whose
+    /// last `"message"` member is an object.
+    pub choices_has_valid_message: bool,
+    /// Span of the last `"content"` member in `choices[0].message` when it is a non-empty array.
+    pub choice0_content_arr: Option<(usize, usize)>,
+    /// Span of the last `"tool_calls"` member in `choices[0].message` when it is a non-empty array.
+    pub choice0_tool_calls_arr: Option<(usize, usize)>,
     /// Exact `(start, end)` span of the last top-level `"usage"` member value, if present.
     pub usage: Option<(usize, usize)>,
+    /// Whether the last top-level `"usage"` member is a JSON object.
+    pub usage_is_object: bool,
+    /// Value span of the last `"prompt_tokens"` member inside the last `"usage"` object.
+    pub prompt_tokens: Option<(usize, usize)>,
+    /// Value span of the last `"completion_tokens"` member inside the last `"usage"` object.
+    pub completion_tokens: Option<(usize, usize)>,
+    /// Value span of the last `"total_tokens"` member inside the last `"usage"` object.
+    pub total_tokens: Option<(usize, usize)>,
+    /// Value span of the last `"cached_tokens"` member inside the last `"prompt_tokens_details"` object.
+    pub cached_tokens: Option<(usize, usize)>,
+    /// Value span of the last `"cache_write_tokens"` member inside the last `"prompt_tokens_details"` object.
+    pub cache_write_tokens: Option<(usize, usize)>,
+    /// Whether the last `"prompt_tokens_details"` object contains a `"cache_write_tokens_details"` key.
+    pub has_cache_write_details: bool,
 }
 
 /// Whether `b` is one JSON document the DOM read accepts.
@@ -98,11 +235,8 @@ pub fn valid(b: &[u8]) -> bool {
 /// byte span of the value (outer JSON whitespace excluded).
 #[must_use]
 pub fn valid_span(b: &[u8]) -> Option<(usize, usize)> {
-    // Outside strings every accepted byte is ASCII, and a string's raw runs are split only at ASCII
-    // bytes, so the document's runs are UTF-8 exactly when the whole buffer is.
-    if std::str::from_utf8(b).is_err() {
-        return None;
-    }
+    // Outside strings every accepted byte is ASCII, and `string` validates UTF-8 inline for every
+    // non-ASCII run, so one pass validates both UTF-8 and RFC 8259 grammar.
     let mut none = NoTop;
     grammar_with::<false, false, false, true>(b, &mut none).ok()
 }
@@ -132,25 +266,28 @@ pub(super) fn document_span(b: &[u8]) -> Result<(usize, usize), super::read::Ref
 /// key presence, and L17-04 decoded-key uniqueness across all depths in the same single pass.
 #[must_use]
 pub fn validate_and_index(b: &[u8]) -> Option<ScanIndex> {
-    if std::str::from_utf8(b).is_err() {
-        return None;
-    }
     let mut index = ScanIndex::default();
     let span = grammar_with::<true, true, true, true>(b, &mut index).ok()?;
     index.span = span;
     Some(index)
 }
 
-/// Validate `b` as one JSON document and capture the last top-level `"choices"` and `"usage"` value
+/// Single-pass validation + metadata capture for same-dialect OpenAI Chat requests, avoiding
+/// `ScanIndex` (`TopMembers`) construction while preserving 100% RFC 8259, UTF-8, `MAX_JSON_DEPTH`,
+/// prompt-cache detection, and L17-04 unique-key parity with [`validate_and_index`].
+#[must_use]
+pub fn validate_openai_request_fast(b: &[u8]) -> Option<OpenAiRequestScan> {
+    let mut scan = OpenAiRequestScan::default();
+    let span = grammar_with::<true, true, true, true>(b, &mut scan).ok()?;
+    scan.span = span;
+    Some(scan)
+}
+
+/// Validate `b` as one JSON document and capture `choices[0].message` shape plus `usage` field
 /// spans in the same single pass, allocating nothing.
 #[must_use]
 pub fn validate_openai_response(b: &[u8]) -> Option<OpenAiResponseScan> {
-    if std::str::from_utf8(b).is_err() {
-        return None;
-    }
-    let mut scan = OpenAiResponseScan::default();
-    let _ = grammar_with::<true, false, false, true>(b, &mut scan).ok()?;
-    Some(scan)
+    validate_openai_response_walk(b)
 }
 
 /// Whether every object of the one JSON document `b` names each member once, at any depth, read in
@@ -158,9 +295,6 @@ pub fn validate_openai_response(b: &[u8]) -> Option<OpenAiResponseScan> {
 /// says why).
 #[must_use]
 pub(crate) fn unique_keys(b: &[u8]) -> Option<bool> {
-    if std::str::from_utf8(b).is_err() {
-        return None;
-    }
     let mut unique = UniqueKeys(true);
     let _ = grammar_with::<false, false, true, true>(b, &mut unique).ok()?;
     Some(unique.0)
@@ -192,10 +326,12 @@ fn hex4(b: &[u8], i: usize) -> Option<u16> {
     Some(n)
 }
 
-/// SWAR check for any byte `< 0x20`, `b'"'` (`0x22`), or `b'\\'` (`0x5C`) in an 8-byte word.
-/// Zero false negatives; any rare borrow false positive falls through to the exact byte loop.
+/// SWAR mask with bit 7 set in every lane whose byte is `< 0x20`, `b'"'` (`0x22`), `b'\\'`
+/// (`0x5C`), or non-ASCII (`>= 0x80`). For an 8-byte little-endian word, the lowest set bit is
+/// guaranteed to sit in the exact lane of the first matching byte (`(mask.trailing_zeros() >> 3)`),
+/// with zero false positives and zero false negatives on that lane.
 #[inline]
-const fn has_string_special(w: u64) -> bool {
+const fn string_special_mask(w: u64) -> u64 {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
     let lt20 = w.wrapping_sub(0x2020_2020_2020_2020) & !w;
@@ -203,25 +339,53 @@ const fn has_string_special(w: u64) -> bool {
     let quote = q.wrapping_sub(LO) & !q;
     let s = w ^ 0x5C5C_5C5C_5C5C_5C5C;
     let slash = s.wrapping_sub(LO) & !s;
-    ((lt20 | quote | slash) & HI) != 0
+    (w | lt20 | quote | slash) & HI
 }
 
-/// One past the string whose opening quote is at `i`, the string as a `String` reads it (when
-/// `STRICT_SURROGATES` is true) or as `IgnoredAny` reads it (when `STRICT_SURROGATES` is false).
+/// One past the string whose opening quote is at `i`, validating both RFC 3629 UTF-8 and JSON
+/// string escapes in one pass (`STRICT_SURROGATES` true matches `String`, false matches
+/// `IgnoredAny`).
 fn string<const STRICT_SURROGATES: bool>(b: &[u8], mut i: usize) -> Option<usize> {
     if b.get(i) != Some(&b'"') {
         return None;
     }
     i += 1;
     loop {
-        while let Some(chunk) = b.get(i..i + 8) {
-            let w = u64::from_ne_bytes([
+        let mut found_special = false;
+        while let Some(chunk) = b.get(i..i + 16) {
+            let w0 = u64::from_le_bytes([
                 chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
             ]);
-            if has_string_special(w) {
+            let m0 = string_special_mask(w0);
+            if m0 != 0 {
+                i += (m0.trailing_zeros() >> 3) as usize;
+                found_special = true;
                 break;
             }
-            i += 8;
+            let w1 = u64::from_le_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
+            ]);
+            let m1 = string_special_mask(w1);
+            if m1 != 0 {
+                i += 8 + (m1.trailing_zeros() >> 3) as usize;
+                found_special = true;
+                break;
+            }
+            i += 16;
+        }
+        if !found_special {
+            if let Some(chunk) = b.get(i..i + 8) {
+                let w = u64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                let m = string_special_mask(w);
+                if m != 0 {
+                    i += (m.trailing_zeros() >> 3) as usize;
+                } else {
+                    i += 8;
+                }
+            }
         }
         match *b.get(i)? {
             b'"' => return Some(i + 1),
@@ -251,8 +415,75 @@ fn string<const STRICT_SURROGATES: bool>(b: &[u8], mut i: usize) -> Option<usize
                     _ => return None,
                 }
             }
-            c if c < 0x20 => return None,
-            _ => i += 1,
+            0x00..=0x1F => return None,
+            0x20..=0x7F => {
+                i += 1;
+                while let Some(&c) = b.get(i) {
+                    if c == b'"' || c == b'\\' || !(0x20..0x80).contains(&c) {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            0xC2..=0xDF => {
+                let b1 = *b.get(i + 1)?;
+                if (b1 & 0xC0) != 0x80 {
+                    return None;
+                }
+                i += 2;
+            }
+            0xE0 => {
+                let b1 = *b.get(i + 1)?;
+                let b2 = *b.get(i + 2)?;
+                if !(0xA0..=0xBF).contains(&b1) || (b2 & 0xC0) != 0x80 {
+                    return None;
+                }
+                i += 3;
+            }
+            0xE1..=0xEC | 0xEE..=0xEF => {
+                let b1 = *b.get(i + 1)?;
+                let b2 = *b.get(i + 2)?;
+                if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+                    return None;
+                }
+                i += 3;
+            }
+            0xED => {
+                let b1 = *b.get(i + 1)?;
+                let b2 = *b.get(i + 2)?;
+                if !(0x80..=0x9F).contains(&b1) || (b2 & 0xC0) != 0x80 {
+                    return None;
+                }
+                i += 3;
+            }
+            0xF0 => {
+                let b1 = *b.get(i + 1)?;
+                let b2 = *b.get(i + 2)?;
+                let b3 = *b.get(i + 3)?;
+                if !(0x90..=0xBF).contains(&b1) || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+                    return None;
+                }
+                i += 4;
+            }
+            0xF1..=0xF3 => {
+                let b1 = *b.get(i + 1)?;
+                let b2 = *b.get(i + 2)?;
+                let b3 = *b.get(i + 3)?;
+                if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+                    return None;
+                }
+                i += 4;
+            }
+            0xF4 => {
+                let b1 = *b.get(i + 1)?;
+                let b2 = *b.get(i + 2)?;
+                let b3 = *b.get(i + 3)?;
+                if !(0x80..=0x8F).contains(&b1) || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+                    return None;
+                }
+                i += 4;
+            }
+            _ => return None,
         }
     }
 }
@@ -386,18 +617,7 @@ impl TopSink for ScanIndex {
     }
 }
 
-/// Compare a validated JSON-quoted key against `expected` without allocating.
-#[inline]
-fn raw_key_is(raw: &[u8], expected: &str) -> bool {
-    let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default();
-    if inner.contains(&b'\\') {
-        super::read::Str::new(raw).is(expected)
-    } else {
-        inner == expected.as_bytes()
-    }
-}
-
-impl TopSink for OpenAiResponseScan {
+impl TopSink for OpenAiRequestScan {
     #[inline]
     fn set_object(&mut self) {
         self.object = true;
@@ -412,19 +632,55 @@ impl TopSink for OpenAiResponseScan {
         value_start: usize,
         value_end: usize,
     ) {
-        let raw = &b[key_start..key_end];
-        if raw_key_is(raw, "choices") {
-            self.choices = Some((value_start, value_end));
-        } else if raw_key_is(raw, "usage") {
-            self.usage = Some((value_start, value_end));
+        let inner = &b[key_start + 1..key_end - 1];
+        if inner.contains(&b'\\') {
+            self.may_have_router_shim = true;
+            return;
+        }
+        match inner {
+            b"model" => {
+                if value_end > value_start + 2
+                    && b[value_start] == b'"'
+                    && !b[value_start + 1..value_end - 1].contains(&b'\\')
+                {
+                    self.plain_model = Some((value_start + 1, value_end - 1));
+                } else {
+                    self.plain_model = None;
+                }
+            }
+            b"stream" => {
+                let val = &b[value_start..value_end];
+                if val != b"false" && val != b"null" {
+                    self.non_streaming = false;
+                }
+            }
+            _ if inner.starts_with(b"__busbar_") => {
+                self.may_have_router_shim = true;
+            }
+            _ => {}
         }
     }
 
     #[inline]
-    fn set_may_cache(&mut self, _: bool) {}
+    fn set_may_cache(&mut self, may_cache: bool) {
+        self.may_carry_cache_controls = may_cache;
+    }
 
     #[inline]
-    fn set_unique_keys(&mut self, _: bool) {}
+    fn set_unique_keys(&mut self, unique: bool) {
+        self.unique_keys = unique;
+    }
+}
+
+/// Compare a validated JSON-quoted key against `expected` without allocating.
+#[inline]
+fn raw_key_is(raw: &[u8], expected: &str) -> bool {
+    let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default();
+    if inner.contains(&b'\\') {
+        super::read::Str::new(raw).is(expected)
+    } else {
+        inner == expected.as_bytes()
+    }
 }
 
 const INLINE_UNIQUE_KEYS: usize = 16;
@@ -827,6 +1083,351 @@ fn grammar_with<
     }
 }
 
+/// Single-pass validating JSON walker specialized for OpenAI Chat 2xx responses: validates the
+/// entire document (UTF-8 + RFC 8259 grammar + strict UTF-16 surrogates + `MAX_JSON_DEPTH`) while
+/// capturing `choices[0].message` shape and `usage` field spans without a second scan.
+fn validate_openai_response_walk(b: &[u8]) -> Option<OpenAiResponseScan> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TopSlot {
+        Other,
+        Choices,
+        Usage,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Choice0Key {
+        Other,
+        Message,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MsgKey {
+        Other,
+        Content,
+        ToolCalls,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum UsageKey {
+        Other,
+        Prompt,
+        Completion,
+        Total,
+        Details,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DetailsKey {
+        Other,
+        Cached,
+        CacheWrite,
+        CacheWriteDetails,
+    }
+
+    struct State {
+        out: OpenAiResponseScan,
+        top_slot: TopSlot,
+        in_choices: bool,
+        choice_idx: u8,
+        in_choice0: bool,
+        choice0_key: Choice0Key,
+        in_message: bool,
+        msg_key: MsgKey,
+        in_usage: bool,
+        usage_key: UsageKey,
+        in_prompt_details: bool,
+        details_key: DetailsKey,
+        val_starts: [usize; 5],
+    }
+
+    impl State {
+        #[inline]
+        fn on_key(&mut self, b: &[u8], depth: usize, ks: usize, ke: usize, vs: usize) {
+            if depth == 1 {
+                self.val_starts[1] = vs;
+                let raw = &b[ks..ke];
+                let inner = &b[ks + 1..ke - 1];
+                let slot = if !inner.contains(&b'\\') {
+                    match inner {
+                        b"choices" => TopSlot::Choices,
+                        b"usage" => TopSlot::Usage,
+                        _ => TopSlot::Other,
+                    }
+                } else if super::read::Str::new(raw).is("choices") {
+                    TopSlot::Choices
+                } else if super::read::Str::new(raw).is("usage") {
+                    TopSlot::Usage
+                } else {
+                    TopSlot::Other
+                };
+                self.top_slot = slot;
+                match slot {
+                    TopSlot::Choices => {
+                        self.out.choices_has_valid_message = false;
+                        self.out.choice0_content_arr = None;
+                        self.out.choice0_tool_calls_arr = None;
+                    }
+                    TopSlot::Usage => {
+                        self.out.usage = None;
+                        self.out.usage_is_object = false;
+                        self.out.prompt_tokens = None;
+                        self.out.completion_tokens = None;
+                        self.out.total_tokens = None;
+                        self.out.cached_tokens = None;
+                        self.out.cache_write_tokens = None;
+                        self.out.has_cache_write_details = false;
+                    }
+                    TopSlot::Other => {}
+                }
+            } else if depth == 2 && self.in_usage {
+                self.val_starts[2] = vs;
+                let raw = &b[ks..ke];
+                let inner = &b[ks + 1..ke - 1];
+                self.usage_key = if !inner.contains(&b'\\') {
+                    match inner {
+                        b"prompt_tokens" => UsageKey::Prompt,
+                        b"completion_tokens" => UsageKey::Completion,
+                        b"total_tokens" => UsageKey::Total,
+                        b"prompt_tokens_details" => UsageKey::Details,
+                        _ => UsageKey::Other,
+                    }
+                } else {
+                    let s = super::read::Str::new(raw);
+                    if s.is("prompt_tokens") {
+                        UsageKey::Prompt
+                    } else if s.is("completion_tokens") {
+                        UsageKey::Completion
+                    } else if s.is("total_tokens") {
+                        UsageKey::Total
+                    } else if s.is("prompt_tokens_details") {
+                        UsageKey::Details
+                    } else {
+                        UsageKey::Other
+                    }
+                };
+                if self.usage_key == UsageKey::Details {
+                    self.out.cached_tokens = None;
+                    self.out.cache_write_tokens = None;
+                    self.out.has_cache_write_details = false;
+                }
+            } else if depth == 3 && self.in_choice0 {
+                self.val_starts[3] = vs;
+                let raw = &b[ks..ke];
+                let is_msg = raw_key_is(raw, "message");
+                if is_msg {
+                    self.choice0_key = Choice0Key::Message;
+                    self.out.choices_has_valid_message = false;
+                    self.out.choice0_content_arr = None;
+                    self.out.choice0_tool_calls_arr = None;
+                } else {
+                    self.choice0_key = Choice0Key::Other;
+                }
+            } else if depth == 3 && self.in_prompt_details {
+                self.val_starts[3] = vs;
+                let raw = &b[ks..ke];
+                let inner = &b[ks + 1..ke - 1];
+                self.details_key = if !inner.contains(&b'\\') {
+                    match inner {
+                        b"cached_tokens" => DetailsKey::Cached,
+                        b"cache_write_tokens" => DetailsKey::CacheWrite,
+                        b"cache_write_tokens_details" => DetailsKey::CacheWriteDetails,
+                        _ => DetailsKey::Other,
+                    }
+                } else {
+                    let s = super::read::Str::new(raw);
+                    if s.is("cached_tokens") {
+                        DetailsKey::Cached
+                    } else if s.is("cache_write_tokens") {
+                        DetailsKey::CacheWrite
+                    } else if s.is("cache_write_tokens_details") {
+                        DetailsKey::CacheWriteDetails
+                    } else {
+                        DetailsKey::Other
+                    }
+                };
+                if self.details_key == DetailsKey::CacheWriteDetails {
+                    self.out.has_cache_write_details = true;
+                }
+            } else if depth == 4 && self.in_message {
+                self.val_starts[4] = vs;
+                let raw = &b[ks..ke];
+                let inner = &b[ks + 1..ke - 1];
+                self.msg_key = if !inner.contains(&b'\\') {
+                    match inner {
+                        b"content" => MsgKey::Content,
+                        b"tool_calls" => MsgKey::ToolCalls,
+                        _ => MsgKey::Other,
+                    }
+                } else {
+                    let s = super::read::Str::new(raw);
+                    if s.is("content") {
+                        MsgKey::Content
+                    } else if s.is("tool_calls") {
+                        MsgKey::ToolCalls
+                    } else {
+                        MsgKey::Other
+                    }
+                };
+            }
+        }
+
+        #[inline]
+        fn on_value_end(&mut self, depth: usize, val_end: usize, non_empty_array: bool) {
+            if depth == 1 {
+                if self.top_slot == TopSlot::Usage {
+                    self.out.usage = Some((self.val_starts[1], val_end));
+                }
+            } else if depth == 2 && self.in_usage {
+                let span = (self.val_starts[2], val_end);
+                match self.usage_key {
+                    UsageKey::Prompt => self.out.prompt_tokens = Some(span),
+                    UsageKey::Completion => self.out.completion_tokens = Some(span),
+                    UsageKey::Total => self.out.total_tokens = Some(span),
+                    UsageKey::Details | UsageKey::Other => {}
+                }
+            } else if depth == 3 && self.in_prompt_details {
+                let span = (self.val_starts[3], val_end);
+                match self.details_key {
+                    DetailsKey::Cached => self.out.cached_tokens = Some(span),
+                    DetailsKey::CacheWrite => self.out.cache_write_tokens = Some(span),
+                    DetailsKey::CacheWriteDetails | DetailsKey::Other => {}
+                }
+            } else if depth == 4 && self.in_message {
+                let span = non_empty_array.then_some((self.val_starts[4], val_end));
+                match self.msg_key {
+                    MsgKey::Content => self.out.choice0_content_arr = span,
+                    MsgKey::ToolCalls => self.out.choice0_tool_calls_arr = span,
+                    MsgKey::Other => {}
+                }
+            }
+        }
+    }
+
+    const _: () = assert!(MAX_JSON_DEPTH <= 128);
+    let mut st = State {
+        out: OpenAiResponseScan::default(),
+        top_slot: TopSlot::Other,
+        in_choices: false,
+        choice_idx: 0,
+        in_choice0: false,
+        choice0_key: Choice0Key::Other,
+        in_message: false,
+        msg_key: MsgKey::Other,
+        in_usage: false,
+        usage_key: UsageKey::Other,
+        in_prompt_details: false,
+        details_key: DetailsKey::Other,
+        val_starts: [0; 5],
+    };
+    let mut objects: u128 = 0;
+    let mut depth: usize = 0;
+    let mut i = ws(b, 0);
+    let mut dummy_cache = false;
+    loop {
+        match *b.get(i)? {
+            open @ (b'{' | b'[') => {
+                if depth == MAX_JSON_DEPTH {
+                    return None;
+                }
+                let object = open == b'{';
+                if object {
+                    if depth == 0 {
+                        st.out.object = true;
+                    } else if depth == 1 && st.top_slot == TopSlot::Usage {
+                        st.out.usage_is_object = true;
+                    } else if depth == 3 && st.in_choice0 && st.choice0_key == Choice0Key::Message {
+                        st.out.choices_has_valid_message = true;
+                    }
+                    objects |= 1u128 << depth;
+                } else {
+                    objects &= !(1u128 << depth);
+                }
+                depth += 1;
+                i = ws(b, i + 1);
+                let close = if object { b'}' } else { b']' };
+                if b.get(i) == Some(&close) {
+                    depth -= 1;
+                    i += 1;
+                } else {
+                    if depth == 2 {
+                        if !object && st.top_slot == TopSlot::Choices {
+                            st.in_choices = true;
+                            st.choice_idx = 0;
+                        } else if object && st.top_slot == TopSlot::Usage {
+                            st.in_usage = true;
+                        }
+                    } else if depth == 3 && object {
+                        if st.in_choices && st.choice_idx == 0 {
+                            st.in_choice0 = true;
+                        } else if st.in_usage && st.usage_key == UsageKey::Details {
+                            st.in_prompt_details = true;
+                        }
+                    } else if depth == 4
+                        && object
+                        && st.in_choice0
+                        && st.choice0_key == Choice0Key::Message
+                    {
+                        st.in_message = true;
+                    }
+                    if object {
+                        let (ks, ke, vs) =
+                            key_colon_tracked::<false, true>(b, i, &mut dummy_cache)?;
+                        st.on_key(b, depth, ks, ke, vs);
+                        i = vs;
+                    }
+                    continue;
+                }
+            }
+            b'"' => i = string::<true>(b, i)?,
+            b't' => i = literal(b, i, b"true")?,
+            b'f' => i = literal(b, i, b"false")?,
+            b'n' => i = literal(b, i, b"null")?,
+            b'-' | b'0'..=b'9' => i = number(b, i)?,
+            _ => return None,
+        }
+        st.on_value_end(depth, i, false);
+        loop {
+            i = ws(b, i);
+            if depth == 0 {
+                return (i == b.len()).then_some(st.out);
+            }
+            let object = objects & (1u128 << (depth - 1)) != 0;
+            match *b.get(i)? {
+                b',' => {
+                    i = ws(b, i + 1);
+                    if object {
+                        let (ks, ke, vs) =
+                            key_colon_tracked::<false, true>(b, i, &mut dummy_cache)?;
+                        st.on_key(b, depth, ks, ke, vs);
+                        i = vs;
+                    } else if depth == 2 && st.in_choices {
+                        st.choice_idx = st.choice_idx.saturating_add(1);
+                    }
+                    break;
+                }
+                b'}' if object => {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 3 {
+                        st.in_message = false;
+                    } else if depth == 2 {
+                        st.in_choice0 = false;
+                        st.in_prompt_details = false;
+                    } else if depth == 1 {
+                        st.in_usage = false;
+                    }
+                    st.on_value_end(depth, i, false);
+                }
+                b']' if !object => {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 1 {
+                        st.in_choices = false;
+                    }
+                    st.on_value_end(depth, i, true);
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
 /// Read the raw quoted byte span of the last `model` member directly from an already-indexed
 /// document without allocating or re-scanning.
 #[must_use]
@@ -843,7 +1444,13 @@ pub fn model_span_from_index<'a>(b: &'a [u8], index: &ScanIndex) -> Option<Optio
 
 #[cfg(test)]
 pub(crate) fn swar_has_string_special(w: u64) -> bool {
-    has_string_special(w)
+    string_special_mask(w) != 0
+}
+
+#[cfg(test)]
+pub(crate) fn swar_first_string_special(chunk: [u8; 8]) -> Option<usize> {
+    let m = string_special_mask(u64::from_le_bytes(chunk));
+    (m != 0).then(|| (m.trailing_zeros() >> 3) as usize)
 }
 
 #[cfg(test)]

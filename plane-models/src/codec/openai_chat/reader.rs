@@ -691,6 +691,31 @@ fn valid_openai_part(block_val: Raw<'_>) -> bool {
     }
 }
 
+/// Validate a non-empty `choices[0].message.content` array matching [`read_openai_part`].
+pub(super) fn valid_content_array(content_arr: Raw<'_>) -> bool {
+    for block_val in content_arr.elems() {
+        if !valid_openai_part(block_val) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validate a non-empty `choices[0].message.tool_calls` array matching [`read_response_doc`].
+pub(super) fn valid_tool_calls_array(tc_arr: Raw<'_>) -> bool {
+    for tc_val in tc_arr.elems() {
+        let [func, kind] = tc_val.pick([keys::FUNCTION, keys::TYPE]);
+        if func.is_none()
+            && !kind
+                .and_then(Raw::str)
+                .is_some_and(|t| !t.is(keys::FUNCTION))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Structural validation matching [`read_response_doc`]'s exact refusal set without allocating an
 /// [`crate::codec::ir::IrResponse`] or any `serde_json::Value` DOM nodes.
 pub(super) fn valid_response_shape(choices_val: Option<Raw<'_>>) -> bool {
@@ -705,22 +730,13 @@ pub(super) fn valid_response_shape(choices_val: Option<Raw<'_>>) -> bool {
     };
     let [content_val, tool_calls_val] = message_val.pick([keys::CONTENT, keys::TOOL_CALLS]);
     if let Some(content_arr) = content_val.filter(|v| v.is_array()) {
-        for block_val in content_arr.elems() {
-            if !valid_openai_part(block_val) {
-                return false;
-            }
+        if !valid_content_array(content_arr) {
+            return false;
         }
     }
     if let Some(tc_arr) = tool_calls_val.filter(|t| t.is_array()) {
-        for tc_val in tc_arr.elems() {
-            let [func, kind] = tc_val.pick([keys::FUNCTION, keys::TYPE]);
-            if func.is_none()
-                && !kind
-                    .and_then(Raw::str)
-                    .is_some_and(|t| !t.is(keys::FUNCTION))
-            {
-                return false;
-            }
+        if !valid_tool_calls_array(tc_arr) {
+            return false;
         }
     }
     true

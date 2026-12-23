@@ -481,6 +481,8 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         .facts(plane::FB_PROBES)
         .errors(ERRORS)
         .single_ask();
+    #[cfg(feature = "answer-slab")]
+    d.answer_slab();
     d.stated_formats(
         FORMATS.settings,
         FORMATS.data,

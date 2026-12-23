@@ -41,7 +41,7 @@ fn arrived(dialect: &'static str, asked: &str, stream: bool, json_array: bool) -
     Arrived {
         dialect,
         operation: OpVerb::CHAT,
-        model: asked.to_string(),
+        model: asked.into(),
         content_type: "application/json".into(),
         body: tree::bytes(&request).into(),
         dom: crate::exchange::arrive::LazyDom::held(tree::shared(&request)),
